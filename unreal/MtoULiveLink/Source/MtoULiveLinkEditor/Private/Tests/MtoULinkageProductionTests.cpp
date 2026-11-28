@@ -4794,7 +4794,7 @@ private:
                  {TEXT("destroy_target"), TEXT("BLENDSHAPE_MISMATCH")},
                  {TEXT("destroy_target"), TEXT("STREAM_INTERRUPTED")},
                  {TEXT("close_world"), TEXT("STREAM_INTERRUPTED")},
-                 {TEXT("set_refusals"), TEXT("ROLE_SETUP_FAILED")},
+                 {TEXT("set_refusals"), TEXT("SECONDARY_ROOT_OVERLAP")},
                  {TEXT("set_refusals"), TEXT("ANCHOR_MISMATCH")},
                  {TEXT("wrong_skeleton"), TEXT("SKELETON_MISMATCH")},
                  {TEXT("wrong_skeleton"), TEXT("BLENDSHAPE_MISMATCH")},
