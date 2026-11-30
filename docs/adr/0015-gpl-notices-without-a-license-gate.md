@@ -5,15 +5,14 @@ additional terms under section 7, all stated in `NOTICE`. Both release archives
 carry `LICENSE` and `NOTICE`, shipped source files carry a copyright and SPDX
 header that points to `NOTICE`, and both hosts display the Appropriate Legal
 Notices where a tool's owner information is expected, out of the working area:
-a small **关于** button at the bottom right of the Maya panel, and the plugin's
+the **关于** button on the Maya panel's **诊断** page, and the plugin's
 description in Unreal's Plugins window. The panel's cards and the Binding Actor's
 Details hold only working controls.
 
 The notices are displayed and never checked. Nothing refuses to start when they
 are missing or changed. A check could be removed by editing one line of source
 that the recipient holds, section 3 of the License gives it no legal force, and
-a false positive would stop a production. Removing `legal.py` still produces the
-existing incomplete-install message, only because the panel imports it.
+a false positive would stop a production.
 
 The protection therefore applies to works that are conveyed: section 5(d) makes
 a modified version keep the displayed notices, and section 7 covers attribution,

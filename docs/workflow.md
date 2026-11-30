@@ -113,9 +113,10 @@ the PR owns implementation diff, review findings and check results.
    resulting behavior, checks run and remaining gaps in the PR description,
    link it from the issue, and report the PR as **待审核**; the implementer
    stops there.
-4. **Review the actual change.** Review must be independent of implementation:
-   the author or fixer never reviews, rechecks fixes or publishes a review
-   conclusion. Inspect the full diff at the named commits, callers, acceptance,
+4. **Review the actual change.** The implementer verifies the affected behavior
+   before requesting review, including after each fix. An independent reviewer
+   reviews the change, confirms the fixes and publishes the review conclusion.
+   Inspect the full diff at the named commits, callers, acceptance,
    compatibility, failure paths and unrelated changes. Publish one conclusion
    comment per review round with full base/head SHAs, scope, conclusion, check
    results and each blocker's trigger, smallest reproduction and completion
