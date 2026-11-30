@@ -31,6 +31,21 @@ class ProjectToolTests(unittest.TestCase):
     def test_project_is_valid(self):
         self.assertEqual([], validate_project.validate()["errors"])
 
+    def test_validate_rejects_machine_paths_and_invalid_json(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            (root / "docs").mkdir(parents=True)
+            (root / "docs" / "guide.md").write_text(
+                "Leak: " + "Z" + ":/workspace/evidence\n", encoding="utf-8"
+            )
+            (root / "docs" / "broken.json").write_text("{not valid json", encoding="utf-8")
+            errors = []
+            validate_project._validate_files(root, errors)
+        self.assertTrue(any(
+            "machine-specific absolute path in docs/guide.md" in error for error in errors
+        ))
+        self.assertTrue(any("invalid JSON docs/broken.json" in error for error in errors))
+
     def test_file_scan_skips_nested_checkouts(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)

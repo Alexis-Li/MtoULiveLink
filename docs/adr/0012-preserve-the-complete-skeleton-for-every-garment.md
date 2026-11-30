@@ -32,6 +32,5 @@ Complete skeletons can include auxiliary joints with tiny non-zero scales
 validation uses checked finite matrix inversion, not an absolute determinant
 threshold; output decomposition preserves tiny axes instead of clamping them to
 zero. Truly singular or numerically non-finite transforms still stop streaming.
-TRS-chain validation scope, numerical tolerances, and the actual character's
-rendered Animation/Model, Refresh and reconnect results are recorded in the
-[complete-skeleton acceptance record](../history/complete-skeleton-acceptance.md).
+TRS-chain validation scope, numerical tolerances, and the original character
+acceptance results are preserved in Git history and the owning issue.

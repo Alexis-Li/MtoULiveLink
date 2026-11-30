@@ -27,5 +27,5 @@ Garment comparison changes only which garment is displayed. Both selections
 must receive the same negotiated pose and accepted Morph values, retain the
 body and enabled Additional Parts, and preserve readiness and the session.
 Invalidation releases the generated mesh in either selection. Display and pose
-evaluation details and remaining visual acceptance are recorded in the
-[comparison record](../history/issue-51-garment-comparison-acceptance.md).
+evaluation details and the original visual acceptance notes are preserved in
+Git history and the owning issue (#51 in the collection tracker).

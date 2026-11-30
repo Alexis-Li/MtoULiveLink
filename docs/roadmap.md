@@ -5,8 +5,8 @@
 [发布版手册](https://github.com/Alexis-Li/MtoULiveLink/blob/v1.0.0/README_CN.md)及
 [协议 v11](https://github.com/Alexis-Li/MtoULiveLink/blob/v1.0.0/protocol/README.md)。
 1.1 已验收并合入 `main`，跳过单独发布。1.2 从该里程碑继续，开发分支为
-`dev/maya-led-preview`。当前用法、未发布变更和验收证据分别见
-[手册](../README_CN.md)、[CHANGELOG](../CHANGELOG.md#unreleased)和[项目历史](history/README.md)。
+`dev/maya-led-preview`。当前用法、未发布变更和文档索引分别见
+[手册](../README_CN.md)、[CHANGELOG](../CHANGELOG.md#unreleased)和[文档目录](README.md)。
 
 ## 开发分支现状
 
@@ -39,8 +39,7 @@
 
 - 从含中文的路径编译 UE 插件源码会失败（MSVC 无法打开 PCH），属于工具链
   限制；已编译的插件可在此类工程中加载。
-- [预览工作流联合验收](history/preview-workflow-integration-acceptance.md)未覆盖
-  交互视口逐帧观察和生产规模下生成预览后的失败内存测量。
+- 1.1 预览工作流联合验收未覆盖交互视口逐帧观察和生产规模下生成预览后的失败内存测量。
 
 ## 1.2 开发计划
 

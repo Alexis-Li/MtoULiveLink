@@ -70,4 +70,4 @@ Details 读取所有者的协调状态，不另建重连计时器。Public 头�
 - 单一时间权威与整组姿势：[ADR 0014](adr/0014-one-time-authority-and-staged-pose-groups.md)。
 
 默认检查见 [AGENTS](../AGENTS.md)，真实宿主与生产夹具验收见
-[testing](testing.md)。先选择覆盖改动行为的检查，再查需要复用的历史证据。
+[testing](testing.md)，完整文档与 ADR 索引见 [docs/README](README.md)。

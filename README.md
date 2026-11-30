@@ -413,4 +413,4 @@ the plugin's entry in Unreal's **Edit > Plugins**.
 ## Further reading
 
 - [Changelog](CHANGELOG.md)
-- [Development and acceptance records](docs/history/README.md)
+- [Documentation index](docs/README.md)

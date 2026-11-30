@@ -323,4 +323,4 @@ Maya 恢复自身状态。在 Maya 打开或新建
 ## 更多信息
 
 - [版本记录](CHANGELOG.md)
-- [开发与验收记录](docs/history/README.md)
+- [文档目录](docs/README.md)

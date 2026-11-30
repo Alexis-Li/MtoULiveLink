@@ -82,9 +82,8 @@ or `.uasset` is created.
 Upload/play/clear identity history belongs to one Streaming session: clearing a cache
 preserves that session's stale-ID rejection, while a new negotiated session
 starts fresh and accepts its own sequence from 1. Delayed commands and outcomes
-from an older session cannot advance the new one. See the
-[reconnect acceptance](../history/cached-playback-reconnect-acceptance.md)
-for the deterministic and real-host evidence.
+from an older session cannot advance the new one (deterministic and real-host
+reconnect evidence is preserved in Git history).
 
 The cache messages, identities and limits are part of the
 [wire protocol](../../protocol/README.md#cached-playback), whose

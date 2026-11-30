@@ -21,7 +21,8 @@ and Cached Playback keep a single character. Additional Parts remain components
 of one character sharing a Skeleton asset; independent props or different
 skeleton targets must not bypass pairing by being classified as parts.
 
-Full-character display implementation and material-slot constraints are recorded
-in the [architecture history](../history/architecture.md).
+Historical full-character display and material-slot design notes are preserved
+in Git history; current module ownership is mapped in
+[architecture](../architecture.md).
 Generated mesh ownership and garment comparison invariants are defined by
 [ADR 0001](0001-keep-preview-meshes-transient.md).

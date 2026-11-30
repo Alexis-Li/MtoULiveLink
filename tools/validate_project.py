@@ -1,4 +1,4 @@
-"""Validate project layout, versions, protocol corpus, history archives and forbidden files."""
+"""Validate project layout, versions, protocol corpus and forbidden files."""
 
 from __future__ import annotations
 
@@ -8,9 +8,7 @@ import json
 import os
 import re
 import subprocess
-from datetime import date, datetime
 from pathlib import Path
-from urllib.parse import urlparse
 
 from _project_tools import ROOT, emit, maya_version, unreal_version
 
@@ -24,8 +22,8 @@ REQUIRED_PATHS = (
     "NOTICE",
     ".gitignore",
     ".gitattributes",
+    "docs/README.md",
     "docs/workflow.md",
-    "docs/history/README.md",
     "maya/MtoULiveLink/install.mel",
     "maya/MtoULiveLink/scripts/MtoULiveLink.py",
     "maya/MtoULiveLink/tests",
@@ -59,7 +57,6 @@ JSON_SUFFIXES = {".json", ".uplugin"}
 ABSOLUTE_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/]|(?<![A-Za-z0-9_.-])/(?:Users|home|private/tmp|var/folders)/"
 )
-ARCHIVE_SUFFIX = "comment-archive.json"
 SHIPPED_SOURCE_DIRS = ("maya/MtoULiveLink/scripts", "unreal/MtoULiveLink/Source")
 SHIPPED_SOURCE_SUFFIXES = {".py", ".cpp", ".h", ".inl", ".cs"}
 LEGAL_HEADER = (
@@ -84,89 +81,6 @@ def _version_control_paths(root: Path) -> list[Path]:
         for value in completed.stdout.split(b"\0")
         if value
     ]
-
-
-def _issue_archive_errors(archive: object) -> list[str]:
-    """Validate the preserved comment archives, not current issue status."""
-    if not isinstance(archive, dict):
-        return ["archive must be an object"]
-    errors = []
-    if archive.get("schema") != "github-issue-comment-archive/1":
-        errors.append("unsupported archive schema")
-    issue = archive.get("issue", "")
-    parsed = urlparse(issue if isinstance(issue, str) else "")
-    if (
-        parsed.scheme != "https"
-        or parsed.netloc != "github.com"
-        or not re.fullmatch(r"/[^/]+/[^/]+/issues/[1-9][0-9]*", parsed.path)
-        or parsed.query
-        or parsed.fragment
-    ):
-        errors.append("issue must be a canonical GitHub issue URL")
-    for field in ("archived_on", "purpose", "current_status_comment"):
-        if not isinstance(archive.get(field), str) or not archive[field].strip():
-            errors.append(f"missing archive {field}")
-    try:
-        date.fromisoformat(archive.get("archived_on", ""))
-    except (TypeError, ValueError):
-        errors.append("archived_on must be an ISO date")
-    current = archive.get("current_status_comment", "")
-    if not isinstance(current, str) or not re.fullmatch(
-        re.escape(str(issue)) + r"#issuecomment-[1-9][0-9]*", current
-    ):
-        errors.append("current_status_comment must refer to this issue")
-    comments = archive.get("comments")
-    if not isinstance(comments, list) or not comments:
-        return errors + ["archive must preserve at least one source comment"]
-    seen = set()
-    for index, comment in enumerate(comments):
-        prefix = f"comment {index + 1}: "
-        if not isinstance(comment, dict):
-            errors.append(prefix + "must be an object")
-            continue
-        comment_id = comment.get("id")
-        if type(comment_id) is not int or comment_id <= 0:
-            errors.append(prefix + "id must be a positive integer")
-        elif comment_id in seen:
-            errors.append(prefix + "duplicate id")
-        else:
-            seen.add(comment_id)
-        for field in ("author", "body", "created_at", "updated_at", "original_url"):
-            if not isinstance(comment.get(field), str) or not comment[field].strip():
-                errors.append(prefix + f"missing {field}")
-        for field in ("created_at", "updated_at"):
-            try:
-                timestamp = datetime.fromisoformat(comment.get(field, "").replace("Z", "+00:00"))
-                if timestamp.utcoffset() is None:
-                    raise ValueError
-            except (AttributeError, TypeError, ValueError):
-                errors.append(prefix + f"{field} must include a timezone")
-        if comment.get("original_url") != f"{issue}#issuecomment-{comment_id}":
-            errors.append(prefix + "original_url does not match issue and comment id")
-    metadata = dict(archive)
-    metadata["comments"] = [
-        {key: value for key, value in comment.items() if key != "body"}
-        if isinstance(comment, dict) else comment
-        for comment in comments
-    ]
-    if ABSOLUTE_PATH_RE.search(json.dumps(metadata, ensure_ascii=False)):
-        errors.append("archive metadata must not contain machine-specific absolute paths")
-    return errors
-
-
-def _path_policy_text(relative_path: str, text: str) -> str:
-    """Exclude only preserved source bodies in structurally valid issue archives."""
-    if relative_path.startswith("docs/history/") and relative_path.endswith(ARCHIVE_SUFFIX):
-        try:
-            archive = json.loads(text)
-        except ValueError:
-            return text
-        if not _issue_archive_errors(archive):
-            # Historical comments must remain exact, including old machine paths.
-            for comment in archive["comments"]:
-                comment.pop("body")
-            return json.dumps(archive, ensure_ascii=False)
-    return text
 
 
 def _iter_files(root: Path):
@@ -197,18 +111,13 @@ def _validate_files(root: Path, errors: list[str]) -> None:
         except UnicodeError:
             errors.append("text file is not UTF-8: {0}".format(relative_path))
             continue
-        if ABSOLUTE_PATH_RE.search(_path_policy_text(relative_path, text)):
+        if ABSOLUTE_PATH_RE.search(text):
             errors.append("machine-specific absolute path in {0}".format(relative_path))
         if path.suffix.lower() in JSON_SUFFIXES:
             try:
-                document = json.loads(text)
+                json.loads(text)
             except ValueError as exc:
                 errors.append("invalid JSON {0}: {1}".format(relative_path, exc))
-                continue
-            if relative_path.startswith("docs/history/") and path.name.endswith(ARCHIVE_SUFFIX):
-                errors.extend(
-                    f"{relative_path}: {problem}" for problem in _issue_archive_errors(document)
-                )
 
 
 def _validate_legal_headers(root: Path, errors: list[str]) -> None:
