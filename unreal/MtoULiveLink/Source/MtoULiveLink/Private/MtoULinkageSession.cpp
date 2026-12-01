@@ -80,19 +80,19 @@ bool FMtoULinkageSession::PairTarget(
     FString& OutErrorCode)
 {
     OutError.Reset();
-    OutErrorCode = TEXT("PAIRING_REQUIRED");
+    OutErrorCode.Reset();
     if (ObjectId.IsEmpty() || !IsSetObjectId(ObjectId))
     {
         OutError = FString::Printf(
             TEXT("A linkage pairing names the primary '%s' or the second object '%s'."),
             FMtoUObjectIds::Character, FMtoUObjectIds::Secondary);
-        OutErrorCode = TEXT("INVALID_MESSAGE");
+        OutErrorCode = TEXT("INVALID_OBJECT_ID");
         return false;
     }
     if (!IsEligiblePairingActor(Actor))
     {
         OutError = TEXT("Pair a placed Editor-world MtoU_LiveLink binding actor; PIE is not supported.");
-        OutErrorCode = TEXT("TARGET_UNKNOWN");
+        OutErrorCode = TEXT("PAIRING_REFUSED");
         return false;
     }
 
@@ -134,7 +134,6 @@ bool FMtoULinkageSession::PairTarget(
     Existing->ObjectId = ObjectId;
     Existing->BindingPath = Actor.GetPathName();
     Existing->Generation = FString::FromInt(GMtoULinkagePairingGeneration);
-    OutErrorCode.Reset();
     Detail = FString::Printf(TEXT("Paired Maya object '%s' with %s."), *ObjectId, *Existing->BindingPath);
     PublishView();
     return true;
@@ -468,17 +467,26 @@ void FMtoULinkageSession::NoteRemoveObject(const FMtoURemoveObjectMessage& Messa
     PublishView();
 }
 
-bool FMtoULinkageSession::RequestRemoveObject(FString& OutError)
+bool FMtoULinkageSession::RequestRemoveObject(FString& OutError, FString& OutErrorCode)
 {
     OutError.Reset();
+    OutErrorCode.Reset();
     if (SessionId == 0 || !SetObjectIds.Contains(FMtoUObjectIds::Secondary))
     {
         OutError = TEXT("The running set has no second object to remove.");
+        OutErrorCode = TEXT("NO_SECONDARY_OBJECT");
         return false;
     }
     if (!PendingRemovalObjectId.IsEmpty() || bTransitioning)
     {
         OutError = TEXT("A transition of the set or the mode is still in progress.");
+        OutErrorCode = TEXT("MODE_CONFLICT");
+        return false;
+    }
+    if (SetRevision == MAX_int32)
+    {
+        OutError = TEXT("Object set revisions are exhausted; reconnect before removing an object.");
+        OutErrorCode = TEXT("SET_REVISION_STALE");
         return false;
     }
     FMtoURemoveObjectMessage Request;
@@ -487,7 +495,13 @@ bool FMtoULinkageSession::RequestRemoveObject(FString& OutError)
     Request.SetRevision = SetRevision + 1;
     Request.Detail = TEXT("removed in the Unreal Details panel");
     NoteRemoveObject(Request);
-    return PendingRemovalObjectId == FMtoUObjectIds::Secondary;
+    if (PendingRemovalObjectId == FMtoUObjectIds::Secondary)
+    {
+        return true;
+    }
+    OutError = TEXT("The second object removal could not be queued.");
+    OutErrorCode = TEXT("REMOVE_SECONDARY_REFUSED");
+    return false;
 }
 
 bool FMtoULinkageSession::ConsumeRemovalRequest(FString& OutObjectId, int32& OutSetRevision)
@@ -647,6 +661,7 @@ void FMtoULinkageSession::NoteMode(const FMtoUModeMessage& Message, double NowSe
                 SessionId, ModeRevision, Mode, Control, TakeError));
             Error = TakeError;
             ErrorCode = TakeCode;
+            ReportDiagnostic(ErrorCode, Error);
             PublishView();
             return;
         }
@@ -959,6 +974,7 @@ void FMtoULinkageSession::NoteGroupApplied(
         Detail = FString::Printf(TEXT("Application failed for %s: %s"), *EvalId, *Reason);
         Error = Reason;
         ErrorCode = ErrorCode.IsEmpty() ? TEXT("LINKAGE_APPLY_FAILED") : ErrorCode;
+        ReportDiagnostic(TEXT("LINKAGE_APPLY_FAILED"), TEXT("The sampled pose could not be applied."), Reason);
     }
 
     SendControl(FMtoUProtocol::EncodeApplied(
@@ -1377,6 +1393,7 @@ void FMtoULinkageSession::FailTransition(const FString& Code, const FString& InD
         : FString::Printf(TEXT("%s; %s"), *InDetail, *Residual);
     ErrorCode = Residual.IsEmpty() ? Code : TEXT("RECOVERY_REFUSED");
     SendControl(FMtoUProtocol::EncodeModeState(SessionId, ModeRevision, Mode, Control, Error));
+    ReportDiagnostic(ErrorCode, Error, Residual);
     PublishView();
 }
 
@@ -1413,6 +1430,7 @@ void FMtoULinkageSession::EndForLostTakeover(const FString& Reason, const TCHAR*
     ErrorCode = Residual.IsEmpty() ? Code : TEXT("RECOVERY_REFUSED");
     SendControl(FMtoUProtocol::EncodeModeState(
         SessionId, ModeRevision, Mode, Control, Error));
+    ReportDiagnostic(ErrorCode, Error, Residual);
     PublishView();
 }
 
@@ -1438,6 +1456,10 @@ void FMtoULinkageSession::RestoreBorrowedWriters(FString& OutResidual)
     bWritersRestored = OutResidual.IsEmpty();
     RecoveryResidual = OutResidual;
     bResidualLogged = false;
+    if (!OutResidual.IsEmpty())
+    {
+        ReportDiagnostic(TEXT("RECOVERY_REFUSED"), TEXT("The original linkage writers could not be restored."), OutResidual);
+    }
 }
 
 void FMtoULinkageSession::EndIssueRecord(const TCHAR* Outcome, double NowSeconds)
@@ -1540,8 +1562,17 @@ void FMtoULinkageSession::SendError(
     {
         Error = Message;
         ErrorCode = Code;
+        ReportDiagnostic(Code, Message, Details);
     }
     PublishView();
+}
+
+void FMtoULinkageSession::ReportDiagnostic(const FString& Code, const FString& Message, const FString& Details)
+{
+    if (DiagnosticSink && SessionId > 0)
+    {
+        DiagnosticSink(SessionId, Code, Message, Details);
+    }
 }
 
 void FMtoULinkageSession::PublishView()
@@ -1576,17 +1607,26 @@ void MtoUSetLinkageHooks(const FMtoULinkageHooks& Hooks)
 bool MtoUPairLinkageTarget(
     const AMtoULiveLinkActor& Actor, const FString& ObjectId, FString& OutError)
 {
+    FString ErrorCode;
+    return MtoUPairLinkageTarget(Actor, ObjectId, OutError, ErrorCode);
+}
+
+bool MtoUPairLinkageTarget(
+    const AMtoULiveLinkActor& Actor, const FString& ObjectId, FString& OutError, FString& OutErrorCode)
+{
+    check(IsInGameThread());
     if (const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveLinkageSource().Pin())
     {
-        FString ErrorCode;
-        if (!Source->GetLinkageSession().PairTarget(Actor, ObjectId, OutError, ErrorCode))
+        if (!Source->GetLinkageSession().PairTarget(Actor, ObjectId, OutError, OutErrorCode))
         {
+            Source->RecordLinkageRefusal(OutErrorCode, OutError);
             return false;
         }
         Source->NotePairingChangedOnGameThread();
         return true;
     }
     OutError = TEXT("The MtoU_LiveLink listener is unavailable.");
+    OutErrorCode = TEXT("SOURCE_UNAVAILABLE");
     return false;
 }
 
@@ -1635,11 +1675,24 @@ AMtoULiveLinkActor* MtoUFindLinkagePairedActor(const FString& ObjectId)
 
 bool MtoURequestRemoveSecondaryObject(FString& OutError)
 {
+    FString ErrorCode;
+    return MtoURequestRemoveSecondaryObject(OutError, ErrorCode);
+}
+
+bool MtoURequestRemoveSecondaryObject(FString& OutError, FString& OutErrorCode)
+{
+    check(IsInGameThread());
     if (const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveLinkageSource().Pin())
     {
-        return Source->GetLinkageSession().RequestRemoveObject(OutError);
+        if (Source->GetLinkageSession().RequestRemoveObject(OutError, OutErrorCode))
+        {
+            return true;
+        }
+        Source->RecordLinkageRefusal(OutErrorCode, OutError);
+        return false;
     }
     OutError = TEXT("The MtoU_LiveLink listener is unavailable.");
+    OutErrorCode = TEXT("SOURCE_UNAVAILABLE");
     return false;
 }
 
@@ -1683,22 +1736,43 @@ void MtoUResetLinkageScheduleStats()
 
 bool MtoURequestLinkageEnter(int32 ModeRevision, FString& OutError)
 {
+    FString ErrorCode;
+    return MtoURequestLinkageEnter(ModeRevision, OutError, ErrorCode);
+}
+
+bool MtoURequestLinkageEnter(int32 ModeRevision, FString& OutError, FString& OutErrorCode)
+{
+    check(IsInGameThread());
     if (const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveLinkageSource().Pin())
     {
-        return Source->RequestLinkageEnter(ModeRevision, OutError);
+        if (Source->RequestLinkageEnter(ModeRevision, OutError, OutErrorCode))
+        {
+            return true;
+        }
+        Source->RecordLinkageRefusal(OutErrorCode, OutError);
+        return false;
     }
     OutError = TEXT("The MtoU_LiveLink listener is unavailable.");
+    OutErrorCode = TEXT("SOURCE_UNAVAILABLE");
     return false;
 }
 
 bool MtoURequestLinkageLeave(
     const FString& Target, int32 ModeRevision, FString& OutError)
 {
+    FString ErrorCode;
+    return MtoURequestLinkageLeave(Target, ModeRevision, OutError, ErrorCode);
+}
+
+bool MtoURequestLinkageLeave(
+    const FString& Target, int32 ModeRevision, FString& OutError, FString& OutErrorCode)
+{
+    check(IsInGameThread());
     if (const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveLinkageSource().Pin())
     {
-        FString ErrorCode;
-        return Source->GetLinkageSession().RequestLeave(Target, ModeRevision, OutError, ErrorCode);
+        return Source->RequestLinkageLeave(Target, ModeRevision, OutError, OutErrorCode);
     }
     OutError = TEXT("The MtoU_LiveLink listener is unavailable.");
+    OutErrorCode = TEXT("SOURCE_UNAVAILABLE");
     return false;
 }

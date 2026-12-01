@@ -103,7 +103,7 @@ bool SendPacket(
     FSocket& Socket,
     const TArray<uint8>& Packet,
     const TAtomic<bool>& bStopping,
-    TFunction<bool()> MayContinue, bool* bTimedOut, bool* bPacketStarted)
+    TFunction<bool()> MayContinue, bool* bTimedOut, bool* bPacketStarted, ESocketErrors& OutSocketError)
 {
     int32 Offset = 0;
     const double SendDeadline = FPlatformTime::Seconds() + 5.0;
@@ -113,14 +113,18 @@ bool SendPacket(
         int32 Sent = 0;
         const bool bSent = Socket.Send(Packet.GetData() + Offset,
             FMath::Min(Packet.Num() - Offset, ReceiveBufferSize), Sent);
+        if (!bSent)
+        {
+            OutSocketError = SocketSubsystem.GetLastErrorCode();
+            if (OutSocketError != SE_EWOULDBLOCK)
+            {
+                return false;
+            }
+        }
         if (bSent && Sent > 0)
         {
             Offset += Sent;
             *bPacketStarted = true;
-        }
-        else if (!bSent && SocketSubsystem.GetLastErrorCode() != SE_EWOULDBLOCK)
-        {
-            return false;
         }
         else
         {
@@ -265,6 +269,13 @@ FMtoULiveLinkSource::FMtoULiveLinkSource(uint16 InPort)
     {
         SendLinkageControlPacketOnGameThread(MoveTemp(Packet), bControl);
     };
+    LinkageSession.DiagnosticSink = [this](int32 SessionId, const FString& Code, const FString& Message,
+        const FString& Details)
+    {
+        const EMtoUDiagnosticSeverity Severity = Code == TEXT("RECOVERY_REFUSED") || Code == TEXT("LINKAGE_APPLY_FAILED")
+            ? EMtoUDiagnosticSeverity::Error : EMtoUDiagnosticSeverity::Warning;
+        RecordDiagnostic({static_cast<uint64>(SessionId), Code, Message, Details, Severity, TEXT("Linkage")});
+    };
     // Every entry, from the editor or from Maya, is refused before any writer
     // is borrowed while Cached Playback holds the connection. Both wire and
     // editor entries reach this guard after Source applies earlier controls.
@@ -306,6 +317,18 @@ bool FMtoULiveLinkSource::RequestLinkageEnter(int32 ModeRevision, FString& OutEr
     return LinkageSession.RequestEnter(ModeRevision, OutError, OutCode);
 }
 
+bool FMtoULiveLinkSource::RequestLinkageLeave(
+    const FString& Target, int32 ModeRevision, FString& OutError, FString& OutCode)
+{
+    check(IsInGameThread());
+    if (LinkageSession.RequestLeave(Target, ModeRevision, OutError, OutCode))
+    {
+        return true;
+    }
+    RecordLinkageRefusal(OutCode, OutError);
+    return false;
+}
+
 FMtoUTimeControlView FMtoULiveLinkSource::GetTimeControlView() const
 {
     check(IsInGameThread());
@@ -336,10 +359,22 @@ TOptional<FMtoURealtimeMetrics> MtoUGetRealtimeMetrics(const AMtoULiveLinkActor&
 
 TOptional<FMtoURealtimeMetrics> FMtoULiveLinkSource::GetRealtimeMetrics(const AMtoULiveLinkActor& Actor) const
 {
-    const FMtoUTimeControlView Time = GetTimeControlView();
-    if (!Actor.IsInLiveLinkSet() || !Time.bConnected || Time.bTransitioning || Time.Authority != EMtoUTimeAuthority::Maya
+    check(IsInGameThread());
+    if (!Actor.IsInLiveLinkSet()
         || !ParticipatingActors.ContainsByPredicate([&Actor](const TWeakObjectPtr<AMtoULiveLinkActor>& Participant)
             { return Participant.Get() == &Actor; }))
+    {
+        return {};
+    }
+    return GetSessionRealtimeMetrics();
+}
+
+TOptional<FMtoURealtimeMetrics> FMtoULiveLinkSource::GetSessionRealtimeMetrics() const
+{
+    const FMtoUTimeControlView Time = GetTimeControlView();
+    if (!Time.bConnected || Time.bTransitioning || Time.Authority != EMtoUTimeAuthority::Maya
+        || !ParticipatingActors.ContainsByPredicate([](const TWeakObjectPtr<AMtoULiveLinkActor>& Participant)
+            { const AMtoULiveLinkActor* Actor = Participant.Get(); return Actor && Actor->IsInLiveLinkSet(); }))
     {
         return {};
     }
@@ -347,7 +382,8 @@ TOptional<FMtoURealtimeMetrics> FMtoULiveLinkSource::GetRealtimeMetrics(const AM
     FMtoURealtimeTiming Parse;
     {
         FScopeLock Lock(&PendingMutex);
-        if (CurrentWorkerSession != GameThreadSession)
+        FScopeLock DiagnosticLock(&DiagnosticMutex);
+        if (CurrentWorkerSession != GameThreadSession || PanelPhase != EMtoUSessionPhase::Connected)
         {
             return {};
         }
@@ -562,6 +598,11 @@ bool FMtoULiveLinkSource::SeekActorCachedPlayback(const AMtoULiveLinkActor& Acto
     {
         ApplyCacheTransitionOnGameThread(GameThreadSession, Transition);
     }
+    else if (!Transition.ErrorCode.IsEmpty())
+    {
+        RecordDiagnostic({GameThreadSession, Transition.ErrorCode, Transition.Details, {},
+            EMtoUDiagnosticSeverity::Warning, TEXT("Cache")});
+    }
     return Transition.bAccepted;
 }
 
@@ -711,7 +752,9 @@ void FMtoULiveLinkSource::Update()
     {
         // A failed restore ended the session rather than hiding the residual;
         // it ends the session whose restore failed and no other.
-        RequestSessionEndOnGameThread(static_cast<uint64>(FailedRestoreSession));
+        const FMtoULinkageView Linkage = LinkageSession.GetView();
+        RequestSessionEndOnGameThread(static_cast<uint64>(FailedRestoreSession),
+            EMtoUSessionEndReason::Failure, Linkage.RecoveryResidual.IsEmpty() ? Linkage.Error : Linkage.RecoveryResidual);
     }
 
     // While a cache owns this session, ordinary live frames must neither
@@ -780,6 +823,7 @@ bool FMtoULiveLinkSource::StartListener()
     }
     bStopRequested.Store(false);
     bSourceValid.Store(true);
+    SetListenerState(EMtoUListenerState::Starting, ConfiguredPort);
     SetStatus(TEXT("Starting listener..."));
     Thread.Reset(FRunnableThread::Create(
         this,
@@ -788,7 +832,9 @@ bool FMtoULiveLinkSource::StartListener()
         TPri_Normal));
     if (!Thread)
     {
-        SetStatus(TEXT("Failed to start the MtoU_LiveLink listener thread."));
+        const FString Error = TEXT("Failed to start the MtoU_LiveLink listener thread.");
+        SetListenerState(EMtoUListenerState::Failed, ConfiguredPort, Error);
+        SetStatus(Error);
         return false;
     }
     return true;
@@ -809,6 +855,7 @@ void FMtoULiveLinkSource::StopListener()
         Thread.Reset();
     }
     bSourceValid.Store(false);
+    SetListenerState(EMtoUListenerState::Stopped, 0);
     SetStatus(TEXT("Stopped"));
     if (IsInGameThread())
     {
@@ -828,6 +875,48 @@ void FMtoULiveLinkSource::StopListener()
         HoldLinkageDisplaysOnGameThread(false);
         ReflectRestartOnGameThread();
     }
+}
+
+bool FMtoULiveLinkSource::RequestEndPreview(FString& OutError, FString& OutErrorCode)
+{
+    check(IsInGameThread());
+    OutError.Reset();
+    OutErrorCode.Reset();
+    const FMtoULinkageView Linkage = LinkageSession.GetView();
+    if (Linkage.Mode == TEXT("linkage") || Linkage.bTakeoverHeld)
+    {
+        if (Linkage.Identity.ModeRevision == MAX_int32)
+        {
+            OutError = TEXT("Mode revisions are exhausted; reconnect before changing the preview mode.");
+            OutErrorCode = TEXT("MODE_CONFLICT");
+            RecordLinkageRefusal(OutErrorCode, OutError);
+            return false;
+        }
+        return RequestLinkageLeave(TEXT("end"), Linkage.Identity.ModeRevision + 1, OutError, OutErrorCode);
+    }
+
+    uint64 Target = 0;
+    {
+        FScopeLock RestartLock(&RestartMutex);
+        if (Restart.IsActive())
+        {
+            const FString Detail = TEXT("Ended preview from Unreal panel.");
+            Restart.Stop(TEXT("RESTART_CANCELLED"), Detail);
+            RecordSessionEnd({Restart.ActiveSession, TEXT("USER_STOPPED"), Detail, {},
+                EMtoUDiagnosticSeverity::Info, TEXT("Disconnect")});
+            bRestartStatusDirty = true;
+            return true;
+        }
+        FScopeLock PendingLock(&PendingMutex);
+        Target = CurrentWorkerSession != 0 ? CurrentWorkerSession : GameThreadSession;
+    }
+    if (RequestSessionEndOnGameThread(Target, EMtoUSessionEndReason::UserStop))
+    {
+        return true;
+    }
+    OutError = TEXT("No active preview session to end.");
+    OutErrorCode = TEXT("NO_ACTIVE_SESSION");
+    return false;
 }
 
 void FMtoULiveLinkSource::RequestStreamingSessionEnd(const AMtoULiveLinkActor& Requester, EMtoUSessionEndReason Reason)
@@ -892,18 +981,25 @@ bool FMtoULiveLinkSource::HandleProtectedRestartEndRequest(
     return Restart.Phase != FMtoURestartOperation::EPhase::Reconnecting;
 }
 
-void FMtoULiveLinkSource::RequestSessionEndOnGameThread(uint64 SessionId, EMtoUSessionEndReason Reason)
+bool FMtoULiveLinkSource::RequestSessionEndOnGameThread(
+    uint64 SessionId, EMtoUSessionEndReason Reason, const FString& FailureDetail)
 {
     check(IsInGameThread());
     FScopeLock RestartLock(&RestartMutex);
     if (!IsCurrentSession(SessionId) || (Restart.IsActive() && Restart.ActiveSession != SessionId))
     {
-        return;
+        return false;
     }
-    ApplySessionEndLocked(SessionId, Reason);
+    if (Reason == EMtoUSessionEndReason::UserStop && !GetSessionEndReason(SessionId).IsEmpty())
+    {
+        return false;
+    }
+    ApplySessionEndLocked(SessionId, Reason, FailureDetail);
+    return true;
 }
 
-void FMtoULiveLinkSource::ApplySessionEndLocked(uint64 SessionId, EMtoUSessionEndReason Reason)
+void FMtoULiveLinkSource::ApplySessionEndLocked(
+    uint64 SessionId, EMtoUSessionEndReason Reason, const FString& FailureDetail)
 {
     // Record the publication gate before replacing any component or writer.
     EndedSession = SessionId;
@@ -913,7 +1009,10 @@ void FMtoULiveLinkSource::ApplySessionEndLocked(uint64 SessionId, EMtoUSessionEn
     }
     if (Reason == EMtoUSessionEndReason::InputChanged && GreetedSession == SessionId)
     {
-        Restart.Begin(SessionId, RestartNow());
+        if (Restart.Begin(SessionId, RestartNow()))
+        {
+            SetPanelNegotiationPhase(SessionId, EMtoUSessionPhase::Reconnecting);
+        }
     }
     else
     {
@@ -929,12 +1028,27 @@ void FMtoULiveLinkSource::ApplySessionEndLocked(uint64 SessionId, EMtoUSessionEn
         if (Reason == EMtoUSessionEndReason::SubjectChanged)
         {
             Restart.Stop(TEXT("SUBJECT_CHANGED"), TEXT("The World, Actor, Binding or pairing instance changed."));
+            RecordSessionEnd({SessionId, TEXT("SUBJECT_CHANGED"), Restart.Detail, {},
+                EMtoUDiagnosticSeverity::Error, TEXT("Disconnect")});
         }
         else
         {
             Restart.Stop(TEXT("RESTART_CANCELLED"), Reason == EMtoUSessionEndReason::Refresh
                 ? TEXT("Explicit Refresh Preview ended the session; connect when it is ready.")
                 : TEXT("The streaming session was explicitly ended."));
+            if (Reason == EMtoUSessionEndReason::Failure)
+            {
+                RecordSessionEnd({SessionId, TEXT("RECOVERY_REFUSED"),
+                    TEXT("The original linkage writers could not be restored."), FailureDetail,
+                    EMtoUDiagnosticSeverity::Error, TEXT("Linkage")});
+            }
+            else
+            {
+                const TCHAR* Code = Reason == EMtoUSessionEndReason::UserStop ? TEXT("USER_STOPPED")
+                    : Reason == EMtoUSessionEndReason::Refresh ? TEXT("PREVIEW_REFRESH_STOPPED") : TEXT("RESTART_CANCELLED");
+                RecordSessionEnd({SessionId, Code, Restart.Detail, {},
+                    EMtoUDiagnosticSeverity::Info, TEXT("Disconnect")});
+            }
         }
     }
     bRestartStatusDirty = true;
@@ -968,6 +1082,7 @@ void FMtoULiveLinkSource::EndStreamingSessionOnGameThread(uint64 SessionId, bool
 
     // The actors that took part, released below. Collected first because the
     // restore result decides what they report.
+    const FMtoUDiagnosticRecord EndReason = GetSessionEndReason(SessionId);
     TArray<TWeakObjectPtr<AMtoULiveLinkActor>> Released;
     if (bNegotiated)
     {
@@ -978,7 +1093,7 @@ void FMtoULiveLinkSource::EndStreamingSessionOnGameThread(uint64 SessionId, bool
         {
             Released.AddUnique(Object.Actor);
             ReleaseSessionObjectOnGameThread(
-                Object, EMtoUConnectionState::Disconnected, !bListenerStopped);
+                Object, EMtoUConnectionState::Disconnected, !bListenerStopped, EndReason);
         }
         // An actor whose object was refused or is not negotiated yet took part
         // too: it leaves the connection the same way.
@@ -991,7 +1106,8 @@ void FMtoULiveLinkSource::EndStreamingSessionOnGameThread(uint64 SessionId, bool
                     Released.Add(Participant);
                     Actor->ReleaseLiveLinkSubject();
                     Actor->ReapplyDisplayTarget();
-                    Actor->SetConnectionState(EMtoUConnectionState::Disconnected);
+                    const FString Detail = EndReason.RawDetails.IsEmpty() ? EndReason.RawMessage : EndReason.RawDetails;
+                    Actor->SetConnectionState(EMtoUConnectionState::Disconnected, Detail, EndReason.Code);
                     Actor->NoteSessionEnded();
                 }
             }
@@ -1004,6 +1120,10 @@ void FMtoULiveLinkSource::EndStreamingSessionOnGameThread(uint64 SessionId, bool
         EditorFrames = 0;
         LastEditorFrame = 0;
         GameThreadSession = 0;
+        if (!SessionObjects.IsEmpty())
+        {
+            NotePanelObjectsChanged(SessionId);
+        }
         SessionObjects.Reset();
         ParticipatingActors.Reset();
         SetObjects.Reset();
@@ -1021,11 +1141,15 @@ void FMtoULiveLinkSource::EndStreamingSessionOnGameThread(uint64 SessionId, bool
         const FString Report = FString::Printf(
             TEXT("Disconnected; the linkage takeover could not be restored: %s"), *Residual);
         SetStatus(Report);
+        const FMtoUDiagnosticRecord Recovery{SessionId, TEXT("RECOVERY_REFUSED"), Report, Residual,
+            EMtoUDiagnosticSeverity::Error, TEXT("Linkage")};
+        RecordSessionEnd(Recovery);
+        RecordDiagnostic(Recovery);
         for (const TWeakObjectPtr<AMtoULiveLinkActor>& Participant : Released)
         {
             if (AMtoULiveLinkActor* Actor = Participant.Get())
             {
-                Actor->SetConnectionState(EMtoUConnectionState::Error, Residual);
+                Actor->SetConnectionState(EMtoUConnectionState::Error, Residual, Recovery.Code);
             }
         }
     }
@@ -1074,7 +1198,9 @@ uint32 FMtoULiveLinkSource::Run()
     ISocketSubsystem* SocketSubsystem = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
     if (!SocketSubsystem)
     {
-        SetStatus(TEXT("Socket subsystem is unavailable."));
+        const FString Error = TEXT("Socket subsystem is unavailable.");
+        SetListenerState(EMtoUListenerState::Failed, ConfiguredPort, Error);
+        SetStatus(Error);
         return 1;
     }
 
@@ -1089,7 +1215,9 @@ uint32 FMtoULiveLinkSource::Run()
         ListenSocket = SocketSubsystem->CreateSocket(NAME_Stream, TEXT("MtoU_LiveLink listener"));
         if (!ListenSocket)
         {
-            SetStatus(TEXT("Failed to create the MtoU_LiveLink listener socket."));
+            const FString Error = TEXT("Failed to create the MtoU_LiveLink listener socket.");
+            SetListenerState(EMtoUListenerState::Failed, ConfiguredPort, Error);
+            SetStatus(Error);
             return 1;
         }
         if (bValidAddress
@@ -1108,6 +1236,7 @@ uint32 FMtoULiveLinkSource::Run()
         {
             UE_LOG(LogMtoULiveLinkSource, Warning, TEXT("%s"), *Error);
         }
+        SetListenerState(EMtoUListenerState::Failed, ConfiguredPort, Error);
         SetStatus(Error);
         CloseSocket(*SocketSubsystem, ListenSocket);
         if (ErrorCode != SE_EADDRINUSE)
@@ -1125,13 +1254,14 @@ uint32 FMtoULiveLinkSource::Run()
 
     TSharedRef<FInternetAddr> BoundAddress = SocketSubsystem->CreateInternetAddr();
     ListenSocket->GetAddress(*BoundAddress);
-    const int32 BoundPort = BoundAddress->GetPort();
+    const int32 ActualPort = BoundAddress->GetPort();
     const FString ListeningStatus = FString::Printf(
-        TEXT("Listening on 127.0.0.1:%d"), BoundPort);
+        TEXT("Listening on 127.0.0.1:%d"), ActualPort);
+    SetListenerState(EMtoUListenerState::Listening, static_cast<uint16>(ActualPort));
     SetStatus(ListeningStatus);
 
-    uint64 SessionCounter = 0;
     uint64 ActiveSession = 0;
+    FString TransportDetails;
     // Every init of the declared set arrives before any other message.
     bool bHelloReceived = false;
     bool bRealtimeMetricsOffered = false;
@@ -1185,20 +1315,36 @@ uint32 FMtoULiveLinkSource::Run()
     {
         bool bPhaseTimedOut = false;
         bool bPacketStarted = false;
+        ESocketErrors SocketError = SE_NO_ERROR;
         const bool bSent = SendPacket(*SocketSubsystem, Socket, Packet, bStopRequested,
             [this, &ActiveSession]()
             {
                 FScopeLock Lock(&RestartMutex);
-                if (Restart.Expire(RestartNow())) { bRestartStatusDirty = true; }
+                ExpireRestartLocked();
                 return Restart.Phase != FMtoURestartOperation::EPhase::Stopped
                     || Restart.ActiveSession != ActiveSession;
-            }, &bPhaseTimedOut, &bPacketStarted);
+            }, &bPhaseTimedOut, &bPacketStarted, SocketError);
+        if (&Socket == ClientSocket)
+        {
+            TransportDetails.Reset();
+            if (bPhaseTimedOut)
+            {
+                TransportDetails = TEXT("Timed out sending data to the peer.");
+            }
+            else if (!bSent && SocketError != SE_NO_ERROR && SocketError != SE_EWOULDBLOCK)
+            {
+                TransportDetails = FString::Printf(TEXT("Socket send failed: %s"),
+                    SocketSubsystem->GetSocketError(SocketError));
+            }
+        }
         if (bPhaseTimedOut)
         {
             FScopeLock Lock(&RestartMutex);
             if (Restart.IsActive() && Restart.ActiveSession == ActiveSession)
             {
                 Restart.Stop(TEXT("RESTART_TIMEOUT"), TEXT("Timed out sending restart or negotiation data to Maya."));
+                RecordSessionEnd({ActiveSession, Restart.Code, Restart.Detail, {},
+                    EMtoUDiagnosticSeverity::Error, TEXT("Disconnect")});
                 bRestartStatusDirty = true;
             }
         }
@@ -1225,14 +1371,25 @@ uint32 FMtoULiveLinkSource::Run()
             CacheCommands.CancelSession(ActiveSession);
             {
                 FScopeLock RestartLock(&RestartMutex);
-                if (Restart.IsActive() && Restart.ActiveSession == ActiveSession
-                    && !(Restart.Phase == FMtoURestartOperation::EPhase::Permitted
-                        && Restart.OldSession == ActiveSession && Restart.bPermitDelivered))
+                const bool bPermitDelivered = Restart.Phase == FMtoURestartOperation::EPhase::Permitted
+                    && Restart.OldSession == ActiveSession && Restart.bPermitDelivered;
+                if (Restart.IsActive() && Restart.ActiveSession == ActiveSession && !bPermitDelivered)
                 {
                     Restart.Stop(TEXT("RESTART_CANCELLED"), TEXT("The reconnect transport closed unexpectedly; no further attempt will be made."));
                     bRestartStatusDirty = true;
                 }
                 FScopeLock PendingLock(&PendingMutex);
+                if (bStopRequested.Load())
+                {
+                    RecordSessionEnd({ActiveSession, TEXT("SOURCE_STOPPED"), TEXT("The Unreal listener stopped."),
+                        {}, EMtoUDiagnosticSeverity::Info, TEXT("Listener")});
+                }
+                else if (!bPermitDelivered)
+                {
+                    RecordSessionEnd({ActiveSession, TEXT("STREAM_INTERRUPTED"),
+                        TEXT("The preview connection closed."), TransportDetails,
+                        EMtoUDiagnosticSeverity::Warning, TEXT("Disconnect")}, false);
+                }
                 if (CurrentWorkerSession == ActiveSession)
                 {
                     CurrentWorkerSession = 0;
@@ -1245,6 +1402,7 @@ uint32 FMtoULiveLinkSource::Run()
         }
         CloseSocket(*SocketSubsystem, ClientSocket);
         ActiveSession = 0;
+        TransportDetails.Reset();
         bHelloReceived = false;
         bRealtimeMetricsOffered = false;
         bHelloReplySent = false;
@@ -1268,6 +1426,7 @@ uint32 FMtoULiveLinkSource::Run()
 
     auto SendErrorAndDisconnect = [&](const FString& Code, const FString& Message)
     {
+        RecordSessionEnd({ActiveSession, Code, Message, {}, EMtoUDiagnosticSeverity::Error, TEXT("Connection")});
         if (ClientSocket)
         {
             SendWorkerPacket(*ClientSocket, FMtoUProtocol::EncodeError(Code, Message));
@@ -1279,6 +1438,7 @@ uint32 FMtoULiveLinkSource::Run()
     // without the close-after flag an unrecoverable error carries.
     auto SendLinkageError = [&](const FString& Code, const FString& Message)
     {
+        RecordDiagnostic({ActiveSession, Code, Message, {}, EMtoUDiagnosticSeverity::Warning, TEXT("Linkage")});
         if (ClientSocket)
         {
             SendWorkerPacket(*ClientSocket, FMtoUProtocol::EncodeError(Code, Message));
@@ -1324,7 +1484,7 @@ uint32 FMtoULiveLinkSource::Run()
                 }
                 {
                     FScopeLock Lock(&RestartMutex);
-                    if (Restart.Expire(RestartNow())) { bRestartStatusDirty = true; }
+                    ExpireRestartLocked();
                     if (Restart.Phase == FMtoURestartOperation::EPhase::Stopped
                         && Restart.ActiveSession == ActiveSession) { return true; }
                 }
@@ -1413,7 +1573,7 @@ uint32 FMtoULiveLinkSource::Run()
         bool bStopRestartTransport = false;
         {
             FScopeLock Lock(&RestartMutex);
-            if (Restart.Expire(RestartNow())) { bRestartStatusDirty = true; }
+            ExpireRestartLocked();
             if (Restart.ActiveSession == ActiveSession && ActiveSession != 0)
             {
                 const bool bStopped = Restart.Phase == FMtoURestartOperation::EPhase::Stopped;
@@ -1481,6 +1641,7 @@ uint32 FMtoULiveLinkSource::Run()
             FSocket* Accepted = ListenSocket->Accept(TEXT("MtoU_LiveLink Maya client"));
             if (Accepted)
             {
+                const uint64 AcceptedSession = ++SessionCounter;
                 bDidWork = true;
                 Accepted->SetNonBlocking(true);
 #if WITH_DEV_AUTOMATION_TESTS
@@ -1492,15 +1653,17 @@ uint32 FMtoULiveLinkSource::Run()
 #endif
                 if (ClientSocket)
                 {
-                    SendWorkerPacket(*Accepted, FMtoUProtocol::EncodeError(
-                            TEXT("SECOND_CLIENT_REJECTED"),
-                            TEXT("MtoU_LiveLink already has a Maya client.")));
+                    const FMtoUDiagnosticRecord Refusal{AcceptedSession, TEXT("SECOND_CLIENT_REJECTED"),
+                        TEXT("MtoU_LiveLink already has a Maya client."), {},
+                        EMtoUDiagnosticSeverity::Warning, TEXT("Connection")};
+                    RecordDiagnostic(Refusal, true);
+                    SendWorkerPacket(*Accepted, FMtoUProtocol::EncodeError(Refusal.Code, Refusal.RawMessage));
                     CloseSocket(*SocketSubsystem, Accepted);
                 }
                 else
                 {
                     ClientSocket = Accepted;
-                    ActiveSession = ++SessionCounter;
+                    ActiveSession = AcceptedSession;
                     bHelloReceived = false;
                     bHelloReplySent = false;
                     bInitReceived = false;
@@ -1518,6 +1681,7 @@ uint32 FMtoULiveLinkSource::Run()
                         RealtimeParseTiming = {};
                         PendingInits.Reset();
                         PendingFrame.Reset();
+                        BeginPanelSession(ActiveSession, Restart.IsActive());
                     }
                     SetStatus(TEXT("Validating Maya character..."));
                 }
@@ -1585,14 +1749,14 @@ uint32 FMtoULiveLinkSource::Run()
                             if (Restart.Phase == FMtoURestartOperation::EPhase::Reconnecting
                                 && Restart.ActiveSession == ActiveSession)
                             {
-                                if (Restart.Expire(RestartNow())) { bRestartStatusDirty = true; }
-                                else
+                                if (!ExpireRestartLocked())
                                 {
                                     Restart.Phase = FMtoURestartOperation::EPhase::Ready;
                                     Restart.Token.Reset();
                                     bRestartStatusDirty = true;
                                 }
                             }
+                            NotePanelConnected(ActiveSession, Reply.NegotiationWarning);
                         }
                         SetStatus(TEXT("Connected to Maya"));
                     }
@@ -1639,6 +1803,12 @@ uint32 FMtoULiveLinkSource::Run()
             int32 Read = 0;
             if (!ClientSocket->Recv(ReceiveBuffer, ReceiveBufferSize, Read))
             {
+                const ESocketErrors SocketError = SocketSubsystem->GetLastErrorCode();
+                if (SocketError != SE_NO_ERROR && SocketError != SE_EWOULDBLOCK)
+                {
+                    TransportDetails = FString::Printf(TEXT("Socket receive failed: %s"),
+                        SocketSubsystem->GetSocketError(SocketError));
+                }
                 bDidWork = true;
                 MarkDisconnected();
             }
@@ -1709,6 +1879,7 @@ uint32 FMtoULiveLinkSource::Run()
                         {
                             if (bHelloReceived && Restart.RequestFromMaya(ActiveSession, Message.SourceRevision, RestartNow()))
                             {
+                                SetPanelNegotiationPhase(ActiveSession, EMtoUSessionPhase::Reconnecting);
                                 bRestartStatusDirty = true;
                             }
                         }
@@ -1729,6 +1900,10 @@ uint32 FMtoULiveLinkSource::Run()
                                 Restart.bNeedsCleanup = true;
                             }
                             Restart.Stop(Message.Code, Message.Detail);
+                            RecordSessionEnd({ActiveSession, Message.Code, Message.Detail, {},
+                                Message.Code == TEXT("RESTART_CANCELLED") || Message.Code == TEXT("USER_STOPPED")
+                                    ? EMtoUDiagnosticSeverity::Info : EMtoUDiagnosticSeverity::Error,
+                                TEXT("Disconnect")});
                             bRestartStatusDirty = true;
                         }
 #if WITH_DEV_AUTOMATION_TESTS
@@ -1757,6 +1932,7 @@ uint32 FMtoULiveLinkSource::Run()
                             {
                                 if (HelloErrorCode == TEXT("PROTOCOL_VERSION_MISMATCH"))
                                 {
+                                    NotePanelMayaVersion(ActiveSession, Hello.PluginVersion);
                                     LogVersionRefusal(Hello.Version, Hello.PluginVersion);
                                 }
                                 SendErrorAndDisconnect(HelloErrorCode, HelloError);
@@ -1772,6 +1948,7 @@ uint32 FMtoULiveLinkSource::Run()
                             if (!bHelloReceived)
                             {
                                 bRealtimeMetricsOffered = Hello.bRealtimeMetrics;
+                                NotePanelMayaVersion(ActiveSession, Hello.PluginVersion);
                             }
                             bHelloReceived = true;
                             FMtoUPendingHello Pending;
@@ -1997,6 +2174,8 @@ uint32 FMtoULiveLinkSource::Run()
                                 CacheCommands.CancelUpload(
                                     ActiveSession, WorkerCacheUploadId);
                                 bDidWork = true;
+                                RecordDiagnostic({ActiveSession, ErrorCode, CacheError, {},
+                                    EMtoUDiagnosticSeverity::Error, TEXT("Cache")});
                                 SendWorkerPacket(*ClientSocket, FMtoUProtocol::EncodeError(
                                         ErrorCode,
                                         CacheError,
@@ -2088,6 +2267,8 @@ uint32 FMtoULiveLinkSource::Run()
                             break;
                         }
                         UE_LOG(LogMtoULiveLinkSource, Warning, TEXT("Dropped frame: %s"), *Error);
+                        RecordDiagnostic({ActiveSession, TEXT("FRAME_DROPPED"), TEXT("A live frame was dropped."), Error,
+                            EMtoUDiagnosticSeverity::Warning, TEXT("Connection")});
                         SetStatus(FString::Printf(TEXT("Dropped frame: %s"), *Error));
                         continue;
                     }
@@ -2133,6 +2314,10 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
     {
         // The primary opens the set; every later init of this connection
         // names the same set, in its order.
+        if (!SessionObjects.IsEmpty())
+        {
+            NotePanelObjectsChanged(SessionId);
+        }
         SessionObjects.Reset();
         ParticipatingActors.Reset();
         PendingApplication.Reset();
@@ -2256,7 +2441,7 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
             const FString Details = FString::Printf(
                 TEXT("%s stands %s %s; the targets of one set share one placement."),
                 *Actor->GetName(), *Difference, *PrimaryActor->GetName());
-            Actor->SetConnectionState(EMtoUConnectionState::Error, Details);
+            Actor->SetConnectionState(EMtoUConnectionState::Error, Details, TEXT("ANCHOR_MISMATCH"));
             EnqueueErrorOnGameThread(
                 TEXT("ANCHOR_MISMATCH"),
                 TEXT("The second object's Binding actor does not share the primary placement."),
@@ -2276,7 +2461,7 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
     {
         const FString Details = FString::Printf(
             TEXT("%s has no MtoU_LiveLink Binding."), *Actor->GetName());
-        Actor->SetConnectionState(EMtoUConnectionState::Error, Details);
+        Actor->SetConnectionState(EMtoUConnectionState::Error, Details, FMtoUCompositionFailures::InvalidBinding);
         EnqueueErrorOnGameThread(
             FMtoUCompositionFailures::InvalidBinding,
             InvalidBindingMessage,
@@ -2291,7 +2476,7 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
             TEXT("%s character composition is not usable:\n%s"),
             *Actor->GetName(),
             *Composition.Diagnostics);
-        Actor->SetConnectionState(EMtoUConnectionState::Error, Details);
+        Actor->SetConnectionState(EMtoUConnectionState::Error, Details, Composition.FailureCategory);
         EnqueueErrorOnGameThread(
             Composition.FailureCategory,
             Composition.FailureCategory == FMtoUCompositionFailures::SkeletonMismatch
@@ -2312,7 +2497,7 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
         const FString Details = FString::Printf(
             TEXT("%s has no ready Generated Preview Skeletal Mesh. Run Refresh Preview in Unreal before connecting in the Model workflow."),
             *Actor->GetName());
-        Actor->SetConnectionState(EMtoUConnectionState::PreviewNotReady);
+        Actor->SetConnectionState(EMtoUConnectionState::PreviewNotReady, Details, TEXT("PREVIEW_NOT_READY"));
         EnqueueErrorOnGameThread(
             TEXT("PREVIEW_NOT_READY"),
             TEXT("The Model workflow requires a ready Generated Preview Skeletal Mesh."),
@@ -2351,7 +2536,7 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
             TEXT("%s skeleton cannot be mapped:\n%s"),
             *Actor->GetName(),
             *Outcome.TechnicalDetails());
-        Actor->SetConnectionState(EMtoUConnectionState::Error, Details);
+        Actor->SetConnectionState(EMtoUConnectionState::Error, Details, Outcome.FailureCategory);
         EnqueueErrorOnGameThread(
             Outcome.FailureCategory,
             bPrimary
@@ -2432,7 +2617,7 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
             *Actor->GetName(),
             Outcome.MayaOnlyMorphNames.Num(),
             Outcome.UnrealOnlyMorphNames.Num());
-        Actor->SetConnectionState(EMtoUConnectionState::PreviewMorphMismatch);
+        Actor->SetConnectionState(EMtoUConnectionState::PreviewMorphMismatch, Details, TEXT("PREVIEW_MORPH_MISMATCH"));
         EnqueueErrorOnGameThread(
             TEXT("PREVIEW_MORPH_MISMATCH"),
             TEXT("Model preview with BS transmission requires at least one accepted Morph Target."),
@@ -2453,6 +2638,7 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
 
     FMtoUSessionObject Object;
     Object.ObjectId = Message.ObjectId;
+    Object.Workflow = Message.Workflow;
     Object.SubjectKey = FLiveLinkSubjectKey(SourceGuid, MtoUSubjectNameForObject(Message.ObjectId));
     Object.Actor = Actor;
     Object.bPairedAtNegotiation = Pairing != nullptr;
@@ -2530,13 +2716,47 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
             : bPrimary
                 ? EMtoUConnectionState::Connected
                 : EMtoUConnectionState::ConnectedAsSecondObject;
+    FMtoUDiagnosticRecord& Warning = Object.NegotiationWarning;
+    if (bBoneOnlySession || bPartialMorphCoverage || !Outcome.BoneNameMappings.IsEmpty())
+    {
+        Warning.SessionId = SessionId;
+        Warning.Source = TEXT("Connection");
+        Warning.Severity = EMtoUDiagnosticSeverity::Warning;
+        if (bBoneOnlySession)
+        {
+            Warning.Code = TEXT("PREVIEW_BONE_ONLY");
+            Warning.RawMessage = TEXT("Model preview is using bones only.");
+        }
+        else if (bPartialMorphCoverage)
+        {
+            Warning.Code = TEXT("PREVIEW_PARTIAL_MORPH");
+            Warning.RawMessage = TEXT("Model preview has partial Morph Target coverage.");
+            Warning.RawDetails = FString::Printf(TEXT("Maya-only: %s\nUnreal-only: %s"),
+                *JoinNames(Outcome.MayaOnlyMorphNames), *JoinNames(Outcome.UnrealOnlyMorphNames));
+        }
+        else
+        {
+            Warning.Code = TEXT("BONE_NAME_MAPPING");
+            Warning.RawMessage = TEXT("Negotiation mapped renamed bones.");
+        }
+        if (!Outcome.BoneNameMappings.IsEmpty())
+        {
+            if (!Warning.RawDetails.IsEmpty())
+            {
+                Warning.RawDetails += TEXT("\n");
+            }
+            Warning.RawDetails += FString::Join(Outcome.BoneNameMappings, TEXT("\n"));
+        }
+    }
     bool bAutomaticNegotiation = false;
     { FScopeLock Lock(&RestartMutex);
         bAutomaticNegotiation = Restart.Phase == FMtoURestartOperation::EPhase::Reconnecting
             && Restart.ActiveSession == SessionId;
     }
     Actor->SetConnectionState(bAutomaticNegotiation ? EMtoUConnectionState::Reconnecting : Object.NegotiatedState,
-        bAutomaticNegotiation ? TEXT("Waiting for the complete reconnected object set to become Ready.") : FString());
+        bAutomaticNegotiation ? FString(TEXT("Waiting for the complete reconnected object set to become Ready."))
+            : (Warning.RawDetails.IsEmpty() ? Warning.RawMessage : Warning.RawMessage + TEXT("\n") + Warning.RawDetails),
+        bAutomaticNegotiation ? FString() : Warning.Code);
     if (!bAutomaticNegotiation) { Actor->NoteSessionStreaming(); }
 
     Client->PushSubjectStaticData_AnyThread(
@@ -2566,9 +2786,27 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
     Reply.bReady = true;
     Reply.ReadyObjectId = Message.ObjectId;
     SessionObjects.Add(MoveTemp(Object));
+    NotePanelObjectsChanged(SessionId);
     Reply.bSetComplete = SessionObjects.Num() == SetObjects.Num();
     if (Reply.bSetComplete)
     {
+        for (const FMtoUSessionObject& Negotiated : SessionObjects)
+        {
+            const FMtoUDiagnosticRecord& ObjectWarning = Negotiated.NegotiationWarning;
+            if (ObjectWarning.IsEmpty())
+            {
+                continue;
+            }
+            if (Reply.NegotiationWarning.IsEmpty())
+            {
+                Reply.NegotiationWarning = ObjectWarning;
+            }
+            else
+            {
+                Reply.NegotiationWarning.RawDetails += TEXT("\n") + Negotiated.ObjectId + TEXT(": ")
+                    + ObjectWarning.RawMessage + TEXT("\n") + ObjectWarning.RawDetails;
+            }
+        }
         ProtectedSubjects.RemoveAll([this](const FProtectedSubject& Subject)
             { return !SetObjects.Contains(Subject.ObjectId); });
     }
@@ -2612,7 +2850,7 @@ void FMtoULiveLinkSource::DrainLinkageHellosOnGameThread()
         {
             const bool bSameSubjects = ValidateSubjectsOnGameThread();
             FScopeLock Lock(&RestartMutex);
-            if (Restart.Expire(RestartNow())) { bRestartStatusDirty = true; }
+            ExpireRestartLocked();
             const bool bReplacement = Restart.ActiveSession == Hello.SessionId && Restart.OldSession != Hello.SessionId;
             bAllowed = bReplacement && Restart.Phase == FMtoURestartOperation::EPhase::Permitted
                 && Restart.bPermitDelivered && Restart.Token == Hello.Message.RestartToken
@@ -2625,6 +2863,8 @@ void FMtoULiveLinkSource::DrainLinkageHellosOnGameThread()
             else if (bReplacement)
             {
                 Restart.Stop(TEXT("SUBJECT_CHANGED"), TEXT("The automatic reconnect subject changed or its permit was spent."));
+                RecordSessionEnd({Hello.SessionId, Restart.Code, Restart.Detail, {},
+                    EMtoUDiagnosticSeverity::Error, TEXT("Connection")});
                 bRestartStatusDirty = true;
                 // The worker delivers the terminal reason in the reply form
                 // that matches the state of the greeting.
@@ -2639,12 +2879,17 @@ void FMtoULiveLinkSource::DrainLinkageHellosOnGameThread()
                 Restart.Stop(TEXT("RESTART_CANCELLED"), TEXT("An explicit connection replaced the automatic intent."));
             }
             Restart = FMtoURestartOperation();
+            SetPanelNegotiationPhase(Hello.SessionId, EMtoUSessionPhase::Validating);
         }
         if (!bAllowed)
         {
+            const FMtoUDiagnosticRecord Reason{Hello.SessionId, TEXT("SUBJECT_CHANGED"),
+                TEXT("The automatic reconnect subject changed or its permit was spent."), {},
+                EMtoUDiagnosticSeverity::Error, TEXT("Connection")};
+            RecordSessionEnd(Reason);
             FMtoUOutgoing Refusal;
             Refusal.SessionId = Hello.SessionId;
-            Refusal.Packet = FMtoUProtocol::EncodeError(TEXT("SUBJECT_CHANGED"), TEXT("The automatic reconnect subject changed or its permit was spent."));
+            Refusal.Packet = FMtoUProtocol::EncodeError(Reason.Code, Reason.RawMessage);
             Refusal.bCloseAfter = true;
             OutgoingReplies.Enqueue(MoveTemp(Refusal));
             continue;
@@ -2872,6 +3117,7 @@ void FMtoULiveLinkSource::RemoveSecondaryObjectOnGameThread(
         //    displays show their own Binding state again.
         FMtoUSessionObject Removed = MoveTemp(SessionObjects[Index]);
         SessionObjects.RemoveAt(Index);
+        NotePanelObjectsChanged(GameThreadSession);
         SetObjects.Remove(ObjectId);
         ProtectedSubjects.RemoveAll([&ObjectId](const FProtectedSubject& Subject)
             { return Subject.ObjectId == ObjectId; });
@@ -2978,7 +3224,8 @@ void FMtoULiveLinkSource::NotePairingChangedOnGameThread()
 }
 
 void FMtoULiveLinkSource::ReleaseSessionObjectOnGameThread(
-    FMtoUSessionObject& Object, EMtoUConnectionState ActorState, bool bRemoveSubject)
+    FMtoUSessionObject& Object, EMtoUConnectionState ActorState, bool bRemoveSubject,
+    const FMtoUDiagnosticRecord& EndReason)
 {
     check(IsInGameThread());
     if (bRemoveSubject && Client && SourceGuid.IsValid())
@@ -2989,7 +3236,8 @@ void FMtoULiveLinkSource::ReleaseSessionObjectOnGameThread(
     {
         Actor->ReleaseLiveLinkSubject();
         Actor->ReapplyDisplayTarget();
-        Actor->SetConnectionState(ActorState);
+        const FString Detail = EndReason.RawDetails.IsEmpty() ? EndReason.RawMessage : EndReason.RawDetails;
+        Actor->SetConnectionState(ActorState, Detail, EndReason.Code);
         Actor->NoteSessionEnded();
     }
 }
@@ -3877,12 +4125,14 @@ void FMtoULiveLinkSource::SendLinkageControlPacketOnGameThread(TArray<uint8> Pac
     {
         // Overflow is an error, never an unbounded backlog.
         SetStatus(TEXT("Linkage control queue overflow."));
+        const FMtoUDiagnosticRecord Reason{static_cast<uint64>(SessionId), TEXT("RESOURCE_LIMIT"),
+            TEXT("The linkage control queue overflowed."),
+            FString::Printf(TEXT("%d undelivered control messages"), FMtoUProtocol::MaxControlQueue),
+            EMtoUDiagnosticSeverity::Error, TEXT("Linkage")};
+        RecordSessionEnd(Reason);
         FMtoUOutgoing Reply;
         Reply.SessionId = SessionId;
-        Reply.Packet = FMtoUProtocol::EncodeError(
-            TEXT("RESOURCE_LIMIT"),
-            TEXT("The linkage control queue overflowed."),
-            FString::Printf(TEXT("%d undelivered control messages"), FMtoUProtocol::MaxControlQueue));
+        Reply.Packet = FMtoUProtocol::EncodeError(Reason.Code, Reason.RawMessage, Reason.RawDetails);
         Reply.bCloseAfter = true;
         Reply.bControl = true;
         AdmitOutgoingControl();
@@ -4048,6 +4298,9 @@ void FMtoULiveLinkSource::ApplyCacheTransitionOnGameThread(
             break;
         case EKind::PerformanceFailed:
             SetStatus(TEXT("Cached playback missed the captured scene rate"));
+            RecordDiagnostic({SessionId, Transition.ErrorCode,
+                TEXT("Local playback fell behind the captured scene rate."), Transition.Details,
+                EMtoUDiagnosticSeverity::Error, TEXT("Cache")});
             Packet = FMtoUProtocol::EncodeError(
                 Transition.ErrorCode,
                 TEXT("Local playback fell behind the captured scene rate."),
@@ -4056,6 +4309,8 @@ void FMtoULiveLinkSource::ApplyCacheTransitionOnGameThread(
         case EKind::Rejected:
             UE_LOG(LogMtoULiveLinkSource, Warning,
                 TEXT("Rejected cache command: %s"), *Transition.Details);
+            RecordDiagnostic({SessionId, Transition.ErrorCode, Transition.Details, {},
+                EMtoUDiagnosticSeverity::Error, TEXT("Cache")});
             Packet = FMtoUProtocol::EncodeError(
                 Transition.ErrorCode, Transition.Details, Transition.Details,
                 Transition.UploadId, Transition.PlayId);
@@ -4199,11 +4454,14 @@ void FMtoULiveLinkSource::EnqueueErrorOnGameThread(
     const FString& Details)
 {
     check(IsInGameThread());
-    if (!IsCurrentSession(GameThreadSession) || GameThreadSession == EndedSession)
     {
-        return;
-    }
-    { FScopeLock Lock(&RestartMutex);
+        FScopeLock Lock(&RestartMutex);
+        if (!IsCurrentSession(GameThreadSession) || GameThreadSession == EndedSession)
+        {
+            return;
+        }
+        RecordSessionEnd({GameThreadSession, Code, Message, Details,
+            EMtoUDiagnosticSeverity::Error, TEXT("Connection")});
         if (Restart.IsActive())
         {
             Restart.Stop(Code, Details.IsEmpty() ? Message : Details);

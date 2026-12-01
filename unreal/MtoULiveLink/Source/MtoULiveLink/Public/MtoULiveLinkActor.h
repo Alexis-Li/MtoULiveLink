@@ -183,11 +183,13 @@ public:
 
     void SetBinding(UMtoULiveLinkBinding* InBinding);
     /** The detail is the failure of an `Error`; the other states carry none. */
-    void SetConnectionState(EMtoUConnectionState InState, const FString& InDetail = FString());
+    void SetConnectionState(EMtoUConnectionState InState, const FString& InDetail = FString(),
+        const FString& InErrorCode = FString());
     USkeletalMeshComponent* GetSkeletalMeshComponent() const { return SkeletalMeshComponent; }
     UMtoULiveLinkBinding* GetBinding() const { return Binding; }
     EMtoUConnectionState GetConnectionState() const { return ConnectionState; }
     const FString& GetConnectionDetail() const { return ConnectionDetail; }
+    const FString& GetConnectionErrorCode() const { return ConnectionErrorCode; }
 
     /** Whether this actor is idle, streaming, or past a session that ended. */
     EMtoULinkSessionState GetLinkSessionState() const { return LinkSessionState; }
@@ -389,6 +391,8 @@ private:
 
     UPROPERTY(VisibleAnywhere, Transient, Category = "MtoU_LiveLink")
     FString ConnectionDetail;
+
+    FString ConnectionErrorCode;
 
     /**
      * Session bookkeeping kept off the wire and off the saved actor, so a

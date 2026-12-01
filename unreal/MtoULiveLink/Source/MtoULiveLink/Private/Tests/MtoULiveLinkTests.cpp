@@ -15,6 +15,7 @@
 #include "MtoULiveLinkTestAnimInstance.h"
 #include "MtoULinkage.h"
 #include "MtoULinkageSession.h"
+#include "MtoUPanelState.h"
 
 #include "Animation/MorphTarget.h"
 #include "Animation/Skeleton.h"
@@ -19734,6 +19735,465 @@ bool FMtoURestartSourceInstanceTest::RunTest(const FString& Parameters)
         TEXT("error"), Payload, [&]() { F.Pump(); }, 2.0));
     TestTrue(TEXT("Source identity refusal uses the stable subject code"), FromUtf8(Payload).Contains(TEXT("SUBJECT_CHANGED")));
     TestTrue(TEXT("the former token cannot initialize the replacement"), Replay.PeerClosed() && !F.Actor->IsInLiveLinkSet());
+    return true;
+}
+
+class FMtoUPanelStateTestAccess
+{
+public:
+    static void ReportLateEnd(FMtoULiveLinkSource& Source, uint64 SessionId)
+    {
+        Source.RecordSessionEnd({SessionId, TEXT("RECOVERY_REFUSED"), TEXT("late restore"), {},
+            EMtoUDiagnosticSeverity::Error, TEXT("Linkage")});
+    }
+};
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUPanelListenerTest, "MtoULiveLink.PanelState.Listener",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUPanelListenerTest::RunTest(const FString& Parameters)
+{
+    (void)Parameters;
+    const TSharedPtr<FMtoULiveLinkSource> Previous = MtoUSetActiveSource(nullptr);
+    ON_SCOPE_EXIT { MtoUSetActiveSource(Previous); };
+    const FMtoUPanelSessionView Unavailable = MtoUGetPanelSessionView();
+    TestFalse(TEXT("no source is active"), Unavailable.bSourceActive);
+    TestTrue(TEXT("no source reports unavailable"), Unavailable.ListenerState == EMtoUListenerState::Unavailable);
+
+    ISocketSubsystem* Sockets = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
+    if (!TestNotNull(TEXT("socket subsystem"), Sockets)) { return false; }
+    FSocket* Reservation = BindLoopback(*Sockets, 0, true);
+    if (!TestNotNull(TEXT("a separate listener reserves the port"), Reservation)) { return false; }
+    ON_SCOPE_EXIT { DestroySocket(*Sockets, Reservation); };
+    TSharedRef<FInternetAddr> Address = Sockets->CreateInternetAddr();
+    Reservation->GetAddress(*Address);
+    const uint16 Port = static_cast<uint16>(Address->GetPort());
+    AddExpectedMessagePlain(TEXT("Failed to bind MtoU_LiveLink"), ELogVerbosity::Warning,
+        EAutomationExpectedMessageFlags::Contains, 1);
+    const TSharedPtr<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
+    MtoUSetActiveSource(Source);
+    TestTrue(TEXT("the reserved port reports failure"), PollUntil([]()
+    {
+        return MtoUGetPanelSessionView().ListenerState == EMtoUListenerState::Failed;
+    }, 2.0));
+    const FMtoUPanelSessionView Failed = MtoUGetPanelSessionView();
+    TestEqual(TEXT("the bind failure has a stable code"), Failed.ListenerErrorCode,
+        FString(TEXT("LISTENER_START_FAILED")));
+    TestFalse(TEXT("the bind failure keeps the socket error"), Failed.ListenerRawError.IsEmpty());
+
+    DestroySocket(*Sockets, Reservation);
+    TestTrue(TEXT("listener retries the same port"), PollUntil([]()
+    {
+        return MtoUGetPanelSessionView().ListenerState == EMtoUListenerState::Listening;
+    }, 2.0));
+    const FMtoUPanelSessionView Listening = MtoUGetPanelSessionView();
+    TestTrue(TEXT("listener is present and the error is cleared"),
+        Listening.bSourceActive && Listening.ListenerErrorCode.IsEmpty()
+            && Listening.ListenerRawError.IsEmpty() && Listening.LastDiagnostic.IsEmpty());
+    TestEqual(TEXT("bound port is reported"), Listening.Port, Port);
+    const TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("MtoULiveLink"));
+    if (TestTrue(TEXT("plugin descriptor exists"), Plugin.IsValid()))
+    {
+        TestEqual(TEXT("UPlug-in release comes from the descriptor"),
+            Listening.UnrealPluginVersion, Plugin->GetDescriptor().VersionName);
+    }
+    TestEqual(TEXT("frozen protocol version"), Listening.ProtocolVersion, 12);
+    TestTrue(TEXT("a new listener is idle without a peer"),
+        Listening.Phase == EMtoUSessionPhase::Idle && Listening.Objects.IsEmpty()
+            && !Listening.bConnected && !Listening.bEverConnected && Listening.MayaPluginVersion.IsEmpty());
+    TestTrue(TEXT("listener recovery advances the revision"), Listening.DiagnosticRevision > Failed.DiagnosticRevision);
+    Source->StopListener();
+    const FMtoUPanelSessionView Stopped = MtoUGetPanelSessionView();
+    TestTrue(TEXT("stopping the listener advances the snapshot"),
+        Stopped.ListenerState == EMtoUListenerState::Stopped && !Stopped.bSourceActive
+            && Stopped.DiagnosticRevision > Listening.DiagnosticRevision);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUPanelDiagnosticsTest, "MtoULiveLink.PanelState.Diagnostics",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUPanelDiagnosticsTest::RunTest(const FString& Parameters)
+{
+    (void)Parameters;
+    FMtoUSessionEndFixture F;
+    ON_SCOPE_EXIT { F.Close(); };
+    if (!F.Open(*this)) { return false; }
+
+    AddExpectedMessagePlain(TEXT("Refused a connection of another protocol version"), ELogVerbosity::Warning,
+        EAutomationExpectedMessageFlags::Contains, 1);
+    uint64 LastRejected = 0;
+    const auto Reject = [&](FMtoUSessionEndMaya& Maya, const TArray<uint8>& Bytes, const TCHAR* ExpectedCode)
+    {
+        TSharedPtr<FJsonObject> WireError;
+        if (!TestTrue(TEXT("the attempted message is sent"), Maya.Send(Bytes))
+            || !TestTrue(TEXT("the attempt receives an error"), Maya.ReadReply(TEXT("error"), WireError))
+            || !TestTrue(TEXT("the peer closes after the refusal"), Maya.PeerClosed()))
+        {
+            return false;
+        }
+        const FMtoUPanelSessionView Panel = MtoUGetPanelSessionView();
+        TestEqual(TEXT("wire error code"), WireError->GetStringField(TEXT("code")), FString(ExpectedCode));
+        TestEqual(TEXT("the socket close keeps the explicit reason"), Panel.LastEndReason.Code, FString(ExpectedCode));
+        TestEqual(TEXT("the most recent diagnostic names the same refusal"), Panel.LastDiagnostic.Code, FString(ExpectedCode));
+        TestTrue(TEXT("the attempted session is newer"),
+            Panel.Phase == EMtoUSessionPhase::Error && Panel.LastEndReason.SessionId > LastRejected
+                && !Panel.LastEndReason.RawMessage.IsEmpty());
+        LastRejected = Panel.LastEndReason.SessionId;
+        return true;
+    };
+    {
+        FMtoUSessionEndMaya Invalid(F);
+        Invalid.Socket = ConnectLoopback(*F.Sockets, F.Port);
+        if (!Reject(Invalid, Packet(TEXT("{")), TEXT("INVALID_MESSAGE"))) { return false; }
+    }
+    {
+        FMtoUSessionEndMaya WrongVersion(F);
+        WrongVersion.Socket = ConnectLoopback(*F.Sockets, F.Port);
+        if (!Reject(WrongVersion, Packet(TEXT(
+            "{\"type\":\"hello\",\"version\":11,\"plugin_version\":\"test-old\",\"host\":\"maya\","
+            "\"maya_version\":\"2024\",\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1,\"fps\":24},\"capabilities\":{}}")),
+            TEXT("PROTOCOL_VERSION_MISMATCH"))) { return false; }
+        TestEqual(TEXT("the rejected release is available for diagnosis"),
+            MtoUGetPanelSessionView().MayaPluginVersion, FString(TEXT("test-old")));
+    }
+    UMtoULiveLinkBinding* const Binding = F.Actor->GetBinding();
+    F.Actor->SetBinding(nullptr);
+    {
+        FMtoUSessionEndMaya NoBinding(F);
+        if (!NoBinding.Connect(*this, false)
+            || !Reject(NoBinding, F.InitPacket(), TEXT("INVALID_BINDING"))) { return false; }
+        TestEqual(TEXT("the actor exposes the same stable rejection code"),
+            F.Actor->GetConnectionErrorCode(), FString(TEXT("INVALID_BINDING")));
+    }
+
+    F.Actor->SetBinding(Binding);
+    FMtoUSessionEndMaya Primary(F);
+    Primary.Socket = ConnectLoopback(*F.Sockets, F.Port);
+    if (!TestTrue(TEXT("a valid greeting names the new Maya release"), Primary.Send(Packet(TEXT(
+        "{\"type\":\"hello\"," MTOU_PROTOCOL_VERSION_FIELD ",\"maya_subject_id\":\"automation-subject\","
+        "\"plugin_version\":\"test-current\",\"host\":\"maya\",\"maya_version\":\"2024\","
+        "\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1,\"fps\":24},\"capabilities\":{}}"))))
+        || !Primary.ReceiveGreeting(*this) || !Primary.Negotiate(*this)) { return false; }
+    if (!TestTrue(TEXT("the new session reports connected"), PollUntil([]()
+        { return MtoUGetPanelSessionView().bConnected; }))) { return false; }
+    const FMtoUPanelSessionView Connected = MtoUGetPanelSessionView();
+    TestTrue(TEXT("connected clears the old failure and keeps the negotiated set"),
+        Connected.bEverConnected && Connected.LastEndReason.IsEmpty() && Connected.LastDiagnostic.IsEmpty()
+            && Connected.Phase == EMtoUSessionPhase::Connected && Connected.TimeControl.bConnected
+            && Connected.Objects.Num() == 1 && static_cast<uint64>(Primary.SessionId) > LastRejected);
+    TestEqual(TEXT("new Maya release replaces the old one"), Connected.MayaPluginVersion, FString(TEXT("test-current")));
+    if (Connected.Objects.Num() == 1)
+    {
+        const FMtoUSessionObjectSummary& Object = Connected.Objects[0];
+        TestTrue(TEXT("the summary identifies the actual Binding actor and workflow"),
+            Object.Actor.Get() == F.Actor && Object.ActorPath == F.Actor->GetPathName()
+                && Object.ActorLabel == F.Actor->GetActorNameOrLabel() && Object.BindingName == Binding->GetName()
+                && Object.ObjectId == TEXT("character") && Object.Workflow == TEXT("animation")
+                && Object.ConnectionState == F.Actor->GetConnectionState() && Object.DisplayTarget == F.Actor->GetDisplayTarget());
+    }
+    FMtoUPanelStateTestAccess::ReportLateEnd(*F.Source, LastRejected);
+    TestEqual(TEXT("a delayed older end is ignored"), MtoUGetPanelSessionView().DiagnosticRevision,
+        Connected.DiagnosticRevision);
+
+    FMtoUSessionEndMaya Secondary(F);
+    Secondary.Socket = ConnectLoopback(*F.Sockets, F.Port);
+    TSharedPtr<FJsonObject> WireError;
+    TestTrue(TEXT("a concurrent connection is refused"), Secondary.ReadReply(TEXT("error"), WireError));
+    const FMtoUPanelSessionView AfterSecondary = MtoUGetPanelSessionView();
+    TestTrue(TEXT("a secondary attempt has its own id and leaves the main session connected"),
+        AfterSecondary.LastDiagnostic.Code == TEXT("SECOND_CLIENT_REJECTED")
+            && AfterSecondary.LastDiagnostic.SessionId > static_cast<uint64>(Primary.SessionId)
+            && AfterSecondary.bConnected && AfterSecondary.LastEndReason.IsEmpty() && AfterSecondary.Objects.Num() == 1);
+    Primary.Drop();
+    TestTrue(TEXT("the transport close is observed"), F.WaitSessionOver());
+    const FMtoUPanelSessionView Interrupted = MtoUGetPanelSessionView();
+    TestTrue(TEXT("EOF records a transport interruption for the main session"),
+        Interrupted.LastEndReason.Code == TEXT("STREAM_INTERRUPTED")
+            && Interrupted.LastEndReason.SessionId == static_cast<uint64>(Primary.SessionId)
+            && Interrupted.Phase == EMtoUSessionPhase::Ended && Interrupted.bEverConnected
+            && !Interrupted.bConnected && Interrupted.Objects.IsEmpty());
+    TestEqual(TEXT("the older main session end does not overwrite the newer diagnostic"),
+        Interrupted.LastDiagnostic.SessionId, AfterSecondary.LastDiagnostic.SessionId);
+
+    FMtoUSessionEndMaya PeerStop(F);
+    if (!PeerStop.Connect(*this, true)) { return false; }
+    TestTrue(TEXT("Maya sends a concrete reason before closing"), PeerStop.Send(Packet(FString::Printf(
+        TEXT("{\"type\":\"restart_cancel\",\"session_id\":%d,\"code\":\"SUBJECT_CHANGED\","
+             "\"detail\":\"Maya scene replaced\"}"), PeerStop.SessionId))));
+    TestTrue(TEXT("the peer-requested stop closes the transport"), PeerStop.PeerClosed());
+    const FMtoUDiagnosticRecord PeerReason = MtoUGetPanelSessionView().LastEndReason;
+    TestTrue(TEXT("the peer's reason and raw detail survive transport closure"),
+        PeerReason.SessionId == static_cast<uint64>(PeerStop.SessionId) && PeerReason.Code == TEXT("SUBJECT_CHANGED")
+            && (PeerReason.RawMessage == TEXT("Maya scene replaced") || PeerReason.RawDetails == TEXT("Maya scene replaced")));
+    if (!TestTrue(TEXT("the stopped peer no longer owns the actor"), F.WaitSessionOver())) { return false; }
+
+    Binding->PreviewStaticMesh = NewObject<UStaticMesh>(GetTransientPackage());
+    USkeletalMesh* Generated = DuplicateObject<USkeletalMesh>(Binding->SkeletalMesh.Get(), F.Actor);
+    if (!TestNotNull(TEXT("test generated preview"), Generated)) { return false; }
+    Generated->ClearFlags(RF_Public | RF_Standalone);
+    Generated->SetFlags(RF_Transient);
+    if (!TestTrue(TEXT("the model preview is prepared"), FMtoUPreviewReadinessTestAccess::Begin(*F.Actor)
+        && FMtoUPreviewReadinessTestAccess::Commit(*F.Actor, Generated, false, TEXT("test preview")))) { return false; }
+    FMtoUSessionEndMaya BoneOnly(F);
+    TSharedPtr<FJsonObject> ModelReady;
+    if (!BoneOnly.Connect(*this, false) || !TestTrue(TEXT("bone-only Model preview reaches Ready"),
+        BoneOnly.Send(Packet(FString::Printf(
+            TEXT("{\"type\":\"init\"," MTOU_PROTOCOL_VERSION_FIELD ",\"revision\":9,\"workflow\":\"model\","
+                 "\"blendshapes_enabled\":false,\"bones\":[%s],\"curves\":[],\"object_id\":\"character\","
+                 "\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"]}"), *F.Bones)))
+        && BoneOnly.ReadReply(TEXT("ready"), ModelReady)
+        && PollUntil([]() { return MtoUGetPanelSessionView().bConnected; }))) { return false; }
+    const FMtoUPanelSessionView Warning = MtoUGetPanelSessionView();
+    TestTrue(TEXT("a usable negotiation warning replaces the old error and stays connected"),
+        Warning.LastDiagnostic.Code == TEXT("PREVIEW_BONE_ONLY")
+            && Warning.LastDiagnostic.Severity == EMtoUDiagnosticSeverity::Warning
+            && Warning.LastEndReason.IsEmpty() && Warning.bConnected
+            && F.Actor->GetConnectionErrorCode() == Warning.LastDiagnostic.Code);
+
+    StartAndFailRefresh(*F.Actor);
+    if (TestTrue(TEXT("refresh still sends the wire stop state"), BoneOnly.ReadReply(TEXT("restart_state"), ModelReady)))
+    {
+        TestEqual(TEXT("refresh uses the existing wire stop code"),
+            ModelReady->GetStringField(TEXT("code")), FString(TEXT("RESTART_CANCELLED")));
+    }
+    TestEqual(TEXT("the panel distinguishes an explicit refresh"),
+        MtoUGetPanelSessionView().LastEndReason.Code, FString(TEXT("PREVIEW_REFRESH_STOPPED")));
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUPanelEndPreviewTest, "MtoULiveLink.PanelState.EndPreview",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUPanelEndPreviewTest::RunTest(const FString& Parameters)
+{
+    (void)Parameters;
+    FMtoUSessionEndFixture F;
+    ON_SCOPE_EXIT { F.Close(); };
+    if (!F.Open(*this)) { return false; }
+
+    FString Error;
+    FString Code;
+    TestFalse(TEXT("ending from idle fails"), MtoURequestEndPreview(Error, Code));
+    TestEqual(TEXT("idle returns the stable code"), Code, FString(TEXT("NO_ACTIVE_SESSION")));
+    TestEqual(TEXT("idle returns the request explanation"), Error, FString(TEXT("No active preview session to end.")));
+
+    {
+        FMtoUSessionEndMaya NoHello(F);
+        NoHello.Socket = ConnectLoopback(*F.Sockets, F.Port);
+        if (!TestTrue(TEXT("the socket is accepted before any greeting"), NoHello.Socket && PollUntil([]()
+            { return MtoUGetPanelSessionView().Phase == EMtoUSessionPhase::Validating; }))) { return false; }
+        TestTrue(TEXT("an accepted socket is enough to end preview"), MtoURequestEndPreview(Error, Code));
+        TSharedPtr<FJsonObject> WireError;
+        if (TestTrue(TEXT("a peer without a session identity gets a greeting error"),
+            NoHello.ReadReply(TEXT("error"), WireError)))
+        {
+            TestEqual(TEXT("the pre-greeting stop retains the wire code"),
+                WireError->GetStringField(TEXT("code")), FString(TEXT("RESTART_CANCELLED")));
+        }
+        TestTrue(TEXT("the ungreeted socket closes"), NoHello.PeerClosed());
+        TestEqual(TEXT("the pre-greeting stop has the panel reason"),
+            MtoUGetPanelSessionView().LastEndReason.Code, FString(TEXT("USER_STOPPED")));
+    }
+
+    for (const bool bNegotiate : {false, true})
+    {
+        FMtoUSessionEndMaya Maya(F);
+        if (!Maya.Connect(*this, bNegotiate)) { return false; }
+        TestTrue(TEXT("end accepts a validating or fully negotiated connection"), MtoURequestEndPreview(Error, Code));
+        TestTrue(TEXT("acceptance clears output errors"), Error.IsEmpty() && Code.IsEmpty());
+        const FMtoUPanelSessionView Ended = MtoUGetPanelSessionView();
+        TestTrue(TEXT("the panel records the operator stop synchronously"),
+            Ended.LastEndReason.Code == TEXT("USER_STOPPED") && Ended.Phase == EMtoUSessionPhase::Ended
+                && Ended.LastEndReason.SessionId == static_cast<uint64>(Maya.SessionId));
+        TSharedPtr<FJsonObject> WireState;
+        if (TestTrue(TEXT("Maya receives the stop state"), Maya.ReadReply(TEXT("restart_state"), WireState)))
+        {
+            TestEqual(TEXT("the wire stop code keeps its existing meaning"),
+                WireState->GetStringField(TEXT("code")), FString(TEXT("RESTART_CANCELLED")));
+        }
+        TestTrue(TEXT("the ended connection closes"), Maya.PeerClosed());
+        TestTrue(TEXT("the ended session releases its actors"), F.WaitSessionOver());
+        TestEqual(TEXT("close does not overwrite the local reason"),
+            MtoUGetPanelSessionView().LastEndReason.Code, FString(TEXT("USER_STOPPED")));
+    }
+
+    FMtoUSessionEndMaya Maya(F);
+    if (!Maya.Connect(*this, true)) { return false; }
+    FMtoURestartTestAccess::Clock(*F.Source, 100.0);
+    MtoURequestStreamingSessionEnd(*F.Actor);
+    FString Permit;
+    if (!Maya.FinishCoordination(*this, 1, Permit)) { return false; }
+    Maya.Drop();
+    const FMtoUPanelSessionView Waiting = MtoUGetPanelSessionView();
+    TestTrue(TEXT("the reconnect owns the intent while both transports are absent"),
+        FMtoURestartTestAccess::WorkerSession(*F.Source) == 0 && F.WaitSessionOver()
+            && Waiting.Phase == EMtoUSessionPhase::Reconnecting && Waiting.LastEndReason.IsEmpty());
+    TestTrue(TEXT("end accepts the waiting reconnect"), MtoURequestEndPreview(Error, Code));
+    const FMtoURestartOperation Operation = FMtoURestartTestAccess::Operation(*F.Source);
+    TestTrue(TEXT("the permit is revoked with the existing wire code"),
+        Operation.Phase == FMtoURestartOperation::EPhase::Stopped && Operation.Token.IsEmpty()
+            && Operation.Code == TEXT("RESTART_CANCELLED"));
+    const FMtoUDiagnosticRecord Reason = MtoUGetPanelSessionView().LastEndReason;
+    TestTrue(TEXT("waiting cancellation records the local reason and its session"),
+        Reason.Code == TEXT("USER_STOPPED") && Reason.SessionId == static_cast<uint64>(Maya.SessionId));
+    TestFalse(TEXT("ending again after cancellation is refused"), MtoURequestEndPreview(Error, Code));
+    TestEqual(TEXT("the second request is idle"), Code, FString(TEXT("NO_ACTIVE_SESSION")));
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUPanelLinkageTest, "MtoULiveLink.PanelState.Linkage",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUPanelLinkageTest::RunTest(const FString& Parameters)
+{
+    (void)Parameters;
+    FMtoUSessionEndFixture F;
+    ON_SCOPE_EXIT { F.Close(); };
+    if (!F.Open(*this)) { return false; }
+    FString Error;
+    FString Code;
+    const auto Refused = [&](bool bAccepted, const TCHAR* ExpectedCode)
+    {
+        return TestTrue(TEXT("refusal supplies a stable code and explanation"),
+            !bAccepted && !Error.IsEmpty() && Code == ExpectedCode);
+    };
+    {
+        const TSharedPtr<FMtoULiveLinkSource> Previous = MtoUSetActiveSource(nullptr);
+        ON_SCOPE_EXIT { MtoUSetActiveSource(Previous); };
+        Refused(MtoUPairLinkageTarget(*F.Actor, TEXT("character"), Error, Code), TEXT("SOURCE_UNAVAILABLE"));
+        Refused(MtoURequestRemoveSecondaryObject(Error, Code), TEXT("SOURCE_UNAVAILABLE"));
+        Refused(MtoURequestLinkageEnter(1, Error, Code), TEXT("SOURCE_UNAVAILABLE"));
+        Refused(MtoURequestLinkageLeave(TEXT("realtime"), 1, Error, Code), TEXT("SOURCE_UNAVAILABLE"));
+        Refused(MtoURequestEndPreview(Error, Code), TEXT("SOURCE_UNAVAILABLE"));
+    }
+    Refused(MtoUPairLinkageTarget(*F.Actor, TEXT("bad_id"), Error, Code), TEXT("INVALID_OBJECT_ID"));
+    Refused(MtoURequestRemoveSecondaryObject(Error, Code), TEXT("NO_SECONDARY_OBJECT"));
+    Refused(MtoURequestLinkageEnter(1, Error, Code), TEXT("LINKAGE_NOT_ACTIVE"));
+    Refused(MtoURequestLinkageLeave(TEXT("realtime"), 1, Error, Code), TEXT("LINKAGE_NOT_ACTIVE"));
+    AMtoULiveLinkActor* Secondary = F.Place();
+    if (!TestNotNull(TEXT("a secondary Binding actor is placed"), Secondary)) { return false; }
+    Refused(MtoUPairLinkageTarget(*Secondary, TEXT("character"), Error, Code), TEXT("TARGET_ALREADY_PAIRED"));
+    TestTrue(TEXT("pairing the secondary object succeeds and clears previous errors"),
+        MtoUPairLinkageTarget(*Secondary, TEXT("secondary"), Error, Code) && Error.IsEmpty() && Code.IsEmpty());
+
+    FMtoUSessionEndMaya Maya(F);
+    if (!Maya.Connect(*this, false)) { return false; }
+    const TCHAR* Set = TEXT("[\"character\",\"secondary\"]");
+    TArray<uint8> Init = F.InitPacket(Set);
+    Init.Append(F.InitPacket(Set, FMtoUObjectIds::Secondary));
+    TSharedPtr<FJsonObject> Reply;
+    if (!TestTrue(TEXT("both objects negotiate"),
+        Maya.Send(Init) && Maya.ReadReply(TEXT("ready"), Reply) && Maya.ReadReply(TEXT("ready"), Reply)
+            && PollUntil([]() { return MtoUGetPanelSessionView().bConnected; }))) { return false; }
+    const FMtoUPanelSessionView FullSet = MtoUGetPanelSessionView();
+    TestTrue(TEXT("the panel lists the negotiated secondary"),
+        FullSet.Objects.Num() == 2 && FullSet.Objects[1].ObjectId == TEXT("secondary")
+            && FullSet.Objects[1].Actor.Get() == Secondary);
+    TestFalse(TEXT("the multi-object session has no cache controls"), MtoUGetSessionCachePlaybackView().bConnected);
+    TestTrue(TEXT("removal reports accepted with no error"),
+        MtoURequestRemoveSecondaryObject(Error, Code) && Error.IsEmpty() && Code.IsEmpty());
+    TestTrue(TEXT("the peer confirms the secondary was removed"), Maya.ReadReply(TEXT("object_removed"), Reply));
+    const FMtoUPanelSessionView Reduced = MtoUGetPanelSessionView();
+    TestTrue(TEXT("the object set changes without disconnecting"),
+        Reduced.Objects.Num() == 1 && Reduced.bConnected && Reduced.DiagnosticRevision > FullSet.DiagnosticRevision);
+
+    for (const bool bReturnToRealtimeFirst : {true, false})
+    {
+        const int32 EnterRevision = MtoUGetLinkageView().Identity.ModeRevision + 1;
+        if (!TestTrue(TEXT("enter linkage accepts its structured overload"),
+                MtoURequestLinkageEnter(EnterRevision, Error, Code) && Error.IsEmpty() && Code.IsEmpty())
+            || !TestTrue(TEXT("Maya receives the entry"), Maya.ReadReply(TEXT("mode_state"), Reply))
+            || !Maya.ConfirmLinkage(*this, EnterRevision)
+            || !TestTrue(TEXT("Maya receives the active mode"), Maya.ReadReply(TEXT("mode_state"), Reply))) { return false; }
+        TestFalse(TEXT("Sequence authority hides realtime metrics"), MtoUGetSessionRealtimeMetrics().IsSet());
+        int32 ExpectedRevision = EnterRevision + 1;
+        if (bReturnToRealtimeFirst)
+        {
+            TestTrue(TEXT("returning to realtime keeps the writers borrowed"),
+                MtoURequestLinkageLeave(TEXT("realtime"), ExpectedRevision++, Error, Code)
+                    && Error.IsEmpty() && Code.IsEmpty() && MtoUGetTimeControlView().bTakeoverHeld);
+        }
+        const int32 PreviouslyRestored = F.Hooks.RestoreCalls;
+        TestTrue(TEXT("ending preview accepts the existing leave path"),
+            MtoURequestEndPreview(Error, Code) && Error.IsEmpty() && Code.IsEmpty());
+        TestEqual(TEXT("end hands the writers back exactly once"), F.Hooks.RestoreCalls, PreviouslyRestored + 1);
+        const FMtoUTimeControlView Time = MtoUGetTimeControlView();
+        TestTrue(TEXT("the linkage leave advances revision and gives time back to Maya"),
+            !Time.bTakeoverHeld && Time.ModeRevision == ExpectedRevision && Time.Authority == EMtoUTimeAuthority::Maya);
+        if (bReturnToRealtimeFirst)
+        {
+            TestTrue(TEXT("Maya receives the return to realtime"), Maya.ReadReply(TEXT("mode_state"), Reply));
+        }
+        TestTrue(TEXT("Maya receives the end-mode state"), Maya.ReadReply(TEXT("mode_state"), Reply));
+    }
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUPanelCacheControlsTest, "MtoULiveLink.PanelState.CacheAndMetrics",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUPanelCacheControlsTest::RunTest(const FString& Parameters)
+{
+    (void)Parameters;
+    FMtoUSessionEndFixture F;
+    ON_SCOPE_EXIT { F.Close(); };
+    if (!F.Open(*this)) { return false; }
+    TestFalse(TEXT("idle provides no realtime metrics"), MtoUGetSessionRealtimeMetrics().IsSet());
+    TestTrue(TEXT("idle cache commands safely decline"),
+        !MtoUGetSessionCachePlaybackView().bConnected && !MtoUStartSessionCachedPlayback()
+            && !MtoUPauseSessionCachedPlayback() && !MtoUResumeSessionCachedPlayback()
+            && !MtoUStopSessionCachedPlayback() && !MtoUSeekSessionCachedPlayback(1)
+            && !MtoUSetSessionCachedLoopEnabled(true));
+    FMtoUSessionEndMaya Maya(F);
+    if (!Maya.Connect(*this, true)) { return false; }
+    TestTrue(TEXT("a realtime session has metrics without an actor argument"),
+        PollUntil([]() { return MtoUGetSessionRealtimeMetrics().IsSet(); }));
+
+    const USkeletalMesh* Mesh = F.Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset();
+    if (!TestNotNull(TEXT("the negotiated skeletal mesh exists"), Mesh)) { return false; }
+    const FString Transforms = PoseTransformsJson(Mesh->GetRefSkeleton());
+    const TArray<uint8> First = Packet(FString::Printf(
+        TEXT("{\"type\":\"cache_frame\",\"index\":0,\"transforms\":[%s],\"curves\":[]}"), *Transforms));
+    const TArray<uint8> Second = Packet(FString::Printf(
+        TEXT("{\"type\":\"cache_frame\",\"index\":1,\"transforms\":[%s],\"curves\":[]}"), *Transforms));
+    TArray<uint8> Upload = Packet(FString::Printf(
+        TEXT("{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":9,\"fps\":24,"
+             "\"start_frame\":1,\"end_frame\":2,\"frame_count\":2,\"payload_size\":%d}"),
+        First.Num() + Second.Num()));
+    Upload.Append(First);
+    Upload.Append(Second);
+    Upload.Append(Packet(TEXT("{\"type\":\"cache_end\"}")));
+    TSharedPtr<FJsonObject> Reply;
+    if (!TestTrue(TEXT("an actual cache upload reaches Ready"),
+            Maya.Send(Upload) && Maya.ReadReply(TEXT("cache_ready"), Reply))) { return false; }
+    const FMtoUCachePlaybackView Ready = MtoUGetSessionCachePlaybackView();
+    TestTrue(TEXT("session and actor read the same cache"),
+        Ready.CanPlay() && Ready.State == F.Actor->GetCachePlaybackView().State && Ready.FrameCount == 2);
+    TestTrue(TEXT("cache controls time and hides the realtime snapshot"),
+        MtoUGetPanelSessionView().TimeControl.Authority == EMtoUTimeAuthority::Cache
+            && !MtoUGetSessionRealtimeMetrics().IsSet());
+    TestFalse(TEXT("seeking outside the uploaded range is refused"), MtoUSeekSessionCachedPlayback(0));
+    TestEqual(TEXT("a rejected cache command has a structured diagnostic"),
+        MtoUGetPanelSessionView().LastDiagnostic.Code, FString(TEXT("CACHE_SEEK_INVALID")));
+    TestTrue(TEXT("cache play is accepted"), MtoUStartSessionCachedPlayback());
+    TestTrue(TEXT("one frame is applied while playback is running"), PollUntil([&]()
+    {
+        F.Pump();
+        return MtoUGetSessionCachePlaybackView().CanPause()
+            && MtoUGetSessionCachePlaybackView().bHasAppliedSourceFrame;
+    }));
+    TestTrue(TEXT("cache pause is accepted"), MtoUPauseSessionCachedPlayback());
+    TestTrue(TEXT("cached seek is accepted"), MtoUSeekSessionCachedPlayback(1));
+    TestTrue(TEXT("cached loop is accepted"), MtoUSetSessionCachedLoopEnabled(true));
+    const FMtoUCachePlaybackView Positioned = MtoUGetSessionCachePlaybackView();
+    TestTrue(TEXT("the cache snapshot reflects seek and loop"),
+        Positioned.bLoopEnabled && Positioned.bPositionedBySeek && Positioned.CurrentSourceFrame == 1);
+    TestTrue(TEXT("cache resume is accepted"), MtoUResumeSessionCachedPlayback());
+    TestTrue(TEXT("cache stop is accepted"), MtoUStopSessionCachedPlayback());
+    TestTrue(TEXT("actor and panel see the same stopped cache"),
+        MtoUGetSessionCachePlaybackView().State == EMtoUCacheState::Stopped
+            && F.Actor->GetCachePlaybackView().State == EMtoUCacheState::Stopped);
     return true;
 }
 #endif

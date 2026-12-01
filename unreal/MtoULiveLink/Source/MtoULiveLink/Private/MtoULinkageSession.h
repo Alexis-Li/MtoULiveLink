@@ -146,7 +146,7 @@ public:
     /** Maya asks to remove the second object; a valid request waits for the source. */
     void NoteRemoveObject(const FMtoURemoveObjectMessage& Message);
     /** The Unreal user removes the second object from the running set. */
-    bool RequestRemoveObject(FString& OutError);
+    bool RequestRemoveObject(FString& OutError, FString& OutErrorCode);
     /**
      * The removal the source must perform now: the old set's targets are
      * cancelled already. Consuming never loses a second request.
@@ -193,6 +193,7 @@ public:
 
     /** Reply sink installed by the owning source; runs on the Game Thread. */
     TFunction<void(TArray<uint8>&&, bool bControl)> SendReply;
+    TFunction<void(int32 Session, const FString& Code, const FString& Message, const FString& Details)> DiagnosticSink;
 
     /**
      * Asked before an entry borrows any writer, whether the editor or Maya
@@ -224,6 +225,7 @@ private:
     void SendError(const FString& Code, const FString& Message, const FString& Details,
         ESendErrorKind Kind = ESendErrorKind::Failure,
         const FMtoUPoseGroupMessage* RefusedGroup = nullptr);
+    void ReportDiagnostic(const FString& Code, const FString& Message, const FString& Details = FString());
     void PublishView();
     void UpdateConvergence(double NowSeconds);
     void PumpCameraTargets(double NowSeconds, bool bAskEditorNow);
