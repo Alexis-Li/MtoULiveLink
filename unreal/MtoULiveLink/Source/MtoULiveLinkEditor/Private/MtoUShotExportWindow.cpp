@@ -292,7 +292,12 @@ public:
                 + SVerticalBox::Slot().AutoHeight().Padding(0, 10, 0, 10)
                 [
                     SNew(STextBlock).Tag("MtoUShotResult").Text_Lambda([this]() { return Result; })
-                    .AutoWrapText(true).WrappingPolicy(ETextWrappingPolicy::AllowPerCharacterWrapping)
+                    .WrapTextAt_Lambda([this]()
+                    {
+                        return FMath::Max(460.0f, static_cast<float>(GetCachedGeometry().GetLocalSize().X) - 32.0f);
+                    })
+                    .WrappingPolicy(ETextWrappingPolicy::AllowPerCharacterWrapping)
+                    .ToolTipText_Lambda([this]() { return Result; })
                     .ColorAndOpacity_Lambda([this]()
                     {
                         return bResultError ? FSlateColor(FLinearColor(1.0f, 0.62f, 0.39f)) : FSlateColor::UseForeground();
