@@ -9,6 +9,7 @@
 #include "Camera/CameraComponent.h"
 #include "Camera/CameraTypes.h"
 #include "CineCameraComponent.h"
+#include "Engine/Engine.h"
 #include "Engine/World.h"
 #include "EntitySystem/MovieSceneEntitySystemLinker.h"
 #include "EntitySystem/MovieSceneInstanceRegistry.h"
@@ -349,6 +350,7 @@ public:
         const EWorldType::Type PreviewType = SourceType == EWorldType::Editor ? EWorldType::Editor : EWorldType::EditorPreview;
         PreviewWorld = UWorld::CreateWorld(PreviewType, false, WorldName,
             GetTransientPackage(), true, ERHIFeatureLevel::Num, &Init);
+        GEngine->CreateNewWorldContext(PreviewType).SetCurrentWorld(PreviewWorld);
         SpawnRegister.PreviewWorld = PreviewWorld;
         PlaybackContext.Reset(NewObject<UMtoUShotEvaluationContext>(
             SourceContext.GetWorld()->PersistentLevel, NAME_None, RF_Transient));
@@ -380,6 +382,7 @@ public:
             }
         }
         PreviewWorld->DestroyWorld(false);
+        GEngine->DestroyWorldContext(PreviewWorld);
     }
 
     void Evaluate(FFrameTime Tick, FFrameRate TickResolution)

@@ -56,6 +56,7 @@ UMtoUShotExportTestSequence::UMtoUShotExportTestSequence(const FObjectInitialize
 #include "CineCameraActor.h"
 #include "CineCameraComponent.h"
 #include "Editor.h"
+#include "Engine/Engine.h"
 #include "Engine/Selection.h"
 #include "Engine/World.h"
 #include "HAL/FileManager.h"
@@ -91,9 +92,15 @@ struct FShotTestWorld
     UPackage* Package = CreatePackage(*FString::Printf(TEXT("/Temp/MtoUShotCameraTests/%s"),
         *FGuid::NewGuid().ToString(EGuidFormats::Digits)));
 
+    FShotTestWorld()
+    {
+        GEngine->CreateNewWorldContext(EWorldType::EditorPreview).SetCurrentWorld(World);
+    }
+
     ~FShotTestWorld()
     {
         World->DestroyWorld(false);
+        GEngine->DestroyWorldContext(World);
     }
 
     ULevelSequence& MakeSequence(FName Name, FFrameRate TickRate, int32 Start, int32 End,
