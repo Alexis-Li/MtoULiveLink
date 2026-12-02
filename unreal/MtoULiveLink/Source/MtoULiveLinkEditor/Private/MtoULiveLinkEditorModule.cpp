@@ -7,6 +7,7 @@
 #include "MtoULiveLinkActorDetails.h"
 #include "MtoULinkageEditor.h"
 #include "MtoUBackgroundUpdates.h"
+#include "MtoUPanel.h"
 
 #include "Editor.h"
 #include "IDetailCustomization.h"
@@ -59,6 +60,7 @@ public:
         // The editor half of the v10 linkage boundary, once per editor session.
         FMtoULinkageEditor::InstallHooks();
         FMtoUBackgroundUpdates::Get().Start();
+        FMtoUPanel::Register();
 
         AssetReimportHandle = GEditor->GetEditorSubsystem<UImportSubsystem>()
             ->OnAssetReimport.AddRaw(this, &FMtoULiveLinkEditorModule::HandleAssetReimport);
@@ -66,6 +68,7 @@ public:
 
     virtual void ShutdownModule() override
     {
+        FMtoUPanel::Unregister();
         FMtoUBackgroundUpdates::Get().Stop();
         if (GEditor)
         {

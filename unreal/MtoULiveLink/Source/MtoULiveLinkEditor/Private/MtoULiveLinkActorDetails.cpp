@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Alexis-Li
+﻿// Copyright (C) 2026 Alexis-Li
 // SPDX-License-Identifier: GPL-3.0-only
 // Licensed under the GPL with additional terms; see NOTICE.
 #include "MtoULiveLinkActorDetails.h"
@@ -8,7 +8,9 @@
 #include "MtoULiveLinkPreview.h"
 
 #include "MtoULinkage.h"
-#include "MtoURealtimeMetrics.h"
+#include "MtoUDiagnostics.h"
+#include "MtoUPanel.h"
+#include "MtoUSetupCheck.h"
 #include "MtoULinkageEditor.h"
 
 #include "DetailCategoryBuilder.h"
@@ -18,13 +20,8 @@
 #include "Engine/SkeletalMesh.h"
 #include "Input/Reply.h"
 #include "HAL/PlatformApplicationMisc.h"
-#include "Internationalization/Regex.h"
 #include "Misc/ScopedSlowTask.h"
-#include "Widgets/Input/SMultiLineEditableTextBox.h"
 #include "Widgets/Input/SButton.h"
-#include "Widgets/Input/SCheckBox.h"
-#include "Widgets/Input/SEditableTextBox.h"
-#include "Widgets/Layout/SBox.h"
 #include "Widgets/Layout/SExpandableArea.h"
 #include "Widgets/SBoxPanel.h"
 #include "Widgets/Text/STextBlock.h"
@@ -35,23 +32,16 @@ namespace
 {
 using ESeverity = FMtoULiveLinkActorDetails::ESeverity;
 
-FText StageText(EMtoUPreviewBuildStage Stage)
+TSharedRef<SButton> MakeOpenPanelButton()
 {
-    switch (Stage)
-    {
-    case EMtoUPreviewBuildStage::Preflight:
-        return LOCTEXT("Preflight", "检查输入");
-    case EMtoUPreviewBuildStage::GeometryConversion:
-        return LOCTEXT("GeometryConversion", "转换几何体");
-    case EMtoUPreviewBuildStage::WeightTransfer:
-        return LOCTEXT("WeightTransfer", "传递权重");
-    case EMtoUPreviewBuildStage::SkeletalMeshBuild:
-        return LOCTEXT("SkeletalMeshBuild", "构建骨骼网格");
-    case EMtoUPreviewBuildStage::Validation:
-        return LOCTEXT("Validation", "验证结果");
-    default:
-        return FText::GetEmpty();
-    }
+    return SNew(SButton)
+        .HAlign(HAlign_Center)
+        .Text(LOCTEXT("OpenPanel", "打开 MtoU 面板"))
+        .OnClicked_Lambda([]()
+        {
+            FMtoUPanel::OpenPanel();
+            return FReply::Handled();
+        });
 }
 
 FSlateColor SeverityColor(ESeverity Severity)
@@ -69,269 +59,6 @@ FSlateColor SeverityColor(ESeverity Severity)
     case ESeverity::Neutral:
     default:
         return FSlateColor::UseForeground();
-    }
-}
-
-FText CacheStateText(const FMtoUCachePlaybackView& View)
-{
-    if (!View.bConnected)
-    {
-        return LOCTEXT("CacheDisconnected", "未连接");
-    }
-    switch (View.State)
-    {
-    case EMtoUCacheState::Entered:
-        return LOCTEXT("CacheEntered", "等待 Maya 捕获");
-    case EMtoUCacheState::Receiving:
-        return LOCTEXT("CacheReceiving", "正在接收并验证");
-    case EMtoUCacheState::Ready:
-        return LOCTEXT("CacheReady", "已就绪，等待播放");
-    case EMtoUCacheState::Playing:
-        return View.bLoopEnabled
-            ? FText::Format(
-                LOCTEXT("CachePlayingLoop", "正在循环播放（第 {0} 轮）"),
-                FText::AsNumber(View.LoopRound + 1))
-            : LOCTEXT("CachePlaying", "正在播放");
-    case EMtoUCacheState::Paused:
-        // A seek shows where it positioned; a pause shows the held pose, and
-        // a pause before the first pose names neither.
-        if (View.bPositionedBySeek)
-        {
-            return View.bHasAppliedSourceFrame
-                ? FText::Format(
-                    LOCTEXT("CacheSeeked", "已定位到源帧 {0}，已暂停"),
-                    FText::FromString(FString::FromInt(View.CurrentSourceFrame)))
-                : LOCTEXT("CacheSeekedUnknown", "已定位，已暂停");
-        }
-        return View.bHasAppliedSourceFrame
-            ? FText::Format(
-                LOCTEXT("CachePaused", "已暂停于源帧 {0}，姿势保留"),
-                FText::FromString(FString::FromInt(View.CurrentSourceFrame)))
-            : LOCTEXT("CachePausedNoPose", "已暂停，姿势保留");
-    case EMtoUCacheState::Stopped:
-        return LOCTEXT("CacheStopped", "已停止，缓存保留");
-    case EMtoUCacheState::Completed:
-        return LOCTEXT("CacheCompleted", "已结束，停在最后一帧");
-    case EMtoUCacheState::Failed:
-        return LOCTEXT("CacheFailed", "播放失败，缓存保留");
-    case EMtoUCacheState::Idle:
-    default:
-        return LOCTEXT("CacheIdle", "实时预览");
-    }
-}
-
-FText CacheSummaryText(const FMtoUCachePlaybackView& View)
-{
-    if (!View.bConnected || View.FrameCount <= 0)
-    {
-        return LOCTEXT("CacheNoFrames", "缓存：无。请在 Maya 捕获并上传。");
-    }
-    // The numbers are data, not prose: they keep their exact digits, including
-    // negative source frames, while the skeleton around them is localizable.
-    const FText AppliedFrame = View.bHasAppliedSourceFrame
-        ? FText::FromString(FString::FromInt(View.CurrentSourceFrame))
-        : LOCTEXT("NoAppliedFrame", "—");
-    return FText::Format(
-        LOCTEXT("CacheFrameSummary", "源帧 {0}–{1} · {2} fps · 当前已应用帧 {3} · {4}/{5} 帧"),
-        FText::FromString(FString::FromInt(View.StartFrame)),
-        FText::FromString(FString::FromInt(View.EndFrame)),
-        FText::FromString(FString::Printf(TEXT("%g"), View.Fps)),
-        AppliedFrame,
-        FText::FromString(FString::FromInt(View.AppliedFrames)),
-        FText::FromString(FString::FromInt(View.FrameCount)));
-}
-
-FText ReadinessHeadline(const FMtoUPreviewReadiness& Readiness, ESeverity& OutSeverity)
-{
-    switch (Readiness.State)
-    {
-    case EMtoUPreviewState::Dirty:
-        OutSeverity = ESeverity::Info;
-        return LOCTEXT("ReadinessDirty", "需要刷新");
-    case EMtoUPreviewState::Building:
-        OutSeverity = ESeverity::Info;
-        return FText::Format(LOCTEXT("ReadinessBuilding", "正在生成：{0}"), StageText(Readiness.Stage));
-    case EMtoUPreviewState::Ready:
-        OutSeverity = ESeverity::Success;
-        return LOCTEXT("ReadinessReady", "预览已就绪");
-    case EMtoUPreviewState::Warning:
-        OutSeverity = ESeverity::Warning;
-        return LOCTEXT("ReadinessWarning", "预览已就绪（有警告）");
-    case EMtoUPreviewState::Error:
-        OutSeverity = ESeverity::Error;
-        return LOCTEXT("ReadinessError", "预览生成失败");
-    case EMtoUPreviewState::None:
-    default:
-        OutSeverity = ESeverity::Neutral;
-        return LOCTEXT("ReadinessNone", "尚未生成预览");
-    }
-}
-
-FText ConnectionHeadline(
-    EMtoUConnectionState State, EMtoULinkSessionState Session, ESeverity& OutSeverity)
-{
-    switch (State)
-    {
-    case EMtoUConnectionState::Reconnecting:
-        OutSeverity = ESeverity::Info;
-        return LOCTEXT("ConnectionReconnecting", "正在重新连接");
-    case EMtoUConnectionState::Validating:
-        OutSeverity = ESeverity::Info;
-        return LOCTEXT("ConnectionValidating", "连接中");
-    case EMtoUConnectionState::PreviewNotReady:
-        OutSeverity = ESeverity::Warning;
-        return LOCTEXT("ConnectionNotReady", "未连接（预览未就绪）");
-    case EMtoUConnectionState::ConnectedPartialMorph:
-        OutSeverity = ESeverity::Warning;
-        return LOCTEXT("ConnectionPartial", "已连接（部分 Morph）");
-    case EMtoUConnectionState::ConnectedBoneOnly:
-        OutSeverity = ESeverity::Warning;
-        return LOCTEXT("ConnectionBoneOnly", "已连接（仅骨骼）");
-    case EMtoUConnectionState::Connected:
-        OutSeverity = ESeverity::Success;
-        return LOCTEXT("ConnectionConnected", "已连接");
-    case EMtoUConnectionState::ConnectedAsSecondObject:
-        OutSeverity = ESeverity::Success;
-        return LOCTEXT("ConnectionSecondObject", "已连接（副对象）");
-    case EMtoUConnectionState::PreviewMorphMismatch:
-        OutSeverity = ESeverity::Error;
-        return LOCTEXT("ConnectionMorphMismatch", "连接出错（Morph 不匹配）");
-    case EMtoUConnectionState::RemovedFromSet:
-        OutSeverity = ESeverity::Neutral;
-        return LOCTEXT("ConnectionRemovedFromSet", "已移出对象集合");
-    case EMtoUConnectionState::Error:
-        OutSeverity = ESeverity::Error;
-        return LOCTEXT("ConnectionError", "连接出错");
-    case EMtoUConnectionState::Disconnected:
-    default:
-        OutSeverity = ESeverity::Neutral;
-        // Every session that ends leaves the actor Disconnected, so only the
-        // actor's session lifecycle separates a link that was lost from one
-        // that was never established.
-        return Session == EMtoULinkSessionState::Ended
-            ? LOCTEXT("ConnectionInterrupted", "连接已中断")
-            : LOCTEXT("ConnectionDisconnected", "未连接");
-    }
-}
-
-/**
- * The one ordered problem list the status summary and the next step both
- * follow, from the current blocker down to the link's own progress. A
- * connection that never reached streaming outranks the Preview's non-blocking
- * quality warning, and both texts are read off this single decision.
- */
-enum class EStatusIssue : uint8
-{
-    /** The Generated Preview could not be built. */
-    PreviewFailed,
-    /** The link reported a blocking failure instead of streaming. */
-    ConnectionBlocked,
-    /** The Preview streams, but carries quality warnings. */
-    QualityWarning,
-    /** A Preview build is in flight. */
-    Refreshing,
-    /** Inputs changed since the usable Preview. */
-    StalePreview,
-    /** No usable Preview yet. */
-    UnconfiguredPreview,
-    /** Nothing is wrong; only the link's own phase is left. */
-    LinkValidating,
-    LinkBoneOnly,
-    LinkPartial,
-    LinkConnected,
-    /** No link activity and no work in flight. */
-    Idle
-};
-
-EStatusIssue ClassifyIssue(EMtoUConnectionState Connection, const FMtoUPreviewReadiness& Readiness)
-{
-    if (Readiness.State == EMtoUPreviewState::Error)
-    {
-        return EStatusIssue::PreviewFailed;
-    }
-    if (Connection == EMtoUConnectionState::Error
-        || Connection == EMtoUConnectionState::PreviewMorphMismatch)
-    {
-        return EStatusIssue::ConnectionBlocked;
-    }
-    switch (Readiness.State)
-    {
-    case EMtoUPreviewState::Building:
-        return EStatusIssue::Refreshing;
-    case EMtoUPreviewState::Warning:
-        return EStatusIssue::QualityWarning;
-    case EMtoUPreviewState::Dirty:
-        return EStatusIssue::StalePreview;
-    case EMtoUPreviewState::None:
-        return EStatusIssue::UnconfiguredPreview;
-    case EMtoUPreviewState::Ready:
-    case EMtoUPreviewState::Error:
-    default:
-        break;
-    }
-    switch (Connection)
-    {
-    case EMtoUConnectionState::Validating:
-        return EStatusIssue::LinkValidating;
-    case EMtoUConnectionState::ConnectedBoneOnly:
-        return EStatusIssue::LinkBoneOnly;
-    case EMtoUConnectionState::ConnectedPartialMorph:
-        return EStatusIssue::LinkPartial;
-    case EMtoUConnectionState::Connected:
-    case EMtoUConnectionState::ConnectedAsSecondObject:
-        return EStatusIssue::LinkConnected;
-    default:
-        return EStatusIssue::Idle;
-    }
-}
-
-FText NextStepText(EStatusIssue Issue, const FMtoUPreviewReadiness& Readiness)
-{
-    switch (Issue)
-    {
-    case EStatusIssue::PreviewFailed:
-        if (Readiness.Diagnostics.Contains(TEXT("two indistinguishable source regions")))
-        {
-            return LOCTEXT("NextStepAmbiguous", "检查候选区段；确认目标材质槽后重新刷新预览。");
-        }
-        return LOCTEXT("NextStepRefreshFailed", "查看错误详情，修正输入后重新刷新预览。");
-    case EStatusIssue::ConnectionBlocked:
-        return LOCTEXT("NextStepConnectionError", "检查连接诊断，然后在 Maya 中重新连接。");
-    case EStatusIssue::QualityWarning:
-        return LOCTEXT("NextStepQualityWarning", "预览可用；请先检查高级诊断中的质量警告。");
-    case EStatusIssue::Refreshing:
-        return LOCTEXT("NextStepBuilding", "正在刷新预览，请等待结果。");
-    case EStatusIssue::StalePreview:
-        return LOCTEXT("NextStepDirty", "输入已改变，请刷新预览。");
-    case EStatusIssue::UnconfiguredPreview:
-        return LOCTEXT("NextStepNone", "配置绑定资产中的主体和预览网格，然后刷新预览。");
-    case EStatusIssue::LinkValidating:
-        return LOCTEXT("NextStepValidating", "正在建立连接，请等待结果。");
-    case EStatusIssue::LinkBoneOnly:
-        return LOCTEXT("NextStepBoneOnly", "如需 Morph，请在 Maya 中启用传递 BS 后重新连接。");
-    case EStatusIssue::LinkPartial:
-        return LOCTEXT("NextStepPartial", "检查模型诊断中的 Morph 覆盖情况。");
-    case EStatusIssue::LinkConnected:
-        return LOCTEXT("NextStepConnected", "预览跟随当前 Maya 会话；修改输入后请重新刷新。");
-    case EStatusIssue::Idle:
-    default:
-        return LOCTEXT("NextStepReady", "如需实时更新，请在 Maya 中连接模型工作流。");
-    }
-}
-
-FText DisplayText(EMtoUDisplayTarget Target)
-{
-    switch (Target)
-    {
-    case EMtoUDisplayTarget::GeneratedPreview:
-        return LOCTEXT("DisplayGeneratedPreview", "当前显示：生成的预览网格");
-    case EMtoUDisplayTarget::OriginalGarment:
-        return LOCTEXT("DisplayOriginalGarment", "当前显示：原始服装与角色其他部分");
-    case EMtoUDisplayTarget::Driver:
-        return LOCTEXT("DisplayDriver", "当前显示：原始角色");
-    case EMtoUDisplayTarget::Hidden:
-    default:
-        return LOCTEXT("DisplayHidden", "当前未显示网格");
     }
 }
 
@@ -422,190 +149,6 @@ FText CompactLinkageRuns(const FText& Text)
         Start = End + 1;
     }
     return FText::FromString(Out);
-}
-
-// The applied lag the panel reports: below it Maya keeps up and the lag row
-// stays hidden. Display only; the protocol's convergence window is unchanged.
-constexpr double LinkageLagNoticeSeconds = 0.5;
-
-/** True while Maya does not keep up with the Level Sequence time. */
-bool LinkageLagging(const FMtoULinkageView& View)
-{
-    if (View.Mode != TEXT("linkage") || View.bTransitioning || View.bConverged)
-    {
-        return false;
-    }
-    // A target waiting past the convergence window, or a slow but complete
-    // application, both mean Maya is behind.
-    return View.TargetOverdueSeconds > 0.0
-        || (!View.AppliedEvalId.IsEmpty() && View.AppliedLagSeconds >= LinkageLagNoticeSeconds);
-}
-
-/** The lag in effect: an overdue target has waited longer than the last application took. */
-double LinkageBehindSeconds(const FMtoULinkageView& View)
-{
-    return FMath::Max(View.TargetOverdueSeconds,
-        View.AppliedEvalId.IsEmpty() ? 0.0 : View.AppliedLagSeconds);
-}
-
-FText LinkageSecondsText(double Seconds)
-{
-    FNumberFormattingOptions Options;
-    Options.MinimumFractionalDigits = Seconds < 10.0 ? 1 : 0;
-    Options.MaximumFractionalDigits = Seconds < 10.0 ? 1 : 0;
-    return FText::AsNumber(Seconds, &Options);
-}
-
-FText LinkageStatusText(const FMtoULinkageView& View, const FMtoUTimeControlView& Time)
-{
-    if (Time.bTransitioning)
-    {
-        return LOCTEXT("LinkageStatusTransitioning", "正在切换镜头联动，请稍候");
-    }
-    if (Time.Authority == EMtoUTimeAuthority::Sequence)
-    {
-        if (LinkageLagging(View))
-        {
-            return LOCTEXT("LinkageStatusLagging", "镜头联动中 · Unreal 控制时间 · Maya 跟不上");
-        }
-        return View.AppliedEvalId.IsEmpty()
-            ? LOCTEXT("LinkageStatusSyncing", "镜头联动中 · Unreal 控制时间 · 正在同步")
-            : LOCTEXT("LinkageStatusSynced", "镜头联动中 · Unreal 控制时间 · 同步正常");
-    }
-    if (Time.Authority == EMtoUTimeAuthority::Cache)
-    {
-        return LOCTEXT("LinkageStatusCached", "未进入联动 · 缓存播放中");
-    }
-    return Time.bTakeoverHeld
-        ? LOCTEXT("LinkageStatusHeld", "未进入联动 · 仍接管目标，点击“结束预览”交还原动画")
-        : LOCTEXT("LinkageStatusIdle", "未进入联动");
-}
-
-FText LinkageLagText(const FMtoULinkageView& View)
-{
-    if (!LinkageLagging(View))
-    {
-        return FText::GetEmpty();
-    }
-    return FText::Format(
-        LOCTEXT("LinkageLagValue", "Maya 跟不上，滞后 {0} 秒。可暂停 Sequencer 等待 Maya 追上，或关闭占用性能的程序。"),
-        LinkageSecondsText(LinkageBehindSeconds(View)));
-}
-
-FText LinkageRestoreText(const FMtoULinkageView& View)
-{
-    if (View.RecoveryResidual.IsEmpty())
-    {
-        return FText::GetEmpty();
-    }
-    return LOCTEXT("LinkageRestoreFailed",
-        "恢复未完成：部分被接管的动画或轨道没有交还。请在“高级设置与诊断”查看未恢复的项目并在 Sequencer 中手动恢复，或重新打开关卡。");
-}
-
-FText LinkageErrorText(const FMtoULinkageView& View)
-{
-    if (View.Error.IsEmpty())
-    {
-        return FText::GetEmpty();
-    }
-    return View.ErrorCode.IsEmpty()
-        ? FText::FromString(View.Error)
-        : FText::Format(LOCTEXT("LinkageErrorWithCode", "{0}（{1}）"),
-            FText::FromString(View.Error), FText::FromString(View.ErrorCode));
-}
-
-FText RealtimeDiagnosticsText(const AMtoULiveLinkActor& Actor)
-{
-    const TOptional<FMtoURealtimeMetrics> Metrics = MtoUGetRealtimeMetrics(Actor);
-    if (!Metrics.IsSet())
-    {
-        return FText::GetEmpty();
-    }
-    TArray<FString> Lines;
-    FNumberFormattingOptions Milliseconds;
-    Milliseconds.MinimumFractionalDigits = 2;
-    Milliseconds.MaximumFractionalDigits = 3;
-    const auto AddTiming = [&](const FText& Label, const FMtoURealtimeTiming& Timing)
-    {
-        if (Timing.Count > 0)
-        {
-            Lines.Add(FText::Format(LOCTEXT("RealtimeStageMs", "{0}（最近一帧）：{1} ms"),
-                Label, FText::AsNumber(Timing.LatestSeconds * 1000.0, &Milliseconds)).ToString());
-        }
-    };
-    AddTiming(LOCTEXT("RealtimeParse", "解析与校验"), Metrics->Parse);
-    AddTiming(LOCTEXT("RealtimeRetarget", "重定向"), Metrics->Retarget);
-    AddTiming(LOCTEXT("RealtimeApply", "实际应用（从开始求值到所有显示组件完成骨骼更新）"), Metrics->Apply);
-    if (Metrics->Apply.Count > 0)
-    {
-        Lines.Add(FText::Format(LOCTEXT("RealtimeAppliedHz", "实际应用频率（最近 1 秒）：{0} Hz"),
-            FText::AsNumber(Metrics->AppliedHz)).ToString());
-    }
-    if (Metrics->EditorFrames > 1)
-    {
-        Lines.Add(FText::Format(LOCTEXT("RealtimeEditorFPS", "编辑器帧率（最近 1 秒）：{0} FPS"),
-            FText::AsNumber(Metrics->EditorFPS)).ToString());
-    }
-    if (Lines.IsEmpty())
-    {
-        return FText::GetEmpty();
-    }
-    Lines.Insert(LOCTEXT("RealtimePerformanceHeading", "实时预览性能").ToString(), 0);
-    return FText::FromString(FString::Join(Lines, TEXT("\n")));
-}
-
-FText LinkageDiagnosticsText(const FMtoULinkageView& View)
-{
-    const bool bHasLinkage = View.bPaired || View.Mode != TEXT("realtime") || View.bTakeoverHeld
-        || View.bTransitioning || View.Identity.ModeRevision > 0 || !View.TargetEvalId.IsEmpty()
-        || !View.AppliedEvalId.IsEmpty() || !View.RecoveryResidual.IsEmpty()
-        || !View.Error.IsEmpty() || View.RefusedGroupCount > 0;
-    if (!bHasLinkage)
-    {
-        return FText::GetEmpty();
-    }
-    // Diagnostic lines keep the protocol's own names and exact values, so a
-    // copied report matches both hosts' logs.
-    TArray<FString> Lines;
-    Lines.Add(TEXT("镜头联动诊断"));
-    Lines.Add(FString::Printf(TEXT("控制方：%s · 模式：%s%s"), *View.Control, *View.Mode,
-        View.bTransitioning ? TEXT(" · 切换中") : TEXT("")));
-    Lines.Add(FString::Printf(TEXT("session %d · set_revision %d · space_revision %d · mode_revision %d"),
-        View.Identity.SessionId, View.Identity.SetRevision, View.Identity.SpaceRevision,
-        View.Identity.ModeRevision));
-    Lines.Add(FString::Printf(TEXT("配对：%s · %s %s"),
-        View.bPaired ? *View.PairedObjectId : TEXT("未配对"), *View.TargetKind, *View.TargetPath));
-    for (const FMtoULinkageObjectView& Object : View.Objects)
-    {
-        Lines.Add(FString::Printf(TEXT("对象 %s：%s · %s%s"),
-            *Object.ObjectId,
-            Object.bPaired ? *Object.TargetPath : TEXT("未配对"),
-            Object.bNegotiated ? TEXT("已协商") : TEXT("未协商"),
-            Object.ObjectId == TEXT("secondary") && View.bRemovingObject ? TEXT(" · 移除中") : TEXT("")));
-    }
-    Lines.Add(FString::Printf(TEXT("目标时间：%s · 帧 %s"),
-        View.TargetEvalId.IsEmpty() ? TEXT("—") : *View.TargetEvalId,
-        *FString::SanitizeFloat(View.TargetDisplayFrame)));
-    Lines.Add(FString::Printf(TEXT("最新完整应用时间：%s · 帧 %s · 样本 %d"),
-        View.AppliedEvalId.IsEmpty() ? TEXT("—") : *View.AppliedEvalId,
-        *FString::SanitizeFloat(View.AppliedDisplayFrame), View.AppliedSampleSerial));
-    Lines.Add(FString::Printf(TEXT("滞后：%s 秒（%s）· 目标超时等待 %s 秒"),
-        *FString::SanitizeFloat(View.AppliedLagSeconds),
-        View.bConverged ? TEXT("已同步") : TEXT("未收敛"),
-        *FString::SanitizeFloat(View.TargetOverdueSeconds)));
-    Lines.Add(FString::Printf(TEXT("恢复结果：%s"),
-        !View.RecoveryResidual.IsEmpty() ? *View.RecoveryResidual
-        : View.bWritersRestored ? TEXT("已恢复被接管的 writer") : TEXT("无待处理恢复")));
-    Lines.Add(FString::Printf(TEXT("接管中：%s"), View.bTakeoverHeld ? TEXT("是") : TEXT("否")));
-    Lines.Add(FString::Printf(TEXT("调度拒绝：%d%s"), View.RefusedGroupCount,
-        View.RefusedCode.IsEmpty() ? TEXT("")
-        : *FString::Printf(TEXT("（%s：%s）"), *View.RefusedCode, *View.RefusedMessage)));
-    Lines.Add(FString::Printf(TEXT("详情：%s"), View.Detail.IsEmpty() ? TEXT("—") : *View.Detail));
-    if (!View.Error.IsEmpty())
-    {
-        Lines.Add(FString::Printf(TEXT("错误：%s（%s）"), *View.Error, *View.ErrorCode));
-    }
-    return FText::FromString(FString::Join(Lines, TEXT("\n")));
 }
 
 FText LinkageEnterTooltip(TWeakObjectPtr<AMtoULiveLinkActor> Actor, const FMtoULinkageView& View,
@@ -733,95 +276,6 @@ bool CanRemoveSecondary(const FMtoULinkageView& View)
     return Secondary && Secondary->bNegotiated && !View.bRemovingObject && !View.bTransitioning;
 }
 
-/** Builds the one status view from an already-read axis snapshot. */
-FMtoULiveLinkActorDetails::FStatusView BuildStatusView(
-    AMtoULiveLinkActor& Target, const FMtoUPreviewReadiness& Readiness)
-{
-    FMtoULiveLinkActorDetails::FStatusView View;
-    const EMtoUConnectionState Connection = Target.GetConnectionState();
-
-    ESeverity ReadinessSeverity = ESeverity::Neutral;
-    const FText ReadinessText = ReadinessHeadline(Readiness, ReadinessSeverity);
-    ESeverity ConnectionSeverity = ESeverity::Neutral;
-    const FText ConnectionText = ConnectionHeadline(
-        Connection, Target.GetLinkSessionState(), ConnectionSeverity);
-
-    View.Preview = ReadinessText;
-    const bool bConnected = Connection == EMtoUConnectionState::Connected
-        || Connection == EMtoUConnectionState::ConnectedAsSecondObject
-        || Connection == EMtoUConnectionState::ConnectedPartialMorph
-        || Connection == EMtoUConnectionState::ConnectedBoneOnly;
-    View.Connection = bConnected
-        ? FText::Format(LOCTEXT("ConnectedBackgroundUpdates", "{0}\n连接期间 UE 在后台保持更新"), ConnectionText)
-        : ConnectionText;
-    View.PreviewSeverity = ReadinessSeverity;
-    View.ConnectionSeverity = ConnectionSeverity;
-    View.State = FText::Format(LOCTEXT("StatusHeadline", "{0} · {1}"), ReadinessText, ConnectionText);
-    View.Severity = ReadinessSeverity > ConnectionSeverity ? ReadinessSeverity : ConnectionSeverity;
-    // The summary and the next step read the same ordered issue, so the first
-    // line and the detailed group can never name different problems.
-    const EStatusIssue Issue = ClassifyIssue(Connection, Readiness);
-    View.NextStep = NextStepText(Issue, Readiness);
-    View.Display = DisplayText(Target.GetDisplayTarget());
-
-    switch (Issue)
-    {
-    case EStatusIssue::PreviewFailed:
-        if (Readiness.Diagnostics.Contains(TEXT("Automatic garment resolution found two indistinguishable source regions")))
-        {
-            View.Summary = LOCTEXT("AmbiguousGarmentSummary", "预览生成失败：服装区域匹配冲突");
-            View.Cause = LOCTEXT("AmbiguousGarmentCause", "自动识别发现两个无法可靠区分的候选区域，预览未生成。");
-            const FRegexPattern RegionPattern(TEXT("\\[([0-9]+) tris in sections? ([0-9/]+)\\]"));
-            FRegexMatcher Matcher(RegionPattern, Readiness.Diagnostics);
-            TArray<FString> CandidateLines;
-            while (Matcher.FindNext())
-            {
-                CandidateLines.Add(FText::Format(
-                    LOCTEXT("GarmentCandidate", "区段 {0}：{1} 个三角面"),
-                    FText::FromString(Matcher.GetCaptureGroup(2)),
-                    FText::FromString(Matcher.GetCaptureGroup(1))).ToString());
-            }
-            View.Candidates = FText::FromString(FString::Join(CandidateLines, TEXT("\n")));
-        }
-        else
-        {
-            View.Summary = LOCTEXT("UnknownPreviewFailure", "预览生成失败：请查看错误详情");
-            View.Cause = LOCTEXT("UnknownPreviewCause", "当前输入未能生成预览；原始诊断保留在下方。");
-        }
-        break;
-    case EStatusIssue::ConnectionBlocked:
-        View.Summary = LOCTEXT("ConnectionFailureSummary", "连接出错：请查看诊断");
-        break;
-    case EStatusIssue::QualityWarning:
-        View.Summary = LOCTEXT("PreviewWarningSummary", "预览已就绪，但存在质量警告");
-        break;
-    default:
-        break;
-    }
-
-    // The raw source strings are collected once. Summary and diagnostics often
-    // carry the exact same failure, so showing both would duplicate the error.
-    TArray<FString> RawMessages;
-    auto AddRaw = [&RawMessages](const FString& Message)
-    {
-        const FString Trimmed = Message.TrimStartAndEnd();
-        if (!Trimmed.IsEmpty() && !RawMessages.Contains(Trimmed))
-        {
-            RawMessages.Add(Trimmed);
-        }
-    };
-    AddRaw(Readiness.Diagnostics);
-    if (Readiness.Summary != Readiness.Diagnostics)
-    {
-        AddRaw(Readiness.Summary);
-    }
-    AddRaw(Target.GetCharacterPartDiagnostics());
-    AddRaw(Target.GetModelDiagnostics());
-    // The headline names the state; the failure behind an error is the detail.
-    AddRaw(Target.GetConnectionDetail());
-    View.RawDiagnostics = FText::FromString(FString::Join(RawMessages, TEXT("\n\n")));
-    return View;
-}
 }
 
 TSharedRef<IDetailCustomization> FMtoULiveLinkActorDetails::MakeInstance()
@@ -831,7 +285,7 @@ TSharedRef<IDetailCustomization> FMtoULiveLinkActorDetails::MakeInstance()
 
 FText FMtoULiveLinkActorDetails::FormatCacheSummary(const FMtoUCachePlaybackView& View)
 {
-    return CacheSummaryText(View);
+    return MtoUDiagnostics::CacheSummaryText(View);
 }
 
 FText FMtoULiveLinkActorDetails::CompactLinkageText(const FText& Text)
@@ -841,13 +295,13 @@ FText FMtoULiveLinkActorDetails::CompactLinkageText(const FText& Text)
 
 FText FMtoULiveLinkActorDetails::FormatCacheState(const FMtoUCachePlaybackView& View)
 {
-    return CacheStateText(View);
+    return MtoUDiagnostics::CacheStateText(View);
 }
 
 FText FMtoULiveLinkActorDetails::FormatLinkageStatus(
     const FMtoULinkageView& View, const FMtoUTimeControlView& Time)
 {
-    return LinkageStatusText(View, Time);
+    return MtoUDiagnostics::LinkageStatusText(View, Time);
 }
 
 bool FMtoULiveLinkActorDetails::CanEnterLinkage(
@@ -858,53 +312,24 @@ bool FMtoULiveLinkActorDetails::CanEnterLinkage(
 
 FText FMtoULiveLinkActorDetails::FormatLinkageLag(const FMtoULinkageView& View)
 {
-    return LinkageLagText(View);
+    return MtoUDiagnostics::LinkageLagText(View);
 }
 
 FText FMtoULiveLinkActorDetails::FormatLinkageRecovery(const FMtoULinkageView& View)
 {
-    return LinkageRestoreText(View);
+    return MtoUDiagnostics::LinkageRestoreText(View);
 }
 
 FText FMtoULiveLinkActorDetails::FormatLinkageDiagnostics(const FMtoULinkageView& View)
 {
-    return LinkageDiagnosticsText(View);
+    return MtoUDiagnostics::LinkageDiagnosticsText(View);
 }
 
 bool FMtoULiveLinkActorDetails::bExpandAllGroups = false;
 
 bool FMtoULiveLinkActorDetails::ParseSeekSourceFrame(const FString& Input, int32& OutFrame)
 {
-    const FString Text = Input.TrimStartAndEnd();
-    int32 Index = 0;
-    const bool bNegative = !Text.IsEmpty() && Text[0] == TEXT('-');
-    if (!Text.IsEmpty() && (bNegative || Text[0] == TEXT('+')))
-    {
-        ++Index;
-    }
-    if (Index == Text.Len())
-    {
-        return false;
-    }
-
-    const int64 Limit = bNegative ? -(static_cast<int64>(MIN_int32)) : MAX_int32;
-    int64 Value = 0;
-    for (; Index < Text.Len(); ++Index)
-    {
-        const TCHAR Character = Text[Index];
-        if (Character < TEXT('0') || Character > TEXT('9'))
-        {
-            return false;
-        }
-        const int64 Digit = Character - TEXT('0');
-        if (Value > (Limit - Digit) / 10)
-        {
-            return false;
-        }
-        Value = Value * 10 + Digit;
-    }
-    OutFrame = static_cast<int32>(bNegative ? -Value : Value);
-    return true;
+    return MtoUDiagnostics::ParseSeekSourceFrame(Input, OutFrame);
 }
 
 void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBuilder)
@@ -959,7 +384,9 @@ void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBui
                 SNew(STextBlock)
                 .AutoWrapText(true)
                 .ColorAndOpacity_Lambda([Status]() { return SeverityColor(Status->Get().Severity); })
+                .WrappingPolicy(ETextWrappingPolicy::AllowPerCharacterWrapping)
                 .Text_Lambda([Status]() { return Status->Get().Summary; })
+                .ToolTipText_Lambda([Status]() { return Status->Get().Cause; })
                 .Visibility_Lambda([Status]()
                 {
                     return Status->Get().Summary.IsEmpty() ? EVisibility::Collapsed : EVisibility::Visible;
@@ -973,6 +400,9 @@ void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBui
                 .Text_Lambda([Status]() { return Status->Get().NextStep; })
             ]
         ];
+
+    Runtime.AddCustomRow(LOCTEXT("OpenPanel", "打开 MtoU 面板"))
+        .WholeRowContent()[MakeOpenPanelButton()];
 
     IDetailCategoryBuilder& Character = DetailBuilder.EditCategory(
         "MtoU Character", LOCTEXT("CharacterCategory", "角色组成"),
@@ -1116,235 +546,10 @@ void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBui
             ]
         ];
 
-    // The seek box and its prompt live as long as the customized widget row;
-    // the prompt only reports refusals in the user's terms, the session stays
-    // the authority that accepted or refused the frame.
-    const TSharedPtr<FString> SeekInput = MakeShared<FString>();
-    const TSharedPtr<FText> SeekMessage = MakeShared<FText>();
-    Controls.AddCustomRow(LOCTEXT("CacheStatusFilter", "缓存播放 帧范围 状态"))
-        .WholeRowContent()
-        [
-            SNew(SVerticalBox)
-            + SVerticalBox::Slot().AutoHeight()
-            [
-                SNew(STextBlock)
-                .AutoWrapText(true)
-                .Text_Lambda([Actor]()
-                {
-                    const FMtoUCachePlaybackView View = Actor.IsValid()
-                        ? Actor->GetCachePlaybackView() : FMtoUCachePlaybackView();
-                    return FText::Format(LOCTEXT("CacheStateLine", "缓存播放：{0}"),
-                        CacheStateText(View));
-                })
-            ]
-            + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 3.0f)
-            [
-                SNew(STextBlock)
-                .AutoWrapText(true)
-                .ColorAndOpacity(FSlateColor::UseSubduedForeground())
-                .Text_Lambda([Actor]()
-                {
-                    return FMtoULiveLinkActorDetails::FormatCacheSummary(Actor.IsValid()
-                        ? Actor->GetCachePlaybackView() : FMtoUCachePlaybackView());
-                })
-            ]
-            + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 5.0f)
-            [
-                SNew(SHorizontalBox)
-                + SHorizontalBox::Slot().AutoWidth().Padding(0.0f, 0.0f, 8.0f, 0.0f)
-                [
-                    SNew(SButton)
-                    .Text_Lambda([Actor]()
-                    {
-                        const FMtoUCachePlaybackView View = Actor.IsValid()
-                            ? Actor->GetCachePlaybackView() : FMtoUCachePlaybackView();
-                        return View.State == EMtoUCacheState::Ready
-                            ? LOCTEXT("CachePlay", "播放")
-                            : LOCTEXT("CachePlayAgain", "再次播放");
-                    })
-                    .ToolTipText(LOCTEXT("CachePlayTip", "仅完整验证且匹配当前连接的缓存可播放；未就绪时请先在 Maya 捕获并上传。"))
-                    .IsEnabled_Lambda([Actor]()
-                    {
-                        return Actor.IsValid() && Actor->GetCachePlaybackView().CanPlay();
-                    })
-                    .OnClicked_Lambda([Actor, SeekMessage]()
-                    {
-                        if (AMtoULiveLinkActor* Target = Actor.Get())
-                        {
-                            *SeekMessage = FText::GetEmpty();
-                            Target->StartCachedPlayback();
-                        }
-                        return FReply::Handled();
-                    })
-                ]
-                + SHorizontalBox::Slot().AutoWidth().Padding(0.0f, 0.0f, 8.0f, 0.0f)
-                [
-                    SNew(SButton)
-                    .Text(LOCTEXT("CachePause", "暂停"))
-                    .ToolTipText(LOCTEXT("CachePauseTip", "保留当前姿势与缓存；等待任意时长都不会触发播放性能失败。"))
-                    .IsEnabled_Lambda([Actor]()
-                    {
-                        return Actor.IsValid() && Actor->GetCachePlaybackView().CanPause();
-                    })
-                    .OnClicked_Lambda([Actor, SeekMessage]()
-                    {
-                        if (AMtoULiveLinkActor* Target = Actor.Get())
-                        {
-                            *SeekMessage = FText::GetEmpty();
-                            Target->PauseCachedPlayback();
-                        }
-                        return FReply::Handled();
-                    })
-                ]
-                + SHorizontalBox::Slot().AutoWidth().Padding(0.0f, 0.0f, 8.0f, 0.0f)
-                [
-                    SNew(SButton)
-                    .Text(LOCTEXT("CacheResume", "继续"))
-                    .ToolTipText(LOCTEXT("CacheResumeTip", "从当前位置继续，并重建计时基准；暂停期间的帧不会补发。"))
-                    .IsEnabled_Lambda([Actor]()
-                    {
-                        return Actor.IsValid() && Actor->GetCachePlaybackView().CanResume();
-                    })
-                    .OnClicked_Lambda([Actor, SeekMessage]()
-                    {
-                        if (AMtoULiveLinkActor* Target = Actor.Get())
-                        {
-                            *SeekMessage = FText::GetEmpty();
-                            Target->ResumeCachedPlayback();
-                        }
-                        return FReply::Handled();
-                    })
-                ]
-                + SHorizontalBox::Slot().AutoWidth()
-                [
-                    SNew(SButton)
-                    .Text(LOCTEXT("CacheStop", "停止"))
-                    .ToolTipText(LOCTEXT("CacheStopTip", "停止播放或暂停并保留完整缓存及最后已应用姿势。"))
-                    .IsEnabled_Lambda([Actor]()
-                    {
-                        return Actor.IsValid() && Actor->GetCachePlaybackView().CanStop();
-                    })
-                    .OnClicked_Lambda([Actor, SeekMessage]()
-                    {
-                        if (AMtoULiveLinkActor* Target = Actor.Get())
-                        {
-                            *SeekMessage = FText::GetEmpty();
-                            Target->StopCachedPlayback();
-                        }
-                        return FReply::Handled();
-                    })
-                ]
-            ]
-            + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 5.0f)
-            [
-                SNew(SHorizontalBox)
-                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 8.0f, 0.0f)
-                [
-                    SNew(SCheckBox)
-                    .Content()
-                    [
-                        SNew(STextBlock).Text(LOCTEXT("CacheLoop", "循环"))
-                    ]
-                    .ToolTipText(LOCTEXT("CacheLoopTip", "循环在最后一帧被接受后从首帧继续；关闭后完成当前轮。"))
-                    .IsEnabled_Lambda([Actor]()
-                    {
-                        return Actor.IsValid() && Actor->GetCachePlaybackView().CanSeek();
-                    })
-                    .IsChecked_Lambda([Actor]()
-                    {
-                        return (Actor.IsValid() && Actor->GetCachePlaybackView().bLoopEnabled)
-                            ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
-                    })
-                    .OnCheckStateChanged_Lambda([Actor, SeekMessage](ECheckBoxState State)
-                    {
-                        if (AMtoULiveLinkActor* Target = Actor.Get())
-                        {
-                            *SeekMessage = FText::GetEmpty();
-                            Target->SetCachedLoopEnabled(State == ECheckBoxState::Checked);
-                        }
-                    })
-                ]
-                + SHorizontalBox::Slot().AutoWidth().Padding(0.0f, 0.0f, 8.0f, 0.0f)
-                [
-                    SNew(SBox)
-                    .WidthOverride(90.0f)
-                    [
-                        SNew(SEditableTextBox)
-                        .HintText(LOCTEXT("CacheSeekHint", "Maya 源帧"))
-                        .Text_Lambda([SeekInput]() { return FText::FromString(*SeekInput); })
-                        .OnTextChanged_Lambda([SeekInput](const FText& NewText)
-                        {
-                            *SeekInput = NewText.ToString();
-                        })
-                        .IsEnabled_Lambda([Actor]()
-                        {
-                            return Actor.IsValid() && Actor->GetCachePlaybackView().CanSeek();
-                        })
-                    ]
-                ]
-                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
-                [
-                    SNew(SButton)
-                    .Text(LOCTEXT("CacheSeek", "定位"))
-                    .ToolTipText(LOCTEXT("CacheSeekTip", "显示指定 Maya 源帧后进入暂停；只接受本缓存已采样的帧。"))
-                    .IsEnabled_Lambda([Actor]()
-                    {
-                        return Actor.IsValid() && Actor->GetCachePlaybackView().CanSeek();
-                    })
-                    .OnClicked_Lambda([Actor, SeekInput, SeekMessage]()
-                    {
-                        AMtoULiveLinkActor* Target = Actor.Get();
-                        if (!Target)
-                        {
-                            return FReply::Handled();
-                        }
-                        int32 SourceFrame = 0;
-                        if (!FMtoULiveLinkActorDetails::ParseSeekSourceFrame(*SeekInput, SourceFrame))
-                        {
-                            *SeekMessage = LOCTEXT("CacheSeekNotInteger", "请输入有效范围内的整数 Maya 源帧。");
-                            return FReply::Handled();
-                        }
-                        *SeekMessage = FText::GetEmpty();
-                        if (!Target->SeekCachedPlayback(SourceFrame))
-                        {
-                            const FMtoUCachePlaybackView Refused = Target->GetCachePlaybackView();
-                            *SeekMessage = FText::Format(
-                                LOCTEXT("CacheSeekRefused",
-                                    "无法定位到源帧 {0}；当前缓存只采样了源帧 {1}–{2}。"),
-                                FText::FromString(FString::FromInt(SourceFrame)),
-                                FText::FromString(FString::FromInt(Refused.StartFrame)),
-                                FText::FromString(FString::FromInt(Refused.EndFrame)));
-                        }
-                        return FReply::Handled();
-                    })
-                ]
-            ]
-            + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 3.0f)
-            [
-                SNew(STextBlock)
-                .AutoWrapText(true)
-                .ColorAndOpacity(FSlateColor(FLinearColor(1.0f, 0.35f, 0.25f)))
-                .Text_Lambda([Actor, SeekMessage]()
-                {
-                    return SeekMessage->IsEmpty()
-                        ? FText::FromString(Actor.IsValid()
-                            ? Actor->GetCachePlaybackView().ErrorDetails : FString())
-                        : *SeekMessage;
-                })
-                .Visibility_Lambda([Actor, SeekMessage]()
-                {
-                    return !SeekMessage->IsEmpty()
-                        || (Actor.IsValid() && !Actor->GetCachePlaybackView().ErrorDetails.IsEmpty())
-                        ? EVisibility::Visible : EVisibility::Collapsed;
-                })
-            ]
-        ];
-
     IDetailCategoryBuilder& Linkage = DetailBuilder.EditCategory(
         "MtoU Linkage", LOCTEXT("LinkageCategory", "镜头联动"), ECategoryPriority::Important);
     Linkage.InitiallyCollapsed(false);
 
-    const TSharedPtr<FText> LinkageMessage = MakeShared<FText>();
     // Every linkage row reads MtoUGetLinkageView() through a Slate attribute, so a
     // row that is not invalidated keeps the text it was last painted with. Each row
     // therefore registers itself with the editor module, which invalidates the
@@ -1358,25 +563,20 @@ void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBui
     // The protocol pairs the primary character ("character") and at most one
     // second object ("secondary"); each actor of the set serves one of them,
     // so the row names the role instead of asking for an id.
-    const auto PairAs = [Actor, LinkageMessage](const FString& ObjectId)
+    const auto PairAs = [Actor](const FString& ObjectId)
     {
         AMtoULiveLinkActor* Target = Actor.Get();
         if (!Target)
         {
             return FReply::Handled();
         }
-        *LinkageMessage = FText::GetEmpty();
-        if (ObjectId == TEXT("character"))
+        FString Error, Code;
+        const bool bPaired = MtoUPairLinkageTarget(*Target, ObjectId, Error, Code);
+        if (bPaired && ObjectId == TEXT("character"))
         {
             FMtoULinkageEditor::SetObservedLinkageActor(Target);
         }
-        FString PairError;
-        if (!MtoUPairLinkageTarget(*Target, ObjectId, PairError))
-        {
-            *LinkageMessage = FText::Format(
-                LOCTEXT("LinkagePairRefused", "无法配对：{0}"),
-                FText::FromString(PairError));
-        }
+        MtoUReportEditorActionResult(bPaired, Code, Error);
         return FReply::Handled();
     };
     const auto UnpairedVisibility = [Actor]()
@@ -1418,19 +618,19 @@ void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBui
                 {
                     return PairedObjectOf(Actor).IsEmpty() ? EVisibility::Collapsed : EVisibility::Visible;
                 })
-                .OnClicked_Lambda([Actor, LinkageMessage]()
+                .OnClicked_Lambda([Actor]()
                 {
                     AMtoULiveLinkActor* Target = Actor.Get();
                     if (!Target)
                     {
                         return FReply::Handled();
                     }
-                    *LinkageMessage = FText::GetEmpty();
                     if (PairedObjectOf(Actor) == TEXT("character"))
                     {
                         FMtoULinkageEditor::SetObservedLinkageActor(nullptr);
                     }
                     MtoUClearLinkageTarget(*Target);
+                    MtoUClearEditorActionDiagnostic();
                     return FReply::Handled();
                 })
             ]
@@ -1456,14 +656,11 @@ void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBui
                 .ToolTipText(LOCTEXT("LinkageRemoveSecondaryTooltip",
                     "在当前连接内移除副对象：交还它原来的动画和轨道，主角色继续预览，不需要重新连接。"))
                 .IsEnabled_Lambda([]() { return CanRemoveSecondary(MtoUGetLinkageView()); })
-                .OnClicked_Lambda([LinkageMessage]()
+                .OnClicked_Lambda([]()
                 {
-                    FString RemoveError;
-                    *LinkageMessage = MtoURequestRemoveSecondaryObject(RemoveError)
-                        ? FText::GetEmpty()
-                        : FText::Format(
-                            LOCTEXT("LinkageRemoveSecondaryRefused", "无法移除副对象：{0}"),
-                            FText::FromString(RemoveError));
+                    FString Error, Code;
+                    const bool bSucceeded = MtoURequestRemoveSecondaryObject(Error, Code);
+                    MtoUReportEditorActionResult(bSucceeded, Code, Error);
                     return FReply::Handled();
                 })
             ]
@@ -1484,22 +681,16 @@ void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBui
                     return Actor.IsValid() && FMtoULiveLinkActorDetails::CanEnterLinkage(
                         MtoUGetLinkageView(), MtoUGetTimeControlView());
                 })
-                .OnClicked_Lambda([Actor, LinkageMessage]()
+                .OnClicked_Lambda([Actor]()
                 {
                     if (!Actor.IsValid())
                     {
                         return FReply::Handled();
                     }
                     const FMtoULinkageView View = MtoUGetLinkageView();
-                    FString EnterError;
-                    if (!MtoURequestLinkageEnter(NextLinkageModeRevision(View), EnterError))
-                    {
-                        *LinkageMessage = FText::Format(
-                            LOCTEXT("LinkageEnterRefused", "无法进入镜头联动：{0}"),
-                            FText::FromString(EnterError));
-                        return FReply::Handled();
-                    }
-                    *LinkageMessage = FText::GetEmpty();
+                    FString Error, Code;
+                    const bool bSucceeded = MtoURequestLinkageEnter(NextLinkageModeRevision(View), Error, Code);
+                    MtoUReportEditorActionResult(bSucceeded, Code, Error);
                     return FReply::Handled();
                 })
             ]
@@ -1516,22 +707,16 @@ void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBui
                     const FMtoULinkageView View = MtoUGetLinkageView();
                     return Actor.IsValid() && View.Mode == TEXT("linkage") && !View.bTransitioning;
                 })
-                .OnClicked_Lambda([Actor, LinkageMessage]()
+                .OnClicked_Lambda([Actor]()
                 {
                     if (!Actor.IsValid())
                     {
                         return FReply::Handled();
                     }
                     const FMtoULinkageView View = MtoUGetLinkageView();
-                    FString LeaveError;
-                    if (!MtoURequestLinkageLeave(TEXT("realtime"), NextLinkageModeRevision(View), LeaveError))
-                    {
-                        *LinkageMessage = FText::Format(
-                            LOCTEXT("LinkageRealtimeRefused", "无法返回实时：{0}"),
-                            FText::FromString(LeaveError));
-                        return FReply::Handled();
-                    }
-                    *LinkageMessage = FText::GetEmpty();
+                    FString Error, Code;
+                    const bool bSucceeded = MtoURequestLinkageLeave(TEXT("realtime"), NextLinkageModeRevision(View), Error, Code);
+                    MtoUReportEditorActionResult(bSucceeded, Code, Error);
                     return FReply::Handled();
                 })
             ]
@@ -1549,22 +734,16 @@ void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBui
                     return Actor.IsValid()
                         && (View.Mode == TEXT("linkage") || View.bTakeoverHeld) && !View.bTransitioning;
                 })
-                .OnClicked_Lambda([Actor, LinkageMessage]()
+                .OnClicked_Lambda([Actor]()
                 {
                     if (!Actor.IsValid())
                     {
                         return FReply::Handled();
                     }
                     const FMtoULinkageView View = MtoUGetLinkageView();
-                    FString EndError;
-                    if (!MtoURequestLinkageLeave(TEXT("end"), NextLinkageModeRevision(View), EndError))
-                    {
-                        *LinkageMessage = FText::Format(
-                            LOCTEXT("LinkageEndRefused", "无法结束预览：{0}"),
-                            FText::FromString(EndError));
-                        return FReply::Handled();
-                    }
-                    *LinkageMessage = FText::GetEmpty();
+                    FString Error, Code;
+                    const bool bSucceeded = MtoURequestLinkageLeave(TEXT("end"), NextLinkageModeRevision(View), Error, Code);
+                    MtoUReportEditorActionResult(bSucceeded, Code, Error);
                     return FReply::Handled();
                 })
             ]
@@ -1575,7 +754,7 @@ void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBui
             .AutoWrapText(true)
             .Text_Lambda([]()
             {
-                return LinkageStatusText(MtoUGetLinkageView(), MtoUGetTimeControlView());
+                return MtoUDiagnostics::LinkageStatusText(MtoUGetLinkageView(), MtoUGetTimeControlView());
             })
         );
 
@@ -1583,10 +762,10 @@ void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBui
         SNew(STextBlock)
             .AutoWrapText(true)
             .ColorAndOpacity(FSlateColor(FLinearColor(1.0f, 0.75f, 0.25f)))
-            .Text_Lambda([]() { return LinkageLagText(MtoUGetLinkageView()); })
+            .Text_Lambda([]() { return MtoUDiagnostics::LinkageLagText(MtoUGetLinkageView()); })
             .Visibility_Lambda([]()
             {
-                return LinkageLagText(MtoUGetLinkageView()).IsEmpty()
+                return MtoUDiagnostics::LinkageLagText(MtoUGetLinkageView()).IsEmpty()
                     ? EVisibility::Collapsed : EVisibility::Visible;
             })
         );
@@ -1595,36 +774,31 @@ void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBui
         SNew(STextBlock)
             .AutoWrapText(true)
             .ColorAndOpacity(FSlateColor(FLinearColor(1.0f, 0.75f, 0.25f)))
-            .Text_Lambda([]() { return LinkageRestoreText(MtoUGetLinkageView()); })
-            .ToolTipText_Lambda([]() { return FText::FromString(MtoUGetLinkageView().RecoveryResidual); })
+            .Text_Lambda([]() { return MtoUDiagnostics::LinkageRestoreText(MtoUGetLinkageView()); })
+            .ToolTipText_Lambda([]() { return MtoUDiagnostics::LinkageRestoreText(MtoUGetLinkageView()); })
             .Visibility_Lambda([]()
             {
-                return LinkageRestoreText(MtoUGetLinkageView()).IsEmpty()
+                return MtoUDiagnostics::LinkageRestoreText(MtoUGetLinkageView()).IsEmpty()
                     ? EVisibility::Collapsed : EVisibility::Visible;
             })
         );
 
+    const auto LinkageError = []()
+    {
+        const FMtoUEditorActionDiagnostic& Action = MtoUGetLastEditorActionDiagnostic();
+        return Action.Record.IsEmpty() ? MtoUDiagnostics::LinkageErrorText(MtoUGetLinkageView())
+            : MtoUFormatDiagnostic(Action.Record).FormatForDisplay();
+    };
     AddLinkageRow(LOCTEXT("LinkageDiagnosticsRow", "错误"),
         SNew(STextBlock)
             .AutoWrapText(true)
+            .WrappingPolicy(ETextWrappingPolicy::AllowPerCharacterWrapping)
             .ColorAndOpacity(FSlateColor(FLinearColor(1.0f, 0.35f, 0.25f)))
-            .Text_Lambda([Actor, LinkageMessage]()
+            .Text_Lambda(LinkageError)
+            .ToolTipText_Lambda(LinkageError)
+            .Visibility_Lambda([LinkageError]()
             {
-                if (!LinkageMessage->IsEmpty())
-                {
-                    return CompactLinkageText(*LinkageMessage);
-                }
-                return CompactLinkageText(LinkageErrorText(MtoUGetLinkageView()));
-            })
-            .ToolTipText_Lambda([LinkageMessage]()
-            {
-                return LinkageMessage->IsEmpty() ? LinkageErrorText(MtoUGetLinkageView()) : *LinkageMessage;
-            })
-            .Visibility_Lambda([Actor, LinkageMessage]()
-            {
-                return !LinkageMessage->IsEmpty()
-                    || !LinkageErrorText(MtoUGetLinkageView()).IsEmpty()
-                    ? EVisibility::Visible : EVisibility::Collapsed;
+                return LinkageError().IsEmpty() ? EVisibility::Collapsed : EVisibility::Visible;
             })
         );
 
@@ -1657,117 +831,41 @@ void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBui
                     FText::FromString(FString::Join(Slots, TEXT(", "))));
             })
         ];
-    // The full report: the preview and connection diagnostics plus the linkage
-    // read-back the groups above leave out.
-    auto FullDiagnostics = [Status, Actor]()
-    {
-        const AMtoULiveLinkActor* Target = Actor.Get();
-        const FText Parts[] = {
-            Status->Get().RawDiagnostics,
-            LinkageDiagnosticsText(MtoUGetLinkageView()),
-            Target ? RealtimeDiagnosticsText(*Target) : FText::GetEmpty()};
-        TArray<FString> Sections;
-        for (const FText& Section : Parts)
-        {
-            if (!Section.IsEmpty())
-            {
-                Sections.Add(Section.ToString());
-            }
-        }
-        return FText::FromString(FString::Join(Sections, TEXT("\n\n")));
-    };
-    FDetailWidgetRow& DiagnosticsRow = Advanced.AddCustomRow(
-        LOCTEXT("DiagnosticsFilter", "错误详情 原始诊断 镜头联动 实时预览性能"));
-    DiagnosticsRow.WholeRowContent()
+    Advanced.AddCustomRow(LOCTEXT("GarmentCandidatesFilter", "候选区段"))
+        .WholeRowContent()
         [
-            SNew(SVerticalBox)
-            + SVerticalBox::Slot().AutoHeight()
-            [
-                SNew(STextBlock)
-                .AutoWrapText(true)
-                .Text_Lambda([Status]() { return Status->Get().Summary; })
-                .Visibility_Lambda([Status]()
-                {
-                    return Status->Get().Summary.IsEmpty() ? EVisibility::Collapsed : EVisibility::Visible;
-                })
-            ]
-            + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 3.0f)
-            [
-                SNew(STextBlock)
-                .AutoWrapText(true)
-                .Text_Lambda([Status]() { return Status->Get().Cause; })
-                .Visibility_Lambda([Status]()
-                {
-                    return Status->Get().Cause.IsEmpty() ? EVisibility::Collapsed : EVisibility::Visible;
-                })
-            ]
-            + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 3.0f)
-            [
-                SNew(STextBlock)
-                .AutoWrapText(true)
-                .Text_Lambda([Status]() { return Status->Get().Candidates; })
-                .Visibility_Lambda([Status]()
-                {
-                    return Status->Get().Candidates.IsEmpty() ? EVisibility::Collapsed : EVisibility::Visible;
-                })
-            ]
-            + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 3.0f)
-            [
-                SNew(STextBlock)
-                .AutoWrapText(true)
-                .Text_Lambda([Status]()
-                {
-                    return FText::Format(LOCTEXT("AdvancedNextStep", "下一步：{0}"),
-                        Status->Get().NextStep);
-                })
-                .Visibility_Lambda([Status]()
-                {
-                    return Status->Get().Summary.IsEmpty() ? EVisibility::Collapsed : EVisibility::Visible;
-                })
-            ]
-            + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 5.0f)
-            [
-                SNew(SBox)
-                .MaxDesiredHeight(180.0f)
-                .Visibility_Lambda([FullDiagnostics]()
-                {
-                    return FullDiagnostics().IsEmpty()
-                        ? EVisibility::Collapsed : EVisibility::Visible;
-                })
-                [
-                    SNew(SMultiLineEditableTextBox)
-                    .IsReadOnly(true)
-                    .AutoWrapText(true)
-                    .Text_Lambda([FullDiagnostics]() { return FullDiagnostics(); })
-                ]
-            ]
-            + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 4.0f)
-            [
-                SNew(SButton)
-                .HAlign(HAlign_Center)
-                .Text(LOCTEXT("CopyDiagnostics", "复制完整诊断"))
-                .Visibility_Lambda([FullDiagnostics]()
-                {
-                    return FullDiagnostics().IsEmpty()
-                        ? EVisibility::Collapsed : EVisibility::Visible;
-                })
-                .OnClicked_Lambda([FullDiagnostics]()
-                {
-                    FPlatformApplicationMisc::ClipboardCopy(*FullDiagnostics().ToString());
-                    return FReply::Handled();
-                })
-            ]
+            SNew(STextBlock)
+            .AutoWrapText(true)
+            .Text_Lambda([Status]() { return Status->Get().Candidates; })
+            .Visibility_Lambda([Status]()
+            {
+                return Status->Get().Candidates.IsEmpty() ? EVisibility::Collapsed : EVisibility::Visible;
+            })
         ];
-    // The linkage read-back changes without touching the actor, so this row is
-    // invalidated with the linkage rows.
-    FMtoULinkageEditor::RegisterLinkagePanelWidget(DiagnosticsRow.WholeRowWidget.Widget);
+    Advanced.AddCustomRow(LOCTEXT("OpenPanel", "打开 MtoU 面板"))
+        .WholeRowContent()[MakeOpenPanelButton()];
+    Advanced.AddCustomRow(LOCTEXT("CopyDiagnostics", "复制完整诊断"))
+        .WholeRowContent()
+        [
+            SNew(SButton)
+            .HAlign(HAlign_Center)
+            .Text(LOCTEXT("CopyDiagnostics", "复制完整诊断"))
+            .OnClicked_Lambda([Actor]()
+            {
+                const AMtoULiveLinkActor* Target = Actor.Get();
+                const FString Report = MtoUBuildFullDiagnosticsReport(Target ? Target->GetWorld() : MtoUGetPanelEditorWorld());
+                FPlatformApplicationMisc::ClipboardCopy(*Report);
+                return FReply::Handled();
+            })
+        ];
 }
+
 FMtoULiveLinkActorDetails::FStatusView FMtoULiveLinkActorDetails::MakeStatusView(
     TWeakObjectPtr<AMtoULiveLinkActor> Actor)
 {
     if (AMtoULiveLinkActor* Target = Actor.Get())
     {
-        return BuildStatusView(*Target, Target->GetPreviewReadiness());
+        return MtoUDiagnostics::BuildStatusView(*Target, Target->GetPreviewReadiness(), MtoUGetPanelSessionView());
     }
     FStatusView View;
     View.Preview = LOCTEXT("StatusNoActor", "未选择绑定 Actor");
@@ -1781,7 +879,7 @@ FMtoULiveLinkActorDetails::FStatusView FMtoULiveLinkActorDetails::MakeStatusView
 FMtoULiveLinkActorDetails::FStatusView FMtoULiveLinkActorDetails::MakeStatusViewForReadiness(
     TWeakObjectPtr<AMtoULiveLinkActor> Actor, const FMtoUPreviewReadiness& Readiness)
 {
-    return Actor.IsValid() ? BuildStatusView(*Actor.Get(), Readiness)
+    return Actor.IsValid() ? MtoUDiagnostics::BuildStatusView(*Actor.Get(), Readiness, MtoUGetPanelSessionView())
         : MakeStatusView(Actor);
 }
 
@@ -1813,6 +911,12 @@ const FMtoULiveLinkActorDetails::FStatusView& FMtoULiveLinkActorDetails::FStatus
     const FMtoUPreviewReadiness Readiness = Target->GetPreviewReadiness();
     const EMtoUConnectionState Connection = Target->GetConnectionState();
     const FString& ConnectionDetail = Target->GetConnectionDetail();
+    const FString& ConnectionErrorCode = Target->GetConnectionErrorCode();
+    const FMtoUPanelSessionView SessionView = MtoUGetPanelSessionView();
+    const bool bInSession = SessionView.Objects.ContainsByPredicate([Target](const FMtoUSessionObjectSummary& Object)
+    {
+        return Object.Actor.Get() == Target;
+    });
     const EMtoUDisplayTarget Display = Target->GetDisplayTarget();
     const EMtoULinkSessionState Session = Target->GetLinkSessionState();
     if (bHasView
@@ -1825,13 +929,19 @@ const FMtoULiveLinkActorDetails::FStatusView& FMtoULiveLinkActorDetails::FStatus
         && CachedKey.PreviewSummary == Readiness.Summary
         && CachedKey.Connection == Connection
         && CachedKey.ConnectionDetail == ConnectionDetail
+        && CachedKey.ConnectionErrorCode == ConnectionErrorCode
+        && CachedKey.SessionDiagnosticRevision == SessionView.DiagnosticRevision
+        && CachedKey.SessionPhase == SessionView.Phase
+        && CachedKey.SessionDiagnosticCode == SessionView.LastDiagnostic.Code
+        && CachedKey.SessionEndCode == SessionView.LastEndReason.Code
+        && CachedKey.bInSession == bInSession
         && CachedKey.ModelDiagnostics == Target->GetModelDiagnostics()
         && CachedKey.CharacterDiagnostics == Target->GetCharacterPartDiagnostics())
     {
         return View;
     }
 
-    View = BuildStatusView(*Target, Readiness);
+    View = MtoUDiagnostics::BuildStatusView(*Target, Readiness, MtoUGetPanelSessionView());
     CachedKey.bHasActor = true;
     CachedKey.State = Readiness.State;
     CachedKey.Stage = Readiness.Stage;
@@ -1841,6 +951,12 @@ const FMtoULiveLinkActorDetails::FStatusView& FMtoULiveLinkActorDetails::FStatus
     CachedKey.Session = Session;
     CachedKey.Connection = Connection;
     CachedKey.ConnectionDetail = ConnectionDetail;
+    CachedKey.ConnectionErrorCode = ConnectionErrorCode;
+    CachedKey.SessionDiagnosticRevision = SessionView.DiagnosticRevision;
+    CachedKey.SessionPhase = SessionView.Phase;
+    CachedKey.SessionDiagnosticCode = SessionView.LastDiagnostic.Code;
+    CachedKey.SessionEndCode = SessionView.LastEndReason.Code;
+    CachedKey.bInSession = bInSession;
     CachedKey.ModelDiagnostics = Target->GetModelDiagnostics();
     CachedKey.CharacterDiagnostics = Target->GetCharacterPartDiagnostics();
     bHasView = true;
@@ -1880,7 +996,7 @@ FReply FMtoULiveLinkActorDetails::HandleRefreshPreviewClicked(TWeakObjectPtr<AMt
             *Target,
             [&Progress](EMtoUPreviewBuildStage Stage)
             {
-                Progress.EnterProgressFrame(1.0f, StageText(Stage));
+                Progress.EnterProgressFrame(1.0f, MtoUDiagnostics::PreviewStageText(Stage));
             });
     }
     return FReply::Handled();

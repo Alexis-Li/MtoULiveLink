@@ -124,19 +124,16 @@ on the Binding. All enabled parts pose and display under one connection:
 
 ## First connection
 
-1. In Unreal, create an **MtoU_LiveLink Binding** asset, assign its
-   **Primary Driver Skeletal Mesh**, and add any **Additional Parts**.
-2. Drag the Binding asset from the Content Browser into the level to create
-   its Binding Actor. Its Details panel opens **MtoU · 运行状态** (separate Preview
-   and connection states plus the next step), **角色组成** (Primary and expandable
-   Additional Parts), and **预览控制** (Binding and generated mesh asset fields,
-   Refresh, Delete, and cache playback). Expand **高级设置与诊断** for the full
-   selectable report; **复制完整诊断** copies it, including the linkage
-   details, for a problem report. An empty diagnostic does not
-   occupy the daily view.
-   The connection reads 未连接 before the first session, 已连接 while streaming,
-   正在重新连接 during input-change negotiation, and 连接已中断 after stopping.
-   Read the reason and click **连接** in Maya after a stop.
+1. In Unreal, open **Window > MtoU Live Link**. **首次设置检查** (First setup
+   check) shows the Live Link listener, Binding Actors in the level, the Maya
+   connection, and what to do for each outstanding step.
+2. Create an **MtoU_LiveLink Binding** asset, assign its **Primary Driver
+   Skeletal Mesh**, add any **Additional Parts**, and drag the asset from the
+   Content Browser into the level. Use **选中** to select a Binding Actor or
+   **定位** to frame it. Automatic single-character connection requires exactly
+   one Binding Actor. If the level contains several, pair the primary
+   character under **镜头联动** in its Details panel. Pair the secondary actor
+   there too if you use a second object.
 3. In Maya, click the **MtoU** shelf button. On the **连接** page, select the
    deformation root joint and click **设置角色**. Use **重设** when choosing a new
    root. This page shows the character, outfit, root path, and bone, BlendShape
@@ -145,6 +142,11 @@ on the Binding. All enabled parts pose and display under one connection:
    path to read it in full.
 4. Switch the workflow to **动画** and click **连接** in the header. Pose, scrub,
    or play in Maya to preview the result in Unreal.
+
+You can dock, close, and reopen the Unreal panel. Its position is saved with the
+editor layout. Closing it leaves the connection and cached playback running.
+Use the Binding Actor's Details panel for asset settings, garment comparison,
+and refreshing or deleting the generated preview.
 
 The header stays visible on all four pages (**连接**, **预览**, **相机**, **诊断**).
 It shows the connection state, who controls time, the character and outfit,
@@ -188,10 +190,12 @@ no metrics.
 **完整诊断** shows the host, loaded plugin and protocol versions for each side.
 A version or host reading the peer does not supply also appears as a dash.
 
-In the Unreal Binding Actor's **高级设置与诊断**, **实时预览性能** shows parse,
-retarget and application times, how often a new pose finishes updating the
-displayed skeletons, and the editor frame rate. Use **复制完整诊断** there while
-connected to capture those readings for a report.
+In Unreal's **MtoU Live Link** panel, recent diagnostics show the error code,
+Chinese explanation, next step, and the last reason the connection ended.
+When readings are available, **实时预览性能** shows parse, retarget and application
+times, pose application rate, and editor frame rate. **复制完整诊断** copies the
+plugin and protocol versions, setup checks, current session, and original
+technical details. The same button is in the Binding Actor's **高级设置与诊断**.
 
 While connected, Unreal keeps updating in the background, including when Maya
 is in front. The running status shows **连接期间 UE 在后台保持更新**. Disconnecting
@@ -247,17 +251,16 @@ progress. The range includes both endpoints and the scene frame rate is fixed
 when capture starts. Capture leaves Maya's playback range as it was. Single
 frames and negative start frames are supported.
 
-In the Unreal Binding Actor's **预览控制**, check the source range, rate, current
-applied source frame, and cache state. **播放** starts from the first frame, and
+In **常用操作** on Unreal's **MtoU Live Link** panel, check the source range, rate,
+current applied source frame, and cache state. **播放** starts from the first frame, and
 **再次播放** replays a cache retained by a stop or a completed run. **暂停** holds
 the current pose and the cache for as long as you need, and **继续** carries on
 from that pose without replaying the paused time. **停止** ends the attempt and
 keeps both the cache and the held pose. To inspect one frame, type an integer
 Maya source frame beside **定位** and click it: Unreal displays that frame and
-holds it paused. Invalid or overflowing integers are rejected in the row.
-Only frames this capture sampled are accepted; an unsampled frame is
-refused, and the row names the requested frame and the sampled range. **循环**
-wraps from the last frame back to the first and shows the current round; turning
+holds it paused. Seeking accepts integer source frames sampled by this capture.
+If seeking fails, check **最近诊断** and retry using the displayed range. **循环播放**
+wraps from the last frame back to the first and shows the current round. Turning
 it off completes the current round. Locating and looping reuse the uploaded
 cache. Natural completion holds the final frame. To prepare a new range in Maya,
 click **捕获并上传** again; the old UE playback ends before sampling begins.
@@ -385,8 +388,8 @@ what to restore by hand.
 | Maya reports an incomplete MtoU_LiveLink install | The message names the missing file. Extract the whole Maya component again, drag its `install.mel` into a Maya viewport, then restart Maya. |
 | The MtoU button still opens the earlier version after installation | The current Maya session had already loaded the earlier version; restart Maya. |
 | Maya reports 连接失败 · 插件协议版本不匹配 | Open **诊断** > **完整诊断** or read the popup, if enabled, for the loaded Maya and Unreal versions. A missing value appears as a dash in the report and as 未知（对端未提供） in the popup. Install both components again from one release, restart Maya and Unreal, then connect. If Maya only shows the earlier text "Maya 与 UE 插件版本不匹配", its Maya component is older: search Unreal's Output Log for "another protocol version", where one warning names both sides' plugin and protocol versions. |
-| Skeleton mismatch | Start from the reported root cause: the first unmapped Maya path and parent, the blocked Maya and unreached Unreal counts, and any suggested import rename. When the details report that one required bone is claimed by two Maya bones, rename one of them in Maya. Then check the selected Maya root, the hierarchy, and whether the Unreal Driver mesh is up to date. |
-| An Additional Part is rejected | The diagnostics name the part and the reason. Check the shared **Skeleton** asset, the reported required bones and their parent chains in Maya, and the shared reference poses. If skin weights cannot be read, rebuild or reimport the mesh with CPU skin data available. |
+| Skeleton mismatch | Use **复制完整诊断** to check the reported root cause: the first unmapped Maya path and parent, the blocked Maya and unreached Unreal counts, and any suggested import rename. When the details report that one required bone is claimed by two Maya bones, rename one of them in Maya. Then check the selected Maya root, the hierarchy, and whether the Unreal Driver mesh is up to date. |
+| An Additional Part is rejected | **复制完整诊断** captures the part and the reason. Check the shared **Skeleton** asset, the reported required bones and their parent chains in Maya, and the shared reference poses. If skin weights cannot be read, rebuild or reimport the mesh with CPU skin data available. |
 | Preview refresh fails | Check mesh alignment and separate garment/body material slots. Correct the reported issue and refresh again. |
 | Auto garment selection rejects an intentionally reduced mesh | Inspect the source for duplicates or mixed garment/body slots. If the reduction is intentional, set **Driver Garment Slot Override** on the Binding to the garment's separate slots, then refresh and inspect the result. |
 | BlendShapes do not appear | Check **传递 BS** on Maya's **连接** page, matching names, the selected outfit, and **诊断**. Refresh the Model preview after changing its source assets. |

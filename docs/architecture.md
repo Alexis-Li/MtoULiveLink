@@ -45,6 +45,7 @@ Maya 与 Unreal 分别安装，只通过线上协议协作，不读取另一端�
 | 模块 / 文件 | 职责与排查方向 |
 | --- | --- |
 | `MtoULiveLink` / `MtoULiveLinkSource.*` | Live Link Source、连接与收流；拥有终止原因、双端协调、一次性重连许可、新连接主体准入及实时预览性能统计 |
+| `MtoULiveLink` / `MtoUPanelState.*` | Runtime 的公开面板快照与会话级缓存、结束预览接口。监听、连接阶段、诊断修订号和上次结束原因由 Source 提供 |
 | `MtoULiveLink` / `MtoUPreviewRemapAsset.*` | 实时预览的骨骼求值与完成回报；Source 聚合同一姿势的显示组件完成事件 |
 | `MtoULiveLink` / `MtoUConnectionNegotiator.*` | Character snapshot 与目标的连接协商 |
 | `MtoULiveLink` / `MtoULiveLinkProtocol.*` | UE 端线上消息与验证 |
@@ -53,12 +54,17 @@ Maya 与 Unreal 分别安装，只通过线上协议协作，不读取另一端�
 | `MtoULiveLink` / `MtoUCacheSession.*`、`MtoULinkageSession.*` | 缓存播放与联动会话状态 |
 | `MtoULiveLinkEditor` / `MtoULiveLinkPreview.cpp`、`MtoUDriverGarmentSurface.*` | 编辑器预览生成及 Driver garment surface 解析 |
 | `MtoULiveLinkEditor` / `MtoULinkageEditor.*` | 编辑器联动边界 |
-| `MtoULiveLinkEditor` / `MtoULiveLinkActorDetails.*` | Actor Details 界面 |
+| `MtoULiveLinkEditor` / `MtoUPanel.*` | Window 菜单和可停靠面板，读会话快照并调用会话级操作 |
+| `MtoULiveLinkEditor` / `MtoUSetupCheck.*` | 当前编辑器关卡的 Binding Actor、首次设置判断、选中与定位 |
+| `MtoULiveLinkEditor` / `MtoUDiagnostics.*` | 共享状态显示、错误码中文词典、界面操作诊断与完整诊断复制 |
+| `MtoULiveLinkEditor` / `MtoULiveLinkActorDetails.*` | Actor 资产配置、角色组成、预览操作与镜头联动配对 |
 
 修改状态前核对调用者、线程边界和资源所有者；不要在面板或下游显示处复制会话
 状态或绕过统一终止路径。Actor/Binding 分类输入变化与主体更换并请求终止；
-缓存与联动各自恢复资源，Source 在两端准备完成后才授权新连接。Maya 面板与 UE
-Details 读取所有者的协调状态，不另建重连计时器。Public 头文件仅承载有意提供的接口。
+缓存与联动各自恢复资源，Source 在两端准备完成后才授权新连接。UE 独立面板和
+Actor Details 共用 Actor 状态显示与诊断格式。面板只观察会话并向 Runtime 请求操作，
+关闭时由编辑器管理窗口布局，Runtime 继续持有连接、缓存与配对。Editor 保存最近一次
+界面操作拒绝，完整诊断从 Runtime 快照和这条界面结果取原文。Public 头文件仅承载有意提供的接口。
 
 ## 常用决定与验证入口
 
