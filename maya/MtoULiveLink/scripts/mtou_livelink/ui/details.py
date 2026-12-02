@@ -6,8 +6,10 @@
 from datetime import datetime
 from html import escape
 
-from ..diagnostics import (diagnostic_parts, linkage_diagnostic_text,
-                           object_set_diagnostic_text, realtime_diagnostic_text)
+from ..diagnostics import (
+    camera_import_time_text, camera_quality_text, camera_range_text, camera_retained_text,
+    diagnostic_parts, linkage_diagnostic_text, object_set_diagnostic_text, realtime_diagnostic_text,
+)
 from ..strings import text
 from ..qt_compat import QtCore, QtGui, QtWidgets
 from . import style
@@ -72,7 +74,7 @@ class DiagnosticWindow(QtWidgets.QDialog):
         self._text.document().setDocumentMargin(15)
         layout.addWidget(self._text, 1)
 
-    def refresh(self, state, camera):
+    def refresh(self, state):
         diagnosis = state["diagnostic"]
         if self._recent != diagnosis:
             self._recent = diagnosis
@@ -92,11 +94,13 @@ class DiagnosticWindow(QtWidgets.QDialog):
         if state["secondary"]:
             character += "\n" + state["objects"]["secondary_detail"]
         character += "\n" + object_set_diagnostic_text(state["objects"])
-        camera_summary = " · ".join(filter(None, (
-            camera.get("sequence"),
-            text("diagnostic_camera_count").format(camera["camera_count"]) if camera.get("camera_count") is not None else "",
-            text("last_camera_import").format(camera["imported_at"]) if camera.get("imported_at") else "",
-            text("camera_updated") if any(flag for _, flag in camera.get("segments", ())) else "",
+        camera = state["camera_import"]
+        camera_summary = "\n".join(filter(None, (
+            camera.get("sequence_name"),
+            camera_range_text(camera),
+            camera_import_time_text(camera),
+            camera_retained_text(camera.get("retained_shots")),
+            camera_quality_text(camera),
         )))
         difference = state["connection_difference"] or {}
         difference_text = "\n".join(filter(None, (difference.get("code"), difference.get("details"))))

@@ -20,7 +20,98 @@ from mtou_livelink.config import CACHED_MODE, CONTROL_MAYA, CONTROL_UNREAL
 from mtou_livelink.diagnostics import linkage_diagnostic_text, make_diagnostic
 from mtou_livelink.preferences import ScenePreferences, SceneSettings
 from mtou_livelink.session import StreamingSessionEvent
+from mtou_livelink.shot_package import ShotPackageError
 from mtou_livelink.timecontrol import TimeControl
+
+
+class CameraPageRulesTests(unittest.TestCase):
+    def setUp(self):
+        self.controller = Controller()
+        self.camera = {
+            "sequence_name": "Rooftop",
+            "segments": [
+                {"shot_id": "arrival", "display_name": "Arrival", "start_frame": 10, "end_frame": 20},
+            ],
+            "has_imported_scene": True, "scene_visible": True,
+            "max_error_px": 2.0, "max_error_frame": 14, "max_error_shot_id": "arrival",
+            "max_error_camera": "master", "approximations": ["depth_of_field_look"],
+            "retained_shots": ["OldShot"],
+        }
+        self.result = SimpleNamespace(
+            state=self.camera, previous_time_unit="film", time_unit="23.976fps",
+            previous_resolution=(640, 480), resolution=(1920, 1080),
+            retained_shots=("OldShot",), scene_replaced=True,
+        )
+        self.host = mock.Mock()
+        self.host.import_shot_package.return_value = self.result
+        self.host.read_imported_camera_state.return_value = self.camera
+        host_patch = mock.patch.dict(sys.modules, {"mtou_livelink.camera_import": self.host})
+        host_patch.start()
+        self.addCleanup(host_patch.stop)
+        fps_patch = mock.patch.object(self.controller, "_refresh_fps", side_effect=self.controller._publish)
+        fps_patch.start()
+        self.addCleanup(fps_patch.stop)
+
+    def test_offline_import_reports_settings_retained_shots_and_threshold(self):
+        for error, outcome in ((2.0, "success"), (2.01, "warning")):
+            with self.subTest(error=error):
+                self.camera["max_error_px"] = error
+                self.controller.import_shot_package("Rooftop")
+                self.host.import_shot_package.assert_called_with("Rooftop")
+                state = self.controller.snapshot()
+                self.assertEqual("idle", state["connection"])
+                self.assertEqual("Rooftop", state["camera_import"]["sequence_name"])
+                self.assertEqual(outcome, state["diagnostic"]["outcome"])
+                message = state["diagnostic"]["details"]
+                for expected in ("24 → 23.976", "640 × 480 → 1920 × 1080", "OldShot",
+                                 f"{error:.3f} px", "第 14 帧", "总相机（Arrival）", "景深观感"):
+                    self.assertIn(expected, message)
+                self.assertEqual(outcome == "warning", "超过 2 px" in message)
+        state["camera_import"]["segments"][0]["display_name"] = "changed by caller"
+        self.assertEqual("Arrival", self.controller.snapshot()["camera_import"]["segments"][0]["display_name"])
+
+    def test_import_error_keeps_last_successful_scene_and_reports_cause(self):
+        self.controller.import_shot_package("Rooftop")
+        self.host.import_shot_package.side_effect = ShotPackageError(
+            "SHOT_PACKAGE_INVALID_FIELD", "scene.fbx is missing")
+        self.controller.import_shot_package("Broken")
+        state = self.controller.snapshot()
+        self.assertEqual("Rooftop", state["camera_import"]["sequence_name"])
+        self.assertEqual("failure", state["diagnostic"]["outcome"])
+        self.assertEqual("SHOT_PACKAGE_INVALID_FIELD", state["diagnostic"]["code"])
+        self.assertIn("scene.fbx", state["diagnostic"]["details"])
+
+    def test_scene_visibility_refreshes_and_removal_requires_same_scene_confirmation(self):
+        self.assertFalse(self.controller.actions()["imported_scene"][0])
+        self.controller.import_shot_package("Rooftop")
+        self.assertTrue(self.controller.actions()["imported_scene"][0])
+        self.host.read_imported_camera_state.return_value = dict(self.camera, scene_visible=False)
+        self.controller.toggle_imported_scene()
+        self.host.set_imported_scene_visible.assert_called_once_with(False)
+        self.assertFalse(self.controller.snapshot()["camera_import"]["scene_visible"])
+
+        self.controller._interact = mock.Mock(return_value=False)
+        self.controller.remove_imported_scene()
+        self.host.remove_imported_scene.assert_not_called()
+        self.controller._interact.assert_called_once_with("remove_imported_scene", None)
+
+        def replace_while_confirming(kind, data):
+            self.controller._on_before_scene_replaced()
+            return True
+
+        self.controller._interact = replace_while_confirming
+        self.controller.remove_imported_scene()
+        self.host.remove_imported_scene.assert_not_called()
+
+        self.host.remove_imported_scene.return_value = 3
+        self.host.read_imported_camera_state.return_value = dict(self.camera, has_imported_scene=False)
+        self.controller._interact = mock.Mock(return_value=True)
+        self.controller.remove_imported_scene()
+        state = self.controller.snapshot()
+        self.assertFalse(state["actions"]["imported_scene"][0])
+        self.assertEqual("Rooftop", state["camera_import"]["sequence_name"])
+        self.assertEqual("success", state["diagnostic"]["outcome"])
+        self.assertIn("3", state["diagnostic"]["summary"])
 
 
 class PanelRulesTests(unittest.TestCase):

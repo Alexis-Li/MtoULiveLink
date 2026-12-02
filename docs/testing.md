@@ -305,8 +305,12 @@ preferences or scenes.
   verifies repeated entry, native title-bar closes, complete diagnostics
   ownership/cycles, workflow changes and scene replacement against actual Qt
   windows, scriptJobs, callbacks, tool nodes, clean exit and Script Editor
-  history. Run all default scenarios after lifecycle changes with default quit
-  and with `--quit title-bar`.
+  history. The default `shot_package` scenario imports a synthetic FBX and
+  a package from the shared corpus using the Maya **相机** page. It exercises
+  both pickers, visibility, cancel and confirm on removal, persistence across
+  panel close and reopen, and restoration from a saved scene. It saves
+  `camera-import.png` for layout and result inspection. Run all default
+  scenarios after lifecycle changes with default quit and with `--quit title-bar`.
 - **Panel visuals and scene settings**:
 
 ```powershell

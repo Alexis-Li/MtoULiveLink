@@ -6,7 +6,10 @@
 from .. import qt_compat
 from ..config import CACHED_MODE, CONTROL_UNREAL, LINKAGE_MODE, PLAYBACK_CAP_CHOICES
 from ..config import REALTIME_MODE, WORKFLOW_ANIMATION, WORKFLOW_MODEL, __version__
-from ..diagnostics import cache_summary_text, diagnostic_dialog_text, diagnostic_result
+from ..diagnostics import (
+    cache_summary_text, camera_checkpoint_warning, camera_import_time_text, camera_quality_text,
+    camera_range_text, camera_retained_text, diagnostic_dialog_text, diagnostic_result,
+)
 from ..strings import LEGAL_TITLE, legal_text, text
 from ..qt_compat import QtCore, QtGui, QtWidgets
 from . import style
@@ -37,7 +40,6 @@ class PanelWindow(QtWidgets.QDialog):
         self._details = None
         self._message_boxes = set()
         self._closing = False
-        self._camera = {}
         self._recent_data = None
         self.setStyleSheet(style.STYLESHEET)
         font = QtGui.QFont("Microsoft YaHei UI")
@@ -223,22 +225,31 @@ class PanelWindow(QtWidgets.QDialog):
         page.addLayout(section(text("ue_camera")))
         frame, camera = card()
         self._sequence = ElidedLabel("cameraSequence", middle=True)
-        self._camera_updated = label(text("camera_updated"), role="chip", tone="amber")
-        self._camera_updated.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed)
-        self._camera_updated.hide()
-        title_line = row(self._sequence, self._camera_updated)
-        title_line.setStretch(0, 1)
-        camera.addLayout(title_line)
-        self._cuts = CameraStrip()
+        camera.addWidget(self._sequence)
+        self._cuts = named(CameraStrip(), "cameraStrip")
         camera.addWidget(self._cuts)
-        self._camera_range = label(tone="dim", wrap=True)
-        self._camera_imported = label(tone="dim")
-        camera.addLayout(row(self._camera_range, self._camera_imported))
-        update = button(text("update_camera"), "updateCameraButton", None, "primary")
-        import_camera = button(text("import_camera"), "importCameraButton", None, "ghost")
-        for control in (update, import_camera):
-            self._enable(control, (False, text("camera_import_unavailable")))
-        camera.addLayout(row(update, import_camera, None))
+        self._camera_range = label(name="cameraRange", tone="dim", wrap=True)
+        self._camera_imported = label(name="cameraImportTime", tone="dim")
+        camera.addWidget(self._camera_range)
+        camera.addWidget(self._camera_imported)
+        self._import_camera = button(text("import_camera"), "importCameraButton", None, "primary")
+        menu = QtWidgets.QMenu(self._import_camera)
+        for key, folder in (("choose_camera_manifest", False), ("choose_camera_folder", True)):
+            action = menu.addAction(text(key))
+            action.setObjectName(key)
+            action.triggered.connect(lambda checked=False, folder=folder: self._choose_camera_package(folder))
+        self._import_camera.setMenu(menu)
+        update = button(text("update_camera"), "updateCameraButton", None, "ghost")
+        self._enable(update, (False, text("update_camera_unavailable")))
+        camera.addLayout(row(self._import_camera, update, None))
+        self._toggle_scene = button(text("hide_imported_scene"), "toggleImportedSceneButton",
+                                    c.toggle_imported_scene, "ghost")
+        self._remove_scene = button(text("remove_imported_scene"), "removeImportedSceneButton",
+                                    c.remove_imported_scene, "ghost")
+        camera.addLayout(row(self._toggle_scene, self._remove_scene, None))
+        self._camera_result = label(name="cameraImportResult", tone="dim", wrap=True)
+        self._camera_result.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        camera.addWidget(self._camera_result)
         page.addWidget(frame)
 
         page.addLayout(section(text("sequence_linkage")))
@@ -247,6 +258,9 @@ class PanelWindow(QtWidgets.QDialog):
         self._sublevels = ElidedLabel("unrealSublevels")
         self._time_control = label(tone="dim", wrap=True)
         self._stand_in = ElidedLabel("unrealStandIn", middle=True)
+        self._level.set_full_text(text("level_unavailable"))
+        self._sublevels.set_full_text("—")
+        self._stand_in.set_full_text(text("stand_in_unavailable"))
         for title, widget in ((text("level"), self._level), (text("sublevels"), self._sublevels),
                               (text("time"), self._time_control), (text("stand_in"), self._stand_in)):
             line = row(self._key(title), widget)
@@ -360,7 +374,7 @@ class PanelWindow(QtWidgets.QDialog):
         self._render_camera(state)
         self._render_diagnostics(state)
         if self._details is not None:
-            self._details.refresh(state, self._camera)
+            self._details.refresh(state)
 
     def _render_header(self, state):
         connection = state["connection"]
@@ -487,33 +501,50 @@ class PanelWindow(QtWidgets.QDialog):
             if action != "capture":
                 widget.setVisible(actions[action][0])
 
-    def set_camera_display(self, *, sequence=None, segments=(), camera_count=None,
-                           frame_start=None, frame_end=None, fps=None, imported_at=None,
-                           level=None, sublevels=(), stand_in=None):
-        """Display read-only camera and level information supplied by the host."""
-        self._camera = {
-            "sequence": sequence, "segments": tuple(segments), "camera_count": camera_count,
-            "frame_start": frame_start, "frame_end": frame_end, "fps": fps,
-            "imported_at": imported_at, "level": level,
-            "sublevels": tuple(sublevels), "stand_in": stand_in,
-        }
-        self._render_current()
+    def _choose_camera_package(self, folder):
+        title = text("choose_camera_folder" if folder else "choose_camera_manifest")
+        dialog = named(QtWidgets.QFileDialog(self, title), "cameraPackagePicker")
+        dialog.setOption(QtWidgets.QFileDialog.DontUseNativeDialog)
+        if folder:
+            dialog.setFileMode(QtWidgets.QFileDialog.Directory)
+            dialog.setOption(QtWidgets.QFileDialog.ShowDirsOnly)
+        else:
+            dialog.setFileMode(QtWidgets.QFileDialog.ExistingFile)
+            dialog.setNameFilter(text("camera_manifest_filter"))
+        try:
+            if qt_compat.dialog_exec(dialog):
+                self.controller.import_shot_package(dialog.selectedFiles()[0])
+        finally:
+            dialog.deleteLater()
 
     def _render_camera(self, state):
-        camera = self._camera
-        self._sequence.set_full_text(camera.get("sequence") or text("camera_list_empty"))
-        self._cuts.set_segments(camera.get("segments", ()))
-        self._camera_updated.setVisible(any(updated for _, updated in camera.get("segments", ())))
-        self._camera_imported.setText(text("last_camera_import").format(camera["imported_at"])
-                                      if camera.get("imported_at") else "")
-        if camera.get("camera_count") is not None:
-            self._camera_range.setText(text("camera_range").format(
-                camera["camera_count"], camera["frame_start"], camera["frame_end"], camera["fps"]))
+        camera = state["camera_import"]
+        self._sequence.set_full_text(camera.get("sequence_name") or text("camera_list_empty"))
+        segments = camera.get("segments", ())
+        self._cuts.set_segments(segments)
+        self._cuts.setVisible(bool(segments))
+        for field, value in ((self._camera_range, camera_range_text(camera)),
+                             (self._camera_imported, camera_import_time_text(camera))):
+            field.setText(value)
+            field.setVisible(bool(value))
+        actions = state["actions"]
+        self._enable(self._import_camera, actions["import_camera"])
+        for widget in (self._toggle_scene, self._remove_scene):
+            widget.setVisible(actions["imported_scene"][0])
+        self._toggle_scene.setText(text("hide_imported_scene" if camera.get("scene_visible")
+                                        else "show_imported_scene"))
+
+        diagnosis = state["diagnostic"]
+        if diagnosis.get("operation") in ("camera_import", "camera_scene_remove", "camera_scene_visibility"):
+            result = diagnostic_result(diagnosis)
+            tone = {"failure": "coral", "warning": "amber"}.get(diagnosis["outcome"], "dim")
         else:
-            self._camera_range.setText(text("camera_import_unavailable"))
-        self._level.set_full_text(camera.get("level") or text("level_unavailable"))
-        self._sublevels.set_full_text("、".join(camera.get("sublevels", ())) or "—")
-        self._stand_in.set_full_text(camera.get("stand_in") or text("stand_in_unavailable"))
+            result = "\n".join(filter(None, (camera_retained_text(camera.get("retained_shots")),
+                                             camera_quality_text(camera))))
+            tone = "amber" if camera_checkpoint_warning(camera) else "dim"
+        self._camera_result.setText(result)
+        self._camera_result.setVisible(bool(result))
+        refresh_style(self._camera_result, "tone", tone)
         active = state["mode"] == LINKAGE_MODE
         self._time_control.setText(
             (text("camera_maya_follows") if state["authority"] == CONTROL_UNREAL
@@ -549,7 +580,7 @@ class PanelWindow(QtWidgets.QDialog):
         if self._details is None:
             self._details = DiagnosticWindow(self, self._details_closed)
             self._details.setObjectName(DIAGNOSTIC_WINDOW_NAME)
-        self._details.refresh(self.controller.snapshot(), self._camera)
+        self._details.refresh(self.controller.snapshot())
         self._details.show()
         self._details.raise_()
         self._details.activateWindow()
@@ -580,6 +611,19 @@ class PanelWindow(QtWidgets.QDialog):
             dialog.setEscapeButton(cancel)
             qt_compat.dialog_exec(dialog)
             return dialog.clickedButton() is proceed
+        if kind == "remove_imported_scene":
+            dialog = named(QtWidgets.QMessageBox(self), "removeImportedSceneDialog")
+            dialog.setWindowTitle(text("remove_imported_scene"))
+            dialog.setText(text("remove_imported_scene_question"))
+            remove = dialog.addButton(text("remove_imported_scene"), QtWidgets.QMessageBox.DestructiveRole)
+            cancel = dialog.addButton(text("cancel"), QtWidgets.QMessageBox.RejectRole)
+            dialog.setDefaultButton(cancel)
+            dialog.setEscapeButton(cancel)
+            try:
+                qt_compat.dialog_exec(dialog)
+                return dialog.clickedButton() is remove
+            finally:
+                dialog.deleteLater()
         self._show_popup(kind, data)
         return None
 

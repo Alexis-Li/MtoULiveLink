@@ -38,7 +38,8 @@ class QtWindowTests(unittest.TestCase):
         self.assertEqual(["连接", "预览", "相机", "诊断"],
                          [tabs.tabText(index) for index in range(tabs.count())])
         long_sequence = "📷" + "LevelSequence_" * 12
-        window.set_camera_display(sequence=long_sequence)
+        self.controller._camera_import = {"sequence_name": long_sequence}
+        window.render(self.controller.snapshot())
         tabs.setCurrentIndex(2)
         self.app.processEvents()
         sequence = window.findChild(QtWidgets.QLabel, "cameraSequence")

@@ -5,6 +5,7 @@
 
 from .. import qt_compat
 from ..qt_compat import QtCore, QtGui, QtWidgets
+from ..strings import text
 from . import style
 
 Qt = QtCore.Qt
@@ -232,28 +233,43 @@ class CameraStrip(QtWidgets.QWidget):
         super().__init__()
         self.setFixedHeight(22)
         self._segments = ()
+        self._spans = ()
 
     def set_segments(self, segments):
-        self._segments = tuple((max(1, int(frames)), bool(updated)) for frames, updated in segments)
+        if segments == self._segments:
+            return
+        self._segments = segments
+        shots = {}
+        spans = []
+        labels = []
+        for segment in segments:
+            start, end = segment["start_frame"], segment["end_frame"]
+            index = shots.setdefault(segment["shot_id"], len(shots))
+            spans.append((end - start + 1, index % 2))
+            labels.append(text("camera_strip_segment").format(segment["display_name"], start, end))
+        self._spans = spans
+        self.setToolTip("\n".join(labels))
+        self.setAccessibleName(self.toolTip())
         self.update()
 
     def paintEvent(self, event):
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.Antialiasing)
         painter.setPen(Qt.NoPen)
-        segments = self._segments
+        segments = self._spans
         if not segments:
             painter.setBrush(QtGui.QColor(style.HEADER))
             painter.drawRoundedRect(self.rect(), 4, 4)
             return
-        width = max(0.0, (self.width() - 2 * (len(segments) - 1)) /
-                    sum(frames for frames, _ in segments))
+        gap = min(2, self.width() / (2 * len(segments)))
+        width = (self.width() - gap * (len(segments) - 1)) / sum(frames for frames, _ in segments)
+        colors = QtGui.QColor("#4A4F55"), QtGui.QColor("#636B74")
         x = 0.0
-        for frames, updated in segments:
+        for frames, color in segments:
             span = frames * width
-            painter.setBrush(QtGui.QColor(style.AMBER if updated else "#4A4F55"))
+            painter.setBrush(colors[color])
             painter.drawRoundedRect(QtCore.QRectF(x, 0, span, self.height()), 3, 3)
-            x += span + 2
+            x += span + gap
 
 
 class PerformanceBar(QtWidgets.QWidget):
