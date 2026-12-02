@@ -52,6 +52,7 @@ or a long measurement. (Before 2026-10-19 they used the `MtoULiveLink.` prefix, 
 | `MtoUOptIn.Editor.Preview.MayaRefreshPeer`, `.CharacterAcceptance` | Real Maya Preview refresh and complete-character acceptance |
 | `MtoUOptIn.Editor.Linkage.ProductionSequence` | [Linkage in a production Level Sequence copy](#productionsequence) or [Real-time Preview performance](#real-time-preview-performance) through a real Maya GUI |
 | `MtoUOptIn.Editor.ShotExport.WindowEntries` | [Both Level Sequence camera export buttons](#shotexportwindowentries) in a rendering editor |
+| `MtoUOptIn.Editor.ShotPackage.RoundTrip` | [Offline camera and scene round trip through Maya 2024](#shotpackageroundtrip) |
 | `MtoUOptIn.Editor.Workflow.GuiRegression` | Real-time, cached playback, Model/Refresh/garment comparison and Animation after Model through the same Maya GUI driver; start the editor on `/Engine/Maps/Entry` |
 | `MtoUOptIn.Editor.Preview.RefreshBenchmark` | Preview refresh performance changes; `-MtoUBenchmarkCase=<case>` measures one case in a fresh process |
 
@@ -72,6 +73,49 @@ Pass `-MtoUShotExportScreenshot=<scratch>/shot-export.png` to save the populated
 export window after a successful write. The default `ShotExport.Window` check
 exercises the same form and file output without opening native windows.
 
+### ShotPackage.RoundTrip
+
+Run the Unreal editor and Maya 2024 from an isolated local checkout that
+contains both the exporter and importer. Copy
+[shot-package.json](acceptance-fixtures/shot-package.json) to `<fixtures>`, fill
+the local Maya paths, and choose a fresh `evidence` directory for each run.
+Use `mode: "generated"` for the short temporary sequences. This checks
+landscape and square canvases, ordinary perspective with MaintainMajorAxisFOV,
+a constrained cropped Cine Camera, cuts between the two camera types, and
+animated movement and zoom at 23.976 fps.
+
+Run a second copy with `mode: "production"`. Use a copy of the production map
+and list real Level Sequence assets in candidate order, with the preferred
+root sequence first. If the range has a genuine uncovered frame, unsupported
+orthographic camera or no camera cuts, the test records the rejection and tries
+the next registered sequence. Choose one or more uniquely labeled, visible
+geometry Actors in that map from the Outliner, ideally objects visible near a
+frame edge or a cut. Set their exact labels in `scene_actor_labels`. Keep the
+filled fixture, outliner labels, packages and images local. The check saves no
+production map or sequence.
+
+```powershell
+& '<UE>/Engine/Binaries/Win64/UnrealEditor-Cmd.exe' '<Project.uproject>' '/Engine/Maps/Entry' `
+  '-ExecCmds=Automation RunTests MtoUOptIn.Editor.ShotPackage.RoundTrip; Quit' `
+  -unattended -nopause -nosplash -NullRHI '-MtoULiveLinkPort=<dedicated-test-port>' `
+  '-MtoUShotPackageRoundTripFixture=<fixtures>/shot-package.json' '-ReportExportPath=<scratch>/report'
+```
+
+Unreal writes packages through the same services used by the export window.
+Maya 2024 imports them in a fresh standalone process and evaluates every
+exported frame. The verifier reads Maya's actual render frustum and camera DAG
+matrix for the master camera and the active shot camera. Both must stay within
+2 pixels of the Unreal checkpoints. The production run also exports the same
+selection through Unreal's native **File > Export Selected** path with the
+same FBX 2020 settings. The verifier imports that FBX with Maya's default FBX
+importer in a separate clean scene. It compares each geometry path, instance,
+mesh topology count and world matrix with the packaged scene result.
+
+The run writes `maya-roundtrip.json`, `mayapy.log` and the input packages under
+`evidence`. The report lists the worst frame for each camera type and the
+production geometry comparison. These pixel checks cover camera framing.
+Compare the production view before and after a cut and at a representative zoom
+and frame edge during visual acceptance.
 ### ProductionSequence
 
 `MtoUOptIn.Editor.Linkage.ProductionSequence` drives a production Level
