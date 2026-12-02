@@ -38,6 +38,12 @@
 #include "Tracks/MovieScene3DTransformTrack.h"
 #include "Tracks/MovieSceneCameraCutTrack.h"
 #include "Tracks/MovieSceneFloatTrack.h"
+#include "Components/SceneCaptureComponent2D.h"
+#include "Engine/SceneCapture2D.h"
+#include "LevelSequenceActor.h"
+#include "LevelSequencePlayer.h"
+#include "SceneView.h"
+#include "UnrealClient.h"
 
 namespace
 {
@@ -237,6 +243,142 @@ bool ExportNativeSelection(FAutomationTestBase& Test, UWorld& World, const TSet<
         IFileManager::Get().FileSize(*Filename) > 0);
 }
 
+bool CaptureProductionFrames(FAutomationTestBase& Test, UWorld& World, ULevelSequence& Sequence,
+    const FMtoUShotPackageData& Package, const TSet<AActor*>& Actors, TArrayView<const TSharedPtr<FJsonValue>> Frames,
+    const FString& Evidence)
+{
+    if (!Test.TestTrue(TEXT("Production thumbnails require a rendering editor"),
+        FApp::CanEverRender() && !FParse::Param(FCommandLine::Get(), TEXT("NullRHI"))))
+    {
+        return false;
+    }
+    const FString Directory = FPaths::Combine(Evidence, TEXT("frames"));
+    if (!IFileManager::Get().MakeDirectory(*Directory, true))
+    {
+        Test.AddError(TEXT("Could not create the thumbnail directory."));
+        return false;
+    }
+    FMovieSceneSequencePlaybackSettings Settings;
+    Settings.FinishCompletionStateOverride = EMovieSceneCompletionModeOverride::ForceRestoreState;
+    ALevelSequenceActor* PlayerActor = nullptr;
+    ULevelSequencePlayer* Player = ULevelSequencePlayer::CreateLevelSequencePlayer(&World, &Sequence, Settings, PlayerActor);
+    if (!Test.TestNotNull(TEXT("Created a native Level Sequence playback actor"), Player))
+    {
+        return false;
+    }
+    ON_SCOPE_EXIT
+    {
+        Player->RestoreState();
+        World.DestroyActor(PlayerActor, false, false);
+    };
+
+    FActorSpawnParameters Spawn;
+    Spawn.ObjectFlags = RF_Transient;
+    ASceneCapture2D* CameraActor = World.SpawnActor<ASceneCapture2D>(Spawn);
+    ON_SCOPE_EXIT { World.DestroyActor(CameraActor, false, false); };
+    USceneCaptureComponent2D* Capture = CameraActor->GetCaptureComponent2D();
+    Capture->CaptureSource = ESceneCaptureSource::SCS_FinalColorLDR;
+    Capture->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
+    Capture->bCaptureEveryFrame = false;
+    Capture->bCaptureOnMovement = false;
+    Capture->bUseCustomProjectionMatrix = true;
+    Capture->ShowFlags.SetLighting(false);
+    Capture->ShowFlags.SetMaterials(false);
+    Capture->ShowFlags.SetPostProcessing(false);
+    Capture->ShowFlags.SetAntiAliasing(false);
+    Capture->ShowFlags.SetFog(false);
+    Capture->ShowFlags.SetSkyLighting(false);
+    for (AActor* Actor : Actors)
+    {
+        Capture->ShowOnlyActorComponents(Actor, true);
+    }
+
+    constexpr int32 ThumbnailWidth = 960;
+    const FIntPoint Resolution = Package.Source.OutputResolution;
+    const FIntPoint Size(ThumbnailWidth, ThumbnailWidth * Resolution.Y / Resolution.X);
+    const FIntRect FullRect(FIntPoint::ZeroValue, Size);
+    TSharedRef<FJsonObject> RenderPlan = MakeShared<FJsonObject>();
+    RenderPlan->SetNumberField(TEXT("width"), Size.X);
+    RenderPlan->SetNumberField(TEXT("height"), Size.Y);
+    TArray<TSharedPtr<FJsonValue>> Rendered;
+    TSet<int32> RenderedFrames;
+    bool bVisibleGeometry = false;
+    UTextureRenderTarget2D* Target = NewObject<UTextureRenderTarget2D>(CameraActor);
+    Target->ClearColor = FLinearColor::Black;
+    for (const TSharedPtr<FJsonValue>& Requested : Frames)
+    {
+        double Value = 0.0;
+        if (!Requested->TryGetNumber(Value) || !FMath::IsFinite(Value)
+            || Value < Package.Source.PlaybackRange.StartFrame || Value > Package.Source.PlaybackRange.EndFrame
+            || Value != FMath::TruncToDouble(Value) || RenderedFrames.Contains(static_cast<int32>(Value)))
+        {
+            Test.AddError(TEXT("Visual comparison frames must be distinct integer display frames inside the exported range."));
+            return false;
+        }
+        const int32 Frame = static_cast<int32>(Value);
+        RenderedFrames.Add(Frame);
+        Player->SetPlaybackPosition(FMovieSceneSequencePlaybackParams(FFrameTime(FFrameNumber(Frame)),
+            EUpdatePositionMethod::Jump));
+        UCameraComponent* Camera = Player->GetActiveCameraComponent();
+        if (!Test.TestNotNull(FString::Printf(TEXT("Native Sequencer camera at visual frame %d"), Frame), Camera))
+        {
+            return false;
+        }
+        FMinimalViewInfo View;
+        Camera->GetCameraView(0.0f, View);
+        const FIntRect Aperture = FViewport::CalculateViewExtents(View.AspectRatio,
+            static_cast<float>(Size.X) / Size.Y, FullRect, Size);
+        FSceneViewProjectionData Projection;
+        Projection.SetViewRectangle(FullRect);
+        FMinimalViewInfo::CalculateProjectionMatrixGivenViewRectangle(View, AspectRatio_MaintainXFOV, Aperture, Projection);
+        const FIntRect Gate = Projection.GetConstrainedViewRect();
+        Capture->SetWorldLocationAndRotation(View.Location, View.Rotation);
+        Capture->CustomProjectionMatrix = Projection.ProjectionMatrix;
+        Target->InitCustomFormat(Gate.Width(), Gate.Height(), PF_B8G8R8A8, false);
+        Target->UpdateResourceImmediate(true);
+        Capture->TextureTarget = Target;
+        Capture->CaptureScene();
+        TArray<FColor> Picture;
+        if (!Test.TestTrue(TEXT("Read actual Unreal rendered pixels"),
+            Target->GameThread_GetRenderTargetResource()->ReadPixels(Picture)
+            && Picture.Num() == Gate.Area()))
+        {
+            return false;
+        }
+
+        TArray<FColor> Composite;
+        Composite.Init(FColor::Black, Size.X * Size.Y);
+        for (int32 Y = 0; Y < Gate.Height(); ++Y)
+        {
+            for (int32 X = 0; X < Gate.Width(); ++X)
+            {
+                FColor Pixel = Picture[Y * Gate.Width() + X];
+                Pixel.A = 255;
+                bVisibleGeometry |= Pixel.R > 16 || Pixel.G > 16 || Pixel.B > 16;
+                Composite[(Y + Gate.Min.Y) * Size.X + X + Gate.Min.X] = Pixel;
+            }
+        }
+        TArray64<uint8> Png;
+        FImageUtils::PNGCompressImageArray(Size.X, Size.Y, Composite, Png);
+        const FString Filename = FPaths::Combine(Directory, FString::Printf(TEXT("ue-%d.png"), Frame));
+        if (!FFileHelper::SaveArrayToFile(Png, *Filename))
+        {
+            Test.AddError(TEXT("Could not write the Unreal thumbnail."));
+            return false;
+        }
+        Rendered.Add(MakeShared<FJsonValueNumber>(Frame));
+    }
+    RenderPlan->SetArrayField(TEXT("frames"), Rendered);
+    FString Json;
+    FJsonSerializer::Serialize(RenderPlan, TJsonWriterFactory<>::Create(&Json));
+    if (!FFileHelper::SaveStringToFile(Json, *FPaths::Combine(Directory, TEXT("plan.json")),
+        FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
+    {
+        Test.AddError(TEXT("Could not write the thumbnail frame list."));
+        return false;
+    }
+    return Test.TestTrue(TEXT("Selected production geometry is visible in at least one Unreal frame"), bVisibleGeometry);
+}
 bool ExportProduction(FAutomationTestBase& Test, const FJsonObject& Fixture, const FString& Evidence)
 {
     FString Level;
@@ -248,7 +390,11 @@ bool ExportProduction(FAutomationTestBase& Test, const FJsonObject& Fixture, con
         Test.AddError(TEXT("Production fixture requires level, sequences and scene_actor_labels."));
         return false;
     }
-    UWorld* World = UEditorLoadingAndSavingUtils::LoadMap(Level);
+    UWorld* World = GEditor->GetEditorWorldContext().World();
+    if (!World || World->GetPackage()->GetName() != Level)
+    {
+        World = UEditorLoadingAndSavingUtils::LoadMap(Level);
+    }
     if (!Test.TestNotNull(TEXT("Loaded the production fixture level"), World))
     {
         return false;
@@ -257,7 +403,7 @@ bool ExportProduction(FAutomationTestBase& Test, const FJsonObject& Fixture, con
 
     FMtoUShotPackageData Package;
     TArray<FString> Rejections;
-    bool bSampled = false;
+    ULevelSequence* Sampled = nullptr;
     for (const auto& Candidate : *Sequences)
     {
         const FString SequencePath = Candidate->AsString();
@@ -269,7 +415,7 @@ bool ExportProduction(FAutomationTestBase& Test, const FJsonObject& Fixture, con
         FMtoUShotPackageError Error;
         if (FMtoUSequenceCameraSampler::SampleSequenceRange(*Sequence, *World, FIntPoint(1920, 1080), Package, Error))
         {
-            bSampled = true;
+            Sampled = Sequence;
             break;
         }
         if (Error.Code != TEXT("SHOT_EXPORT_UNCOVERED_FRAMES")
@@ -282,7 +428,7 @@ bool ExportProduction(FAutomationTestBase& Test, const FJsonObject& Fixture, con
         Rejections.Add(SequencePath + TEXT(" ") + Error.Code + TEXT(": ") + Error.Detail);
         Test.AddInfo(Rejections.Last());
     }
-    if (!Test.TestTrue(TEXT("A production candidate has a full perspective-camera range"), bSampled))
+    if (!Test.TestNotNull(TEXT("A production candidate has a full perspective-camera range"), Sampled))
     {
         return false;
     }
@@ -334,11 +480,18 @@ bool ExportProduction(FAutomationTestBase& Test, const FJsonObject& Fixture, con
     {
         return false;
     }
-    return WritePackage(Test, FPaths::Combine(Evidence, TEXT("production")), Package,
+    if (!WritePackage(Test, FPaths::Combine(Evidence, TEXT("production")), Package,
         [World, &Chosen](const FString& StagedFbx, FString& Detail)
         {
             return MtoUShotSceneExport::Write(*World, Chosen, StagedFbx, Detail);
-        });
+        }))
+    {
+        return false;
+    }
+
+    const TArray<TSharedPtr<FJsonValue>>* Frames = nullptr;
+    return !Fixture.TryGetArrayField(TEXT("visual_frames"), Frames) || Frames->IsEmpty()
+        || CaptureProductionFrames(Test, *World, *Sampled, Package, Actors, *Frames, Evidence);
 }
 
 class FWaitForMayaShotResult : public IAutomationLatentCommand

@@ -4,6 +4,7 @@
 """Read a real Unreal package in Maya 2024 and check both camera types."""
 
 import argparse
+import ctypes
 import json
 import math
 from pathlib import Path
@@ -173,6 +174,50 @@ def compare_scene_geometry(evidence, packaged):
     }
 
 
+def render_production_frames(evidence, mesh_paths):
+    frames_dir = evidence / "frames"
+    plan_path = frames_dir / "plan.json"
+    if not plan_path.is_file():
+        return 0
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    width, height = plan["width"], plan["height"]
+    cmds.workspace(str(frames_dir), openWorkspace=True)
+    cmds.setAttr("defaultRenderGlobals.currentRenderer", "mayaSoftware", type="string")
+    cmds.setAttr("defaultRenderGlobals.imageFormat", 32)
+    cmds.setAttr("defaultRenderGlobals.animation", False)
+    shader = cmds.shadingNode("surfaceShader", asShader=True)
+    shading_group = cmds.sets(empty=True, renderable=True, noSurfaceShader=True)
+    cmds.connectAttr(shader + ".outColor", shading_group + ".surfaceShader", force=True)
+    cmds.setAttr(shader + ".outColor", 0.8, 0.8, 0.8, type="double3")
+    cmds.sets(sorted(mesh_paths), edit=True, forceElement=shading_group)
+
+    rows = []
+    foreground_found = False
+    for frame in plan["frames"]:
+        cmds.currentTime(frame, edit=True, update=True)
+        cmds.setAttr("defaultRenderGlobals.imageFilePrefix", f"maya-{frame}", type="string")
+        filename = Path(cmds.render(MASTER_CAMERA, x=width, y=height))
+        destination = frames_dir / f"maya-{frame}.png"
+        require(filename.is_file(), f"Maya did not render frame {frame}")
+        if filename.resolve() != destination.resolve():
+            filename.replace(destination)
+        rendered = om.MImage()
+        rendered.readFromFile(str(destination))
+        require(tuple(rendered.getSize()) == (width, height), f"Maya rendered an unexpected canvas at frame {frame}")
+        pixels = ctypes.string_at(rendered.pixels(), width * height * 4)
+        foreground_found |= any(pixels[offset] > 140 for offset in range(0, len(pixels), 4))
+        rows.append(
+            f"<h2>Frame {frame}</h2><div><img src='ue-{frame}.png' alt='Unreal'>"
+            f"<img src='maya-{frame}.png' alt='Maya'></div>")
+    require(foreground_found, "Selected production geometry must appear in a Maya render")
+    (frames_dir / "index.html").write_text(
+        "<!doctype html><html lang='en'><meta charset='utf-8'><title>Camera framing comparison</title>"
+        "<style>body{font:16px system-ui;background:#202020;color:#fff}div{display:flex;gap:12px}"
+        "img{width:calc(50% - 6px);object-fit:contain}</style>"
+        "<h1>Camera framing comparison</h1><p>Unreal left. Maya right. Selected geometry only.</p>"
+        + "\n".join(rows) + "</html>\n", encoding="utf-8")
+    return len(rows)
+
 def run(args, report):
     sys.path.insert(0, str(args.scripts))
     from mtou_livelink import camera_import
@@ -206,8 +251,9 @@ def run(args, report):
                 f"{name} importer reports a checkpoint beyond {TOLERANCE_PX:g} px")
         if args.mode == "production":
             require(manifest["scene"]["included"], "Production acceptance needs an attached scene FBX")
-            details["geometry"] = compare_scene_geometry(
-                args.evidence, mesh_and_transform_snapshot(owned_scene_roots()))
+            packaged = mesh_and_transform_snapshot(owned_scene_roots())
+            details["visual_frames"] = render_production_frames(args.evidence, packaged[0])
+            details["geometry"] = compare_scene_geometry(args.evidence, packaged)
 
 
 def main():

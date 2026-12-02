@@ -101,6 +101,10 @@ production map or sequence.
   '-MtoUShotPackageRoundTripFixture=<fixtures>/shot-package.json' '-ReportExportPath=<scratch>/report'
 ```
 
+For production, pass the fixture's `level` as the startup map in place of
+`/Engine/Maps/Entry`. Keep the raw editor startup log with the test evidence.
+A copied project may still report dependencies from the production assets.
+
 Unreal writes packages through the same services used by the export window.
 Maya 2024 imports them in a fresh standalone process and evaluates every
 exported frame. The verifier reads Maya's actual render frustum and camera DAG
@@ -113,9 +117,16 @@ mesh topology count and world matrix with the packaged scene result.
 
 The run writes `maya-roundtrip.json`, `mayapy.log` and the input packages under
 `evidence`. The report lists the worst frame for each camera type and the
-production geometry comparison. These pixel checks cover camera framing.
-Compare the production view before and after a cut and at a representative zoom
-and frame edge during visual acceptance.
+production geometry comparison.
+
+For a production visual comparison, add `visual_frames` with display-frame
+numbers inside the exported range. Include frames before and after a cut and
+the start and end of a representative zoom. Choose a frame where a selected
+object reaches the edge. Use `-RenderOffscreen` in place of `-NullRHI` and open
+`evidence/frames/index.html`. The left thumbnail uses the native Unreal
+sequence camera. The right uses the imported Maya master camera. The
+thumbnails focus on the selected geometry with simplified shading. Inspect
+picture placement and silhouettes within the frame. Keep this evidence local.
 ### ProductionSequence
 
 `MtoUOptIn.Editor.Linkage.ProductionSequence` drives a production Level
