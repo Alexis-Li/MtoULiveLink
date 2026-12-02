@@ -6,6 +6,7 @@
 #include "MtoULiveLinkActor.h"
 
 #include "AssetExportTask.h"
+#include "Camera/CameraActor.h"
 #include "Components/BrushComponent.h"
 #include "Components/ChildActorComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
@@ -15,6 +16,7 @@
 #include "Elements/Framework/TypedElementSelectionSet.h"
 #include "Engine/Brush.h"
 #include "Engine/Level.h"
+#include "Engine/Light.h"
 #include "Model.h"
 #include "Engine/Polys.h"
 #include "Engine/Selection.h"
@@ -25,7 +27,10 @@
 #include "Exporters/FbxExportOption.h"
 #include "Exporters/LevelExporterFBX.h"
 #include "HAL/FileManager.h"
+#include "LandscapeComponent.h"
+#include "LandscapeDataAccess.h"
 #include "LandscapeProxy.h"
+#include "Particles/Emitter.h"
 #include "Rendering/SkeletalMeshLODModel.h"
 #include "Rendering/SkeletalMeshModel.h"
 #include "StaticMeshResources.h"
@@ -56,13 +61,61 @@ int64 SkeletalMeshTriangles(const USkeletalMeshComponent& Component)
     int64 Count = 0;
     for (const FSkelMeshSection& Section : Model->LODModels[0].Sections)
     {
-        if (!Section.bDisabled && !Section.HasClothingData())
+        if (!Section.HasClothingData())
         {
             Count += Section.NumTriangles;
         }
     }
     return Count;
 }
+
+int64 LandscapeTriangles(const ALandscapeProxy& Landscape)
+{
+    const int32 Quads = ((Landscape.ComponentSizeQuads + 1) >> Landscape.ExportLOD) - 1;
+    if (Quads <= 0)
+    {
+        return 0;
+    }
+
+    // The level FBX exporter omits quads where the top-left sample is painted invisible.
+    constexpr uint8 HiddenThreshold = 170;
+    int64 Count = 0;
+    for (ULandscapeComponent* Component : Landscape.LandscapeComponents)
+    {
+        if (!IsValid(Component))
+        {
+            continue;
+        }
+        Count += 2 * FMath::Square(static_cast<int64>(Quads));
+        if (!ALandscapeProxy::VisibilityLayer
+            || !Component->GetWeightmapLayerAllocations().ContainsByPredicate([](const FWeightmapLayerAllocationInfo& Layer)
+            {
+                return Layer.LayerInfo == ALandscapeProxy::VisibilityLayer;
+            }))
+        {
+            continue;
+        }
+
+        FLandscapeComponentDataInterface LandscapeData(Component, Landscape.ExportLOD);
+        TArray<uint8> Visibility;
+        if (LandscapeData.GetWeightmapTextureData(ALandscapeProxy::VisibilityLayer, Visibility))
+        {
+            for (int32 Y = 0; Y < Quads; ++Y)
+            {
+                for (int32 X = 0; X < Quads; ++X)
+                {
+                    const int32 Texel = LandscapeData.VertexIndexToTexel(Y * (Quads + 1) + X);
+                    if (Visibility.IsValidIndex(Texel) && Visibility[Texel] >= HiddenThreshold)
+                    {
+                        Count -= 2;
+                    }
+                }
+            }
+        }
+    }
+    return Count;
+}
+
 
 bool IsSceneActor(const AActor* Actor)
 {
@@ -74,9 +127,7 @@ int64 ActorTriangles(const AActor& Actor)
 {
     if (const auto* Landscape = Cast<ALandscapeProxy>(&Actor))
     {
-        const int64 Quads = ((Landscape->ComponentSizeQuads + 1) >> Landscape->ExportLOD) - 1;
-        // A landscape's visibility paint can remove some of these triangles in the FBX.
-        return 2 * FMath::Square(Quads) * Landscape->LandscapeComponents.Num();
+        return LandscapeTriangles(*Landscape);
     }
     if (const auto* Brush = Cast<ABrush>(&Actor))
     {
@@ -102,6 +153,13 @@ int64 ActorTriangles(const AActor& Actor)
         StaticActor && !Actor.GetClass()->ClassGeneratedBy)
     {
         return StaticMeshTriangles(*StaticActor->GetStaticMeshComponent());
+    }
+
+    // The native level exporter handles these placements separately from their components.
+    if (!Actor.GetClass()->ClassGeneratedBy
+        && (Actor.IsA<ACameraActor>() || Actor.IsA<ALight>() || Actor.IsA<AEmitter>()))
+    {
+        return 0;
     }
 
     int64 Count = 0;
@@ -288,9 +346,14 @@ bool MtoUShotSceneExport::Write(
     Options->FbxExportCompatibility = EFbxExportCompatibility::FBX_2020;
     Options->bASCII = false;
     Options->bForceFrontXAxis = false;
+    Options->VertexColor = true;
     Options->Collision = false;
     Options->LevelOfDetail = false;
     Options->bExportSourceMesh = false;
+    Options->bExportMorphTargets = false;
+    Options->bExportPreviewMesh = false;
+    Options->MapSkeletalMotionToRoot = false;
+    Options->bExportLocalTime = false;
     Options->BakeMaterialInputs = EFbxMaterialBakeMode::Disabled;
     Options->BakeCameraAndLightAnimation = EMovieSceneBakeType::None;
     Options->BakeActorAnimation = EMovieSceneBakeType::None;
