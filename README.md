@@ -124,7 +124,7 @@ on the Binding. All enabled parts pose and display under one connection:
 
 ## First connection
 
-1. In Unreal, open **Window > MtoU Live Link**. **首次设置检查** (First setup
+1. In Unreal, open **Tools > MtoU Live Link**. **首次设置检查** (First setup
    check) shows the Live Link listener, Binding Actors in the level, the Maya
    connection, and what to do for each outstanding step.
 2. Create an **MtoU_LiveLink Binding** asset, assign its **Primary Driver
