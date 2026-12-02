@@ -232,16 +232,28 @@ TArray<FString> MtoUKnownDiagnosticCodes()
 void MtoURecordEditorActionDiagnostic(const FString& Code, const FString& RawDetails, EMtoUDiagnosticSeverity Severity)
 {
     check(IsInGameThread());
-    EditorAction.Record = {0, Code, {}, RawDetails, Severity, TEXT("Editor")};
+    EditorAction.ActiveRecord = {0, Code, {}, RawDetails, Severity, TEXT("Editor")};
+    EditorAction.LastRefusalRecord = EditorAction.ActiveRecord;
     ++EditorAction.Revision;
+}
+
+void MtoUDismissEditorActionDiagnostic()
+{
+    check(IsInGameThread());
+    if (!EditorAction.ActiveRecord.IsEmpty())
+    {
+        EditorAction.ActiveRecord = {};
+        ++EditorAction.Revision;
+    }
 }
 
 void MtoUClearEditorActionDiagnostic()
 {
     check(IsInGameThread());
-    if (!EditorAction.Record.IsEmpty())
+    if (!EditorAction.ActiveRecord.IsEmpty() || !EditorAction.LastRefusalRecord.IsEmpty())
     {
-        EditorAction.Record = {};
+        EditorAction.ActiveRecord = {};
+        EditorAction.LastRefusalRecord = {};
         ++EditorAction.Revision;
     }
 }
@@ -256,7 +268,7 @@ void MtoUReportEditorActionResult(bool bSucceeded, const FString& Code, const FS
 {
     if (bSucceeded)
     {
-        MtoUClearEditorActionDiagnostic();
+        MtoUDismissEditorActionDiagnostic();
     }
     else
     {
@@ -346,6 +358,7 @@ FText Current(const FMtoUPanelSessionView& Session, const FMtoUCachePlaybackView
         }
     };
     Add(MtoUFormatDiagnostic(Session.LastDiagnostic).FormatForDisplay());
+    Add(MtoUFormatDiagnostic(Session.LastConnectionRefusal).FormatForDisplay());
     if ((!Session.ListenerErrorCode.IsEmpty() || !Session.ListenerRawError.IsEmpty())
         && (Session.ListenerErrorCode != Session.LastDiagnostic.Code || Session.LastDiagnostic.IsEmpty()))
     {
@@ -357,7 +370,7 @@ FText Current(const FMtoUPanelSessionView& Session, const FMtoUCachePlaybackView
     }
     Add(LinkageErrorText(Linkage));
     Add(LinkageRestoreText(Linkage));
-    Add(MtoUFormatDiagnostic(MtoUGetLastEditorActionDiagnostic().Record).FormatForDisplay());
+    Add(MtoUFormatDiagnostic(MtoUGetLastEditorActionDiagnostic().ActiveRecord).FormatForDisplay());
     return Lines.IsEmpty() ? LOCTEXT("NoRecentDiagnostic", "暂无诊断")
         : FText::FromString(FString::Join(Lines, TEXT("\n\n")));
 }
@@ -912,7 +925,8 @@ FMtoULiveLinkActorDetails::FStatusView BuildStatusView(
     {
         Record = Session.LastEndReason;
     }
-    else if (bSessionActor && !Session.LastDiagnostic.IsEmpty())
+    else if (bSessionActor && Session.LastDiagnostic.SessionId == Session.PrimarySessionId
+        && !Session.LastDiagnostic.IsEmpty())
     {
         Record = Session.LastDiagnostic;
     }
@@ -959,6 +973,7 @@ FMtoULiveLinkActorDetails::FStatusView BuildStatusView(
         View.DiagnosticCode = Diagnostic.Code;
         View.Summary = Diagnostic.FormatCodeAndTitle();
         View.Cause = Diagnostic.Explanation;
+        View.DiagnosticTooltip = FText::Format(LOCTEXT("ActorDiagnosticTooltip", "{0}\n{1}"), View.Summary, View.Cause);
         View.NextStep = Diagnostic.NextStep;
     }
 
@@ -1073,6 +1088,7 @@ FString MtoUBuildFullDiagnosticsReport(const FMtoUSetupCheckInput& Input,
         }
     };
     AddRaw(TEXT("会话诊断"), Session.LastDiagnostic);
+    AddRaw(TEXT("连接拒绝"), Session.LastConnectionRefusal);
     AddRaw(TEXT("结束原因"), Session.LastEndReason);
     if (!Cache.ErrorDetails.IsEmpty())
     {
@@ -1083,7 +1099,7 @@ FString MtoUBuildFullDiagnosticsReport(const FMtoUSetupCheckInput& Input,
     {
         Lines.Add(LinkageRaw.ToString());
     }
-    AddRaw(TEXT("界面操作拒绝"), MtoUGetLastEditorActionDiagnostic().Record);
+    AddRaw(TEXT("界面操作拒绝"), MtoUGetLastEditorActionDiagnostic().LastRefusalRecord);
     return FString::Join(Lines, TEXT("\n"));
 }
 
@@ -1094,4 +1110,3 @@ FString MtoUBuildFullDiagnosticsReport(UWorld* World)
 }
 
 #undef LOCTEXT_NAMESPACE
-

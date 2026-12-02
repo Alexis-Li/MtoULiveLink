@@ -73,6 +73,7 @@ public:
         FText Connection;
         FText Summary;
         FText Cause;
+        FText DiagnosticTooltip;
         FText Candidates;
         FText RawDiagnostics;
         FString DiagnosticCode;

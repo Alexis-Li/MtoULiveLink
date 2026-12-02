@@ -386,7 +386,7 @@ void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBui
                 .ColorAndOpacity_Lambda([Status]() { return SeverityColor(Status->Get().Severity); })
                 .WrappingPolicy(ETextWrappingPolicy::AllowPerCharacterWrapping)
                 .Text_Lambda([Status]() { return Status->Get().Summary; })
-                .ToolTipText_Lambda([Status]() { return Status->Get().Cause; })
+                .ToolTipText_Lambda([Status]() { return Status->Get().DiagnosticTooltip; })
                 .Visibility_Lambda([Status]()
                 {
                     return Status->Get().Summary.IsEmpty() ? EVisibility::Collapsed : EVisibility::Visible;
@@ -630,7 +630,7 @@ void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBui
                         FMtoULinkageEditor::SetObservedLinkageActor(nullptr);
                     }
                     MtoUClearLinkageTarget(*Target);
-                    MtoUClearEditorActionDiagnostic();
+                    MtoUDismissEditorActionDiagnostic();
                     return FReply::Handled();
                 })
             ]
@@ -786,8 +786,8 @@ void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBui
     const auto LinkageError = []()
     {
         const FMtoUEditorActionDiagnostic& Action = MtoUGetLastEditorActionDiagnostic();
-        return Action.Record.IsEmpty() ? MtoUDiagnostics::LinkageErrorText(MtoUGetLinkageView())
-            : MtoUFormatDiagnostic(Action.Record).FormatForDisplay();
+        return Action.ActiveRecord.IsEmpty() ? MtoUDiagnostics::LinkageErrorText(MtoUGetLinkageView())
+            : MtoUFormatDiagnostic(Action.ActiveRecord).FormatForDisplay();
     };
     AddLinkageRow(LOCTEXT("LinkageDiagnosticsRow", "错误"),
         SNew(STextBlock)
@@ -941,7 +941,7 @@ const FMtoULiveLinkActorDetails::FStatusView& FMtoULiveLinkActorDetails::FStatus
         return View;
     }
 
-    View = MtoUDiagnostics::BuildStatusView(*Target, Readiness, MtoUGetPanelSessionView());
+    View = MtoUDiagnostics::BuildStatusView(*Target, Readiness, SessionView);
     CachedKey.bHasActor = true;
     CachedKey.State = Readiness.State;
     CachedKey.Stage = Readiness.Stage;

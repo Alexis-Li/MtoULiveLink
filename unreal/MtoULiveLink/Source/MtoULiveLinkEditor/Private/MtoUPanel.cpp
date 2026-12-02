@@ -369,7 +369,7 @@ private:
             });
             Status->SetToolTipText(TAttribute<FText>::CreateLambda([this, Index]()
             {
-                return Inputs.BindingActors[Index].StatusView.Cause;
+                return Inputs.BindingActors[Index].StatusView.DiagnosticTooltip;
             }));
             ActorRows->AddSlot().AutoHeight().Padding(0.0f, 2.0f, 0.0f, 8.0f)
             [
@@ -623,4 +623,3 @@ void FMtoUPanel::RefreshWidgetForTesting(SWidget& Widget)
 #endif
 
 #undef LOCTEXT_NAMESPACE
-

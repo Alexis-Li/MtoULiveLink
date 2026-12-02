@@ -20,6 +20,7 @@
 #include "Framework/Docking/TabManager.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformProcess.h"
+#include "IDetailsView.h"
 #include "ILiveLinkClient.h"
 #include "Interfaces/IMainFrameModule.h"
 #include "IPAddress.h"
@@ -35,6 +36,8 @@
 #include "Misc/Parse.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
+#include "Modules/ModuleManager.h"
+#include "PropertyEditorModule.h"
 #include "ReferenceSkeleton.h"
 #include "SocketSubsystem.h"
 #include "Sockets.h"
@@ -222,15 +225,11 @@ public:
     bool Connect(FAutomationTestBase& Test, bool bSecondary = false)
     {
         const FString Set = bSecondary ? TEXT("[\"character\",\"secondary\"]") : TEXT("[\"character\"]");
-        TSharedRef<FInternetAddr> Address = Sockets->CreateInternetAddr();
-        Address->SetIp(0x7f000001);
-        Address->SetPort(MtoUGetPanelSessionView().Port);
-        Peer = Sockets->CreateSocket(NAME_Stream, TEXT("MtoU Panel automation peer"));
-        if (!Test.TestTrue(TEXT("Maya peer connects over loopback"), Peer && Peer->Connect(*Address)))
+        Peer = OpenPeer();
+        if (!Test.TestNotNull(TEXT("Maya peer connects over loopback"), Peer))
         {
             return false;
         }
-        Peer->SetNonBlocking(true);
         if (!Send(TEXT("{\"type\":\"hello\"," MTOU_PROTOCOL_VERSION_FIELD
             ",\"maya_subject_id\":\"panel-automation\",\"plugin_version\":\"panel-automation\",\"host\":\"maya\","
             "\"maya_version\":\"2024\",\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1,\"fps\":24},"
@@ -264,12 +263,32 @@ public:
             }));
     }
 
+    FSocket* OpenPeer() const
+    {
+        TSharedRef<FInternetAddr> Address = Sockets->CreateInternetAddr();
+        Address->SetIp(0x7f000001);
+        Address->SetPort(MtoUGetPanelSessionView().Port);
+        FSocket* Socket = Sockets->CreateSocket(NAME_Stream, TEXT("MtoU Panel automation peer"));
+        if (Socket && !Socket->Connect(*Address))
+        {
+            Sockets->DestroySocket(Socket);
+            return nullptr;
+        }
+        if (Socket) { Socket->SetNonBlocking(true); }
+        return Socket;
+    }
+
+    void ClosePeer(FSocket* Socket) const
+    {
+        Socket->Close();
+        Sockets->DestroySocket(Socket);
+    }
+
     void Disconnect()
     {
         if (Peer)
         {
-            Peer->Close();
-            Sockets->DestroySocket(Peer);
+            ClosePeer(Peer);
             Peer = nullptr;
         }
     }
@@ -470,6 +489,8 @@ bool FMtoUPanelSessionLifecycle::RunTest(const FString&)
     const bool bCanUseLiveTab = FApp::CanEverRender() && !FParse::Param(FCommandLine::Get(), TEXT("NullRHI"));
     FPanelSessionFixture Fixture;
     if (!Fixture.Start(*this)) { return false; }
+    MtoUClearEditorActionDiagnostic();
+    ON_SCOPE_EXIT { MtoUClearEditorActionDiagnostic(); };
     bool bWasOpen = false;
     if (bCanUseLiveTab)
     {
@@ -597,15 +618,40 @@ bool FMtoUPanelSessionLifecycle::RunTest(const FString&)
             return Widget->GetType() == FName(TEXT("SEditableTextBox"));
         });
         if (!TestTrue(TEXT("seek controls are available for a complete cache"), Seek && SeekField)) { return false; }
-        StaticCastSharedRef<SEditableTextBox>(*SeekField)->SetText(FText::FromString(TEXT("999")));
-        Seek->SimulateClick();
-        TestTrue(TEXT("out-of-range seek has localized and copyable diagnostics"),
-            FindText(Panel.ToSharedRef(), TEXT("[CACHE_SEEK_INVALID] 无法定位到指定源帧")).IsValid()
-                && MtoUBuildFullDiagnosticsReport(Fixture.World).Contains(TEXT("Cached range: -2 to -1")));
         const TSharedPtr<SButton> Play = FindButton(Panel.ToSharedRef(), TEXT("播放"));
         if (!TestTrue(TEXT("playing uses the panel control"), Play.IsValid() && Play->IsEnabled())) { return false; }
         Play->SimulateClick();
         TestTrue(TEXT("the session is playing"), MtoUGetSessionCachePlaybackView().State == EMtoUCacheState::Playing);
+
+        const TSharedRef<SEditableTextBox> SeekInput = StaticCastSharedRef<SEditableTextBox>(*SeekField);
+        SeekInput->SetText(FText::FromString(TEXT("999")));
+        Seek->SimulateClick();
+        Panel->SlatePrepass(1.0f);
+        const FString SeekRefusalRaw = TEXT("Seek to Maya source frame 999 was refused. Cached range: -2 to -1.\n"
+            "CACHE_SEEK_INVALID: source frame 999 is not a sampled frame of the current cache (-2..-1).");
+        TestTrue(TEXT("out-of-range seek has localized and copyable diagnostics"),
+            FindText(Panel.ToSharedRef(), TEXT("[CACHE_SEEK_INVALID] 无法定位到指定源帧")).IsValid()
+                && MtoUBuildFullDiagnosticsReport(Fixture.World).Contains(SeekRefusalRaw));
+
+        SeekInput->SetText(FText::FromString(TEXT("-2")));
+        Seek->SimulateClick();
+        Panel->SlatePrepass(1.0f);
+        const FMtoUCachePlaybackView Positioned = MtoUGetSessionCachePlaybackView();
+        TestTrue(TEXT("the valid seek holds the requested cached pose"),
+            Positioned.State == EMtoUCacheState::Paused && Positioned.bPositionedBySeek
+                && Positioned.bHasAppliedSourceFrame && Positioned.CurrentSourceFrame == -2);
+        TestTrue(TEXT("the successful seek clears the visible refusal"),
+            MtoUGetLastEditorActionDiagnostic().ActiveRecord.IsEmpty()
+                && !FindText(Panel.ToSharedRef(), TEXT("[CACHE_SEEK_INVALID]")).IsValid());
+        const FString Report = MtoUBuildFullDiagnosticsReport(Fixture.World);
+        const int32 RefusalPosition = Report.Find(SeekRefusalRaw, ESearchCase::CaseSensitive);
+        TestTrue(TEXT("the report retains the complete original seek refusal once"),
+            RefusalPosition != INDEX_NONE
+                && RefusalPosition == Report.Find(SeekRefusalRaw, ESearchCase::CaseSensitive, ESearchDir::FromEnd));
+
+        const TSharedPtr<SButton> Resume = FindButton(Panel.ToSharedRef(), TEXT("继续"));
+        if (!TestTrue(TEXT("the held pose can resume"), Resume.IsValid() && Resume->IsEnabled())) { return false; }
+        Resume->SimulateClick();
     }
     if (!Reopen()) { return false; }
     TestTrue(TEXT("reopening retains the active cache"),
@@ -673,6 +719,22 @@ bool FMtoUPanelConsistency::RunTest(const FString&)
     if (!Actor || !Fixture.Connect(*this)) { return false; }
     const TSharedRef<SWidget> Panel = FMtoUPanel::CreateWidget();
     FMtoULiveLinkActorDetails::FStatusPresenter Details(Actor);
+    FSocket* Second = Fixture.OpenPeer();
+    if (!TestNotNull(TEXT("a second peer reaches the active listener"), Second)) { return false; }
+    const bool bRefused = Fixture.Wait([]()
+    {
+        return MtoUGetPanelSessionView().LastConnectionRefusal.Code == TEXT("SECOND_CLIENT_REJECTED");
+    });
+    Fixture.ClosePeer(Second);
+    if (!TestTrue(TEXT("the listener reports the second peer refusal"), bRefused)) { return false; }
+
+    const FMtoUPanelSessionView AfterRefusal = MtoUGetPanelSessionView();
+    const FMtoULiveLinkActorDetails::FStatusView Connected = FMtoULiveLinkActorDetails::MakeStatusView(Actor);
+    TestTrue(TEXT("the refused connection is not attributed to the connected actor"),
+        AfterRefusal.bConnected && Actor->GetConnectionState() == EMtoUConnectionState::Connected
+            && Connected.DiagnosticCode != TEXT("SECOND_CLIENT_REJECTED")
+            && !Connected.Summary.ToString().Contains(TEXT("SECOND_CLIENT_REJECTED")));
+
     const auto CheckBoth = [&](const TCHAR* Code)
     {
         FMtoUPanel::RefreshWidgetForTesting(Panel.Get());
@@ -695,6 +757,45 @@ bool FMtoUPanelConsistency::RunTest(const FString&)
     const FString Raw(TEXT("opaque technical error, unchanged across diagnostic code updates"));
     Actor->SetConnectionState(EMtoUConnectionState::Error, Raw, TEXT("SKELETON_MISMATCH"));
     CheckBoth(TEXT("SKELETON_MISMATCH"));
+    {
+        FDetailsViewArgs Args;
+        Args.bHideSelectionTip = true;
+        Args.bLockable = false;
+        Args.bUpdatesFromSelection = false;
+        FPropertyEditorModule& PropertyEditor =
+            FModuleManager::LoadModuleChecked<FPropertyEditorModule>(TEXT("PropertyEditor"));
+        const TSharedRef<IDetailsView> DetailsView = PropertyEditor.CreateDetailView(Args);
+        DetailsView->SetObject(Actor);
+        DetailsView->SlatePrepass(1.0f);
+
+        // Generate the visible table rows without painting or opening a window.
+        const FGeometry Geometry = FGeometry::MakeRoot(FVector2D(640.0, 2048.0), FSlateLayoutTransform());
+        const double Time = FPlatformTime::Seconds();
+        DetailsView->Tick(Geometry, Time, 1.0f / 60.0f);
+        for (const TSharedRef<SWidget>& Widget : PanelWidgets(DetailsView))
+        {
+            if (Widget->GetType() == FName(TEXT("SDetailTree")))
+            {
+                Widget->Tick(Geometry, Time, 1.0f / 60.0f);
+                break;
+            }
+        }
+
+        const FString Heading = TEXT("[SKELETON_MISMATCH] 骨架与 Unreal Skeletal Mesh 不匹配");
+        const FString Explanation = TEXT("部分骨骼无法对应到 UE 的角色组成。");
+        const auto CheckTooltip = [&](const TSharedRef<SWidget>& Root, const TCHAR* Surface)
+        {
+            const TSharedPtr<STextBlock> Status = FindText(Root, Heading);
+            const TSharedPtr<IToolTip> Tip = Status ? Status->GetToolTip() : nullptr;
+            TestTrue(FString::Printf(TEXT("%s actor status hover contains the coded Chinese title and explanation"), Surface),
+                Tip && FindText(Tip->GetContentWidget(), Heading)
+                    && FindText(Tip->GetContentWidget(), Explanation));
+            TestTrue(FString::Printf(TEXT("%s actor status hover hides the original technical detail"), Surface),
+                Tip && !FindText(Tip->GetContentWidget(), Raw));
+        };
+        CheckTooltip(Panel, TEXT("Standalone panel"));
+        CheckTooltip(DetailsView, TEXT("Details view"));
+    }
     const FText FirstTitle = Details.Get().Summary;
     const FText FirstNextStep = Details.Get().NextStep;
     Actor->SetConnectionState(EMtoUConnectionState::Error, Raw, TEXT("INVALID_BINDING"));
@@ -708,6 +809,20 @@ bool FMtoUPanelConsistency::RunTest(const FString&)
     const uint64 PreviousRevision = MtoUGetPanelSessionView().DiagnosticRevision;
     Fixture.Source->RecordLinkageRefusal(TEXT("MODE_CONFLICT"), Raw);
     CheckBoth(TEXT("MODE_CONFLICT"));
+    const FString RefusalTitle = TEXT("[SECOND_CLIENT_REJECTED] Unreal 已连接另一个 Maya");
+    const TSharedPtr<STextBlock> Recent = FindText(Panel, RefusalTitle);
+    const TSharedPtr<IToolTip> RecentTip = Recent ? Recent->GetToolTip() : nullptr;
+    TestTrue(TEXT("the panel recent diagnostics show both the main diagnosis and the localized second client refusal"),
+        Recent && Recent->GetText().ToString().Contains(TEXT("[MODE_CONFLICT]"))
+            && RecentTip && FindText(RecentTip->GetContentWidget(), RefusalTitle)
+            && FindText(RecentTip->GetContentWidget(), TEXT("同一时间只能使用一个 Maya 会话。"))
+            && !FindText(RecentTip->GetContentWidget(), AfterRefusal.LastConnectionRefusal.RawMessage));
+    const FString Report = MtoUBuildFullDiagnosticsReport(Fixture.World);
+    TestTrue(TEXT("the complete report preserves both original messages"),
+        Report.Contains(TEXT("会话诊断：[MODE_CONFLICT]")) && Report.Contains(Raw)
+            && Report.Contains(TEXT("连接拒绝：[SECOND_CLIENT_REJECTED]"))
+            && !AfterRefusal.LastConnectionRefusal.RawMessage.IsEmpty()
+            && Report.Contains(AfterRefusal.LastConnectionRefusal.RawMessage));
     TestTrue(TEXT("runtime report revision advanced while actor state and detail stayed the same"),
         MtoUGetPanelSessionView().DiagnosticRevision > PreviousRevision
             && Actor->GetConnectionState() == EMtoUConnectionState::Connected
@@ -759,8 +874,8 @@ bool FMtoUPanelDiagnosticsLocalization::RunTest(const FString&)
     const uint64 PreviousRevision = MtoUGetLastEditorActionDiagnostic().Revision;
     FMtoUPanel::EndPreview();
     const auto& Refusal = MtoUGetLastEditorActionDiagnostic();
-    const FString RefusalRaw = Refusal.Record.RawDetails;
-    TestEqual(TEXT("end preview with no connection records the source refusal"), Refusal.Record.Code,
+    const FString RefusalRaw = Refusal.ActiveRecord.RawDetails;
+    TestEqual(TEXT("end preview with no connection records the source refusal"), Refusal.ActiveRecord.Code,
         FString(TEXT("NO_ACTIVE_SESSION")));
     TestTrue(TEXT("editor action has original details and advances the revision"),
         !RefusalRaw.IsEmpty() && Refusal.Revision > PreviousRevision);
@@ -1111,4 +1226,3 @@ bool FMtoUPanelLayoutPersistVerify::RunTest(const FString&)
 }
 
 #endif
-

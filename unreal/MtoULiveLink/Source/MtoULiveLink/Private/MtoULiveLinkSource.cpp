@@ -596,6 +596,16 @@ bool FMtoULiveLinkSource::SeekActorCachedPlayback(const AMtoULiveLinkActor& Acto
     const FMtoUCacheTransition Transition = CacheSession.SeekLocalPlayback(SourceFrame);
     if (Transition.bAccepted)
     {
+        // A corrected seek resolves the prior seek warning for this session.
+        {
+            FScopeLock Lock(&DiagnosticMutex);
+            if (LastDiagnostic.SessionId == GameThreadSession && LastDiagnostic.Source == TEXT("Cache")
+                && (LastDiagnostic.Code == TEXT("CACHE_SEEK_INVALID") || LastDiagnostic.Code == TEXT("CACHE_SEEK_FAILED")))
+            {
+                LastDiagnostic = {};
+                ++DiagnosticRevision;
+            }
+        }
         ApplyCacheTransitionOnGameThread(GameThreadSession, Transition);
     }
     else if (!Transition.ErrorCode.IsEmpty())

@@ -122,10 +122,12 @@ FMtoUPanelSessionView FMtoULiveLinkSource::GetPanelSessionView() const
         View.ListenerErrorCode = ListenerErrorCode;
         View.ListenerRawError = ListenerRawError;
         View.Phase = PanelPhase;
+        View.PrimarySessionId = LatestSessionId;
         View.bConnected = View.bSourceActive && PanelPhase == EMtoUSessionPhase::Connected;
         View.TimeControl.bConnected = View.bConnected;
         View.bEverConnected = bEverConnected;
         View.LastDiagnostic = LastDiagnostic;
+        View.LastConnectionRefusal = LastConnectionRefusal;
         View.LastEndReason = LastEndReason;
         View.MayaPluginVersion = MayaPluginVersion;
         View.DiagnosticRevision = DiagnosticRevision;
@@ -251,10 +253,14 @@ void FMtoULiveLinkSource::NotePanelObjectsChanged(uint64 SessionId)
 void FMtoULiveLinkSource::RecordDiagnostic(const FMtoUDiagnosticRecord& Record, bool bRejectedSecondary)
 {
     FScopeLock Lock(&DiagnosticMutex);
-    if ((bRejectedSecondary || Record.SessionId == LatestSessionId)
-        && Record.SessionId >= LastDiagnostic.SessionId && !SameDiagnostic(Record, LastDiagnostic))
+    if (!bRejectedSecondary && Record.SessionId != LatestSessionId)
     {
-        LastDiagnostic = Record;
+        return;
+    }
+    FMtoUDiagnosticRecord& Latest = bRejectedSecondary ? LastConnectionRefusal : LastDiagnostic;
+    if (Record.SessionId >= Latest.SessionId && !SameDiagnostic(Record, Latest))
+    {
+        Latest = Record;
         ++DiagnosticRevision;
     }
 }
@@ -275,12 +281,7 @@ void FMtoULiveLinkSource::RecordSessionEnd(const FMtoUDiagnosticRecord& Record, 
     bLastEndReasonExplicit = bExplicit;
     PanelPhase = Record.Severity == EMtoUDiagnosticSeverity::Error
         ? EMtoUSessionPhase::Error : EMtoUSessionPhase::Ended;
-    // A refused second client may be the newest diagnostic even while the
-    // main client still owns the phase and its own end reason.
-    if (Record.SessionId >= LastDiagnostic.SessionId)
-    {
-        LastDiagnostic = Record;
-    }
+    LastDiagnostic = Record;
     ++DiagnosticRevision;
 }
 

@@ -68,11 +68,13 @@ struct MTOULIVELINK_API FMtoUPanelSessionView
     FString ListenerErrorCode;
     FString ListenerRawError;
     EMtoUSessionPhase Phase = EMtoUSessionPhase::Idle;
+    uint64 PrimarySessionId = 0;
     bool bConnected = false;
     bool bEverConnected = false;
     FMtoUTimeControlView TimeControl;
     TArray<FMtoUSessionObjectSummary> Objects;
     FMtoUDiagnosticRecord LastDiagnostic;
+    FMtoUDiagnosticRecord LastConnectionRefusal;
     FMtoUDiagnosticRecord LastEndReason;
     FString UnrealPluginVersion;
     int32 ProtocolVersion = 0;

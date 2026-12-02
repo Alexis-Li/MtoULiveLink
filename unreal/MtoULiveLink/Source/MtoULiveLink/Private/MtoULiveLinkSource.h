@@ -588,6 +588,7 @@ private:
     uint64 DiagnosticRevision = 0;
     uint64 LatestSessionId = 0; // Only attempts that own the primary socket.
     FMtoUDiagnosticRecord LastDiagnostic;
+    FMtoUDiagnosticRecord LastConnectionRefusal;
     FMtoUDiagnosticRecord LastEndReason;
     uint64 LastEndReasonSessionId = 0;
     bool bLastEndReasonExplicit = false;

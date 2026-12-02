@@ -26,12 +26,14 @@ TArray<FString> MtoUKnownDiagnosticCodes();
 
 struct FMtoUEditorActionDiagnostic
 {
-    FMtoUDiagnosticRecord Record;
+    FMtoUDiagnosticRecord ActiveRecord;
+    FMtoUDiagnosticRecord LastRefusalRecord;
     uint64 Revision = 0;
 };
 
 void MtoURecordEditorActionDiagnostic(
     const FString& Code, const FString& RawDetails, EMtoUDiagnosticSeverity Severity = EMtoUDiagnosticSeverity::Error);
+void MtoUDismissEditorActionDiagnostic();
 void MtoUClearEditorActionDiagnostic();
 const FMtoUEditorActionDiagnostic& MtoUGetLastEditorActionDiagnostic();
 void MtoUReportEditorActionResult(bool bSucceeded, const FString& Code, const FString& RawDetails);
@@ -65,4 +67,3 @@ FString MtoUBuildFullDiagnosticsReport(const FMtoUSetupCheckInput& Input,
     const FMtoUCachePlaybackView& Cache, const FMtoULinkageView& Linkage,
     const TOptional<FMtoURealtimeMetrics>& Metrics);
 FString MtoUBuildFullDiagnosticsReport(UWorld* World);
-

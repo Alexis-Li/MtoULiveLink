@@ -4798,6 +4798,7 @@ bool FMtoUSourceSocketFlowTest::RunTest(const FString& Parameters)
         && FromUtf8(Payload).Contains(TEXT("\"accepted_morph_count\":0")));
     TestTrue(TEXT("complete negotiation requests background updates"), Source->GetTimeControlView().bConnected);
 
+    const FMtoUPanelSessionView BeforeSecondary = Source->GetPanelSessionView();
     FSocket* Second = ConnectLoopback(*SocketSubsystem, Port);
     TestNotNull(TEXT("second TCP client reaches listener"), Second);
     Payload.Reset();
@@ -4806,6 +4807,14 @@ bool FMtoUSourceSocketFlowTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("second client rejection is actionable"),
         FromUtf8(Payload).Contains(TEXT("already has a Maya client")));
     DestroySocket(*SocketSubsystem, Second);
+    const FMtoUPanelSessionView AfterSecondary = Source->GetPanelSessionView();
+    TestTrue(TEXT("the second client records only a connection refusal"),
+        AfterSecondary.bConnected && AfterSecondary.PrimarySessionId == BeforeSecondary.PrimarySessionId
+            && AfterSecondary.LastConnectionRefusal.Code == TEXT("SECOND_CLIENT_REJECTED")
+            && AfterSecondary.LastConnectionRefusal.SessionId > AfterSecondary.PrimarySessionId
+            && AfterSecondary.LastDiagnostic.Code == BeforeSecondary.LastDiagnostic.Code
+            && AfterSecondary.LastDiagnostic.SessionId == BeforeSecondary.LastDiagnostic.SessionId
+            && AfterSecondary.DiagnosticRevision > BeforeSecondary.DiagnosticRevision);
 
     const FLiveLinkSubjectKey SubjectKey(SourceGuid, FName(TEXT("MtoU_Character")));
     const TArray<uint8> ReferencePoseFrame = Packet(FString::Printf(
@@ -4868,6 +4877,12 @@ bool FMtoUSourceSocketFlowTest::RunTest(const FString& Parameters)
             && Animation->Transforms[0].GetTranslation().Equals(FVector(1.0, 2.0, 3.0));
     });
     TestTrue(TEXT("following valid frame is evaluated after the non-finite frame"), bEvaluated);
+    const FMtoUPanelSessionView AfterDrop = Source->GetPanelSessionView();
+    TestTrue(TEXT("the primary frame drop still updates the main diagnostic after a secondary refusal"),
+        AfterDrop.bConnected && AfterDrop.LastDiagnostic.Code == TEXT("FRAME_DROPPED")
+            && AfterDrop.LastDiagnostic.SessionId == AfterSecondary.PrimarySessionId
+            && AfterDrop.LastConnectionRefusal.Code == TEXT("SECOND_CLIENT_REJECTED")
+            && AfterDrop.LastConnectionRefusal.SessionId == AfterSecondary.LastConnectionRefusal.SessionId);
     if (bEvaluated)
     {
         const FLiveLinkAnimationFrameData* Animation =
@@ -19902,9 +19917,10 @@ bool FMtoUPanelDiagnosticsTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("a concurrent connection is refused"), Secondary.ReadReply(TEXT("error"), WireError));
     const FMtoUPanelSessionView AfterSecondary = MtoUGetPanelSessionView();
     TestTrue(TEXT("a secondary attempt has its own id and leaves the main session connected"),
-        AfterSecondary.LastDiagnostic.Code == TEXT("SECOND_CLIENT_REJECTED")
-            && AfterSecondary.LastDiagnostic.SessionId > static_cast<uint64>(Primary.SessionId)
-            && AfterSecondary.bConnected && AfterSecondary.LastEndReason.IsEmpty() && AfterSecondary.Objects.Num() == 1);
+        AfterSecondary.LastConnectionRefusal.Code == TEXT("SECOND_CLIENT_REJECTED")
+            && AfterSecondary.LastConnectionRefusal.SessionId > static_cast<uint64>(Primary.SessionId)
+            && AfterSecondary.bConnected && AfterSecondary.LastDiagnostic.IsEmpty()
+            && AfterSecondary.LastEndReason.IsEmpty() && AfterSecondary.Objects.Num() == 1);
     Primary.Drop();
     TestTrue(TEXT("the transport close is observed"), F.WaitSessionOver());
     const FMtoUPanelSessionView Interrupted = MtoUGetPanelSessionView();
@@ -19913,8 +19929,11 @@ bool FMtoUPanelDiagnosticsTest::RunTest(const FString& Parameters)
             && Interrupted.LastEndReason.SessionId == static_cast<uint64>(Primary.SessionId)
             && Interrupted.Phase == EMtoUSessionPhase::Ended && Interrupted.bEverConnected
             && !Interrupted.bConnected && Interrupted.Objects.IsEmpty());
-    TestEqual(TEXT("the older main session end does not overwrite the newer diagnostic"),
-        Interrupted.LastDiagnostic.SessionId, AfterSecondary.LastDiagnostic.SessionId);
+    TestTrue(TEXT("the main session end updates its own diagnostic and retains the connection refusal"),
+        Interrupted.LastDiagnostic.Code == Interrupted.LastEndReason.Code
+            && Interrupted.LastDiagnostic.SessionId == Interrupted.LastEndReason.SessionId
+            && Interrupted.LastConnectionRefusal.Code == AfterSecondary.LastConnectionRefusal.Code
+            && Interrupted.LastConnectionRefusal.SessionId == AfterSecondary.LastConnectionRefusal.SessionId);
 
     FMtoUSessionEndMaya PeerStop(F);
     if (!PeerStop.Connect(*this, true)) { return false; }

@@ -36,4 +36,3 @@ public:
     static void RefreshWidgetForTesting(SWidget& Widget);
 #endif
 };
-
