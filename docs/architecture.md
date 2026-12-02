@@ -56,6 +56,9 @@ Maya 与 Unreal 分别安装，通过线上协议和离线相机包协作，各�
 | `MtoULiveLinkEditor` / `MtoULiveLinkPreview.cpp`、`MtoUDriverGarmentSurface.*` | 编辑器预览生成及 Driver garment surface 解析 |
 | `MtoULiveLinkEditor` / `MtoULinkageEditor.*` | 编辑器联动边界 |
 | `MtoULiveLinkEditor` / `MtoUShotPackage.*` | 离线相机包的结构、指纹、序列化、校验和文件写入 |
+| `MtoULiveLinkEditor` / `MtoUSequenceCameraSampler.*` | 序列求值、逐帧镜头和关卡世界相机采样，供相机包导出与联动共用 |
+| `MtoULiveLinkEditor` / `MtoUShotSceneExport.*` | 已加载关卡的几何选择、三角面统计、编辑器选择恢复与场景 FBX 导出 |
+| `MtoULiveLinkEditor` / `MtoUShotExportWindow.*` | Sequencer 工具栏和独立面板的相机包导出入口；窗口管理目录、分辨率和场景选项 |
 | `MtoULiveLinkEditor` / `MtoUPanel.*` | 工具菜单和可停靠面板，读会话快照并调用会话级操作 |
 | `MtoULiveLinkEditor` / `MtoUSetupCheck.*` | 当前编辑器关卡的 Binding Actor、首次设置判断、选中与定位 |
 | `MtoULiveLinkEditor` / `MtoUDiagnostics.*` | 共享状态显示、错误码中文词典、界面操作诊断与完整诊断复制 |

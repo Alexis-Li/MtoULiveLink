@@ -1,4 +1,4 @@
-﻿// Copyright (C) 2026 Alexis-Li
+// Copyright (C) 2026 Alexis-Li
 // SPDX-License-Identifier: GPL-3.0-only
 // Licensed under the GPL with additional terms; see NOTICE.
 #include "MtoUDiagnostics.h"
@@ -6,6 +6,7 @@
 #include "MtoULinkage.h"
 #include "MtoUCharacterComposition.h"
 #include "MtoUSetupCheck.h"
+#include "MtoUShotPackage.h"
 
 #include "Internationalization/Regex.h"
 
@@ -154,6 +155,40 @@ const TMap<FString, FDiagnosticText>& DiagnosticTexts()
             "预览仅显示两端匹配的表情。", "请点击「复制完整诊断」查看 Morph 覆盖情况。"),
         MTOU_DIAGNOSTIC(REMOVE_SECONDARY_REFUSED, "无法移除副对象",
             "当前会话状态不允许移除副对象。", "请等待当前操作完成；若仍失败，请复制完整诊断。"),
+        MTOU_DIAGNOSTIC(SHOT_EXPORT_NO_SEQUENCE, "未打开可导出的 Level Sequence",
+            "相机包从当前打开的序列读取镜头。", "请在 Sequencer 中打开要导出的 Level Sequence，再打开导出窗口。"),
+        MTOU_DIAGNOSTIC(SHOT_EXPORT_NO_CAMERA_CUT, "序列没有可用的镜头切换",
+            "播放范围内没有找到可求值的镜头切换。", "请检查 Camera Cuts 轨道、镜头范围和相机绑定。"),
+        MTOU_DIAGNOSTIC(SHOT_EXPORT_UNCOVERED_FRAMES, "有些帧没有镜头覆盖",
+            "播放范围内每个显示帧都需要一个正在生效的镜头。", "请补齐镜头切换轨道的空档，或把播放范围缩到有效镜头内。"),
+        MTOU_DIAGNOSTIC(SHOT_EXPORT_ORTHOGRAPHIC_CAMERA, "有镜头使用正交相机",
+            "相机包只支持透视相机。", "请把该镜头改成透视投影，再导出相机包。"),
+        MTOU_DIAGNOSTIC(SHOT_EXPORT_INVALID_CAMERA, "镜头相机参数无效",
+            "相机的画幅、镜头或相机绑定无法用于导出。", "请检查镜头切换绑定，以及相机的感光器尺寸、焦距和裁剪设置。"),
+        MTOU_DIAGNOSTIC(SHOT_EXPORT_INVALID_RESOLUTION, "输出分辨率无效",
+            "画面宽度和高度都必须是大于零的整数。", "请填入有效的像素尺寸，如 1920 × 1080。"),
+        MTOU_DIAGNOSTIC(SHOT_EXPORT_EVALUATION_UNAVAILABLE, "无法求值当前序列",
+            "序列当前没有可用的编辑器关卡或完整的播放范围。", "请确认播放范围有效，并在对应关卡中重新打开序列。"),
+        MTOU_DIAGNOSTIC(SHOT_EXPORT_SCENE_EMPTY, "请勾选要导出的场景对象",
+            "已启用「同时导出场景」，目前没有选中的可导出对象。", "请在场景列表勾选对象。仅需镜头时可关闭「同时导出场景」。"),
+        MTOU_DIAGNOSTIC(SHOT_EXPORT_SCENE_CHANGED, "已勾选的场景对象发生变化",
+            "某个对象已被移除或已无法导出。", "请重新打开导出窗口，再勾选当前关卡中的对象。"),
+        MTOU_DIAGNOSTIC(SHOT_EXPORT_PATH_UNWRITABLE, "无法写入相机包目录",
+            "目录不可写，或同名文件夹已被其他内容占用。", "请检查保存目录权限及已有文件，或选择另一个保存根目录。"),
+        MTOU_DIAGNOSTIC(SHOT_EXPORT_FBX_FAILED, "场景 FBX 导出失败",
+            "Unreal 未能写出所选场景对象的 FBX。", "请确认所选子关卡可编辑、磁盘上有可用空间，再重试。详情可在「复制完整诊断」中查看。"),
+        MTOU_DIAGNOSTIC(SHOT_PACKAGE_SCHEMA_UNSUPPORTED, "相机包版本不受支持",
+            "当前工具无法识别目录中的相机包版本。", "请选择另一个保存根目录，或使用匹配的插件版本。"),
+        MTOU_DIAGNOSTIC(SHOT_PACKAGE_MISSING_FIELD, "相机包缺少必要数据",
+            "序列生成的数据缺少相机包所需的信息。", "请检查序列和镜头参数；若仍失败，请复制完整诊断。"),
+        MTOU_DIAGNOSTIC(SHOT_PACKAGE_INVALID_FIELD, "相机包中的序列或镜头数据无效",
+            "有些帧的镜头、画幅或来源信息无法写入相机包。", "请检查序列和相机参数；若仍失败，请复制完整诊断。"),
+        MTOU_DIAGNOSTIC(SHOT_PACKAGE_DUPLICATE_SHOT, "相机包中有重复的镜头身份",
+            "当前数据无法将每段镜头与它的相机绑定对应。", "请检查镜头切换片段及其相机绑定；若仍失败，请复制完整诊断。"),
+        MTOU_DIAGNOSTIC(SHOT_PACKAGE_NON_CONTIGUOUS_FRAMES, "相机包的帧数据不连续",
+            "相机包缺少播放范围中的部分帧。", "请检查播放范围和镜头切换的覆盖情况，再导出。"),
+        MTOU_DIAGNOSTIC(SHOT_PACKAGE_ORTHOGRAPHIC_CAMERA, "有镜头使用正交相机",
+            "相机包只支持透视相机。", "请把该镜头改成透视投影，再导出相机包。"),
         MTOU_DIAGNOSTIC(BONE_NAME_MAPPING, "UE 已自动映射重名骨骼",
             "本次连接使用已确定的骨骼映射。", "请复制完整诊断查看映射。"),
     };
@@ -278,6 +313,18 @@ void MtoUReportEditorActionResult(bool bSucceeded, const FString& Code, const FS
 
 namespace MtoUDiagnostics
 {
+FText ShotExportSummary(const FMtoUShotPackageData& Package, const FString& Directory)
+{
+    const FFrameRate Rate = Package.Source.DisplayRate;
+    const auto FrameNumber = [](int32 Value) { return FText::AsNumber(Value, &FNumberFormattingOptions::DefaultNoGrouping()); };
+    const FText RateText = Rate.Denominator == 1 ? FrameNumber(Rate.Numerator)
+        : FText::Format(LOCTEXT("ShotFractionalRate", "{0}/{1}"), FrameNumber(Rate.Numerator), FrameNumber(Rate.Denominator));
+    return FText::Format(LOCTEXT("ShotExportSummary", "已导出 {0} 个镜头 · 第 {1}–{2} 帧 · {3} fps · {4}"),
+        FText::AsNumber(Package.Shots.Num()), FrameNumber(Package.Source.PlaybackRange.StartFrame),
+        FrameNumber(Package.Source.PlaybackRange.EndFrame), RateText, FText::FromString(Directory));
+}
+
+
 FText SessionConnection(const FMtoUPanelSessionView& Session)
 {
     switch (Session.Phase)

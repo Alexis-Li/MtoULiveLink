@@ -1,4 +1,4 @@
-﻿// Copyright (C) 2026 Alexis-Li
+// Copyright (C) 2026 Alexis-Li
 // SPDX-License-Identifier: GPL-3.0-only
 // Licensed under the GPL with additional terms; see NOTICE.
 #include "MtoUPanel.h"
@@ -7,6 +7,7 @@
 #include "MtoULinkage.h"
 #include "MtoULinkageEditor.h"
 #include "MtoUSetupCheck.h"
+#include "MtoUShotExportWindow.h"
 
 #include "Framework/Application/SlateApplication.h"
 #include "Framework/Docking/TabManager.h"
@@ -120,7 +121,16 @@ public:
                         + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 6.0f)
                         [WrappedText(LOCTEXT("Tools", "工具入口"), true)]
                         + SVerticalBox::Slot().AutoHeight()
-                        [WrappedText(LOCTEXT("Reserved", "相机导出（#40）和 Sequence 联动（#50）将在这里接入，当前暂未开放。"))])
+                        [
+                            SNew(SButton).Tag("MtoUOpenShotExport").Text(LOCTEXT("ShotExport", "导出相机到 Maya…"))
+                            .OnClicked_Lambda([]()
+                            {
+                                MtoUShotExportWindow::OpenFromPanel();
+                                return FReply::Handled();
+                            })
+                        ]
+                        + SVerticalBox::Slot().AutoHeight().Padding(0, 6, 0, 0)
+                        [WrappedText(LOCTEXT("Reserved", "Sequence 联动（#50）将在这里接入，当前暂未开放。"))])
                 ]
             ]
         ];
