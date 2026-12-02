@@ -27,6 +27,8 @@ MTOULIVELINK_API void MtoUSetLinkageHooks(const FMtoULinkageHooks& Hooks);
 /** Pair the actor's Binding with one Maya object id. */
 MTOULIVELINK_API bool MtoUPairLinkageTarget(
     const AMtoULiveLinkActor& Actor, const FString& ObjectId, FString& OutError);
+MTOULIVELINK_API bool MtoUPairLinkageTarget(
+    const AMtoULiveLinkActor& Actor, const FString& ObjectId, FString& OutError, FString& OutErrorCode);
 
 /** Drop the actor's pairing; a running session keeps its negotiated set. */
 MTOULIVELINK_API void MtoUClearLinkageTarget(const AMtoULiveLinkActor& Actor);
@@ -42,6 +44,7 @@ MTOULIVELINK_API AMtoULiveLinkActor* MtoUFindLinkagePairedActor(const FString& O
  * are restored and Maya continues with the primary character only.
  */
 MTOULIVELINK_API bool MtoURequestRemoveSecondaryObject(FString& OutError);
+MTOULIVELINK_API bool MtoURequestRemoveSecondaryObject(FString& OutError, FString& OutErrorCode);
 
 /** Current status snapshot for the panel and the editor pump. */
 MTOULIVELINK_API FMtoULinkageView MtoUGetLinkageView();
@@ -57,7 +60,10 @@ MTOULIVELINK_API void MtoUResetLinkageScheduleStats();
 
 /** Enter the linkage mode; the editor must have taken over the target first. */
 MTOULIVELINK_API bool MtoURequestLinkageEnter(int32 ModeRevision, FString& OutError);
+MTOULIVELINK_API bool MtoURequestLinkageEnter(int32 ModeRevision, FString& OutError, FString& OutErrorCode);
 
 /** Leave the linkage mode for `realtime` or `end`. */
 MTOULIVELINK_API bool MtoURequestLinkageLeave(
     const FString& Target, int32 ModeRevision, FString& OutError);
+MTOULIVELINK_API bool MtoURequestLinkageLeave(
+    const FString& Target, int32 ModeRevision, FString& OutError, FString& OutErrorCode);

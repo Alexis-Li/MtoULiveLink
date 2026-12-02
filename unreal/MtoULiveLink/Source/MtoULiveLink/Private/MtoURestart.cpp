@@ -61,8 +61,26 @@ bool FMtoULiveLinkSource::ValidateSubjectsOnGameThread() const
 void FMtoULiveLinkSource::StopRestart(const FString& Code, const FString& Detail)
 {
     FScopeLock Lock(&RestartMutex);
+    const bool bWasActive = Restart.IsActive();
     Restart.Stop(Code, Detail);
+    if (bWasActive)
+    {
+        RecordSessionEnd({Restart.ActiveSession, Restart.Code, Restart.Detail, {},
+            EMtoUDiagnosticSeverity::Error, TEXT("Disconnect")});
+    }
     bRestartStatusDirty = true;
+}
+
+bool FMtoULiveLinkSource::ExpireRestartLocked()
+{
+    if (!Restart.Expire(RestartNow()))
+    {
+        return false;
+    }
+    RecordSessionEnd({Restart.ActiveSession, Restart.Code, Restart.Detail, {},
+        EMtoUDiagnosticSeverity::Error, TEXT("Disconnect")});
+    bRestartStatusDirty = true;
+    return true;
 }
 
 void FMtoULiveLinkSource::ReflectRestartOnGameThread()
@@ -81,13 +99,18 @@ void FMtoULiveLinkSource::ReflectRestartOnGameThread()
         {
             if (AMtoULiveLinkActor* Actor = Object.Actor.Get())
             {
-                Actor->SetConnectionState(Object.NegotiatedState);
+                const FMtoUDiagnosticRecord& Warning = Object.NegotiationWarning;
+                const FString Detail = Warning.RawDetails.IsEmpty()
+                    ? Warning.RawMessage : Warning.RawMessage + TEXT("\n") + Warning.RawDetails;
+                Actor->SetConnectionState(Object.NegotiatedState, Detail, Warning.Code);
                 Actor->NoteSessionStreaming();
             }
         }
         return;
     }
     const bool bStopped = Copy.Phase == FMtoURestartOperation::EPhase::Stopped;
+    const FMtoUDiagnosticRecord EndReason = bStopped
+        ? GetSessionEndReason(Copy.ActiveSession) : FMtoUDiagnosticRecord();
     FString Detail = bStopped ? Copy.Code + TEXT(": ") + Copy.Detail
         : TEXT("Reconnecting after inputs changed...");
     const FString Residual = LinkageSession.GetView().RecoveryResidual;
@@ -100,7 +123,8 @@ void FMtoULiveLinkSource::ReflectRestartOnGameThread()
         {
             Actor->SetConnectionState(bStopped
                 ? (Copy.Code == TEXT("RESTART_CANCELLED") ? EMtoUConnectionState::Disconnected : EMtoUConnectionState::Error)
-                : EMtoUConnectionState::Reconnecting, Detail);
+                : EMtoUConnectionState::Reconnecting, Detail,
+                bStopped && EndReason.Code.IsEmpty() ? Copy.Code : EndReason.Code);
         }
     }
 }
@@ -125,7 +149,13 @@ void FMtoULiveLinkSource::TickRestartOnGameThread()
         FScopeLock Lock(&RestartMutex);
         if (Restart.OldSession == Cleanup)
         {
-            if (!Residual.IsEmpty()) { Restart.Stop(TEXT("RECOVERY_REFUSED"), Residual); }
+            if (!Residual.IsEmpty())
+            {
+                Restart.Stop(TEXT("RECOVERY_REFUSED"), Residual);
+                RecordSessionEnd({Restart.ActiveSession, TEXT("RECOVERY_REFUSED"),
+                    TEXT("The original linkage writers could not be restored."), Residual,
+                    EMtoUDiagnosticSeverity::Error, TEXT("Linkage")});
+            }
             else { Restart.bRecovered = true; }
             bRestartStatusDirty = true;
         }
@@ -141,7 +171,7 @@ void FMtoULiveLinkSource::TickRestartOnGameThread()
     }
     {
         FScopeLock Lock(&RestartMutex);
-        if (Restart.Expire(RestartNow())) { bRestartStatusDirty = true; }
+        ExpireRestartLocked();
         if (Restart.Phase == FMtoURestartOperation::EPhase::Ending
             && Restart.bRecovered && Restart.PreparedRevision > 0
             && (Restart.SourceRevision == 0 || Restart.SourceRevision == Restart.PreparedRevision))
@@ -158,7 +188,7 @@ void FMtoULiveLinkSource::TickRestartOnGameThread()
 bool FMtoULiveLinkSource::IsRestartBlocked(uint64 SessionId)
 {
     FScopeLock Lock(&RestartMutex);
-    if (Restart.Expire(RestartNow())) { bRestartStatusDirty = true; }
+    ExpireRestartLocked();
     return Restart.ActiveSession == SessionId
         && (Restart.Phase == FMtoURestartOperation::EPhase::Stopped
             || Restart.Phase == FMtoURestartOperation::EPhase::Ending);

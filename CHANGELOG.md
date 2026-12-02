@@ -15,12 +15,14 @@ repository's issues.
 
 ### Added
 
+- Open the dockable **MtoU Live Link** panel from Unreal's **Window** menu to check setup, monitor Maya, and find Binding Actors without selecting one first. (#48)
 - Both archives now include `LICENSE` (GPL-3.0-only) and `NOTICE`, also shown under **关于** on Maya's **诊断** page and in Unreal's plugin entry. (#7)
 - Maya's **完整诊断** reports sampling times, actual send rate and both hosts' loaded versions; **诊断** shows measured Unreal pose application time and editor FPS in live preview; Unreal's **实时预览性能** and **复制完整诊断** include stage timings, pose update rate and editor FPS. (#45, #47)
 - Maya remembers character, second object, workflow, BlendShape transmission, popups, transmission limit and capture range per saved scene. (#47)
 
 ### Changed
 
+- Moved Unreal's cache controls to the **MtoU Live Link** panel. The panel and Binding Actor Details show Chinese diagnostics with error codes, and **复制完整诊断** includes the original technical details. (#48)
 - Reorganized the Maya panel into **连接**, **预览**, **相机** and **诊断** pages, with 15/20/24/30/60 fps **传输上限** in **预览** and selectable/copyable text in **完整诊断**. Follow Unreal's Level Sequence from **相机**. (#47)
 - Real-time Preview skips duplicate poses while the character is stationary. (#45)
 - **设置角色** now needs only the deformation root; visible skinned meshes determine the outfit and Display provides an optional label. Changes to outfit, workflow, **传递 BS** or character parts reconnect automatically for the same targets; after a stop or failure, click **连接**. (#46)

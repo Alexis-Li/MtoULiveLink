@@ -13,7 +13,7 @@
 #include "MtoULiveLinkActor.h"
 #include "MtoULinkageSession.h"
 #include "MtoULiveLinkProtocol.h"
-#include "MtoURealtimeMetrics.h"
+#include "MtoUPanelState.h"
 
 class AMtoULiveLinkActor;
 class UWorld;
@@ -109,6 +109,7 @@ struct FMtoUOutgoing
     bool bReady = false;
     FString ReadyObjectId;
     bool bSetComplete = false;
+    FMtoUDiagnosticRecord NegotiationWarning;
     // The object this reply removes from the set; once the packet reached the
     // socket, the worker no longer expects that object's frame rows.
     FString RemovedObjectId;
@@ -203,12 +204,14 @@ struct FMtoUExpectedDisplayPart
 struct FMtoUSessionObject
 {
     FString ObjectId;
+    FString Workflow;
     FLiveLinkSubjectKey SubjectKey;
     TWeakObjectPtr<AMtoULiveLinkActor> Actor;
     // The object was negotiated through an explicit pairing, not as the one
     // placed actor of the single-character workflow.
     bool bPairedAtNegotiation = false;
     EMtoUConnectionState NegotiatedState = EMtoUConnectionState::Connected;
+    FMtoUDiagnosticRecord NegotiationWarning;
     int32 ExpectedBoneCount = 0;
     int32 ExpectedCurveCount = 0;
     int32 NegotiatedRevision = 0;
@@ -309,12 +312,17 @@ public:
      * the linkage session; Game Thread only.
      */
     FMtoUTimeControlView GetTimeControlView() const;
+    FMtoUPanelSessionView GetPanelSessionView() const;
     TOptional<FMtoURealtimeMetrics> GetRealtimeMetrics(const AMtoULiveLinkActor& Actor) const;
+    TOptional<FMtoURealtimeMetrics> GetSessionRealtimeMetrics() const;
+    bool RequestEndPreview(FString& OutError, FString& OutErrorCode);
+    void RecordLinkageRefusal(const FString& Code, const FString& Error);
     void NoteRealtimeDisplayApplication(USkeletalMeshComponent& Display, uint64 Generation, double StartedSeconds);
     // Editor entry processes received controls before validating the request.
     bool RequestLinkageEnter(int32 ModeRevision, FString& OutError);
     // The same entry, with the refusal's wire code (such as CACHE_NOT_CLEARED).
     bool RequestLinkageEnter(int32 ModeRevision, FString& OutError, FString& OutCode);
+    bool RequestLinkageLeave(const FString& Target, int32 ModeRevision, FString& OutError, FString& OutCode);
     /**
      * The actor the connected session streams one object into, or null when
      * the session did not negotiate that object. Takeover and publishing use
@@ -356,6 +364,7 @@ private:
     friend class FMtoUControlBudgetTestAccess;
     friend class FMtoUSessionEndTestAccess;
     friend class FMtoURestartTestAccess;
+    friend class FMtoUPanelStateTestAccess;
     // Editor integration coverage for explicit refresh during a session.
     friend class FMtoURefreshEndsSessionTestAccess;
 #endif
@@ -465,15 +474,18 @@ private:
     // The end request for one worker session: the target the worker closes and
     // every later message, init and frame of it is refused. A session the
     // worker no longer holds is left alone.
-    void RequestSessionEndOnGameThread(uint64 SessionId,
-        EMtoUSessionEndReason Reason = EMtoUSessionEndReason::Failure);
+    bool RequestSessionEndOnGameThread(uint64 SessionId,
+        EMtoUSessionEndReason Reason = EMtoUSessionEndReason::Failure,
+        const FString& FailureDetail = FString());
     // Returns true when the operation handled the request or the requester is
     // outside its protected subjects. An admitted stream can negotiate again.
     bool HandleProtectedRestartEndRequest(EMtoUSessionEndReason Reason, bool bPinnedParticipant);
-    void ApplySessionEndLocked(uint64 SessionId, EMtoUSessionEndReason Reason);
+    void ApplySessionEndLocked(uint64 SessionId, EMtoUSessionEndReason Reason,
+        const FString& FailureDetail = FString());
     void TickRestartOnGameThread();
     bool IsRestartBlocked(uint64 SessionId);
     void StopRestart(const FString& Code, const FString& Detail);
+    bool ExpireRestartLocked();
     bool ValidateSubjectsOnGameThread() const;
     void CaptureSubjectsOnGameThread();
     void ReflectRestartOnGameThread();
@@ -482,7 +494,8 @@ private:
     // per-object part of the end contract, also used when only the second
     // object leaves the set.
     void ReleaseSessionObjectOnGameThread(
-        FMtoUSessionObject& Object, EMtoUConnectionState ActorState, bool bRemoveSubject = true);
+        FMtoUSessionObject& Object, EMtoUConnectionState ActorState, bool bRemoveSubject = true,
+        const FMtoUDiagnosticRecord& EndReason = FMtoUDiagnosticRecord());
     // A published group that will not be confirmed (cancelled, failed, mode
     // left) gives the subject back the last complete frame; the displays
     // follow once the subject holds it.
@@ -513,6 +526,15 @@ private:
     // gate synchronously without waiting for the worker to close.
     bool IsSessionPublishableOnGameThread(uint64 SessionId) const;
     void SetStatus(const FString& InStatus);
+    void SetListenerState(EMtoUListenerState State, uint16 Port, const FString& Error = FString());
+    void BeginPanelSession(uint64 SessionId, bool bReconnecting);
+    void NotePanelMayaVersion(uint64 SessionId, const FString& Version);
+    void SetPanelNegotiationPhase(uint64 SessionId, EMtoUSessionPhase Phase);
+    void NotePanelConnected(uint64 SessionId, const FMtoUDiagnosticRecord& Warning);
+    void NotePanelObjectsChanged(uint64 SessionId);
+    void RecordDiagnostic(const FMtoUDiagnosticRecord& Record, bool bRejectedSecondary = false);
+    void RecordSessionEnd(const FMtoUDiagnosticRecord& Record, bool bExplicit = true);
+    FMtoUDiagnosticRecord GetSessionEndReason(uint64 SessionId) const;
 
     struct FProtectedSubject
     {
@@ -552,6 +574,24 @@ private:
     TAtomic<bool> bStopRequested{false};
     TAtomic<bool> bSourceValid{true};
     TUniquePtr<FRunnableThread> Thread;
+    uint64 SessionCounter = 0; // Worker only, including across listener restarts.
+
+    // Leaf lock: never take RestartMutex or PendingMutex while holding it.
+    mutable FCriticalSection DiagnosticMutex;
+    EMtoUListenerState ListenerState = EMtoUListenerState::Starting;
+    uint16 BoundPort = 0;
+    FString ListenerErrorCode;
+    FString ListenerRawError;
+    EMtoUSessionPhase PanelPhase = EMtoUSessionPhase::Idle;
+    FString MayaPluginVersion;
+    bool bEverConnected = false;
+    uint64 DiagnosticRevision = 0;
+    uint64 LatestSessionId = 0; // Only attempts that own the primary socket.
+    FMtoUDiagnosticRecord LastDiagnostic;
+    FMtoUDiagnosticRecord LastConnectionRefusal;
+    FMtoUDiagnosticRecord LastEndReason;
+    uint64 LastEndReasonSessionId = 0;
+    bool bLastEndReasonExplicit = false;
 
     mutable FCriticalSection StatusMutex;
     FString Status;

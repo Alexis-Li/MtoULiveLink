@@ -1,0 +1,1228 @@
+﻿// Copyright (C) 2026 Alexis-Li
+// SPDX-License-Identifier: GPL-3.0-only
+// Licensed under the GPL with additional terms; see NOTICE.
+#if WITH_DEV_AUTOMATION_TESTS
+
+#include "MtoUDiagnostics.h"
+#include "MtoUGuiAcceptance.h"
+#include "MtoULinkage.h"
+#include "MtoULinkageEditor.h"
+#include "MtoULiveLinkBinding.h"
+#include "MtoULiveLinkSource.h"
+#include "MtoUPanel.h"
+#include "MtoUSetupCheck.h"
+
+#include "Editor.h"
+#include "Engine/Selection.h"
+#include "Engine/World.h"
+#include "Features/IModularFeatures.h"
+#include "Framework/Docking/LayoutService.h"
+#include "Framework/Docking/TabManager.h"
+#include "HAL/FileManager.h"
+#include "HAL/PlatformProcess.h"
+#include "IDetailsView.h"
+#include "ILiveLinkClient.h"
+#include "Interfaces/IMainFrameModule.h"
+#include "IPAddress.h"
+#include "LevelSequence.h"
+#include "LevelSequencePlayer.h"
+#include "Misc/App.h"
+#include "Misc/CommandLine.h"
+#include "MovieScene.h"
+#include "MovieSceneSection.h"
+#include "Tracks/MovieScene3DTransformTrack.h"
+#include "Misc/ConfigCacheIni.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Parse.h"
+#include "Misc/Paths.h"
+#include "Misc/ScopeExit.h"
+#include "Modules/ModuleManager.h"
+#include "PropertyEditorModule.h"
+#include "ReferenceSkeleton.h"
+#include "SocketSubsystem.h"
+#include "Sockets.h"
+#include "Widgets/Docking/SDockTab.h"
+#include "Widgets/Input/SButton.h"
+#include "Widgets/Input/SEditableTextBox.h"
+#include "Widgets/IToolTip.h"
+
+namespace
+{
+using ESetup = EMtoUSetupCheckStatus;
+
+FMtoULevelBindingEntry ValidEntry(const TCHAR* Path)
+{
+    FMtoULevelBindingEntry Entry;
+    Entry.ActorPath = Path;
+    Entry.ActorLabel = Path;
+    Entry.BindingName = TEXT("Binding");
+    Entry.PrimaryMeshName = TEXT("Driver");
+    Entry.bHasValidBinding = true;
+    return Entry;
+}
+
+TArray<TSharedRef<SWidget>> PanelWidgets(const TSharedRef<SWidget>& Root)
+{
+    TArray<TSharedRef<SWidget>> Widgets{Root};
+    for (int32 Index = 0; Index < Widgets.Num(); ++Index)
+    {
+        if (FChildren* Children = Widgets[Index]->GetChildren())
+        {
+            for (int32 Child = 0; Child < Children->Num(); ++Child)
+            {
+                Widgets.Add(Children->GetChildAt(Child));
+            }
+        }
+    }
+    return Widgets;
+}
+
+TArray<TSharedRef<STextBlock>> PanelTexts(const TSharedRef<SWidget>& Root)
+{
+    TArray<TSharedRef<STextBlock>> Texts;
+    for (const TSharedRef<SWidget>& Widget : PanelWidgets(Root))
+    {
+        if (Widget->GetType() == FName(TEXT("STextBlock")))
+        {
+            Texts.Add(StaticCastSharedRef<STextBlock>(Widget));
+        }
+    }
+    return Texts;
+}
+
+TSharedPtr<STextBlock> FindText(const TSharedRef<SWidget>& Root, const FString& Fragment)
+{
+    for (const TSharedRef<STextBlock>& Widget : PanelTexts(Root))
+    {
+        if (Widget->GetText().ToString().Contains(Fragment))
+        {
+            return Widget;
+        }
+    }
+    return nullptr;
+}
+
+TSharedPtr<SButton> FindButton(const TSharedRef<SWidget>& Root, const FString& Label, FName Tag = NAME_None)
+{
+    for (const TSharedRef<SWidget>& Widget : PanelWidgets(Root))
+    {
+        if (Widget->GetType() == FName(TEXT("SButton")) && (Tag == NAME_None || Widget->GetTag() == Tag)
+            && PanelTexts(Widget).ContainsByPredicate(
+            [&Label](const TSharedRef<STextBlock>& Text) { return Text->GetText().ToString() == Label; }))
+        {
+            return StaticCastSharedRef<SButton>(Widget);
+        }
+    }
+    return nullptr;
+}
+
+TSharedPtr<SDockTab> FindMtoUPanelTab()
+{
+    return FGlobalTabmanager::Get()->FindExistingLiveTab(FMtoUPanel::TabId);
+}
+
+class FPanelSessionFixture
+{
+public:
+    bool Start(FAutomationTestBase& Test)
+    {
+        if (!Test.TestNotNull(TEXT("editor is available"), GEditor)
+            || !Test.TestTrue(TEXT("Live Link client is available"),
+                IModularFeatures::Get().IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName)))
+        {
+            return false;
+        }
+        Sockets = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
+        if (!Test.TestNotNull(TEXT("socket subsystem"), Sockets)) { return false; }
+
+        TestCase = &Test;
+        Client = &IModularFeatures::Get().GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
+        Source = MakeShared<FMtoULiveLinkSource>(0);
+        PreviousSource = MtoUSetActiveSource(Source);
+        Client->AddSource(Source.ToSharedRef());
+
+        // The pairing registry survives source changes and editor world swaps.
+        for (const TCHAR* Role : {TEXT("character"), TEXT("secondary")})
+        {
+            if (AMtoULiveLinkActor* Actor = MtoUFindLinkagePairedActor(Role))
+            {
+                PreviousPairings.Emplace(FString(Role), Actor);
+                MtoUClearLinkageTarget(*Actor);
+            }
+        }
+
+        FWorldContext& Context = GEditor->GetEditorWorldContext();
+        PreviousWorld = Context.World();
+        World = UWorld::CreateWorld(EWorldType::Editor, false);
+        Context.SetCurrentWorld(World);
+        World->InitializeActorsForPlay(FURL());
+        return Test.TestTrue(TEXT("a dedicated loopback listener opens"),
+            Wait([]() { return MtoUGetPanelSessionView().ListenerState == EMtoUListenerState::Listening; }));
+    }
+
+    ~FPanelSessionFixture()
+    {
+        Disconnect();
+        if (Source)
+        {
+            Source->StopListener();
+            for (const TWeakObjectPtr<AMtoULiveLinkActor>& PairedActor : FixturePairings)
+            {
+                if (AMtoULiveLinkActor* Actor = PairedActor.Get())
+                {
+                    MtoUClearLinkageTarget(*Actor);
+                }
+            }
+            for (const TPair<FString, TWeakObjectPtr<AMtoULiveLinkActor>>& Pairing : PreviousPairings)
+            {
+                if (AMtoULiveLinkActor* Actor = Pairing.Value.Get())
+                {
+                    FString Error, Code;
+                    if (!MtoUPairLinkageTarget(*Actor, Pairing.Key, Error, Code))
+                    {
+                        TestCase->AddError(FString::Printf(TEXT("Could not restore pairing for '%s': [%s] %s"),
+                            *Pairing.Key, *Code, *Error));
+                    }
+                }
+            }
+            Client->RemoveSource(Source.ToSharedRef());
+            MtoUSetActiveSource(PreviousSource);
+        }
+        if (World)
+        {
+            if (GEditor->GetSelectedActors()->Num() > 0
+                && GEditor->GetSelectedActors()->GetTop<AActor>()
+                && GEditor->GetSelectedActors()->GetTop<AActor>()->GetWorld() == World)
+            {
+                GEditor->SelectNone(true, true);
+            }
+            GEditor->GetEditorWorldContext().SetCurrentWorld(PreviousWorld);
+            World->DestroyWorld(false);
+        }
+    }
+
+    AMtoULiveLinkActor* SpawnBinding(FAutomationTestBase& Test, const TCHAR* Label, const TCHAR* Role)
+    {
+        USkeletalMesh* Mesh = LoadObject<USkeletalMesh>(nullptr, TEXT("/Engine/EngineMeshes/SkeletalCube.SkeletalCube"));
+        if (!Test.TestNotNull(TEXT("reference mesh"), Mesh)) { return nullptr; }
+        AMtoULiveLinkActor* Actor = World->SpawnActor<AMtoULiveLinkActor>();
+        if (!Test.TestNotNull(TEXT("binding actor is placed"), Actor)) { return nullptr; }
+        Actor->SetActorLabel(Label, false);
+        UMtoULiveLinkBinding* Binding = NewObject<UMtoULiveLinkBinding>(World);
+        Binding->SkeletalMesh = Mesh;
+        Actor->SetBinding(Binding);
+        Skeleton = &Mesh->GetRefSkeleton();
+        FString Error, Code;
+        const bool bPaired = MtoUPairLinkageTarget(*Actor, Role, Error, Code);
+        if (!Test.TestTrue(FString::Printf(TEXT("binding is paired with '%s' [%s] %s"), Role, *Code, *Error), bPaired))
+        {
+            return nullptr;
+        }
+        FixturePairings.Add(Actor);
+        return Actor;
+    }
+
+    bool Connect(FAutomationTestBase& Test, bool bSecondary = false)
+    {
+        const FString Set = bSecondary ? TEXT("[\"character\",\"secondary\"]") : TEXT("[\"character\"]");
+        Peer = OpenPeer();
+        if (!Test.TestNotNull(TEXT("Maya peer connects over loopback"), Peer))
+        {
+            return false;
+        }
+        if (!Send(TEXT("{\"type\":\"hello\"," MTOU_PROTOCOL_VERSION_FIELD
+            ",\"maya_subject_id\":\"panel-automation\",\"plugin_version\":\"panel-automation\",\"host\":\"maya\","
+            "\"maya_version\":\"2024\",\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1,\"fps\":24},"
+            "\"capabilities\":{\"linkage\":true,\"cache\":true,\"model\":true}}")))
+        {
+            Test.AddError(TEXT("Greeting could not be sent."));
+            return false;
+        }
+
+        TArray<FString> Bones;
+        for (int32 Index = 0; Index < Skeleton->GetNum(); ++Index)
+        {
+            Bones.Add(FString::Printf(TEXT("[\"%s\",%d,%s]"),
+                *Skeleton->GetBoneName(Index).ToString(), Skeleton->GetParentIndex(Index),
+                *TransformJson(Skeleton->GetRefBonePose()[Index])));
+        }
+        auto SendInit = [&](const TCHAR* Id)
+        {
+            return Send(FString::Printf(
+                TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"%s\","
+                    "\"set_revision\":1,\"space_revision\":1,\"set_objects\":%s,\"workflow\":\"animation\","
+                    "\"blendshapes_enabled\":true,\"bones\":[%s],\"curves\":[]}"),
+                Id, *Set, *FString::Join(Bones, TEXT(","))));
+        };
+        return Test.TestTrue(TEXT("init for the complete set is sent"),
+                SendInit(TEXT("character")) && (!bSecondary || SendInit(TEXT("secondary"))))
+            && Test.TestTrue(TEXT("the expected object set negotiates"), Wait([bSecondary]()
+            {
+                const FMtoUPanelSessionView Session = MtoUGetPanelSessionView();
+                return Session.bConnected && Session.Objects.Num() == (bSecondary ? 2 : 1);
+            }));
+    }
+
+    FSocket* OpenPeer() const
+    {
+        TSharedRef<FInternetAddr> Address = Sockets->CreateInternetAddr();
+        Address->SetIp(0x7f000001);
+        Address->SetPort(MtoUGetPanelSessionView().Port);
+        FSocket* Socket = Sockets->CreateSocket(NAME_Stream, TEXT("MtoU Panel automation peer"));
+        if (Socket && !Socket->Connect(*Address))
+        {
+            Sockets->DestroySocket(Socket);
+            return nullptr;
+        }
+        if (Socket) { Socket->SetNonBlocking(true); }
+        return Socket;
+    }
+
+    void ClosePeer(FSocket* Socket) const
+    {
+        Socket->Close();
+        Sockets->DestroySocket(Socket);
+    }
+
+    void Disconnect()
+    {
+        if (Peer)
+        {
+            ClosePeer(Peer);
+            Peer = nullptr;
+        }
+    }
+
+    bool Wait(TFunctionRef<bool()> Predicate)
+    {
+        const double Deadline = FPlatformTime::Seconds() + 3.0;
+        do
+        {
+            // Keep the source on its normal game-thread path. Drain replies so
+            // the test peer can upload without filling its receive buffer.
+            Source->Update();
+            if (Peer)
+            {
+                uint8 Buffer[4096];
+                int32 Read = 0;
+                Peer->Recv(Buffer, UE_ARRAY_COUNT(Buffer), Read);
+            }
+            if (Predicate()) { return true; }
+            FPlatformProcess::Sleep(0.002f);
+        }
+        while (FPlatformTime::Seconds() < Deadline);
+        return false;
+    }
+
+    FString Pose() const
+    {
+        TArray<FString> Transforms;
+        for (const FTransform& Transform : Skeleton->GetRefBonePose())
+        {
+            Transforms.Add(TransformJson(Transform));
+        }
+        return FString::Join(Transforms, TEXT(","));
+    }
+
+    bool Send(const FString& Message) const
+    {
+        FTCHARToUTF8 Utf8(*Message);
+        const uint64 Length = Utf8.Length();
+        TArray<uint8> Bytes;
+        for (int32 Shift = 56; Shift >= 0; Shift -= 8)
+        {
+            Bytes.Add(static_cast<uint8>(Length >> Shift));
+        }
+        Bytes.Append(reinterpret_cast<const uint8*>(Utf8.Get()), Utf8.Length());
+        int32 Offset = 0;
+        const double Deadline = FPlatformTime::Seconds() + 2.0;
+        while (Offset < Bytes.Num() && FPlatformTime::Seconds() < Deadline)
+        {
+            int32 Sent = 0;
+            if (Peer->Send(Bytes.GetData() + Offset, Bytes.Num() - Offset, Sent) && Sent > 0)
+            {
+                Offset += Sent;
+            }
+            else
+            {
+                Peer->Wait(ESocketWaitConditions::WaitForWrite, FTimespan::FromMilliseconds(5));
+            }
+        }
+        return Offset == Bytes.Num();
+    }
+
+    TSharedPtr<FMtoULiveLinkSource> Source;
+    UWorld* World = nullptr;
+
+private:
+    static FString TransformJson(const FTransform& Transform)
+    {
+        const FVector T = Transform.GetTranslation();
+        const FQuat Q = Transform.GetRotation();
+        const FVector S = Transform.GetScale3D();
+        return FString::Printf(TEXT("[%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g]"),
+            T.X, T.Y, T.Z, Q.X, Q.Y, Q.Z, Q.W, S.X, S.Y, S.Z);
+    }
+
+    UWorld* PreviousWorld = nullptr;
+    TSharedPtr<FMtoULiveLinkSource> PreviousSource;
+    TMap<FString, TWeakObjectPtr<AMtoULiveLinkActor>> PreviousPairings;
+    TArray<TWeakObjectPtr<AMtoULiveLinkActor>> FixturePairings;
+    FAutomationTestBase* TestCase = nullptr;
+    ILiveLinkClient* Client = nullptr;
+    ISocketSubsystem* Sockets = nullptr;
+    FSocket* Peer = nullptr;
+    const FReferenceSkeleton* Skeleton = nullptr;
+};
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUPanelSetupCheck, "MtoULiveLink.Editor.Panel.SetupCheck",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUPanelSetupCheck::RunTest(const FString&)
+{
+    FMtoUSetupCheckInput Input;
+    auto Check = [this, &Input](int32 Index, ESetup Status, const TCHAR* Expected)
+    {
+        const FMtoUSetupCheckResult Result = MtoUEvaluateSetupChecks(Input);
+        const TCHAR* Ids[] = {TEXT("LiveLinkPlugin"), TEXT("LevelBindingActor"), TEXT("MayaConnection")};
+        if (TestEqual(TEXT("always three setup items"), Result.Items.Num(), 3))
+        {
+            const FMtoUSetupCheckItem& Item = Result.Items[Index];
+            TestEqual(TEXT("fixed item id"), Item.Id, FName(Ids[Index]));
+            TestTrue(TEXT("setup item status"), Item.Status == Status);
+            TestTrue(FString::Printf(TEXT("setup item shows '%s'"), Expected),
+                (Item.StatusText.ToString() + Item.NextStep.ToString()).Contains(Expected));
+        }
+    };
+
+    Check(0, ESetup::Missing, TEXT("编辑 > 插件"));
+    Input.bLiveLinkPluginEnabled = true;
+    Check(0, ESetup::Missing, TEXT("Live Link 未就绪"));
+    Input.bLiveLinkClientAvailable = true;
+    Check(0, ESetup::Missing, TEXT("MtoU 来源未在监听"));
+    Input.Session.bSourceActive = true;
+    Input.Session.ListenerState = EMtoUListenerState::Starting;
+    Check(0, ESetup::InProgress, TEXT("正在启动"));
+    Input.Session.ListenerState = EMtoUListenerState::Failed;
+    Input.Session.ListenerRawError = TEXT("Address already in use");
+    Check(0, ESetup::Warning, TEXT("[LISTENER_START_FAILED]"));
+    Check(0, ESetup::Warning, TEXT("端口是否被占用"));
+    Input.Session.ListenerState = EMtoUListenerState::Stopped;
+    Check(0, ESetup::Missing, TEXT("未在监听"));
+    Input.Session.ListenerState = EMtoUListenerState::Listening;
+    Input.Session.Port = 54322;
+    Check(0, ESetup::Ready, TEXT("54322"));
+
+    Check(1, ESetup::Missing, TEXT("创建 Binding 资产"));
+    Input.BindingActors.AddDefaulted();
+    Check(1, ESetup::Missing, TEXT("指定有效的绑定资产"));
+    Input.BindingActors[0].bHasValidBinding = true;
+    Check(1, ESetup::Missing, TEXT("指定有效的主体骨骼网格"));
+    Input.BindingActors[0] = ValidEntry(TEXT("Hero"));
+    Input.BindingActors[0].bHasIncompatibleParts = true;
+    Check(1, ESetup::Missing, TEXT("停用不兼容的附加部件"));
+    Input.BindingActors[0].bHasIncompatibleParts = false;
+    Check(1, ESetup::Ready, TEXT("Binding Actor 可用"));
+    Input.BindingActors.AddDefaulted();
+    Check(1, ESetup::Warning, TEXT("单角色自动发现会被拒绝"));
+    Check(1, ESetup::Warning, TEXT("配对主角色"));
+    Input.bPrimaryPaired = true;
+    Input.PairedPrimaryPath = TEXT("Gone");
+    Check(1, ESetup::Missing, TEXT("主角色"));
+    Input.PairedPrimaryPath = TEXT("Hero");
+    Check(1, ESetup::Ready, TEXT("主角色可用"));
+    Input.bSecondaryPaired = true;
+    Input.PairedSecondaryPath = TEXT("Prop");
+    Check(1, ESetup::Missing, TEXT("副对象"));
+    Input.BindingActors[1].ActorPath = TEXT("Prop");
+    Check(1, ESetup::Missing, TEXT("指定有效的绑定资产"));
+    Input.BindingActors[1] = ValidEntry(TEXT("Prop"));
+    Check(1, ESetup::Ready, TEXT("主角色和副对象均可用"));
+    Input.bPrimaryPaired = false;
+    Input.PairedPrimaryPath.Reset();
+    Input.Session.Objects.SetNum(1);
+    Input.Session.Objects[0].ObjectId = TEXT("character");
+    Input.Session.Objects[0].ActorPath = TEXT("Hero");
+    Check(1, ESetup::Missing, TEXT("主角色："));
+    Input.bSecondaryPaired = false;
+    Input.PairedSecondaryPath.Reset();
+    Input.Session.Objects.SetNum(2);
+    Input.Session.Objects[1].ObjectId = TEXT("secondary");
+    Input.Session.Objects[1].ActorPath = TEXT("Prop");
+    Check(1, ESetup::Ready, TEXT("主角色和副对象均可用"));
+    Input.BindingActors[0].bHasIncompatibleParts = true;
+    Input.BindingActors[1].PrimaryMeshName.Reset();
+    Check(1, ESetup::Missing, TEXT("主角色："));
+    Check(1, ESetup::Missing, TEXT("副对象："));
+    Input.BindingActors = {ValidEntry(TEXT("Hero")), ValidEntry(TEXT("Prop"))};
+
+    Check(2, ESetup::Missing, TEXT("设置角色并点击“连接”"));
+    Input.Session.Phase = EMtoUSessionPhase::Validating;
+    Check(2, ESetup::InProgress, TEXT("连接中"));
+    Input.Session.Phase = EMtoUSessionPhase::Reconnecting;
+    Check(2, ESetup::InProgress, TEXT("正在重新连接"));
+    Input.Session.Phase = EMtoUSessionPhase::Connected;
+    Check(2, ESetup::Ready, TEXT("Maya 已连接"));
+    TestTrue(TEXT("all three ready make the compact summary available"), MtoUEvaluateSetupChecks(Input).bAllReady);
+    Input.Session.Phase = EMtoUSessionPhase::Ended;
+    Input.Session.LastEndReason.Code = TEXT("STREAM_INTERRUPTED");
+    Check(2, ESetup::Missing, TEXT("下方最近诊断"));
+    Input.Session.Phase = EMtoUSessionPhase::Error;
+    Input.Session.LastEndReason = {};
+    Input.Session.LastDiagnostic.Code = TEXT("INVALID_MESSAGE");
+    Check(2, ESetup::Missing, TEXT("下方最近诊断"));
+    TestFalse(TEXT("an ended session is not all ready"), MtoUEvaluateSetupChecks(Input).bAllReady);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUPanelSessionLifecycle, "MtoULiveLink.Editor.Panel.SessionAndLifecycle",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUPanelSessionLifecycle::RunTest(const FString&)
+{
+    if (!TestTrue(TEXT("the panel tab spawner is registered"), FGlobalTabmanager::Get()->HasTabSpawner(FMtoUPanel::TabId)))
+    {
+        return false;
+    }
+    // Closing a floating tab asks its window for dimensions, which NullRHI cannot provide.
+    const bool bCanUseLiveTab = FApp::CanEverRender() && !FParse::Param(FCommandLine::Get(), TEXT("NullRHI"));
+    FPanelSessionFixture Fixture;
+    if (!Fixture.Start(*this)) { return false; }
+    MtoUClearEditorActionDiagnostic();
+    ON_SCOPE_EXIT { MtoUClearEditorActionDiagnostic(); };
+    bool bWasOpen = false;
+    if (bCanUseLiveTab)
+    {
+        if (const TSharedPtr<SDockTab> Existing = FindMtoUPanelTab())
+        {
+            if (!TestTrue(TEXT("existing panel can be closed for the test"), Existing->RequestCloseTab())) { return false; }
+            bWasOpen = true;
+        }
+    }
+    ON_SCOPE_EXIT
+    {
+        if (bCanUseLiveTab)
+        {
+            if (const TSharedPtr<SDockTab> Open = FindMtoUPanelTab()) { Open->RequestCloseTab(); }
+            if (bWasOpen) { FMtoUPanel::OpenPanel(); }
+        }
+    };
+    TArray<TWeakObjectPtr<AActor>> Selection;
+    for (FSelectionIterator It(*GEditor->GetSelectedActors()); It; ++It)
+    {
+        Selection.Add(Cast<AActor>(*It));
+    }
+    GEditor->SelectNone(true, true);
+    ON_SCOPE_EXIT
+    {
+        GEditor->SelectNone(false, true);
+        for (const TWeakObjectPtr<AActor>& Actor : Selection)
+        {
+            if (Actor.IsValid()) { GEditor->SelectActor(Actor.Get(), true, false); }
+        }
+        GEditor->NoteSelectionChange();
+    };
+
+    TSharedPtr<SDockTab> Tab;
+    TSharedPtr<SWidget> Panel;
+    const auto OpenPanel = [&](const TCHAR* Expectation)
+    {
+        if (bCanUseLiveTab)
+        {
+            FMtoUPanel::OpenPanel();
+            Tab = FindMtoUPanelTab();
+            Panel.Reset();
+            if (Tab) { Panel = Tab->GetContent(); }
+        }
+        else
+        {
+            Panel = FMtoUPanel::CreateWidget();
+        }
+        return TestTrue(Expectation, Panel.IsValid());
+    };
+    if (!OpenPanel(bCanUseLiveTab ? TEXT("standalone tab opens without a binding")
+        : TEXT("panel widget is created without a binding"))) { return false; }
+    TestTrue(TEXT("empty panel explains missing setup"),
+        FindText(Panel.ToSharedRef(), TEXT("无活跃会话对象")).IsValid()
+            && FindText(Panel.ToSharedRef(), TEXT("当前关卡中没有 Binding Actor")).IsValid());
+
+    AMtoULiveLinkActor* Hero = Fixture.SpawnBinding(*this, TEXT("Panel Hero"), TEXT("character"));
+    if (!Hero || !Fixture.Connect(*this)) { return false; }
+    auto Refresh = [&Panel]()
+    {
+        FMtoUPanel::RefreshWidgetForTesting(*Panel);
+        Panel->SlatePrepass(1.0f);
+    };
+    Refresh();
+    TestTrue(TEXT("connected readout is independent of selection"),
+        GEditor->GetSelectedActors()->Num() == 0
+            && FindText(Panel.ToSharedRef(), TEXT("连接期间 UE 在后台保持更新")).IsValid()
+            && FindText(Panel.ToSharedRef(), TEXT("Maya 实时")).IsValid()
+            && FindText(Panel.ToSharedRef(), TEXT("主角色 · 动画预览")).IsValid()
+            && FindText(Panel.ToSharedRef(), TEXT("Panel Hero")).IsValid());
+
+    TestTrue(TEXT("realtime frame sent"), Fixture.Send(FString::Printf(
+        TEXT("{\"type\":\"frame\",\"transforms\":[%s],\"curves\":[]}"), *Fixture.Pose())));
+    TestTrue(TEXT("the source measures parsing and retargeting"), Fixture.Wait([]()
+    {
+        const TOptional<FMtoURealtimeMetrics> Metrics = MtoUGetSessionRealtimeMetrics();
+        return Metrics.IsSet() && Metrics->Parse.Count > 0 && Metrics->Retarget.Count > 0;
+    }));
+    Refresh();
+    TestTrue(TEXT("the connected panel shows measured realtime timings"),
+        FindText(Panel.ToSharedRef(), TEXT("解析与校验")).IsValid()
+            && FindText(Panel.ToSharedRef(), TEXT("重定向")).IsValid());
+
+    const auto Reopen = [&]()
+    {
+        const TWeakPtr<SWidget> ClosedPanel = Panel;
+        Panel.Reset();
+        if (bCanUseLiveTab)
+        {
+            TestTrue(TEXT("the tab closes"), Tab->RequestCloseTab());
+            Tab.Reset();
+            TestFalse(TEXT("the closed tab is no longer live"), FindMtoUPanelTab().IsValid());
+        }
+        else
+        {
+            TestTrue(TEXT("the closed panel widget was destroyed"), !ClosedPanel.IsValid());
+        }
+        TestTrue(TEXT("closing the panel leaves the session connected"), MtoUGetPanelSessionView().bConnected);
+        return OpenPanel(TEXT("the panel reopens"));
+    };
+    if (!Reopen()) { return false; }
+    TestTrue(TEXT("paired target survives reopening"), MtoUGetLinkagePairedObject(*Hero) == TEXT("character"));
+    TestTrue(TEXT("cache upload sent"), Fixture.Send(TEXT("{\"type\":\"cache_enter\"}"))
+        && Fixture.Send(TEXT("{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":9,\"fps\":1,"
+            "\"start_frame\":-2,\"end_frame\":-1,\"frame_count\":2,\"payload_size\":8192}"))
+        && Fixture.Send(FString::Printf(TEXT("{\"type\":\"cache_frame\",\"index\":0,\"transforms\":[%s],\"curves\":[]}"), *Fixture.Pose()))
+        && Fixture.Send(FString::Printf(TEXT("{\"type\":\"cache_frame\",\"index\":1,\"transforms\":[%s],\"curves\":[]}"), *Fixture.Pose()))
+        && Fixture.Send(TEXT("{\"type\":\"cache_end\"}")));
+    if (!TestTrue(TEXT("session receives the cache"), Fixture.Wait([]()
+        {
+            return MtoUGetSessionCachePlaybackView().State == EMtoUCacheState::Ready;
+        })))
+    {
+        return false;
+    }
+    Refresh();
+    TestTrue(TEXT("cache owner and source frames read without selection"),
+        FindText(Panel.ToSharedRef(), TEXT("UE 缓存播放")).IsValid()
+        && FindText(Panel.ToSharedRef(), TEXT("源帧 -2–-1")).IsValid());
+    {
+        const TSharedPtr<SButton> Seek = FindButton(Panel.ToSharedRef(), TEXT("定位"), TEXT("MtoUCacheSeek"));
+        const TArray<TSharedRef<SWidget>> Controls = PanelWidgets(Panel.ToSharedRef());
+        const TSharedRef<SWidget>* SeekField = Controls.FindByPredicate([](const TSharedRef<SWidget>& Widget)
+        {
+            return Widget->GetType() == FName(TEXT("SEditableTextBox"));
+        });
+        if (!TestTrue(TEXT("seek controls are available for a complete cache"), Seek && SeekField)) { return false; }
+        const TSharedPtr<SButton> Play = FindButton(Panel.ToSharedRef(), TEXT("播放"));
+        if (!TestTrue(TEXT("playing uses the panel control"), Play.IsValid() && Play->IsEnabled())) { return false; }
+        Play->SimulateClick();
+        TestTrue(TEXT("the session is playing"), MtoUGetSessionCachePlaybackView().State == EMtoUCacheState::Playing);
+
+        const TSharedRef<SEditableTextBox> SeekInput = StaticCastSharedRef<SEditableTextBox>(*SeekField);
+        SeekInput->SetText(FText::FromString(TEXT("999")));
+        Seek->SimulateClick();
+        Panel->SlatePrepass(1.0f);
+        const FString SeekRefusalRaw = TEXT("Seek to Maya source frame 999 was refused. Cached range: -2 to -1.\n"
+            "CACHE_SEEK_INVALID: source frame 999 is not a sampled frame of the current cache (-2..-1).");
+        TestTrue(TEXT("out-of-range seek has localized and copyable diagnostics"),
+            FindText(Panel.ToSharedRef(), TEXT("[CACHE_SEEK_INVALID] 无法定位到指定源帧")).IsValid()
+                && MtoUBuildFullDiagnosticsReport(Fixture.World).Contains(SeekRefusalRaw));
+
+        SeekInput->SetText(FText::FromString(TEXT("-2")));
+        Seek->SimulateClick();
+        Panel->SlatePrepass(1.0f);
+        const FMtoUCachePlaybackView Positioned = MtoUGetSessionCachePlaybackView();
+        TestTrue(TEXT("the valid seek holds the requested cached pose"),
+            Positioned.State == EMtoUCacheState::Paused && Positioned.bPositionedBySeek
+                && Positioned.bHasAppliedSourceFrame && Positioned.CurrentSourceFrame == -2);
+        TestTrue(TEXT("the successful seek clears the visible refusal"),
+            MtoUGetLastEditorActionDiagnostic().ActiveRecord.IsEmpty()
+                && !FindText(Panel.ToSharedRef(), TEXT("[CACHE_SEEK_INVALID]")).IsValid());
+        const FString Report = MtoUBuildFullDiagnosticsReport(Fixture.World);
+        const int32 RefusalPosition = Report.Find(SeekRefusalRaw, ESearchCase::CaseSensitive);
+        TestTrue(TEXT("the report retains the complete original seek refusal once"),
+            RefusalPosition != INDEX_NONE
+                && RefusalPosition == Report.Find(SeekRefusalRaw, ESearchCase::CaseSensitive, ESearchDir::FromEnd));
+
+        const TSharedPtr<SButton> Resume = FindButton(Panel.ToSharedRef(), TEXT("继续"));
+        if (!TestTrue(TEXT("the held pose can resume"), Resume.IsValid() && Resume->IsEnabled())) { return false; }
+        Resume->SimulateClick();
+    }
+    if (!Reopen()) { return false; }
+    TestTrue(TEXT("reopening retains the active cache"),
+        MtoUGetSessionCachePlaybackView().State == EMtoUCacheState::Playing
+            && MtoUGetSessionCachePlaybackView().FrameCount == 2
+            && FindText(Panel.ToSharedRef(), TEXT("正在播放")).IsValid());
+
+    Fixture.Disconnect();
+    if (!TestTrue(TEXT("unexplained transport close reports its end reason"), Fixture.Wait([]()
+        {
+            return MtoUGetPanelSessionView().LastEndReason.Code == TEXT("STREAM_INTERRUPTED");
+        })))
+    {
+        return false;
+    }
+    Refresh();
+    TestTrue(TEXT("listener still accepts connections and the panel shows the end reason"),
+        MtoUGetPanelSessionView().ListenerState == EMtoUListenerState::Listening
+            && FindText(Panel.ToSharedRef(), TEXT("上次断开或结束原因\n[STREAM_INTERRUPTED] 连接已中断，未收到对端结束原因")).IsValid());
+
+    AMtoULiveLinkActor* Prop = Fixture.SpawnBinding(*this, TEXT("Panel Prop"), TEXT("secondary"));
+    if (!Prop || !Fixture.Connect(*this, true)) { return false; }
+    Refresh();
+    TestTrue(TEXT("the second negotiated object appears without a selected actor"),
+        GEditor->GetSelectedActors()->Num() == 0
+            && FindText(Panel.ToSharedRef(), TEXT("副对象 · 动画预览")).IsValid()
+            && FindText(Panel.ToSharedRef(), TEXT("Panel Prop")).IsValid());
+    const TArray<FMtoULevelBindingEntry> Entries = MtoUCollectLevelBindingActors(Fixture.World);
+    TestEqual(TEXT("both placed bindings appear in the level list"), Entries.Num(), 2);
+    TestTrue(TEXT("level list marks the primary's role"),
+        Entries.ContainsByPredicate([Hero](const FMtoULevelBindingEntry& Entry)
+        {
+            return Entry.Actor.Get() == Hero && Entry.PairedRole == TEXT("character")
+                && Entry.bHasValidBinding && Entry.bInActiveSession;
+        }));
+
+    const TSharedPtr<SButton> Select = FindButton(Panel.ToSharedRef(), TEXT("选中"));
+    const TSharedPtr<SButton> Focus = FindButton(Panel.ToSharedRef(), TEXT("定位"), TEXT("MtoUFocusBindingActor"));
+    if (!TestTrue(TEXT("actor rows expose select and focus"), Select.IsValid() && Focus.IsValid())) { return false; }
+    Select->SimulateClick();
+    TestTrue(TEXT("select button selects the listed actor"), GEditor->GetSelectedActors()->IsSelected(Hero));
+    GEditor->SelectNone(true, true);
+    Focus->SimulateClick();
+    TestTrue(TEXT("focus button selects the actor before framing it"), GEditor->GetSelectedActors()->IsSelected(Hero));
+    const TWeakObjectPtr<AMtoULiveLinkActor> Removed = Prop;
+    Prop->Destroy();
+    TestFalse(TEXT("a destroyed binding is no longer usable through its weak pointer"), Removed.IsValid());
+    MtoUSelectBindingActor(Removed.Get());
+    MtoUFocusBindingActor(Removed.Get());
+    Refresh();
+    TestEqual(TEXT("the destroyed actor disappears from collection"), MtoUCollectLevelBindingActors(Fixture.World).Num(), 1);
+    return true;
+}
+
+
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUPanelConsistency, "MtoULiveLink.Editor.Panel.ConsistencyWithDetails",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUPanelConsistency::RunTest(const FString&)
+{
+    FPanelSessionFixture Fixture;
+    if (!Fixture.Start(*this)) { return false; }
+    AMtoULiveLinkActor* Actor = Fixture.SpawnBinding(*this, TEXT("Consistent Hero"), TEXT("character"));
+    if (!Actor || !Fixture.Connect(*this)) { return false; }
+    const TSharedRef<SWidget> Panel = FMtoUPanel::CreateWidget();
+    FMtoULiveLinkActorDetails::FStatusPresenter Details(Actor);
+    FSocket* Second = Fixture.OpenPeer();
+    if (!TestNotNull(TEXT("a second peer reaches the active listener"), Second)) { return false; }
+    const bool bRefused = Fixture.Wait([]()
+    {
+        return MtoUGetPanelSessionView().LastConnectionRefusal.Code == TEXT("SECOND_CLIENT_REJECTED");
+    });
+    Fixture.ClosePeer(Second);
+    if (!TestTrue(TEXT("the listener reports the second peer refusal"), bRefused)) { return false; }
+
+    const FMtoUPanelSessionView AfterRefusal = MtoUGetPanelSessionView();
+    const FMtoULiveLinkActorDetails::FStatusView Connected = FMtoULiveLinkActorDetails::MakeStatusView(Actor);
+    TestTrue(TEXT("the refused connection is not attributed to the connected actor"),
+        AfterRefusal.bConnected && Actor->GetConnectionState() == EMtoUConnectionState::Connected
+            && Connected.DiagnosticCode != TEXT("SECOND_CLIENT_REJECTED")
+            && !Connected.Summary.ToString().Contains(TEXT("SECOND_CLIENT_REJECTED")));
+
+    const auto CheckBoth = [&](const TCHAR* Code)
+    {
+        FMtoUPanel::RefreshWidgetForTesting(Panel.Get());
+        const auto& D = Details.Get();
+        TestEqual(TEXT("presenter reads the expected code"), D.DiagnosticCode, FString(Code));
+        const TArray<FMtoULevelBindingEntry> Actors = MtoUCollectLevelBindingActors(Fixture.World);
+        if (TestEqual(TEXT("exactly one actor in this editor world"), Actors.Num(), 1))
+        {
+            const auto& Entry = Actors[0].StatusView;
+            TestTrue(TEXT("list and Details share preview and connection"),
+                D.Preview.EqualTo(Entry.Preview) && D.Connection.EqualTo(Entry.Connection));
+            TestTrue(TEXT("list and Details share diagnostic code, title, explanation and next step"),
+                D.DiagnosticCode == Entry.DiagnosticCode && D.Summary.EqualTo(Entry.Summary)
+                    && D.Cause.EqualTo(Entry.Cause) && D.NextStep.EqualTo(Entry.NextStep));
+        }
+        TestTrue(TEXT("the existing panel shows the same headline and next step"),
+            FindText(Panel, D.Summary.ToString()).IsValid() && FindText(Panel, D.NextStep.ToString()).IsValid());
+    };
+
+    const FString Raw(TEXT("opaque technical error, unchanged across diagnostic code updates"));
+    Actor->SetConnectionState(EMtoUConnectionState::Error, Raw, TEXT("SKELETON_MISMATCH"));
+    CheckBoth(TEXT("SKELETON_MISMATCH"));
+    {
+        FDetailsViewArgs Args;
+        Args.bHideSelectionTip = true;
+        Args.bLockable = false;
+        Args.bUpdatesFromSelection = false;
+        FPropertyEditorModule& PropertyEditor =
+            FModuleManager::LoadModuleChecked<FPropertyEditorModule>(TEXT("PropertyEditor"));
+        const TSharedRef<IDetailsView> DetailsView = PropertyEditor.CreateDetailView(Args);
+        DetailsView->SetObject(Actor);
+        DetailsView->SlatePrepass(1.0f);
+
+        // Generate the visible table rows without painting or opening a window.
+        const FGeometry Geometry = FGeometry::MakeRoot(FVector2D(640.0, 2048.0), FSlateLayoutTransform());
+        const double Time = FPlatformTime::Seconds();
+        DetailsView->Tick(Geometry, Time, 1.0f / 60.0f);
+        for (const TSharedRef<SWidget>& Widget : PanelWidgets(DetailsView))
+        {
+            if (Widget->GetType() == FName(TEXT("SDetailTree")))
+            {
+                Widget->Tick(Geometry, Time, 1.0f / 60.0f);
+                break;
+            }
+        }
+
+        const FString Heading = TEXT("[SKELETON_MISMATCH] 骨架与 Unreal Skeletal Mesh 不匹配");
+        const FString Explanation = TEXT("部分骨骼无法对应到 UE 的角色组成。");
+        const auto CheckTooltip = [&](const TSharedRef<SWidget>& Root, const TCHAR* Surface)
+        {
+            const TSharedPtr<STextBlock> Status = FindText(Root, Heading);
+            const TSharedPtr<IToolTip> Tip = Status ? Status->GetToolTip() : nullptr;
+            TestTrue(FString::Printf(TEXT("%s actor status hover contains the coded Chinese title and explanation"), Surface),
+                Tip && FindText(Tip->GetContentWidget(), Heading)
+                    && FindText(Tip->GetContentWidget(), Explanation));
+            TestTrue(FString::Printf(TEXT("%s actor status hover hides the original technical detail"), Surface),
+                Tip && !FindText(Tip->GetContentWidget(), Raw));
+        };
+        CheckTooltip(Panel, TEXT("Standalone panel"));
+        CheckTooltip(DetailsView, TEXT("Details view"));
+    }
+    const FText FirstTitle = Details.Get().Summary;
+    const FText FirstNextStep = Details.Get().NextStep;
+    Actor->SetConnectionState(EMtoUConnectionState::Error, Raw, TEXT("INVALID_BINDING"));
+    CheckBoth(TEXT("INVALID_BINDING"));
+    TestTrue(TEXT("changing only actor code refreshes the localized title and next step"),
+        !FirstTitle.EqualTo(Details.Get().Summary) && !FirstNextStep.EqualTo(Details.Get().NextStep));
+
+    Actor->SetConnectionState(EMtoUConnectionState::Connected);
+    Fixture.Source->RecordLinkageRefusal(TEXT("EVAL_STALE"), Raw);
+    CheckBoth(TEXT("EVAL_STALE"));
+    const uint64 PreviousRevision = MtoUGetPanelSessionView().DiagnosticRevision;
+    Fixture.Source->RecordLinkageRefusal(TEXT("MODE_CONFLICT"), Raw);
+    CheckBoth(TEXT("MODE_CONFLICT"));
+    const FString RefusalTitle = TEXT("[SECOND_CLIENT_REJECTED] Unreal 已连接另一个 Maya");
+    const TSharedPtr<STextBlock> Recent = FindText(Panel, RefusalTitle);
+    const TSharedPtr<IToolTip> RecentTip = Recent ? Recent->GetToolTip() : nullptr;
+    TestTrue(TEXT("the panel recent diagnostics show both the main diagnosis and the localized second client refusal"),
+        Recent && Recent->GetText().ToString().Contains(TEXT("[MODE_CONFLICT]"))
+            && RecentTip && FindText(RecentTip->GetContentWidget(), RefusalTitle)
+            && FindText(RecentTip->GetContentWidget(), TEXT("同一时间只能使用一个 Maya 会话。"))
+            && !FindText(RecentTip->GetContentWidget(), AfterRefusal.LastConnectionRefusal.RawMessage));
+    const FString Report = MtoUBuildFullDiagnosticsReport(Fixture.World);
+    TestTrue(TEXT("the complete report preserves both original messages"),
+        Report.Contains(TEXT("会话诊断：[MODE_CONFLICT]")) && Report.Contains(Raw)
+            && Report.Contains(TEXT("连接拒绝：[SECOND_CLIENT_REJECTED]"))
+            && !AfterRefusal.LastConnectionRefusal.RawMessage.IsEmpty()
+            && Report.Contains(AfterRefusal.LastConnectionRefusal.RawMessage));
+    TestTrue(TEXT("runtime report revision advanced while actor state and detail stayed the same"),
+        MtoUGetPanelSessionView().DiagnosticRevision > PreviousRevision
+            && Actor->GetConnectionState() == EMtoUConnectionState::Connected
+            && Actor->GetConnectionDetail().IsEmpty() && Actor->GetConnectionErrorCode().IsEmpty());
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUPanelDiagnosticsLocalization, "MtoULiveLink.Editor.Panel.DiagnosticsLocalization",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUPanelDiagnosticsLocalization::RunTest(const FString&)
+{
+    const FString Raw(TEXT("Injected English technical detail, do not display."));
+    const TArray<FString> Known = MtoUKnownDiagnosticCodes();
+    TestTrue(TEXT("required categories are represented"), Known.Num() >= 49);
+    for (const FString& Code : Known)
+    {
+        const FMtoUFormattedDiagnostic Item = MtoUFormatDiagnostic(
+            {0, Code, Raw, {}, EMtoUDiagnosticSeverity::Warning, {}});
+        const FString Display = Item.FormatForDisplay().ToString();
+        bool bChinese = false;
+        for (TCHAR Character : Item.Title.ToString())
+        {
+            bChinese |= Character >= 0x4e00 && Character <= 0x9fff;
+        }
+        TestTrue(FString::Printf(TEXT("%s has a coded Chinese title, explanation and next step"), *Code),
+            bChinese && Display.StartsWith(TEXT("[") + Code + TEXT("] "))
+                && !Item.Explanation.IsEmpty() && !Item.NextStep.IsEmpty());
+        TestFalse(TEXT("formatted diagnostic hides original details"), Display.Contains(Raw));
+        TestEqual(TEXT("original is retained separately"), Item.RawDetails, Raw);
+    }
+    for (const FString& Code : {FString(TEXT("A_FUTURE_CODE")), FString()})
+    {
+        const FMtoUFormattedDiagnostic Unknown = MtoUFormatDiagnostic(
+            {0, Code, Raw, {}, EMtoUDiagnosticSeverity::Error, {}});
+        TestEqual(TEXT("unknown diagnostic keeps its code or canonical fallback"), Unknown.Code,
+            Code.IsEmpty() ? FString(TEXT("UNKNOWN_DIAGNOSTIC")) : Code);
+        TestEqual(TEXT("unknown diagnostic title is localized"), Unknown.Title.ToString(),
+            FString(TEXT("发生未分类诊断")));
+        TestTrue(TEXT("unknown next step points to the clipboard report"),
+            Unknown.NextStep.ToString().Contains(TEXT("复制完整诊断")));
+        TestFalse(TEXT("unknown diagnostic hides raw details"), Unknown.FormatForDisplay().ToString().Contains(Raw));
+    }
+
+    FPanelSessionFixture Fixture;
+    if (!Fixture.Start(*this)) { return false; }
+    MtoUClearEditorActionDiagnostic();
+    ON_SCOPE_EXIT { MtoUClearEditorActionDiagnostic(); };
+    const uint64 PreviousRevision = MtoUGetLastEditorActionDiagnostic().Revision;
+    FMtoUPanel::EndPreview();
+    const auto& Refusal = MtoUGetLastEditorActionDiagnostic();
+    const FString RefusalRaw = Refusal.ActiveRecord.RawDetails;
+    TestEqual(TEXT("end preview with no connection records the source refusal"), Refusal.ActiveRecord.Code,
+        FString(TEXT("NO_ACTIVE_SESSION")));
+    TestTrue(TEXT("editor action has original details and advances the revision"),
+        !RefusalRaw.IsEmpty() && Refusal.Revision > PreviousRevision);
+
+    AMtoULiveLinkActor* Hero = Fixture.SpawnBinding(*this, TEXT("Recovery Hero"), TEXT("character"));
+    if (!Hero) { return false; }
+    TStrongObjectPtr<ULevelSequence> Sequence(NewObject<ULevelSequence>(GetTransientPackage(), NAME_None, RF_Transient));
+    Sequence->Initialize();
+    UMovieScene* Scene = Sequence->GetMovieScene();
+    Scene->SetDisplayRate(FFrameRate(30, 1));
+    Scene->SetTickResolutionDirectly(FFrameRate(30000, 1));
+    const int32 EndTick = 100 * 30000 / 30;
+    Scene->SetPlaybackRange(0, EndTick);
+    const FGuid Binding = Scene->AddPossessable(TEXT("Track restore fixture"), Hero->GetClass());
+    Sequence->BindPossessableObject(Binding, *Hero, Fixture.World);
+    UMovieScene3DTransformTrack* Track = Scene->AddTrack<UMovieScene3DTransformTrack>(Binding);
+    if (!TestNotNull(TEXT("transform track"), Track)) { return false; }
+    UMovieSceneSection* Section = Track->CreateNewSection();
+    Section->SetRange(TRange<FFrameNumber>(0, EndTick));
+    Track->AddSection(*Section);
+    ALevelSequenceActor* PlayerActor = nullptr;
+    FMtoULinkageEditor::FEvaluationSource Evaluation;
+    Evaluation.World = Fixture.World;
+    Evaluation.Sequence = Sequence.Get();
+    Evaluation.Player = ULevelSequencePlayer::CreateLevelSequencePlayer(
+        Fixture.World, Sequence.Get(), FMovieSceneSequencePlaybackSettings(), PlayerActor);
+    if (!TestNotNull(TEXT("evaluation player"), Evaluation.Player)) { return false; }
+    Evaluation.Player->SetPlaybackPosition(FMovieSceneSequencePlaybackParams(
+        FFrameTime(FFrameNumber(10)), EUpdatePositionMethod::Jump));
+
+    const TArray<UObject*> Targets = FMtoULinkageEditor::ResolveTargetComponents(Hero);
+    FString RestoreError, RestoreCode;
+    if (!TestTrue(TEXT("fixture enters real writer takeover"),
+            FMtoULinkageEditor::TakeOverTarget(Evaluation, Targets, Hero, RestoreError, RestoreCode)))
+    {
+        AddError(RestoreCode + TEXT(": ") + RestoreError);
+        return false;
+    }
+    TestTrue(TEXT("the transform track is owned by the takeover"), Track->IsLocalEvalDisabled());
+    Scene->RemoveTrack(*Track);
+    Track->MarkAsGarbage();
+    TestFalse(TEXT("removed track causes the real restore to fail"),
+        FMtoULinkageEditor::RestoreTarget(RestoreError, RestoreCode));
+    TestEqual(TEXT("restore produced the stable recovery code"), RestoreCode, FString(TEXT("RECOVERY_REFUSED")));
+    TestTrue(TEXT("recovery provides original technical details"), RestoreError.Contains(TEXT("no longer exists")));
+
+    const TSharedRef<FMtoUPanel::FTestState> State = MakeShared<FMtoUPanel::FTestState>();
+    State->Inputs = MtoUCollectSetupCheckInput(Fixture.World);
+    State->Linkage.RecoveryResidual = RestoreError;
+    const TSharedRef<SWidget> Panel = FMtoUPanel::CreateWidgetForTesting(State);
+    const TSharedPtr<STextBlock> FromPanel = FindText(Panel, TEXT("[RECOVERY_REFUSED] 恢复未完成"));
+    if (TestTrue(TEXT("panel shows the localized recovery diagnosis"), FromPanel.IsValid()))
+    {
+        const FString Display = FromPanel->GetText().ToString();
+        TestTrue(TEXT("panel shows the end-preview action refusal"), Display.Contains(TEXT("[NO_ACTIVE_SESSION] 没有活跃的预览会话")));
+        TestFalse(TEXT("panel body hides both original texts"), Display.Contains(RefusalRaw) || Display.Contains(RestoreError));
+        const TSharedPtr<IToolTip> Tip = FromPanel->GetToolTip();
+        TestTrue(TEXT("hover contains both Chinese coded diagnostics"),
+            Tip && FindText(Tip->GetContentWidget(), TEXT("[RECOVERY_REFUSED] 恢复未完成"))
+                && FindText(Tip->GetContentWidget(), TEXT("[NO_ACTIVE_SESSION] 没有活跃的预览会话")));
+        TestTrue(TEXT("hover hides both technical messages"), Tip
+            && !FindText(Tip->GetContentWidget(), RefusalRaw) && !FindText(Tip->GetContentWidget(), RestoreError));
+    }
+    const FText DetailsRecovery = FMtoULiveLinkActorDetails::FormatLinkageRecovery(State->Linkage);
+    TestTrue(TEXT("Details uses the same localized recovery"),
+        DetailsRecovery.ToString().StartsWith(TEXT("[RECOVERY_REFUSED] 恢复未完成"))
+            && !DetailsRecovery.ToString().Contains(RestoreError));
+
+    State->Inputs.Session.ListenerRawError = TEXT("original listener failure");
+    State->Inputs.Session.LastDiagnostic = {1, TEXT("INVALID_MESSAGE"), Raw, TEXT("extra wire details"),
+        EMtoUDiagnosticSeverity::Error, TEXT("Connection")};
+    State->Inputs.Session.LastEndReason = {1, TEXT("STREAM_INTERRUPTED"), TEXT("original end reason"), {},
+        EMtoUDiagnosticSeverity::Info, TEXT("Disconnect")};
+    State->Inputs.BindingActors[0].StatusView.RawDiagnostics = FText::FromString(TEXT("original actor diagnostics"));
+    State->Cache.ErrorDetails = TEXT("original cache failure");
+    const FString Report = MtoUBuildFullDiagnosticsReport(State->Inputs, State->Cache, State->Linkage, State->Metrics);
+    for (const FString& Expected : {RefusalRaw, RestoreError, Raw, FString(TEXT("extra wire details")),
+             FString(TEXT("original listener failure")), FString(TEXT("original end reason")),
+             FString(TEXT("original actor diagnostics")), FString(TEXT("original cache failure"))})
+    {
+        TestTrue(FString::Printf(TEXT("clipboard preserves '%s'"), *Expected), Report.Contains(Expected));
+    }
+    return true;
+}
+
+namespace
+{
+bool RenderPanel(FAutomationTestBase& Test, const TSharedRef<SWidget>& Panel, const FString& Path)
+{
+    constexpr int32 Width = 420;
+    constexpr int32 MaxHeight = 8192;
+    int32 Height = 1100;
+    UTextureRenderTarget2D* Target = nullptr;
+    FWidgetRenderer Renderer(true, true);
+    int32 PaintedCount = 0;
+    for (;;)
+    {
+        const FVector2D Size(Width, Height);
+        Target = FWidgetRenderer::CreateTargetFor(Size, TF_Bilinear, true);
+        for (int32 Pass = 0; Pass < 8; ++Pass)
+        {
+            Renderer.DrawWidget(Target, Panel, Size, 1.0f / 30.0f);
+        }
+        const TSharedPtr<STextBlock> LastText = FindText(Panel, TEXT("当前暂未开放"));
+        if (LastText && LastText->GetPaintSpaceGeometry().GetLocalSize().Y > 0.0f
+            && LastText->GetPaintSpaceGeometry().GetAbsolutePosition().Y
+                + LastText->GetPaintSpaceGeometry().GetLocalSize().Y < Height)
+        {
+            break;
+        }
+        if (Height >= MaxHeight)
+        {
+            Test.AddError(TEXT("Full panel was not painted at 420 px."));
+            return false;
+        }
+        Height = FMath::Min(Height * 2, MaxHeight);
+    }
+    for (const TSharedRef<STextBlock>& Text : PanelTexts(Panel))
+    {
+        const FVector2D Painted = Text->GetPaintSpaceGeometry().GetLocalSize();
+        if (Text->GetVisibility().IsVisible() && !Text->GetText().IsEmpty() && Painted.X > 0.0f)
+        {
+            ++PaintedCount;
+            const FVector2D Needed = Text->GetDesiredSize();
+            Test.TestTrue(FString::Printf(TEXT("text fits at 420 px: %s"), *Text->GetText().ToString().Left(80)),
+                Needed.X <= Painted.X + 1.0f && Needed.Y <= Painted.Y + 1.0f);
+        }
+    }
+    Test.TestTrue(TEXT("panel render measured visible text"), PaintedCount > 15);
+    FlushRenderingCommands();
+    TArray<FColor> Pixels;
+    return Test.TestTrue(TEXT("panel PNG was written"),
+        Target->GameThread_GetRenderTargetResource()->ReadPixels(Pixels)
+            && Pixels.Num() == Width * Height
+            && FImageUtils::SaveImageByExtension(*Path, FImageView(Pixels.GetData(), Width, Height)));
+}
+
+TSharedPtr<FTabManager::FStack> FindLayoutStack(const TSharedRef<FTabManager::FLayoutNode>& Node, FName TabId)
+{
+    if (const TSharedPtr<FTabManager::FStack> Stack = Node->AsStack())
+    {
+        for (const FTabManager::FTab& Tab : Stack->GetTabs())
+        {
+            if (Tab.TabId.TabType == TabId) { return Stack; }
+        }
+    }
+    if (const TSharedPtr<FTabManager::FSplitter> Splitter = Node->AsSplitter())
+    {
+        for (const TSharedRef<FTabManager::FLayoutNode>& Child : Splitter->GetChildNodes())
+        {
+            if (const TSharedPtr<FTabManager::FStack> Result = FindLayoutStack(Child, TabId))
+            {
+                return Result;
+            }
+        }
+    }
+    return nullptr;
+}
+
+bool GetLayoutFixtureFiles(FAutomationTestBase& Test, FString& IniPath, FString& JsonPath)
+{
+    const TCHAR* CommandLine = FCommandLine::Get();
+    FString UserDir;
+    if (!FParse::Value(CommandLine, TEXT("-MtoUPanelLayoutUserDir="), UserDir) || UserDir.IsEmpty())
+    {
+        Test.AddError(TEXT("The layout fixture requires -MtoUPanelLayoutUserDir=<scratch directory>."));
+        return false;
+    }
+    FString EditorUserDir;
+    if (!FParse::Value(CommandLine, TEXT("-UserDir="), EditorUserDir) || EditorUserDir.IsEmpty())
+    {
+        Test.AddError(TEXT("The layout fixture requires -UserDir=<scratch directory>."));
+        return false;
+    }
+    const FString ProjectDir = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir());
+    UserDir = FPaths::ConvertRelativePathToFull(ProjectDir, UserDir);
+    EditorUserDir = FPaths::ConvertRelativePathToFull(ProjectDir, EditorUserDir);
+    FPaths::NormalizeDirectoryName(UserDir);
+    FPaths::NormalizeDirectoryName(EditorUserDir);
+    if (!Test.TestTrue(TEXT("-UserDir must match -MtoUPanelLayoutUserDir"),
+            FPaths::IsSamePath(EditorUserDir, UserDir)))
+    {
+        return false;
+    }
+    const FString UserSettingsDir = FPlatformProcess::UserSettingsDir();
+    if (!Test.TestTrue(TEXT("the scratch directory is outside the platform user settings directory"),
+            !FPaths::IsUnderDirectory(UserDir, UserSettingsDir)))
+    {
+        return false;
+    }
+
+    IFileManager& Files = IFileManager::Get();
+    IniPath = Files.ConvertToAbsolutePathForExternalAppForWrite(*GEditorLayoutIni);
+    if (!Test.TestTrue(TEXT("set -EditorLayoutIni=<scratch directory>/EditorLayout.ini"),
+            FPaths::IsUnderDirectory(GEditorLayoutIni, UserDir) && FPaths::IsUnderDirectory(IniPath, UserDir)))
+    {
+        return false;
+    }
+
+    // UE 5.7 loads the layout JSON before the INI, and the sandbox falls back
+    // to the original path if the mapped file cannot be opened at startup.
+#ifdef UE_SAVED_DIR_OVERRIDE
+    const FString ProductDir = TEXT(PREPROCESSOR_TO_STRING(UE_SAVED_DIR_OVERRIDE));
+#else
+    const FString ProductDir = FApp::GetEpicProductIdentifier();
+#endif
+    const FString UserJson = FPaths::Combine(UserSettingsDir, ProductDir, TEXT("Editor"),
+        FPaths::GetBaseFilename(GEditorLayoutIni) + TEXT(".json"));
+    JsonPath = Files.ConvertToAbsolutePathForExternalAppForWrite(*UserJson);
+    if (!Test.TestTrue(TEXT("map the user layout directory with -InjectionSandbox=<source>;<scratch target>"),
+            !FPaths::IsSamePath(JsonPath, UserJson) && FPaths::IsUnderDirectory(JsonPath, UserDir)))
+    {
+        return false;
+    }
+    FString JsonContents;
+    return Test.TestTrue(TEXT("seed the mapped layout JSON with {} before the save process starts"),
+        FPaths::IsSamePath(Files.ConvertToAbsolutePathForExternalAppForRead(*UserJson), JsonPath)
+            && FFileHelper::LoadFileToString(JsonContents, *JsonPath) && !JsonContents.IsEmpty());
+}
+
+bool CheckSavedPanelLayout(FAutomationTestBase& Test, const FString& IniPath, const FString& JsonPath)
+{
+    const FString TabId = FMtoUPanel::TabId.ToString();
+    bool bSavedToDisk = true;
+    for (const FString& Path : {IniPath, JsonPath})
+    {
+        FString Saved;
+        bSavedToDisk &= Test.TestTrue(FString::Printf(TEXT("isolated %s contains the panel tab"),
+            *FPaths::GetCleanFilename(Path)),
+            FFileHelper::LoadFileToString(Saved, *Path) && Saved.Contains(TabId, ESearchCase::CaseSensitive));
+    }
+    return bSavedToDisk;
+}
+
+bool IsPanelDockedWithLevelEditor(const FGlobalTabmanager& Tabs)
+{
+    const TSharedPtr<SDockTab> Panel = Tabs.FindExistingLiveTab(FMtoUPanel::TabId);
+    const TSharedPtr<SDockTab> LevelEditor = Tabs.FindExistingLiveTab(FName(TEXT("LevelEditor")));
+    return Panel && LevelEditor && Panel->GetParentWindow() == Tabs.GetRootWindow()
+        && Panel->GetParentDockTabStack().IsValid()
+        && Panel->GetParentDockTabStack() == LevelEditor->GetParentDockTabStack();
+}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUPanelVisualRender, "MtoUOptIn.Editor.Panel.VisualRender",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUPanelVisualRender::RunTest(const FString&)
+{
+    if (!FApp::CanEverRender() || FParse::Param(FCommandLine::Get(), TEXT("NullRHI"))
+        || !FSlateApplication::IsInitialized())
+    {
+        AddInfo(TEXT("Panel PNG check skipped: a real rendering interface is required."));
+        return true;
+    }
+    FString Directory;
+    if (!FParse::Value(FCommandLine::Get(), TEXT("MtoUPanelVisualOut="), Directory) || Directory.IsEmpty())
+    {
+        AddError(TEXT("The panel render requires -MtoUPanelVisualOut=<scratch directory>."));
+        return false;
+    }
+    IFileManager::Get().MakeDirectory(*Directory, true);
+    const TSharedRef<FMtoUPanel::FTestState> Idle = MakeShared<FMtoUPanel::FTestState>();
+    RenderPanel(*this, FMtoUPanel::CreateWidgetForTesting(Idle), FPaths::Combine(Directory, TEXT("panel-idle-420.png")));
+
+    const TSharedRef<FMtoUPanel::FTestState> Active = MakeShared<FMtoUPanel::FTestState>();
+    Active->Inputs.bLiveLinkClientAvailable = Active->Inputs.bLiveLinkPluginEnabled = true;
+    auto& Session = Active->Inputs.Session;
+    Session.bSourceActive = Session.bConnected = true;
+    Active->Cache.bConnected = true;
+    Session.ListenerState = EMtoUListenerState::Listening;
+    Session.Phase = EMtoUSessionPhase::Connected;
+    Session.TimeControl.bConnected = true;
+    Session.Port = 54321;
+    Session.LastDiagnostic = {3, TEXT("SKELETON_MISMATCH"), TEXT("must not appear on screen"), {},
+        EMtoUDiagnosticSeverity::Warning, TEXT("Visual fixture")};
+    FMtoUSessionObjectSummary& Object = Session.Objects.AddDefaulted_GetRef();
+    Object.ObjectId = TEXT("character");
+    Object.Workflow = TEXT("animation");
+    Object.ActorLabel = TEXT("MorphHeavyCharacter_WithAnUnusuallyLongNameThatMustWrap");
+    Object.BindingName = TEXT("Binding_A_VeryLongBindingAssetName_WithoutAnyBreaks0123456789");
+    Object.DisplayTarget = EMtoUDisplayTarget::Driver;
+    FMtoULevelBindingEntry& Entry = Active->Inputs.BindingActors.Add_GetRef(ValidEntry(TEXT("预览角色")));
+    Entry.StatusView.State = FText::FromString(TEXT("预览已就绪 · 已连接"));
+    const FMtoUFormattedDiagnostic Error = MtoUFormatDiagnostic(Session.LastDiagnostic);
+    Entry.StatusView.Summary = Error.FormatCodeAndTitle();
+    Entry.StatusView.NextStep = Error.NextStep;
+    Active->Metrics.Emplace();
+    Active->Metrics->Parse.Add(0.0002);
+    Active->Metrics->Retarget.Add(0.0008);
+    Active->Metrics->Apply.Add(0.002);
+    Active->Metrics->AppliedHz = 24;
+    Active->Metrics->EditorFrames = 60;
+    Active->Metrics->EditorFPS = 60;
+    const TSharedRef<SWidget> ActivePanel = FMtoUPanel::CreateWidgetForTesting(Active);
+    TestTrue(TEXT("connected fixture shows real-time preview"), FindText(ActivePanel, TEXT("缓存播放：实时预览")).IsValid());
+    return RenderPanel(*this, ActivePanel,
+        FPaths::Combine(Directory, TEXT("panel-connected-diagnostic-420.png")));
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUPanelLayoutPersistSave, "MtoUOptIn.Editor.Panel.LayoutPersistSave",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUPanelLayoutPersistSave::RunTest(const FString&)
+{
+    FString IniPath, JsonPath;
+    if (!GetLayoutFixtureFiles(*this, IniPath, JsonPath)) { return false; }
+    const TSharedRef<FGlobalTabmanager> Tabs = FGlobalTabmanager::Get();
+    const TSharedRef<FTabManager::FLayout> Layout = Tabs->PersistLayout();
+    const TSharedPtr<FTabManager::FArea> Area = Layout->GetPrimaryArea().Pin();
+    const FName LevelEditor(TEXT("LevelEditor"));
+    const TSharedPtr<FTabManager::FStack> Dock = Area ? FindLayoutStack(Area.ToSharedRef(), LevelEditor) : nullptr;
+    if (!TestTrue(TEXT("the main editor dock is present"), Dock.IsValid())) { return false; }
+    if (!FindLayoutStack(Area.ToSharedRef(), FMtoUPanel::TabId))
+    {
+        // Give the ordinary Nomad spawner a docked slot before opening, just
+        // as if the user had previously dragged the panel next to Level Editor.
+        Dock->AddTab(FMtoUPanel::TabId, ETabState::ClosedTab);
+        FLayoutSaveRestore::SaveToConfig(GEditorLayoutIni, Layout);
+        GConfig->Flush(false, GEditorLayoutIni);
+        IMainFrameModule& MainFrame = FModuleManager::LoadModuleChecked<IMainFrameModule>(TEXT("MainFrame"));
+        MainFrame.RecreateDefaultMainFrame(false, false);
+    }
+    FMtoUPanel::OpenPanel();
+    if (!TestTrue(TEXT("panel is docked with Level Editor in the main window"), IsPanelDockedWithLevelEditor(*Tabs)))
+    {
+        return false;
+    }
+    Tabs->SaveAllVisualState();
+    FLayoutSaveRestore::SaveToConfig(GEditorLayoutIni, Tabs->PersistLayout());
+    GConfig->Flush(false, GEditorLayoutIni);
+    return CheckSavedPanelLayout(*this, IniPath, JsonPath);
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUPanelLayoutPersistVerify, "MtoUOptIn.Editor.Panel.LayoutPersistVerify",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUPanelLayoutPersistVerify::RunTest(const FString&)
+{
+    FString IniPath, JsonPath;
+    if (!GetLayoutFixtureFiles(*this, IniPath, JsonPath) || !CheckSavedPanelLayout(*this, IniPath, JsonPath))
+    {
+        return false;
+    }
+    const TSharedRef<FGlobalTabmanager> Tabs = FGlobalTabmanager::Get();
+    return TestTrue(TEXT("editor startup restored the panel into the saved main-window dock without invoking it"),
+        IsPanelDockedWithLevelEditor(*Tabs));
+}
+
+#endif

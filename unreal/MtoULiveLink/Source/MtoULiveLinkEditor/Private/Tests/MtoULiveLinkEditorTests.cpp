@@ -749,12 +749,12 @@ bool FMtoUDetailsLinkageStatusTextTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("the detail wording alone does not decide the lag row"),
         FMtoULiveLinkActorDetails::FormatLinkageLag(WordedOverdue).IsEmpty());
 
-    // A failed restore is shown with what to do; the residual stays in the tooltip and diagnostics.
+    // A failed restore is shown with what to do; the residual stays in the clipboard report.
     FMtoULinkageView Residual = Held;
     Residual.RecoveryResidual = TEXT("BP_SequencePlayer transform track: still muted");
     const FString Recovery = FMtoULiveLinkActorDetails::FormatLinkageRecovery(Residual).ToString();
-    TestTrue(TEXT("the restore row names the failure"), Recovery.StartsWith(TEXT("恢复未完成")));
-    TestTrue(TEXT("the restore row says where to look"), Recovery.Contains(TEXT("高级设置与诊断")));
+    TestTrue(TEXT("the restore row names the failure"), Recovery.StartsWith(TEXT("[RECOVERY_REFUSED] 恢复未完成")));
+    TestTrue(TEXT("the restore row says where to look"), Recovery.Contains(TEXT("复制完整诊断")));
 
     // Everything the group leaves out is in the diagnostics.
     const FString Diagnostics = FMtoULiveLinkActorDetails::FormatLinkageDiagnostics(Synced).ToString();
@@ -974,7 +974,7 @@ bool FMtoUDetailsStatusTest::RunTest(const FString& Parameters)
     const auto UnknownView = FMtoULiveLinkActorDetails::MakeStatusViewForReadiness(
         ReadoutActor, UnknownFailure);
     TestTrue(TEXT("unknown errors use a Chinese fallback"),
-        UnknownView.Summary.ToString().Contains(TEXT("请查看错误详情")));
+        UnknownView.NextStep.ToString().Contains(TEXT("复制完整诊断")));
     TestTrue(TEXT("unknown raw error is preserved"),
         UnknownView.RawDiagnostics.ToString().StartsWith(UnknownFailure.Diagnostics));
 
@@ -1055,16 +1055,16 @@ bool FMtoUDetailsStatusTest::RunTest(const FString& Parameters)
     };
     const FLadderCase LadderCases[] = {
         { EMtoUConnectionState::Error,
-            EMtoUPreviewState::Warning, TEXT("检查连接诊断，然后在 Maya 中重新连接。"),
-            TEXT("连接出错") },
+            EMtoUPreviewState::Warning, TEXT("请点击「复制完整诊断」查看原始详情。"),
+            TEXT("发生未分类诊断") },
         { EMtoUConnectionState::PreviewMorphMismatch, EMtoUPreviewState::Warning,
             TEXT("检查连接诊断，然后在 Maya 中重新连接。"), TEXT("连接出错") },
         { EMtoUConnectionState::Connected, EMtoUPreviewState::Warning,
-            TEXT("预览可用；请先检查高级诊断中的质量警告。"), TEXT("质量警告") },
+            TEXT("预览可用；请点击「复制完整诊断」查看质量警告。"), TEXT("质量警告") },
         { EMtoUConnectionState::Validating, EMtoUPreviewState::Warning,
-            TEXT("预览可用；请先检查高级诊断中的质量警告。"), TEXT("质量警告") },
+            TEXT("预览可用；请点击「复制完整诊断」查看质量警告。"), TEXT("质量警告") },
         { EMtoUConnectionState::Error,
-            EMtoUPreviewState::Error, TEXT("查看错误详情，修正输入后重新刷新预览。"),
+            EMtoUPreviewState::Error, TEXT("请点击「复制完整诊断」查看原始详情，修正输入后重新刷新预览。"),
             TEXT("预览生成失败") },
     };
     for (const FLadderCase& Case : LadderCases)

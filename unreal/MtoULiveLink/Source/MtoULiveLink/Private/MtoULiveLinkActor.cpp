@@ -157,10 +157,12 @@ void AMtoULiveLinkActor::SetBinding(UMtoULiveLinkBinding* InBinding)
     RefreshBinding();
 }
 
-void AMtoULiveLinkActor::SetConnectionState(EMtoUConnectionState InState, const FString& InDetail)
+void AMtoULiveLinkActor::SetConnectionState(
+    EMtoUConnectionState InState, const FString& InDetail, const FString& InErrorCode)
 {
     ConnectionState = InState;
     ConnectionDetail = InDetail;
+    ConnectionErrorCode = InErrorCode;
 }
 
 void AMtoULiveLinkActor::NoteSessionStreaming()
