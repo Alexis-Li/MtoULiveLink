@@ -39,8 +39,8 @@ directory named by a Maya GUI fixture.
 ## Opt-in tests
 
 `MtoUOptIn.*` tests are excluded from the default run because they need a real
-Maya process, a production fixture, saved production assets or a long
-measurement. (Before 2026-10-19 they used the `MtoULiveLink.` prefix, and
+Maya process, a rendering editor, a production fixture, saved production assets
+or a long measurement. (Before 2026-10-19 they used the `MtoULiveLink.` prefix, and
 `MtoUOptIn.Actor.*` kept it until 2026-10-28.) Run one with
 `Automation RunTests <name>` in the Unreal command shown in
 [AGENTS.md](../AGENTS.md).
@@ -51,8 +51,8 @@ measurement. (Before 2026-10-19 they used the `MtoULiveLink.` prefix, and
 | `MtoUOptIn.Source.MayaCacheReconnect`, `.MayaInteractivePlayback`, `.MayaCharacterPartsHost`, `.MayaLinkageHost` | Cross-host acceptance of cache, playback, character parts and linkage |
 | `MtoUOptIn.Editor.Preview.MayaRefreshPeer`, `.CharacterAcceptance` | Real Maya Preview refresh and complete-character acceptance |
 | `MtoUOptIn.Editor.Linkage.ProductionSequence` | [Linkage in a production Level Sequence copy](#productionsequence) or [Real-time Preview performance](#real-time-preview-performance) through a real Maya GUI |
-| MtoUOptIn.Editor.ShotExport.WindowEntries | [Both Level Sequence camera export buttons](#shotexportwindowentries) in a rendering editor |
-| MtoUOptIn.Editor.Workflow.GuiRegression | Real-time, cached playback, Model/Refresh/garment comparison and Animation after Model through the same Maya GUI driver; start the editor on `/Engine/Maps/Entry` |
+| `MtoUOptIn.Editor.ShotExport.WindowEntries` | [Both Level Sequence camera export buttons](#shotexportwindowentries) in a rendering editor |
+| `MtoUOptIn.Editor.Workflow.GuiRegression` | Real-time, cached playback, Model/Refresh/garment comparison and Animation after Model through the same Maya GUI driver; start the editor on `/Engine/Maps/Entry` |
 | `MtoUOptIn.Editor.Preview.RefreshBenchmark` | Preview refresh performance changes; `-MtoUBenchmarkCase=<case>` measures one case in a fresh process |
 
 ### ShotExport.WindowEntries

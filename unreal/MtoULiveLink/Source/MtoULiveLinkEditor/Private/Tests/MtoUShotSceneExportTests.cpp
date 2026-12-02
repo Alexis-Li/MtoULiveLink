@@ -110,7 +110,6 @@ bool FMtoUShotSceneFbxTest::RunTest(const FString& Parameters)
     GEditor->SelectNone(false, true, false);
     GEditor->SelectActor(Previous, true, false);
     Model->Surfs[0].PolyFlags |= PF_Selected;
-    const bool bWorldWasDirty = World->GetPackage()->IsDirty();
 
     AStaticMeshActor* Transient = SpawnMesh(*World, *Cube, TEXT("TransientMesh"));
     Transient->SetFlags(RF_Transient);
@@ -144,6 +143,7 @@ bool FMtoUShotSceneFbxTest::RunTest(const FString& Parameters)
         Files.DeleteDirectory(*Directory);
     };
 
+    World->GetPackage()->SetDirtyFlag(false);
     FString Detail;
     const TArray<FMtoUShotSceneActor> Selection{*Entry};
     const bool bExported = MtoUShotSceneExport::Write(*World, Selection, Filename, Detail);
@@ -151,7 +151,7 @@ bool FMtoUShotSceneFbxTest::RunTest(const FString& Parameters)
     TestFalse(TEXT("Temporary selection cleared"), Chosen->IsSelectedInEditor());
     TestTrue(TEXT("Previously selected BSP face restored"), !!(Model->Surfs[0].PolyFlags & PF_Selected));
     TestTrue(TEXT("Grouping setting remains on"), UActorGroupingUtils::IsGroupingActive());
-    TestEqual(TEXT("Level dirty state preserved"), World->GetPackage()->IsDirty(), bWorldWasDirty);
+    TestFalse(TEXT("Scene export does not dirty a clean level"), World->GetPackage()->IsDirty());
     if (!TestTrue(FString::Printf(TEXT("Wrote a real selected scene file (%s)"), *Detail), bExported))
     {
         return false;

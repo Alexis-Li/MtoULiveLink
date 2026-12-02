@@ -46,6 +46,7 @@ constexpr TCHAR PathCode[] = TEXT("SHOT_EXPORT_PATH_UNWRITABLE");
 
 TWeakPtr<SWindow> ActiveWindow;
 TWeakPtr<ISequencer> ActiveWindowSequencer;
+TWeakObjectPtr<ULevelSequence> ActiveWindowSequence;
 
 const FText ExportTitle = LOCTEXT("WindowTitle", "导出相机到 Maya");
 
@@ -143,8 +144,9 @@ public:
     void Construct(const FArguments& Args)
     {
         Sequencer = Args._Sequencer;
-        const auto* Sequence = Args._Sequencer
+        auto* Sequence = Args._Sequencer
             ? Cast<ULevelSequence>(Args._Sequencer->GetRootMovieSceneSequence()) : nullptr;
+        SourceSequence = Sequence;
         const FText SequenceName = Sequence ? FText::FromString(Sequence->GetName()) : FText::GetEmpty();
         FString SaveRoot;
         GConfig->GetString(PreferencesSection, DirectoryKey, SaveRoot, GEditorPerProjectIni);
@@ -498,7 +500,7 @@ private:
         }
         TGuardValue<bool> Guard(bExporting, true);
         const TSharedPtr<ISequencer> Current = Sequencer.Pin();
-        if (!Current)
+        if (!Current || !SourceSequence.IsValid() || Current->GetRootMovieSceneSequence() != SourceSequence.Get())
         {
             ShowError({NoSequenceCode, {}});
             return FReply::Handled();
@@ -589,6 +591,7 @@ private:
     }
 
     TWeakPtr<ISequencer> Sequencer;
+    TWeakObjectPtr<ULevelSequence> SourceSequence;
     TSharedPtr<SEditableTextBox> DirectoryInput;
     TSharedPtr<SEditableTextBox> WidthInput;
     TSharedPtr<SEditableTextBox> HeightInput;
@@ -613,9 +616,10 @@ TSharedRef<SWidget> MtoUShotExportWindow::CreateContent(const TSharedPtr<ISequen
 
 TSharedRef<SWindow> MtoUShotExportWindow::Open(const TSharedPtr<ISequencer>& Sequencer)
 {
+    ULevelSequence* Source = Sequencer ? Cast<ULevelSequence>(Sequencer->GetRootMovieSceneSequence()) : nullptr;
     if (const TSharedPtr<SWindow> Existing = ActiveWindow.Pin())
     {
-        if (ActiveWindowSequencer.Pin() == Sequencer)
+        if (ActiveWindowSequencer.Pin() == Sequencer && ActiveWindowSequence.Get() == Source)
         {
             Existing->BringToFront();
             return Existing.ToSharedRef();
@@ -629,12 +633,14 @@ TSharedRef<SWindow> MtoUShotExportWindow::Open(const TSharedPtr<ISequencer>& Seq
         [CreateContent(Sequencer)];
     ActiveWindow = Window;
     ActiveWindowSequencer = Sequencer;
+    ActiveWindowSequence = Source;
     Window->SetOnWindowClosed(FOnWindowClosed::CreateLambda([](const TSharedRef<SWindow>& Closed)
     {
         if (ActiveWindow.Pin() == Closed)
         {
             ActiveWindow.Reset();
             ActiveWindowSequencer.Reset();
+            ActiveWindowSequence.Reset();
         }
     }));
 
@@ -665,6 +671,7 @@ void MtoUShotExportWindow::Close()
     }
     ActiveWindow.Reset();
     ActiveWindowSequencer.Reset();
+    ActiveWindowSequence.Reset();
 }
 
 void MtoUShotExportWindow::RegisterSequencerToolbar()
