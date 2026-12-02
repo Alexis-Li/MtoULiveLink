@@ -99,7 +99,7 @@ Maya 与 Unreal 组件成对升级和回退。协议 v12 的开发快照也须�
 
 ## 首次连接
 
-1. 在 Unreal 的 **窗口（Window）> MtoU Live Link** 打开独立面板。**首次设置检查**
+1. 在 Unreal 的 **工具（Tools）> MtoU Live Link** 打开独立面板。**首次设置检查**
    会显示 Live Link 监听、关卡中的 Binding Actor 和 Maya 连接状态，以及每项未完成时的下一步。
 2. 创建 **MtoU_LiveLink Binding** 资产，指定 **Primary Driver Skeletal Mesh**，按需
    添加 **Additional Parts**，再从内容浏览器把资产拖入关卡。面板可以**选中**或

@@ -14,7 +14,7 @@ public class MtoULiveLinkEditor : ModuleRules
             "ApplicationCore", "AssetRegistry", "CinematicCamera", "DynamicMesh", "EditorFramework", "Engine", "GeometryCore", "GeometryFramework",
             "GeometryScriptingCore", "ImageCore", "InputCore", "Json", "LevelSequence", "LevelSequenceEditor", "LiveLinkAnimationCore", "LiveLinkInterface", "MainFrame", "MeshDescription",
             "MovieScene", "MovieSceneTracks", "Projects", "PropertyEditor", "RenderCore", "Sequencer", "SkeletalMeshDescription", "Slate", "SlateCore", "Sockets",
-            "StaticMeshDescription", "ToolMenus", "UMG", "UnrealEd", "WorkspaceMenuStructure"
+            "StaticMeshDescription", "UMG", "UnrealEd", "WorkspaceMenuStructure"
         });
         // Editor automation drives an isolated Runtime source for integration tests.
         // Editor production code uses the Runtime public headers.

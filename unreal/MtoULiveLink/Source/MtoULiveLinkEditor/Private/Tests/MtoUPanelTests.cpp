@@ -45,6 +45,8 @@
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SEditableTextBox.h"
 #include "Widgets/IToolTip.h"
+#include "WorkspaceMenuStructure.h"
+#include "WorkspaceMenuStructureModule.h"
 
 namespace
 {
@@ -485,6 +487,13 @@ bool FMtoUPanelSessionLifecycle::RunTest(const FString&)
     {
         return false;
     }
+    const auto& Tools = WorkspaceMenu::GetMenuStructure().GetToolsCategory()->GetChildItems();
+    TestTrue(TEXT("the Tools group contains the visible standalone panel entry"),
+        Tools.ContainsByPredicate([](const TSharedRef<FWorkspaceItem>& Item)
+        {
+            const TSharedPtr<FTabSpawnerEntry> Entry = Item->AsSpawnerEntry();
+            return Entry && Entry->GetTabType() == FMtoUPanel::TabId && !Entry->IsHidden();
+        }));
     // Closing a floating tab asks its window for dimensions, which NullRHI cannot provide.
     const bool bCanUseLiveTab = FApp::CanEverRender() && !FParse::Param(FCommandLine::Get(), TEXT("NullRHI"));
     FPanelSessionFixture Fixture;

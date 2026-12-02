@@ -9,11 +9,9 @@
 #include "MtoUSetupCheck.h"
 
 #include "Framework/Application/SlateApplication.h"
-#include "Framework/Commands/UIAction.h"
 #include "Framework/Docking/TabManager.h"
 #include "HAL/PlatformApplicationMisc.h"
 #include "Styling/AppStyle.h"
-#include "ToolMenus.h"
 #include "Widgets/Docking/SDockTab.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SCheckBox.h"
@@ -33,9 +31,7 @@ const FName FMtoUPanel::TabId(TEXT("MtoULiveLinkPanel"));
 
 namespace
 {
-FDelegateHandle MenuStartupHandle;
 TWeakPtr<SDockTab> LivePanelTab;
-const FName MenuOwner(TEXT("MtoULiveLinkPanel"));
 const FText PanelTitle = LOCTEXT("TabTitle", "MtoU Live Link");
 
 TSharedRef<STextBlock> WrappedText(const TAttribute<FText>& Text, bool bHeading = false)
@@ -554,30 +550,18 @@ TSharedRef<SDockTab> SpawnPanel(const FSpawnTabArgs&)
     return Tab;
 }
 
-void RegisterWindowMenu()
-{
-    FToolMenuOwnerScoped Owner(MenuOwner);
-    UToolMenu* Menu = UToolMenus::Get()->ExtendMenu(TEXT("LevelEditor.MainMenu.Window"));
-    Menu->FindOrAddSection(TEXT("MtoULiveLink")).AddMenuEntry(FMtoUPanel::TabId,
-        PanelTitle, LOCTEXT("MenuTooltip", "查看 Maya 连接、首次设置检查与缓存播放。"),
-        FSlateIcon(), FUIAction(FExecuteAction::CreateStatic(&FMtoUPanel::OpenPanel)));
-}
 }
 
 void FMtoUPanel::Register()
 {
     FGlobalTabmanager::Get()->RegisterNomadTabSpawner(TabId, FOnSpawnTab::CreateStatic(&SpawnPanel))
         .SetDisplayName(PanelTitle)
-        .SetGroup(WorkspaceMenu::GetMenuStructure().GetLevelEditorCategory())
-        .SetMenuType(ETabSpawnerMenuType::Hidden);
-    MenuStartupHandle = UToolMenus::RegisterStartupCallback(
-        FSimpleMulticastDelegate::FDelegate::CreateStatic(&RegisterWindowMenu));
+        .SetTooltipText(LOCTEXT("MenuTooltip", "查看 Maya 连接、首次设置检查与缓存播放。"))
+        .SetGroup(WorkspaceMenu::GetMenuStructure().GetToolsCategory());
 }
 
 void FMtoUPanel::Unregister()
 {
-    UToolMenus::UnRegisterStartupCallback(MenuStartupHandle);
-    UToolMenus::UnregisterOwner(MenuOwner);
     if (!IsEngineExitRequested())
     {
         if (const TSharedPtr<SDockTab> Tab = LivePanelTab.Pin())
