@@ -266,7 +266,7 @@ public:
                     [
                         SAssignNew(SceneTree, STreeView<FSceneNodePtr>)
                         .TreeItemsSource(&SceneRoots).SelectionMode(ESelectionMode::None)
-                        .OnGetChildren(this, &SMtoUShotExportWindow::GetChildren)
+                        .OnGetChildren(this, &SMtoUShotExportWindow::GetSceneChildren)
                         .OnGenerateRow(this, &SMtoUShotExportWindow::GenerateRow)
                     ]
                     + SVerticalBox::Slot().AutoHeight().Padding(0, 4, 0, 0)
@@ -387,7 +387,7 @@ private:
         }
     }
 
-    void GetChildren(FSceneNodePtr Node, TArray<FSceneNodePtr>& Out) const
+    void GetSceneChildren(FSceneNodePtr Node, TArray<FSceneNodePtr>& Out) const
     {
         Out = Node->Children;
     }
