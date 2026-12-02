@@ -83,4 +83,7 @@ QTextBrowser {
     background: #26282B; color: #E6E8EA; border: none;
     selection-background-color: #3B6157; selection-color: #FFFFFF;
 }
+QTextBrowser[tone="dim"] { color: #9AA1A9; }
+QTextBrowser[tone="amber"] { color: #F2B84B; }
+QTextBrowser[tone="coral"] { color: #FF8A7E; }
 """

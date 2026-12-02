@@ -18,6 +18,10 @@
 - **镜头联动**：Maya 跟随 UE Level Sequence 的时间与求值相机，互斥时间控制，
   整组姿势一致显示，两端都可返回实时或结束预览
   （[ADR 0014](adr/0014-one-time-authority-and-staged-pose-groups.md)）。
+- **离线相机导入**：UE 的 Level Sequence 通过相机包单向导入 Maya，独立于角色和连接。
+  相机与可选场景模型使用 UE 关卡世界坐标，导入结果报告画框偏差和近似项。
+  场景与 UE「导出选中项」后在 Maya 以「添加」方式手动导入一致，可含材质
+  分配及外部图片路径引用（[#40](https://github.com/Alexis-Li/MtoULiveLink/issues/40)）。
 - **Maya 面板**分为连接、预览、相机和诊断四页，按场景记住设置，并提供操作结果、
   性能和两端版本的诊断信息（[#47](https://github.com/Alexis-Li/MtoULiveLink/issues/47)）。
 
@@ -43,15 +47,10 @@
 
 ## 1.2 开发计划
 
-下一项是 UE 独立面板和首次设置检查（#48）。
-之后依次进行镜头导入（#40）、世界坐标对齐（#41）、姿势传输重做（#49）、
+接下来是世界坐标对齐（#41）、姿势传输重做（#49）、
 由 Maya 控制时间的镜头联动（#50）和交付收尾（#52）。直接驱动关卡角色的调研（#51）
 排在 1.2 之后。各项需求、依赖和验收入口见[产品方向总工单 #43](https://github.com/Alexis-Li/MtoULiveLink/issues/43)。
 
-- UE 的 Level Sequence 镜头通过镜头包单向导入 Maya，独立于角色和连接。
-  镜头与附带场景使用 UE 关卡世界坐标，画框无法精确对应的参数列为近似项。
-  场景由用户勾选，结果与 UE「导出选中项」后在 Maya 默认导入一致，可带材质
-  分配及外部图片路径引用，图片数据不随包交付（[#40](https://github.com/Alexis-Li/MtoULiveLink/issues/40)）。
 - 连接后 Maya 的角色世界坐标将默认对应 UE 关卡世界坐标，用户可选以 Binding
   为原点（[#41](https://github.com/Alexis-Li/MtoULiveLink/issues/41)）。
 

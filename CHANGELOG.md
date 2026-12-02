@@ -11,12 +11,13 @@ repository's issues.
 
 - Update and reinstall the Maya and Unreal components together: protocol v12 refuses a mixed pair before touching either scene, and Maya 2024 is now required (Maya 2022 is no longer supported). (#14, #42, #46, #47)
 - Set the character and any second object in Maya's **连接** page for each scene; an earlier **Follow Scene** transmission limit becomes **60** fps. (#47)
-- Scene reference is removed: Unreal's **场景参考** group and Maya's **打开场景参考窗口** button / **MtoU 场景参考** window are gone. You may delete any `MtoU_UE_SceneRef` node imported by earlier versions by hand; camera import follows in #40. (#42)
+- Scene reference is removed: Unreal's **场景参考** group and Maya's **打开场景参考窗口** button / **MtoU 场景参考** window are gone. You may delete any `MtoU_UE_SceneRef` node imported by earlier versions by hand; camera import uses the new camera package workflow below. (#42, #40)
 
 ### Added
 
 - Export the open Level Sequence from **导出相机到 Maya** in Sequencer or the **MtoU Live Link** panel. Set the output resolution and optionally include checked scene geometry as FBX. (#40)
 - Open the dockable **MtoU Live Link** panel from Unreal's **Tools** menu to check setup, monitor Maya, and find Binding Actors without selecting one first. (#48)
+- In Maya, use **相机 > 从文件导入相机…** to open a package folder or its JSON offline. The import creates a master camera and shot cameras, reports frame-rate and resolution changes, and highlights framing differences over 2 px. It lists approximate effects such as post-processing, lens distortion and depth of field. Imported cameras and optional scene geometry are saved with the Maya scene. (#40)
 - Both archives now include `LICENSE` (GPL-3.0-only) and `NOTICE`, also shown under **关于** on Maya's **诊断** page and in Unreal's plugin entry. (#7)
 - Maya's **完整诊断** reports sampling times, actual send rate and both hosts' loaded versions; **诊断** shows measured Unreal pose application time and editor FPS in live preview; Unreal's **实时预览性能** and **复制完整诊断** include stage timings, pose update rate and editor FPS. (#45, #47)
 - Maya remembers character, second object, workflow, BlendShape transmission, popups, transmission limit and capture range per saved scene. (#47)

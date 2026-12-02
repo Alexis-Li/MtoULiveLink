@@ -52,6 +52,7 @@ or a long measurement. (Before 2026-10-19 they used the `MtoULiveLink.` prefix, 
 | `MtoUOptIn.Editor.Preview.MayaRefreshPeer`, `.CharacterAcceptance` | Real Maya Preview refresh and complete-character acceptance |
 | `MtoUOptIn.Editor.Linkage.ProductionSequence` | [Linkage in a production Level Sequence copy](#productionsequence) or [Real-time Preview performance](#real-time-preview-performance) through a real Maya GUI |
 | `MtoUOptIn.Editor.ShotExport.WindowEntries` | [Both Level Sequence camera export buttons](#shotexportwindowentries) in a rendering editor |
+| `MtoUOptIn.Editor.ShotPackage.RoundTrip` | [Offline camera and scene round trip through Maya 2024](#shotpackageroundtrip) |
 | `MtoUOptIn.Editor.Workflow.GuiRegression` | Real-time, cached playback, Model/Refresh/garment comparison and Animation after Model through the same Maya GUI driver; start the editor on `/Engine/Maps/Entry` |
 | `MtoUOptIn.Editor.Preview.RefreshBenchmark` | Preview refresh performance changes; `-MtoUBenchmarkCase=<case>` measures one case in a fresh process |
 
@@ -72,6 +73,60 @@ Pass `-MtoUShotExportScreenshot=<scratch>/shot-export.png` to save the populated
 export window after a successful write. The default `ShotExport.Window` check
 exercises the same form and file output without opening native windows.
 
+### ShotPackage.RoundTrip
+
+Run the Unreal editor and Maya 2024 from an isolated local checkout that
+contains both the exporter and importer. Copy
+[shot-package.json](acceptance-fixtures/shot-package.json) to `<fixtures>`, fill
+the local Maya paths, and choose a fresh `evidence` directory for each run.
+Use `mode: "generated"` for the short temporary sequences. This checks
+landscape and square canvases, ordinary perspective with MaintainMajorAxisFOV,
+a constrained cropped Cine Camera, cuts between the two camera types, and
+animated movement and zoom at 23.976 fps.
+
+Run a second copy with `mode: "production"`. Use a copy of the production map
+and list real Level Sequence assets in candidate order, with the preferred
+root sequence first. If the range has a genuine uncovered frame, unsupported
+orthographic camera or no camera cuts, the test records the rejection and tries
+the next registered sequence. Choose one or more uniquely labeled, visible
+geometry Actors in that map from the Outliner, ideally objects visible near a
+frame edge or a cut. Set their exact labels in `scene_actor_labels`. Keep the
+filled fixture, outliner labels, packages and images local. The check saves no
+production map or sequence.
+
+```powershell
+& '<UE>/Engine/Binaries/Win64/UnrealEditor-Cmd.exe' '<Project.uproject>' '/Engine/Maps/Entry' `
+  '-ExecCmds=Automation RunTests MtoUOptIn.Editor.ShotPackage.RoundTrip; Quit' `
+  -unattended -nopause -nosplash -NullRHI '-MtoULiveLinkPort=<dedicated-test-port>' `
+  '-MtoUShotPackageRoundTripFixture=<fixtures>/shot-package.json' '-ReportExportPath=<scratch>/report'
+```
+
+For production, pass the fixture's `level` as the startup map in place of
+`/Engine/Maps/Entry`. Keep the raw editor startup log with the test evidence.
+A copied project may still report dependencies from the production assets.
+
+Unreal writes packages through the same services used by the export window.
+Maya 2024 imports them in a fresh standalone process and evaluates every
+exported frame. The verifier reads Maya's actual render frustum and camera DAG
+matrix for the master camera and the active shot camera. Both must stay within
+2 pixels of the Unreal checkpoints. The production run also exports the same
+selection through Unreal's native **File > Export Selected** path with the
+same FBX 2020 settings. The verifier imports that FBX with Maya's default FBX
+importer in a separate clean scene. It compares each geometry path, instance,
+mesh topology count and world matrix with the packaged scene result.
+
+The run writes `maya-roundtrip.json`, `mayapy.log` and the input packages under
+`evidence`. The report lists the worst frame for each camera type and the
+production geometry comparison.
+
+For a production visual comparison, add `visual_frames` with display-frame
+numbers inside the exported range. Include frames before and after a cut and
+the start and end of a representative zoom. Choose a frame where a selected
+object reaches the edge. Use `-RenderOffscreen` in place of `-NullRHI` and open
+`evidence/frames/index.html`. The left thumbnail uses the native Unreal
+sequence camera. The right uses the imported Maya master camera. The
+thumbnails focus on the selected geometry with simplified shading. Inspect
+picture placement and silhouettes within the frame. Keep this evidence local.
 ### ProductionSequence
 
 `MtoUOptIn.Editor.Linkage.ProductionSequence` drives a production Level
@@ -305,8 +360,13 @@ preferences or scenes.
   verifies repeated entry, native title-bar closes, complete diagnostics
   ownership/cycles, workflow changes and scene replacement against actual Qt
   windows, scriptJobs, callbacks, tool nodes, clean exit and Script Editor
-  history. Run all default scenarios after lifecycle changes with default quit
-  and with `--quit title-bar`.
+  history. The default `shot_package` scenario imports a synthetic FBX and
+  a package from the shared corpus using the Maya **相机** page. It exercises
+  both pickers, visibility, cancel and confirm on removal, persistence across
+  panel close and reopen, and restoration from a saved scene. It saves
+  `camera-import.png` and `camera-import-warning.png` for result and warning inspection.
+  Run all default
+  scenarios after lifecycle changes with default quit and with `--quit title-bar`.
 - **Panel visuals and scene settings**:
 
 ```powershell

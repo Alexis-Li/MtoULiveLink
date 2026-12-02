@@ -3,21 +3,20 @@
 # Licensed under the GPL with additional terms; see NOTICE.
 """Validate an offline shot package and plan its Maya keys without a Maya host."""
 
+import hashlib
+import json
+import math
+import re
+import struct
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from fractions import Fraction
-import hashlib
-import json
-import math
 from pathlib import Path
-import re
-import struct
-import unicodedata
 
 from . import camera
 from .config import LINK_CAMERA_NAME
-
 
 SCHEMA = "mtou-shot-package/1"
 MANIFEST = "shot_package.json"
@@ -344,7 +343,8 @@ def validate_shot_package(value):
         number = _field(frame, "display_frame", path, _integer)
         identifier = _field(frame, "shot_id", path, _text)
         if number != start + index or identifier not in actual_ranges:
-            raise ShotPackageError(_FRAME_COVERAGE, f"{path} must contain the next frame and a declared shot")
+            raise ShotPackageError(
+                _FRAME_COVERAGE, f"{path} must contain the next frame and a declared shot")
         ranges = actual_ranges[identifier]
         if ranges and ranges[-1][1] + 1 == number:
             ranges[-1] = (ranges[-1][0], number)
@@ -482,7 +482,7 @@ def _camera_names(shots):
     return names
 
 
-def build_import_plan(package):
+def build_import_plan(package, *, up_axis="y"):
     """Generate keys on the exact display frames and mark all intervening cuts."""
     time_unit = resolve_maya_time_unit(package.source["display_rate"])
     resolution = _resolution(package.source["output_resolution"], "source.output_resolution")
@@ -496,7 +496,7 @@ def build_import_plan(package):
         identifier = frame["shot_id"]
         sample = frame["camera"]
         matrix = camera.ue_basis_to_maya_matrix(
-            *camera.payload_basis(sample), camera.payload_location(sample))
+            *camera.payload_basis(sample), camera.payload_location(sample), up_axis=up_axis)
         attributes, notes = camera.camera_attributes(sample, frame["gate"])
         # Maya's optical focus distance is positive even when UE focus is off.
         attributes.setdefault("focusDistance", 1.0)
@@ -535,31 +535,46 @@ def _key_rotation(key):
     return tuple(key.attributes[attr] for attr in ("rotateX", "rotateY", "rotateZ"))
 
 
-def evaluate_checkpoint_errors(master_readback, shot_readbacks, package):
-    """Compare actual Maya camera readbacks by frame and by shot ID to UE output."""
+def compare_checkpoint_projections(package, project_frame):
+    """Measure both projected cameras against the same Unreal output canvas."""
     width, height = _resolution(package.source["output_resolution"], "source.output_resolution")
     worst = None
     for frame in package.frames:
         number, shot_id = frame["display_frame"], frame["shot_id"]
-        for kind, readback in (("master", master_readback[number]),
-                               ("shot", shot_readbacks[shot_id][number])):
-            attributes = readback.attributes
-            device_pixels = (readback.resolution[0] * readback.pixel_aspect,
-                             readback.resolution[1])
-            for checkpoint in frame["checkpoints"]:
-                try:
-                    actual = camera.project_point_ndc(
-                        camera.ue_to_maya_point(*_vector(checkpoint["world_cm"], "world_cm")),
-                        readback.world_matrix, attributes["focalLength"],
-                        (attributes["horizontalFilmAperture"], attributes["verticalFilmAperture"]),
-                        attributes["filmFit"], device_pixels,
-                        (attributes["horizontalFilmOffset"], attributes["verticalFilmOffset"]),
-                        attributes["lensSqueezeRatio"])
-                    expected = checkpoint["ndc"]
-                    error = math.hypot(0.5 * width * (actual[0] - expected["x"]),
-                                       0.5 * height * (actual[1] - expected["y"]))
-                except (ValueError, ZeroDivisionError):
+        checkpoints = frame["checkpoints"]
+        for kind, projected in project_frame(number, shot_id, checkpoints):
+            for checkpoint, actual in zip(checkpoints, projected):
+                expected = checkpoint["ndc"]
+                error = (math.inf if actual is None else
+                         math.hypot(0.5 * width * (actual[0] - expected["x"]),
+                                    0.5 * height * (actual[1] - expected["y"])))
+                if not math.isfinite(error):
                     error = math.inf
                 if worst is None or error > worst.max_error_px:
                     worst = CheckpointReport(error, number, shot_id, checkpoint["id"], kind)
     return worst
+
+
+def evaluate_checkpoint_errors(master_readback, shot_readbacks, package):
+    """Compare camera values using the pure projection for callers without Maya."""
+    def project(point, readback):
+        attributes = readback.attributes
+        device_pixels = (readback.resolution[0] * readback.pixel_aspect,
+                         readback.resolution[1])
+        try:
+            return camera.project_point_ndc(
+                camera.ue_to_maya_point(*_vector(point["world_cm"], "world_cm")),
+                readback.world_matrix, attributes["focalLength"],
+                (attributes["horizontalFilmAperture"], attributes["verticalFilmAperture"]),
+                attributes["filmFit"], device_pixels,
+                (attributes["horizontalFilmOffset"], attributes["verticalFilmOffset"]),
+                attributes["lensSqueezeRatio"])
+        except (ValueError, ZeroDivisionError):
+            return None
+
+    def project_frame(number, shot_id, checkpoints):
+        for kind, readback in (("master", master_readback[number]),
+                               ("shot", shot_readbacks[shot_id][number])):
+            yield kind, (project(point, readback) for point in checkpoints)
+
+    return compare_checkpoint_projections(package, project_frame)

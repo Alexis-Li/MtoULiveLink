@@ -343,6 +343,10 @@ class LinkageOperationTests(unittest.TestCase):
             lambda controller, scene, object_ids, frame_rate: harness.host)
         host_patch.start()
         self.addCleanup(host_patch.stop)
+        camera_patch = mock.patch.object(
+            mtou_controller.Controller, "_refresh_camera_import")
+        camera_patch.start()
+        self.addCleanup(camera_patch.stop)
         error_patch = mock.patch.object(
             mtou_controller.Controller, "_notify_diagnostic")
         error_patch.start()
@@ -532,6 +536,18 @@ class LinkageOperationTests(unittest.TestCase):
         self.assertIsNone(self.controller._linkage)
         self.assertEqual([], self.timers)
         self.assertEqual(0, self.host.captured)
+
+    def test_active_linkage_blocks_camera_import_until_maya_is_restored(self):
+        self.assertTrue(self.controller.actions()["import_camera"][0])
+        self.enter_linkage()
+        enabled, reason = self.controller.actions()["import_camera"]
+        self.assertFalse(enabled)
+        self.assertIn("返回实时", reason)
+        self.controller.import_shot_package("shot_package.json")
+        self.assertEqual("SHOT_IMPORT_LINKAGE_ACTIVE", self.controller.snapshot()["diagnostic"]["code"])
+        with self.bindings:
+            self.controller.leave_linkage("realtime")
+        self.assertTrue(self.controller.actions()["import_camera"][0])
 
     def test_enter_linkage_reports_a_host_capture_refusal(self):
         self.host.capture_error = RuntimeError("panel camera missing")

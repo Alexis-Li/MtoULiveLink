@@ -213,9 +213,63 @@ DIAGNOSTICS = {
     "PREFERENCES_WRITE_FAILED": (
         "无法保存场景偏好",
         "当前设置仍可使用。请检查 Maya 用户偏好目录的写入权限。"),
+    "SHOT_IMPORT_LINKAGE_ACTIVE": (
+        "镜头联动正在控制 Maya 的相机和时间，暂时无法导入",
+        "请先点击「返回实时」或「结束联动」，再导入相机包。"),
+    "SHOT_PACKAGE_SCHEMA_UNSUPPORTED": (
+        "相机包版本不受支持",
+        "请用同一发行版本的 UE 插件重新导出，再选择新导出的相机包。"),
+    "SHOT_PACKAGE_MISSING_FIELD": (
+        "相机包缺少必填信息",
+        "请从 UE 重新导出并复制完整相机包。"),
+    "SHOT_PACKAGE_INVALID_FIELD": (
+        "无法读取相机包，或包内数据无效",
+        "请选择导出目录或其中的 shot_package.json；如附带场景，请保留同目录中的 scene.fbx。"),
+    "SHOT_PACKAGE_DUPLICATE_SHOT": (
+        "相机包中有重复的镜头标识",
+        "请检查 UE 序列的镜头切换，再重新导出。"),
+    "SHOT_PACKAGE_NON_CONTIGUOUS_FRAMES": (
+        "相机包没有完整覆盖序列播放范围",
+        "请检查 UE 序列中的镜头切换是否覆盖每一帧，再重新导出。"),
+    "SHOT_PACKAGE_ORTHOGRAPHIC_CAMERA": (
+        "相机包包含正交相机",
+        "请在 UE 中改用透视相机，再重新导出。"),
+    "SHOT_IMPORT_UNSUPPORTED_FPS": (
+        "Maya 无法使用相机包的帧率",
+        "请在 UE 中选用 Maya 支持的序列显示帧率，再重新导出。"),
+    "SHOT_IMPORT_UNSUPPORTED_SCENE_UNIT": (
+        "当前 Maya 场景的线性单位不是厘米",
+        "请在使用厘米的 Maya 场景中导入相机包。"),
+    "SHOT_IMPORT_SCENE_CONFLICT": (
+        "相机包与当前场景中的相机组或显示层冲突",
+        "请在完整诊断中查看冲突项目，或在新的 Maya 场景中导入。"),
+    "SHOT_IMPORT_SCENE_MODIFIED": (
+        "场景中有需要保护的节点、连接或锁定设置",
+        "请查看完整诊断，保留需要的内容后再操作。"),
+    "SHOT_IMPORT_FBX_FAILED": (
+        "无法导入相机包附带的场景 FBX",
+        "请确认 Maya 的 FBX 插件可用，并从 UE 重新导出完整相机包。"),
+    "SHOT_IMPORT_APPLY_FAILED": (
+        "Maya 未能写入相机包或场景设置",
+        "请查看完整诊断中 Maya 报告的原因。"),
+    "SHOT_IMPORT_ROLLBACK_FAILED": (
+        "Maya 未能完全恢复操作前的场景状态",
+        "保存前请查看完整诊断并核对当前相机、附带场景和场景设置。"),
     "PREFERENCES_ROLE_MISSING": (
         "此场景有角色设置需要重设",
         "确认绑定引用已加载，或在连接页重新设置根骨骼或 Display 控制器。"),
+}
+
+
+SHOT_APPROXIMATIONS = {
+    "post_process_and_lens_distortion": "后期处理和镜头畸变",
+    "depth_of_field_look": "景深观感（Maya 视口默认关闭景深）",
+    "far_clip_default": "远裁剪使用默认值（100000 cm）",
+    "camera_shake": "相机抖动",
+    "overscan": "画框扩展",
+    "off_center_projection": "非中心投影",
+    "camera_cut_blend": "镜头切换混合",
+    "constrained_letterbox": "宽高比约束产生的留边",
 }
 
 
@@ -441,10 +495,34 @@ TEXT = {
     "cancel_capture": "取消捕获",
     "cache_in_unreal": "缓存的播放、暂停、定位和循环在 UE 的 MtoU 面板中控制。切回“实时”会清除 UE 中的缓存。",
     "ue_camera": "UE 相机",
-    "camera_updated": "UE 相机有更新",
     "update_camera": "更新相机",
+    "update_camera_unavailable": "从 UE 直接更新尚未开放。请重新导出并导入相机包。",
     "import_camera": "从文件导入相机…",
-    "camera_import_unavailable": "相机导入功能尚未开放。",
+    "camera_import_operation": "导入相机",
+    "choose_camera_manifest": "选择相机包描述文件…",
+    "choose_camera_folder": "选择相机包目录…",
+    "camera_manifest_filter": "相机包描述文件 (shot_package.json *.json)",
+    "camera_import_linkage_busy": "镜头联动正在控制 Maya 的相机和时间。请先点击「返回实时」或「结束联动」。",
+    "camera_imported": "已导入「{0}」",
+    "camera_import_frame_rate": "场景帧率 {0} → {1} 帧/秒",
+    "camera_import_resolution": "渲染分辨率 {0} × {1} → {2} × {3}",
+    "camera_scene_replaced": "已替换上一次导入的附带场景。",
+    "camera_scene_visibility": "导入场景显隐",
+    "hide_imported_scene": "隐藏导入场景",
+    "show_imported_scene": "显示导入场景",
+    "remove_imported_scene": "移除导入场景",
+    "remove_imported_scene_question": "移除相机包附带的场景模型和显示层？已导入的相机将保留。",
+    "camera_scene_removed": "已移除导入场景（{0} 个节点）。",
+    "camera_list_separator": "、",
+    "camera_retained_shots": "保留了本次相机包中没有的镜头：{0}",
+    "camera_checkpoint_error": "最大画框偏差 {0} · 第 {1} 帧 · {2}",
+    "camera_checkpoint_unprojectable": "检查点无法投影",
+    "camera_checkpoint_shot": "{0}（{1}）",
+    "camera_checkpoint_warning": "画框偏差超过 {0:g} px，相机已导入。",
+    "camera_approximations": "画面近似项：{0}",
+    "master_camera": "总相机",
+    "shot_camera": "单镜头相机",
+    "camera_strip_segment": "{0} · 第 {1}–{2} 帧",
     "sequence_linkage": "Sequence 联动",
     "level": "关卡",
     "sublevels": "子关卡",
@@ -480,9 +558,9 @@ TEXT = {
     "custom_range_help": "选择“自定义”以编辑帧范围。",
     "frames_count": "共 {0:,} 帧",
     "cache_empty": "尚未捕获",
-    "camera_list_empty": "暂无 UE 相机清单",
+    "camera_list_empty": "当前场景尚未导入相机包",
     "last_camera_import": "上次导入 {0}",
-    "camera_range": "{0} 台相机 · {1}–{2} · {3} fps",
+    "camera_range": "{0} 台相机 · 第 {1}–{2} 帧 · {3:g} 帧/秒",
     "level_unavailable": "UE 尚未提供关卡信息",
     "stand_in_unavailable": "UE 尚未提供替身信息",
     "camera_maya_follows": "UE 控制时间 · Maya 跟随",
@@ -523,7 +601,6 @@ TEXT = {
     "details_update_time": "随最新结果刷新 · {0}",
     "recent_operation_card": "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"10\" bgcolor=\"{0}\"><tr><td><span style=\"color:{1}\"><b>[最近一次操作] {2}</b></span>{3}</td></tr></table>",
     "diagnostic_character": "{0:,} 骨骼 · {1:,} BlendShape · {2} · {3}",
-    "diagnostic_camera_count": "{0} 台",
     "sampling_details": "采样明细",
 
     # Diagnostic summaries and read-back

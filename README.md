@@ -7,6 +7,8 @@ preview character animation, BlendShapes, and garment changes in Unreal while
 working in Maya. It supports real-time preview and cached animation playback,
 follows a Level Sequence's camera and time in Maya, and adds a second skeletal
 object beside the main character, without creating animation or preview assets.
+You can also import an Unreal camera package and optional scene geometry into
+Maya offline.
 
 ## Compatibility
 
@@ -277,6 +279,36 @@ that limit. Invalid ranges fail before sampling. Sampling or upload failures
 return to real-time preview and show the reason. A playback failure retains
 the complete UE cache for another attempt.
 
+## Import cameras from Unreal
+
+1. Open the Level Sequence in Unreal and click **导出相机到 Maya** in Sequencer.
+   You can also open **Tools > MtoU Live Link** and click **导出相机到 Maya…**.
+   Choose a destination and output resolution. To include scene geometry,
+   enable **同时导出场景** and check the objects you want.
+2. In a Maya scene that uses centimeters, open **相机 > 从文件导入相机…**.
+   Choose the package directory or its `shot_package.json`. Keep `scene.fbx`
+   beside the JSON when the package includes geometry. You can export and
+   import without a connection or Binding Actor. If camera linkage is active,
+   click **返回实时** or **结束联动** before importing.
+3. Look through the master camera (`MtoU_MasterCamera`) for continuous
+   playback across cuts, or choose an individual shot camera from the
+   `MtoU_Cameras` group. Maya uses the Unreal display frame numbers and sets
+   the scene frame rate and render resolution to the package values. Check
+   the before and after values, the largest framing difference, and the
+   approximate effects in **相机** or **诊断 > 完整诊断**. A difference
+   above 2 px is highlighted and the import still succeeds.
+
+Reimport a package from the same Level Sequence to update the existing
+cameras in place. The result lists any shots retained from a previous import.
+An included FBX adds geometry at its world transforms, as with Maya's
+**File > Import** in **Add** mode. Existing objects with matching names are
+kept and the incoming objects are renamed. An included FBX replaces the
+previously imported geometry. Maya's FBX import clears the existing undo and
+redo history. A camera-only package keeps the previously imported geometry.
+Use **显示导入场景** or **隐藏导入场景** to switch its visibility, or
+**移除导入场景** to remove it after confirming. Save the Maya scene to keep the
+imported cameras and geometry.
+
 ## Camera linkage preview
 
 Use this workflow to check Maya animation under the Unreal sequence camera and
@@ -304,10 +336,8 @@ comparison work without it.
    Maya or **结束预览** in Unreal. This remains available after **返回实时**
    until Unreal returns the tracks.
 
-The **UE 相机** section has placeholders for the camera list, **更新相机** and
-**从文件导入相机…**. Camera import and updates, the current level and sublevels,
-stand-in details, and Maya control of Sequence time are still pending. You
-can already follow Unreal's camera and time using **开始联动**.
+**开始联动** uses the currently open Level Sequence. For file-based updates
+to imported cameras, export and import the package again.
 
 While linkage is active, a camera edit, a pause, a cut or an explicit jump
 cancels the old target. During continuous camera movement, poses already on

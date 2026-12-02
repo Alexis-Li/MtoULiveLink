@@ -149,21 +149,30 @@ def panel_visuals(panel, listener, evidence, result, stage, wait):
     stage("camera page during linkage")
     sequence = "VeryLongProductionSequenceName_" * 10
     gui.page(panel, gui.CAMERA)
-    panel.set_camera_display(sequence=sequence, segments=((35, False), (55, True), (30, False)),
-                             camera_count=3, frame_start=1, frame_end=120, fps=24,
-                             imported_at="2026-11-29 10:00", level="Acceptance_Level",
-                             sublevels=("Characters", "Cameras"), stand_in="Acceptance")
+    controller._camera_import = {
+        "sequence_name": sequence,
+        "camera_count": 4, "start_frame": 1, "end_frame": 120,
+        "display_rate": {"numerator": 24, "denominator": 1},
+        "last_imported_at": "2026-11-29T02:00:00Z",
+        "segments": [
+            {"shot_id": name, "display_name": name, "start_frame": start, "end_frame": end}
+            for name, start, end in (("Establishing", 1, 35), ("Close-up", 36, 90), ("Exit", 91, 120))
+        ],
+    }
     gui.click(panel, "enterLinkageButton")
     yield wait("live linkage with applied camera", lambda:
                controller.linkage_status()["active"] and bool(peer.applied))
     assert "UE" in gui.control(panel, "timeAuthority").text()
     assert not panel.beam.animation_active
+    import_button = gui.control(panel, "importCameraButton")
+    assert not import_button.isEnabled() and "返回实时" in import_button.toolTip()
     result["elision"]["sequence"] = _elision(panel, "cameraSequence", sequence)
     shot("03-camera")
     gui.click(panel, "endLinkageButton")
     yield wait("linkage resources restored", lambda:
                controller.snapshot()["mode"] == "realtime"
-               and not cmds.objExists("MtoU_LinkCamera"))
+               and not cmds.objExists("MtoU_LinkCamera")
+               and gui.control(panel, "importCameraButton").isEnabled())
 
     stage("complete diagnostics already open, then receive a long failure")
     gui.page(panel, gui.DIAGNOSTIC_PAGE)

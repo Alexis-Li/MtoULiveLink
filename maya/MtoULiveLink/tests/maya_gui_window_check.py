@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 
 LIFECYCLE_STEPS = ("exit_after_all_closed", "exit_diagnostics_open",
-                   "diagnostics_close_cycles", "owner_paths")
+                   "diagnostics_close_cycles", "owner_paths", "shot_package")
 SETTINGS_STEPS = ("scene_settings_write", "scene_settings_restore")
 STEPS = (*LIFECYCLE_STEPS, "panel_visuals", "scene_settings")
 CLOSE_CYCLES = 20
@@ -51,7 +51,7 @@ def _in_maya():
 
     callbacks = gui.CallbackCensus.install()
     import MtoULiveLink
-    from mtou_livelink.qt_compat import QtCore, maya_main_window
+    from mtou_livelink.qt_compat import QtCore, QtWidgets, isValid, maya_main_window
 
     result = {"step": step, "pid": os.getpid(), "maya_version": cmds.about(version=True),
               "app_dir": Path(os.environ["MAYA_APP_DIR"]).name,
@@ -104,7 +104,7 @@ def _in_maya():
         again = snapshot("repeated run and main")
         for field in ("windows", "script_jobs", "callback_ids"):
             assert again[field] == saved[field], (field, saved, again)
-        assert saved["script_jobs"] == 1, saved
+        assert saved["script_jobs"] == 3, saved
         assert len(saved["scene_callbacks"]) == 9, saved
         assert saved["exit_callback"] in saved["callback_ids"], saved
         assert set(saved["scene_callbacks"]).issubset(saved["callback_ids"]), saved
@@ -112,8 +112,8 @@ def _in_maya():
     def close_natively(widget, object_name):
         stage("title-bar close " + object_name)
         post_close(widget)
-        yield wait(object_name + " destroyed",
-                   lambda: not gui.windows(object_name, visible_only=False))
+        yield wait(object_name + " destroyed", lambda:
+                   not isValid(widget) and not gui.windows(object_name, visible_only=False))
 
     def until_idle(label):
         done = []
@@ -130,13 +130,16 @@ def _in_maya():
         assert gui.windows(gui.DIAGNOSTICS, visible_only=False) == [details]
         return details
 
-    def close_panel():
+    def close_panel(persistent_nodes=()):
+        details = gui.windows(gui.DIAGNOSTICS, visible_only=False)
         yield from close_natively(panel, gui.MAIN)
-        yield wait("owned diagnostics destroyed",
-                   lambda: not gui.windows(gui.DIAGNOSTICS, visible_only=False))
+        yield wait("owned diagnostics destroyed", lambda:
+                   not any(isValid(window) for window in details)
+                   and not gui.windows(gui.DIAGNOSTICS, visible_only=False))
         entry = snapshot("all windows closed")
         assert controller.closed and not any(entry["windows"].values()), entry
-        assert not entry["script_jobs"] and not entry["callback_ids"] and not entry["nodes"], entry
+        assert not entry["script_jobs"] and not entry["callback_ids"], entry
+        assert entry["nodes"] == list(persistent_nodes), entry
 
     def exit_after_all_closed():
         yield from open_panel()
@@ -184,7 +187,232 @@ def _in_maya():
                 assert not panel.controller.objects_state()["secondary"]
                 yield from open_diagnostics()
             entry = snapshot("scene replacement round " + str(cycle + 1))
-            assert entry["script_jobs"] == 1 and len(entry["callback_ids"]) == 10, entry
+            assert entry["script_jobs"] == 3 and len(entry["callback_ids"]) == 10, entry
+
+    def shot_package():
+        from test_mtou_shot_package import corpus_inputs
+
+        package = evidence / "fixture-shot-package"
+        package.mkdir()
+        manifest = package / "shot_package.json"
+        data = json.loads(corpus_inputs()["scene-included"]["json"])
+        data["scene"].update(object_count=1, triangle_count=12)
+        manifest.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        cmds.currentUnit(linear="cm", time="film")
+        cmds.currentTime(13)
+        cmds.loadPlugin("fbxmaya", quiet=True)
+        mesh = cmds.polyCube(name="GuiPackageFixtureMesh", constructionHistory=False)[0]
+        cmds.select(mesh, replace=True)
+        cmds.file(str(package / "scene.fbx"), exportSelected=True, force=True, type="FBX export")
+        cmds.delete(mesh)
+        cmds.setAttr("defaultResolution.width", 640)
+        cmds.setAttr("defaultResolution.height", 480)
+
+        def drive_dialog(name, run, act):
+            observed = []
+
+            def answer():
+                widget = QtWidgets.QApplication.activeModalWidget()
+                try:
+                    assert widget is not None and widget.objectName() == name, name
+                    act(widget)
+                    observed.append(True)
+                except Exception as error:
+                    observed.append(error)
+                    if widget is not None:
+                        widget.reject()
+
+            QtCore.QTimer.singleShot(0, answer)
+            run()
+            assert observed == [True], observed
+
+        def pick(path, folder=False):
+            button = gui.control(panel, "importCameraButton")
+            assert button.isVisible() and button.isEnabled()
+            action_name = "choose_camera_folder" if folder else "choose_camera_manifest"
+            menu = button.menu()
+            action, = [item for item in menu.actions() if item.objectName() == action_name]
+
+            def choose(dialog):
+                mode = QtWidgets.QFileDialog.Directory if folder else QtWidgets.QFileDialog.ExistingFile
+                assert dialog.fileMode() == mode
+                dialog.setDirectory(str(path.parent))
+                dialog.selectFile(path.name)
+                dialog.accept()
+                assert not dialog.isVisible(), path
+
+            observed = []
+
+            def select_package_action():
+                try:
+                    assert menu.isVisible()
+                    menu.close()
+                    drive_dialog("cameraPackagePicker", action.trigger, choose)
+                    observed.append(True)
+                except Exception as error:
+                    menu.close()
+                    observed.append(error)
+
+            QtCore.QTimer.singleShot(0, select_package_action)
+            gui.click(panel, "importCameraButton")
+            assert observed == [True], observed
+
+        def confirm_removal(accept):
+            def choose(dialog):
+                role = (QtWidgets.QMessageBox.DestructiveRole if accept
+                        else QtWidgets.QMessageBox.RejectRole)
+                chosen, = [button for button in dialog.buttons() if dialog.buttonRole(button) == role]
+                assert (dialog.defaultButton() is chosen) == (not accept)
+                chosen.click()
+
+            drive_dialog("removeImportedSceneDialog",
+                         lambda: gui.click(panel, "removeImportedSceneButton"), choose)
+
+        group = "|MtoU_Cameras"
+        layer = "MtoU_Scene_Layer"
+        yield from open_panel()
+        gui.page(panel, gui.CAMERA)
+        baseline = snapshot("before offline import")
+        assert not gui.control(panel, "removeImportedSceneButton").isVisible()
+
+        stage("import scene package through manifest chooser")
+        pick(manifest)
+        imported = snapshot("after offline import")
+        for field in ("callback_ids", "script_jobs"):
+            assert imported[field] == baseline[field], imported
+        camera = controller.snapshot()["camera_import"]
+        assert controller.snapshot()["connection"] == "idle"
+        assert camera["camera_count"] == len(data["shots"]) + 1, camera
+        assert camera["has_imported_scene"] and camera["scene_visible"], camera
+        assert cmds.objExists(group + "|MtoU_MasterCamera") and cmds.objExists("|" + mesh)
+        assert cmds.getAttr(layer + ".visibility")
+        assert cmds.currentTime(query=True) == 13
+        report_field = gui.control(panel, "cameraImportResult")
+        report = report_field.toPlainText()
+        assert "24 → 23.976" in report and "640 × 480 → 1920 × 1080" in report, report
+        yield wait("complete import report fits its text", lambda:
+                        report_field.height() >= report_field.document().size().height())
+        assert "最大画框偏差" in report and "画面近似项" in report, report
+        result["camera_import"] = camera
+        result["camera_image"] = gui.save_image(panel, evidence / "camera-import.png")
+
+        stage("hide the imported scene from the camera page")
+        gui.click(panel, "toggleImportedSceneButton")
+        assert not cmds.getAttr(layer + ".visibility"), controller.snapshot()["diagnostic"]
+        assert gui.control(panel, "toggleImportedSceneButton").text() == "显示导入场景"
+        confirm_removal(False)
+        assert cmds.objExists(layer) and cmds.objExists("|" + mesh)
+        scene = evidence / "saved-package-scene.ma"
+        cmds.file(rename=str(scene))
+        cmds.file(save=True, type="mayaAscii", force=True)
+
+        yield from close_panel(imported["nodes"])
+        assert cmds.objExists(group) and cmds.objExists(layer) and cmds.objExists("|" + mesh)
+        yield from open_panel()
+        gui.page(panel, gui.CAMERA)
+        report_field = gui.control(panel, "cameraImportResult")
+        assert controller.snapshot()["camera_import"]["sequence_name"] == camera["sequence_name"]
+        assert not controller.snapshot()["camera_import"]["scene_visible"]
+
+        stage("replace scene and restore saved import")
+        cmds.file(new=True, force=True)
+        yield from until_idle("new scene")
+        assert not controller.snapshot()["camera_import"]["has_imported_scene"]
+        assert not gui.control(panel, "removeImportedSceneButton").isVisible()
+        cmds.file(str(scene), open=True, force=True)
+        yield from until_idle("open saved scene")
+        assert controller.snapshot()["camera_import"]["sequence_name"] == camera["sequence_name"]
+        assert not cmds.getAttr(layer + ".visibility")
+        gui.click(panel, "toggleImportedSceneButton")
+        assert cmds.getAttr(layer + ".visibility"), controller.snapshot()["diagnostic"]
+        confirm_removal(True)
+        assert not cmds.objExists(layer) and not cmds.objExists("|" + mesh), controller.snapshot()["diagnostic"]
+        assert cmds.objExists(group)
+        assert not gui.control(panel, "removeImportedSceneButton").isVisible()
+
+        stage("undo and redo removal from the camera page")
+        cmds.undo()
+        yield from until_idle("undo removal")
+        assert cmds.objExists(layer) and cmds.objExists("|" + mesh)
+        assert controller.snapshot()["camera_import"] == camera
+        for button in ("toggleImportedSceneButton", "removeImportedSceneButton"):
+            assert gui.control(panel, button).isVisible() and gui.control(panel, button).isEnabled()
+        assert gui.control(panel, "toggleImportedSceneButton").text() == "隐藏导入场景"
+        assert "已移除" not in report_field.toPlainText()
+        cmds.redo()
+        yield from until_idle("redo removal")
+        assert not cmds.objExists(layer) and not cmds.objExists("|" + mesh)
+        assert controller.snapshot()["camera_import"]["camera_count"] == camera["camera_count"]
+        for button in ("toggleImportedSceneButton", "removeImportedSceneButton"):
+            assert not gui.control(panel, button).isVisible()
+
+        stage("change restored scene visibility after undoing removal")
+        cmds.undo()
+        yield from until_idle("restore scene again")
+        gui.click(panel, "toggleImportedSceneButton")
+        assert not cmds.getAttr(layer + ".visibility")
+        assert gui.control(panel, "toggleImportedSceneButton").text() == "显示导入场景"
+        assert "已移除" not in report_field.toPlainText()
+        cmds.undo()
+        yield from until_idle("undo scene visibility")
+        assert cmds.getAttr(layer + ".visibility")
+        assert gui.control(panel, "toggleImportedSceneButton").text() == "隐藏导入场景"
+        cmds.redo()
+        yield from until_idle("redo scene visibility")
+        assert not cmds.getAttr(layer + ".visibility")
+        assert gui.control(panel, "toggleImportedSceneButton").text() == "显示导入场景"
+        confirm_removal(True)
+
+        stage("reimport scene package through folder chooser with a framing warning")
+        point = data["frames"][0]["checkpoints"][0]["ndc"]
+        point["x"] += 0.1 if point["x"] <= 0 else -0.1
+        manifest.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        pick(package, folder=True)
+        assert cmds.objExists(layer) and cmds.objExists("|" + mesh)
+        warning = controller.snapshot()["diagnostic"]
+        assert warning["operation"] == "camera_import" and warning["outcome"] == "warning", warning
+        report = gui.control(panel, "cameraImportResult")
+        assert report.property("tone") == "amber" and "超过 2 px" in report.toPlainText()
+        yield wait("warning report fits its text", lambda: report.height() >= report.document().size().height())
+        result["camera_warning"] = warning
+        result["camera_warning_image"] = gui.save_image(panel, evidence / "camera-import-warning.png")
+        assert cmds.objExists(group) and cmds.objExists(layer) and cmds.objExists("|" + mesh)
+
+        stage("undo and redo a camera-only import through native Maya history")
+        cmds.file(new=True, force=True)
+        yield from until_idle("new scene for the camera-only package")
+        cmds.currentUnit(linear="cm", time="film")
+        camera_manifest = corpus_inputs()["two-shots-with-a-returning-cut"]["json"]
+        manifest.write_text(camera_manifest, encoding="utf-8")
+        pick(manifest)
+        cameras_only = controller.snapshot()["camera_import"]
+        assert cameras_only["camera_count"] == 3 and not cameras_only["has_imported_scene"]
+        camera_range = gui.control(panel, "cameraRange")
+        assert camera_range.isVisible() and camera_range.text().startswith("3 台相机")
+        cmds.undo()
+        yield from until_idle("undo camera-only import")
+        assert not cmds.objExists(group)
+        assert not controller.snapshot()["camera_import"]["sequence_name"]
+        assert controller.snapshot()["camera_import"]["camera_count"] == 0
+        assert not camera_range.isVisible() and not report_field.isVisible()
+        cmds.redo()
+        yield from until_idle("redo camera-only import")
+        assert cmds.objExists(group)
+        assert controller.snapshot()["camera_import"] == cameras_only
+        assert camera_range.isVisible() and camera_range.text().startswith("3 台相机")
+
+        stage("refresh the camera count when Maya restores a deleted shot")
+        shot = group + "|Shot_01"
+        cmds.delete(shot)
+        cmds.undo()
+        yield from until_idle("undo shot deletion")
+        assert cmds.objExists(shot) and controller.snapshot()["camera_import"]["camera_count"] == 3
+        cmds.redo()
+        yield from until_idle("redo shot deletion")
+        assert not cmds.objExists(shot)
+        assert controller.snapshot()["camera_import"]["camera_count"] == 2
+        assert camera_range.text().startswith("2 台相机")
+        yield from close_panel(snapshot("camera-only persistent nodes")["nodes"])
 
     def visual_scenario():
         yield from open_panel()
@@ -202,6 +430,7 @@ def _in_maya():
         "exit_diagnostics_open": exit_diagnostics_open,
         "diagnostics_close_cycles": diagnostics_close_cycles,
         "owner_paths": owner_paths,
+        "shot_package": shot_package,
         "panel_visuals": visual_scenario,
         **dict.fromkeys(SETTINGS_STEPS, settings_scenario),
     }[step]()
