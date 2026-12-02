@@ -24,6 +24,7 @@
 #include "Evaluation/MovieScenePlayback.h"
 #include "Evaluation/MovieSceneSequenceHierarchy.h"
 #include "Evaluation/PreAnimatedState/MovieScenePreAnimatedObjectGroupManager.h"
+#include "Evaluation/PreAnimatedState/MovieScenePreAnimatedPropertyStorage.h"
 #include "GameFramework/Actor.h"
 #include "Interfaces/IPluginManager.h"
 #include "ISequencer.h"
@@ -37,8 +38,10 @@
 #include "MovieSceneSpawnable.h"
 #include "MovieSceneSpawnableAnnotation.h"
 #include "MovieSceneTrack.h"
+#include "MovieSceneTracksComponentTypes.h"
 #include "MtoUShotEvaluationContext.h"
 #include "PluginDescriptor.h"
+#include "PreAnimatedState/MovieScenePreAnimatedComponentTransformStorage.h"
 #include "SceneView.h"
 #include "Sections/MovieSceneCameraCutSection.h"
 #include "Sections/MovieSceneCinematicShotSection.h"
@@ -338,6 +341,41 @@ public:
     UWorld* PreviewWorld = nullptr;
 };
 
+using FSourcePropertyKeys = TSet<TTuple<FObjectKey, FName>>;
+
+class FScopedSourcePropertyMasks
+{
+public:
+    ~FScopedSourcePropertyMasks()
+    {
+        for (const TUniqueFunction<void()>& ClearMask : ClearMasks)
+        {
+            ClearMask();
+        }
+    }
+
+    template <typename StorageType>
+    void Add(TSharedPtr<StorageType> Storage, const FSourcePropertyKeys& ActiveProperties)
+    {
+        if (!Storage)
+        {
+            return;
+        }
+        struct FMask final : StorageType::IRestoreMask
+        {
+            explicit FMask(const FSourcePropertyKeys& InProperties) : Properties(InProperties) {}
+            bool CanRestore(const typename StorageType::KeyType& Key) const override { return Properties.Contains(Key); }
+            const FSourcePropertyKeys& Properties;
+        };
+        auto Mask = MakeUnique<FMask>(ActiveProperties);
+        Storage->SetRestoreMask(Mask.Get());
+        ClearMasks.Emplace([Storage, Mask = MoveTemp(Mask)] { Storage->SetRestoreMask(nullptr); });
+    }
+
+private:
+    TArray<TUniqueFunction<void()>, TInlineAllocator<16>> ClearMasks;
+};
+
 /**
  * Evaluate through Movie Scene's normal systems with a separate playback state.
  * Possessables resolve in the source level, while spawned objects and camera
@@ -499,23 +537,64 @@ private:
             return;
         }
 
-        // An object with a finished Keep State section can still have a
-        // cached baseline. Only reset bindings that are now driving objects.
+        // Finished Keep State sections leave their cached baselines behind.
+        // Only restore properties that the editor's current evaluation drives.
         TSet<UObject*> ActiveObjects;
+        FSourcePropertyKeys ActiveProperties;
         const FBuiltInComponentTypes* Components = FBuiltInComponentTypes::Get();
+        const FMovieSceneTracksComponentTypes* Tracks = FMovieSceneTracksComponentTypes::Get();
         FEntityTaskBuilder().Read(Components->BoundObject)
-            .FilterNone({Components->Tags.NeedsUnlink})
-            .Iterate_PerEntity(&Linker->EntityManager, [&](UObject* Object)
+            .ReadOptional(Components->PropertyBinding)
+            .ReadOptional(Tracks->AttachParent)
+            .FilterNone({Components->Tags.NeedsUnlink, Components->Tags.Finished, Components->Tags.Ignored})
+            .Iterate_PerEntity(&Linker->EntityManager, [&](UObject* Object,
+                const FMovieScenePropertyBinding* Binding, const TWeakObjectPtr<USceneComponent>* AttachParent)
             {
                 if (IsValid(Object) && Object->GetWorld() == SourceContext.GetWorld())
                 {
                     ActiveObjects.Add(Object);
+                    if (Binding)
+                    {
+                        ActiveProperties.Add(MakeTuple(FObjectKey(Object), Binding->PropertyPath));
+                    }
                     if (USceneComponent* Component = MovieSceneHelpers::SceneComponentFromRuntimeObject(Object))
                     {
                         ActiveObjects.Add(Component);
+                        if (AttachParent && AttachParent->IsValid())
+                        {
+                            ActiveProperties.Add(MakeTuple(FObjectKey(Component), FName(TEXT("Transform"))));
+                        }
                     }
                 }
             });
+
+        FScopedSourcePropertyMasks PropertyMasks;
+        // Resolve the native property storage IDs using the exporter's linker,
+        // so only existing storages are touched in the open Sequencer.
+        FPreAnimatedStateExtension& PreviewState = Template.GetEntitySystemLinker()->PreAnimatedState;
+        const auto MaskProperty = [&](const auto& Property)
+        {
+            using FStorage = TPreAnimatedPropertyStorage<decltype(Property.PropertyTraits)>;
+            const FPropertyDefinition& Definition = Components->PropertyRegistry.GetDefinition(Property.CompositeID);
+            const auto StorageId = Definition.Handler->GetPreAnimatedStateStorage(Definition, &PreviewState)->GetStorageType();
+            PropertyMasks.Add(Linker->PreAnimatedState.FindStorage(TPreAnimatedStorageID<FStorage>{StorageId}), ActiveProperties);
+        };
+        MaskProperty(Tracks->Bool);
+        MaskProperty(Tracks->Byte);
+        MaskProperty(Tracks->Enum);
+        MaskProperty(Tracks->Integer);
+        MaskProperty(Tracks->Float);
+        MaskProperty(Tracks->Double);
+        MaskProperty(Tracks->Color);
+        MaskProperty(Tracks->FloatVector);
+        MaskProperty(Tracks->DoubleVector);
+        MaskProperty(Tracks->Transform);
+        MaskProperty(Tracks->EulerTransform);
+        MaskProperty(Tracks->Rotator);
+        MaskProperty(Tracks->String);
+        MaskProperty(Tracks->Text);
+        MaskProperty(Tracks->Object);
+        PropertyMasks.Add(Linker->PreAnimatedState.FindStorage(FPreAnimatedComponentTransformStorage::StorageID), ActiveProperties);
 
         const FMovieSceneAnimTypeID SpawnToken = UMovieSceneSpawnablesSystem::GetAnimTypeID();
         for (UObject* Object : ActiveObjects)

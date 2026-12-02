@@ -433,6 +433,13 @@ bool FMtoUShotExportCameraStartingStateTest::RunTest(const FString& Parameters)
     RetainedSection->SetCompletionMode(EMovieSceneCompletionMode::KeepState);
     RetainedSection->GetChannel().SetDefault(70.0f);
     RetainedFocal->AddSection(*RetainedSection);
+    auto* ActiveAperture = Root.GetMovieScene()->AddTrack<UMovieSceneFloatTrack>(OtherLensId);
+    ActiveAperture->SetPropertyNameAndPath(TEXT("CurrentAperture"), TEXT("CurrentAperture"));
+    auto* ApertureSection = CastChecked<UMovieSceneFloatSection>(ActiveAperture->CreateNewSection());
+    ApertureSection->SetRange(TRange<FFrameNumber>(FFrameNumber(3003), FFrameNumber(6006)));
+    ApertureSection->SetCompletionMode(EMovieSceneCompletionMode::RestoreState);
+    ApertureSection->GetChannel().SetDefault(8.0f);
+    ActiveAperture->AddSection(*ApertureSection);
 
     FSequencerInitParams Init;
     Init.RootSequence = &Root;
@@ -451,6 +458,7 @@ bool FMtoUShotExportCameraStartingStateTest::RunTest(const FString& Parameters)
     GoTo(0);
     GoTo(4);
     TestNearlyEqual(TEXT("native lens keeps a completed animation value"), OtherLens->CurrentFocalLength, 70.0f);
+    TestNearlyEqual(TEXT("the same lens has active aperture animation"), OtherLens->CurrentAperture, 8.0f);
     TestNearlyEqual(TEXT("native lens at the late playhead"), Lens->CurrentFocalLength, 85.0f);
     TestNearlyEqual(TEXT("native X at the late playhead"), Camera->GetActorLocation().X, 94.0);
     Lens->SetCurrentAperture(5.6f);
@@ -466,6 +474,7 @@ bool FMtoUShotExportCameraStartingStateTest::RunTest(const FString& Parameters)
         const auto Cut = Sequencer->GetLastEvaluatedCameraCut();
         const FVector Location = Camera->GetActorLocation();
         const float FocalLength = Lens->CurrentFocalLength;
+        const float OtherAperture = OtherLens->CurrentAperture;
         FMtoUShotPackageData Exported;
         FMtoUShotPackageError Error;
         if (!FMtoUSequenceCameraSampler::SampleSequenceRange(*Sequencer, Canvas, Exported, Error))
@@ -480,6 +489,7 @@ bool FMtoUShotExportCameraStartingStateTest::RunTest(const FString& Parameters)
         TestEqual(TEXT("live position restored"), Camera->GetActorLocation(), Location);
         TestEqual(TEXT("unsaved aperture edit preserved"), Lens->CurrentAperture, 5.6f);
         TestNearlyEqual(TEXT("completed Keep State value preserved"), OtherLens->CurrentFocalLength, 70.0f);
+        TestEqual(TEXT("aperture on the same lens preserved"), OtherLens->CurrentAperture, OtherAperture);
         TestTrue(TEXT("level keeps its unsaved edit"), World.GetPackage()->IsDirty());
         TestFalse(TEXT("sequence package stays clean"), Fixture.Package->IsDirty());
 
@@ -520,7 +530,9 @@ bool FMtoUShotExportCameraStartingStateTest::RunTest(const FString& Parameters)
         }
     }
     CutSection.SetRange(TRange<FFrameNumber>(FFrameNumber(0), FFrameNumber(5005)));
+    GoTo(0);
     GoTo(4);
+    TestNearlyEqual(TEXT("native focal length stays at Keep State before failed export"), OtherLens->CurrentFocalLength, 70.0f);
     FMtoUShotPackageData FailedPackage;
     FMtoUShotPackageError Error;
     TestFalse(TEXT("a later cut gap makes export fail"), FMtoUSequenceCameraSampler::SampleSequenceRange(
@@ -530,6 +542,8 @@ bool FMtoUShotExportCameraStartingStateTest::RunTest(const FString& Parameters)
     TestNearlyEqual(TEXT("failed export restores the active focal length"), Lens->CurrentFocalLength, 85.0f);
     TestNearlyEqual(TEXT("failed export restores the active position"), Camera->GetActorLocation().X, 94.0);
     TestNearlyEqual(TEXT("failed export preserves the unsaved aperture"), Lens->CurrentAperture, 5.6f);
+    TestNearlyEqual(TEXT("failed export preserves completed focal length"), OtherLens->CurrentFocalLength, 70.0f);
+    TestNearlyEqual(TEXT("failed export preserves active aperture on the same lens"), OtherLens->CurrentAperture, 8.0f);
     return true;
 }
 
