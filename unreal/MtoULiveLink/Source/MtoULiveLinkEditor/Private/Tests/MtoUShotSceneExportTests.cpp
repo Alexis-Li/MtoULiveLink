@@ -9,6 +9,7 @@
 
 #include "ActorGroupingUtils.h"
 #include "Builders/CubeBuilder.h"
+#include "Components/BrushComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Editor.h"
 #include "Editor/GroupActor.h"
@@ -91,6 +92,9 @@ bool FMtoUShotSceneFbxTest::RunTest(const FString& Parameters)
 
     ABrush* Brush = World->SpawnBrush();
     Brush->SetActorLabel(TEXT("UncheckedBsp"));
+    Brush->Brush = NewObject<UModel>(Brush, NAME_None, RF_Transactional);
+    Brush->Brush->Initialize(Brush, true);
+    Brush->GetBrushComponent()->Brush = Brush->Brush;
     UCubeBuilder* BrushBuilder = NewObject<UCubeBuilder>();
     if (!TestTrue(TEXT("Build BSP fixture"), BrushBuilder->Build(World, Brush)))
     {
