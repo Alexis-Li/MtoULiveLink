@@ -6,10 +6,12 @@
 #include "CoreMinimal.h"
 
 class ISequencer;
+class SWidget;
 class SWindow;
 
 namespace MtoUShotExportWindow
 {
+TSharedRef<SWidget> CreateContent(const TSharedPtr<ISequencer>& Sequencer);
 TSharedRef<SWindow> Open(const TSharedPtr<ISequencer>& Sequencer);
 void OpenFromPanel();
 void Close();

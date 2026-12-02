@@ -606,6 +606,11 @@ private:
 };
 }
 
+TSharedRef<SWidget> MtoUShotExportWindow::CreateContent(const TSharedPtr<ISequencer>& Sequencer)
+{
+    return SNew(SMtoUShotExportWindow).Sequencer(Sequencer);
+}
+
 TSharedRef<SWindow> MtoUShotExportWindow::Open(const TSharedPtr<ISequencer>& Sequencer)
 {
     if (const TSharedPtr<SWindow> Existing = ActiveWindow.Pin())
@@ -621,7 +626,7 @@ TSharedRef<SWindow> MtoUShotExportWindow::Open(const TSharedPtr<ISequencer>& Seq
     const TSharedRef<SWindow> Window = SNew(SWindow)
         .Title(ExportTitle).ClientSize(FVector2D(680, 480)).MinWidth(520).MinHeight(355)
         .SupportsMaximize(false).SupportsMinimize(false)
-        [SNew(SMtoUShotExportWindow).Sequencer(Sequencer)];
+        [CreateContent(Sequencer)];
     ActiveWindow = Window;
     ActiveWindowSequencer = Sequencer;
     Window->SetOnWindowClosed(FOnWindowClosed::CreateLambda([](const TSharedRef<SWindow>& Closed)

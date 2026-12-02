@@ -19,12 +19,19 @@
 #include "HAL/FileManager.h"
 #include "ILevelSequenceEditorToolkit.h"
 #include "ISequencer.h"
+#include "ISequencerModule.h"
+#include "ImageUtils.h"
 #include "LevelSequence.h"
+#include "LevelSequenceSpawnRegister.h"
+#include "Misc/App.h"
 #include "Misc/AutomationTest.h"
+#include "Misc/CommandLine.h"
 #include "Misc/ConfigCacheIni.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#include "Misc/Parse.h"
 #include "Misc/ScopeExit.h"
+#include "Modules/ModuleManager.h"
 #include "MovieScene.h"
 #include "Sections/MovieSceneCameraCutSection.h"
 #include "SequencerToolMenuContext.h"
@@ -87,16 +94,11 @@ TSharedPtr<SWindow> FindExportWindow()
     }
     return nullptr;
 }
-}
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUShotExportWindowTest,
-    "MtoULiveLinkEditor.ShotExport.Window",
-    EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
-
-bool FMtoUShotExportWindowTest::RunTest(const FString& Parameters)
+bool ExerciseWindow(FAutomationTestBase& Test, bool bDesktop)
 {
     UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
-    if (!TestNotNull(TEXT("Editor world"), World))
+    if (!Test.TestNotNull(TEXT("Editor world"), World))
     {
         return false;
     }
@@ -124,7 +126,7 @@ bool FMtoUShotExportWindowTest::RunTest(const FString& Parameters)
     AssetPackage->SetDirtyFlag(false);
 
     UStaticMesh* Cube = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
-    if (!TestNotNull(TEXT("Engine cube"), Cube))
+    if (!Test.TestNotNull(TEXT("Engine cube"), Cube))
     {
         return false;
     }
@@ -158,26 +160,46 @@ bool FMtoUShotExportWindowTest::RunTest(const FString& Parameters)
     };
 
     UAssetEditorSubsystem* Editors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
+    TSharedPtr<ISequencer> Sequencer;
     ON_SCOPE_EXIT
     {
         MtoUShotExportWindow::Close();
-        Editors->CloseAllEditorsForAsset(Sequence.Get());
+        if (bDesktop)
+        {
+            Editors->CloseAllEditorsForAsset(Sequence.Get());
+        }
+        else if (Sequencer)
+        {
+            Sequencer->Close();
+        }
         Sequence->ClearFlags(RF_Public | RF_Standalone);
         AssetPackage->SetDirtyFlag(false);
     };
 
-    if (!TestTrue(TEXT("Open Level Sequence through its real editor"), Editors->OpenEditorForAsset(Sequence.Get())))
+    if (bDesktop)
     {
-        return false;
+        if (!Test.TestTrue(TEXT("Open Level Sequence through its real editor"), Editors->OpenEditorForAsset(Sequence.Get())))
+        {
+            return false;
+        }
+        IAssetEditorInstance* Editor = Editors->FindEditorForAsset(Sequence.Get(), false);
+        if (!Test.TestNotNull(TEXT("Level Sequence toolkit"), Editor)
+            || !Test.TestTrue(TEXT("Correct editor type"), Editor->GetEditorName() == TEXT("LevelSequenceEditor")))
+        {
+            return false;
+        }
+        Sequencer = static_cast<ILevelSequenceEditorToolkit*>(Editor)->GetSequencer();
     }
-    IAssetEditorInstance* Editor = Editors->FindEditorForAsset(Sequence.Get(), false);
-    if (!TestNotNull(TEXT("Level Sequence toolkit"), Editor)
-        || !TestTrue(TEXT("Correct editor type"), Editor->GetEditorName() == TEXT("LevelSequenceEditor")))
+    else
     {
-        return false;
+        FSequencerInitParams Init;
+        Init.RootSequence = Sequence.Get();
+        Init.PlaybackContext.BindLambda([World]() -> UObject* { return World; });
+        Init.ViewParams.UniqueName = TEXT("MtoUShotExportWindowTests");
+        Init.SpawnRegister = MakeShared<FLevelSequenceSpawnRegister>();
+        Sequencer = FModuleManager::LoadModuleChecked<ISequencerModule>("Sequencer").CreateSequencer(Init);
     }
-    const TSharedPtr<ISequencer> Sequencer = static_cast<ILevelSequenceEditorToolkit*>(Editor)->GetSequencer();
-    if (!TestTrue(TEXT("Open Sequencer"), Sequencer.IsValid()))
+    if (!Test.TestTrue(TEXT("Open Sequencer"), Sequencer.IsValid()))
     {
         return false;
     }
@@ -190,18 +212,25 @@ bool FMtoUShotExportWindowTest::RunTest(const FString& Parameters)
     UToolMenu* ToolBar = UToolMenus::Get()->GenerateMenu("Sequencer.MainToolBar", FToolMenuContext(Context));
     FToolMenuSection* ExportSection = ToolBar ? ToolBar->FindSection("MtoUShotExport") : nullptr;
     FToolMenuEntry* Command = ExportSection ? ExportSection->FindEntry("MtoUExportShotPackage") : nullptr;
-    if (!TestNotNull(TEXT("Export action in the product Sequencer toolbar"), Command)
-        || !TestTrue(TEXT("Execute the toolbar command"), Command->TryExecuteToolUIAction(ToolBar->Context)))
-    {
-        return false;
-    }
-    TSharedPtr<SWindow> Window = FindExportWindow();
-    if (!TestTrue(TEXT("Toolbar opens the export window"), Window.IsValid()))
+    if (!Test.TestNotNull(TEXT("Export action in the product Sequencer toolbar"), Command))
     {
         return false;
     }
 
-    const TSharedRef<SWidget> Widget = Window->GetContent();
+    TSharedPtr<SWindow> Window;
+    if (bDesktop)
+    {
+        if (!Test.TestTrue(TEXT("Execute the toolbar command"), Command->TryExecuteToolUIAction(ToolBar->Context)))
+        {
+            return false;
+        }
+        Window = FindExportWindow();
+        if (!Test.TestTrue(TEXT("Toolbar opens the export window"), Window.IsValid()))
+        {
+            return false;
+        }
+    }
+    const TSharedRef<SWidget> Widget = Window ? Window->GetContent() : MtoUShotExportWindow::CreateContent(Sequencer);
     const auto Directory = FindExportWidget<SEditableTextBox>(Widget, "MtoUShotDirectory");
     const auto Width = FindExportWidget<SEditableTextBox>(Widget, "MtoUShotWidth");
     const auto Height = FindExportWidget<SEditableTextBox>(Widget, "MtoUShotHeight");
@@ -212,13 +241,13 @@ bool FMtoUShotExportWindowTest::RunTest(const FString& Parameters)
     const auto Totals = FindExportWidget<STextBlock>(Widget, "MtoUShotSceneTotals");
     const auto Result = FindExportWidget<STextBlock>(Widget, "MtoUShotResult");
     const auto Export = FindExportWidget<SButton>(Widget, "MtoUShotPublish");
-    if (!TestTrue(TEXT("All export controls are present"),
+    if (!Test.TestTrue(TEXT("All export controls are present"),
         Directory && Width && Height && IncludeScene && Search && SelectAll && ClearAll && Totals && Result && Export))
     {
         return false;
     }
-    TestEqual(TEXT("Default width"), Width->GetText().ToString(), FString(TEXT("1920")));
-    TestEqual(TEXT("Height rounds to nearest even from the first camera"), Height->GetText().ToString(), FString(TEXT("1402")));
+    Test.TestEqual(TEXT("Default width"), Width->GetText().ToString(), FString(TEXT("1920")));
+    Test.TestEqual(TEXT("Height rounds to nearest even from the first camera"), Height->GetText().ToString(), FString(TEXT("1402")));
 
     const FString SaveRoot = FPaths::ConvertRelativePathToFull(FPaths::Combine(FPaths::ProjectIntermediateDir(),
         TEXT("MtoUShotExportUI-") + Unique));
@@ -239,78 +268,126 @@ bool FMtoUShotExportWindowTest::RunTest(const FString& Parameters)
     Directory->SetText(FText::FromString(SaveRoot));
     Width->SetText(FText::FromString(TEXT("1920px")));
     Export->SimulateClick();
-    TestTrue(TEXT("Invalid dimension has a Chinese action diagnostic"),
+    Test.TestTrue(TEXT("Invalid dimension has a Chinese action diagnostic"),
         Result->GetText().ToString().Contains(TEXT("输出分辨率无效")));
-    TestFalse(TEXT("Invalid dimension does not write a manifest"), Files.FileExists(*Manifest));
+    Test.TestFalse(TEXT("Invalid dimension does not write a manifest"), Files.FileExists(*Manifest));
     Width->SetText(FText::FromString(TEXT("1920")));
 
     IncludeScene->ToggleCheckedState();
     Export->SimulateClick();
-    TestTrue(TEXT("Enabled scene with no checks reports a specific error"),
+    Test.TestTrue(TEXT("Enabled scene with no checks reports a specific error"),
         Result->GetText().ToString().Contains(TEXT("请勾选要导出的场景对象")));
-    TestFalse(TEXT("Empty scene selection does not publish"), Files.FileExists(*Manifest));
+    Test.TestFalse(TEXT("Empty scene selection does not publish"), Files.FileExists(*Manifest));
 
     Search->SetText(FText::FromString(TEXT("Environment/Walls")));
     SelectAll->SimulateClick();
-    TestTrue(TEXT("Folder filtering selects only the matching mesh"),
+    Test.TestTrue(TEXT("Folder filtering selects only the matching mesh"),
         Totals->GetText().ToString().Contains(TEXT("已选 1 个对象 · 12 个三角面")));
     Search->SetText(FText::GetEmpty());
     SelectAll->SimulateClick();
-    TestTrue(TEXT("All loaded scene mesh objects selected"),
+    Test.TestTrue(TEXT("All loaded scene mesh objects selected"),
         Totals->GetText().ToString().Contains(TEXT("已选 2 个对象 · 24 个三角面")));
     Search->SetText(FText::FromString(TEXT("Lamp")));
     ClearAll->SimulateClick();
-    TestTrue(TEXT("Clearing the visible match leaves the other checked object"),
+    Test.TestTrue(TEXT("Clearing the visible match leaves the other checked object"),
         Totals->GetText().ToString().Contains(TEXT("已选 1 个对象 · 12 个三角面")));
 
     Export->SimulateClick();
     const FString Summary = Result->GetText().ToString();
-    TestTrue(FString::Printf(TEXT("Export success describes shots, frames, rate and directory (%s)"), *Summary),
+    Test.TestTrue(FString::Printf(TEXT("Export success describes shots, frames, rate and directory (%s)"), *Summary),
         Summary.Contains(TEXT("已导出 1 个镜头")) && Summary.Contains(TEXT("2–4"))
         && Summary.Contains(TEXT("24000/1001")) && Summary.Contains(PackageDirectory));
     FMtoUShotPackageData Data;
     FMtoUShotPackageError Error;
     FString Json;
-    if (TestTrue(TEXT("Read back the actual camera package"),
+    if (Test.TestTrue(TEXT("Read back the actual camera package"),
         FFileHelper::LoadFileToString(Json, *Manifest) && FMtoUShotPackage::Parse(Json, Data, Error)))
     {
-        TestEqual(TEXT("Exported correct sequence"), Data.Source.SequencePath, Sequence->GetPathName());
-        TestEqual(TEXT("Resolution used in the saved camera package"), Data.Source.OutputResolution, FIntPoint(1920, 1402));
-        TestEqual(TEXT("Checked object count in manifest"), Data.Scene.ObjectCount, static_cast<int64>(1));
-        TestEqual(TEXT("Checked triangle count in manifest"), Data.Scene.TriangleCount, static_cast<int64>(12));
+        Test.TestEqual(TEXT("Exported correct sequence"), Data.Source.SequencePath, Sequence->GetPathName());
+        Test.TestEqual(TEXT("Resolution used in the saved camera package"), Data.Source.OutputResolution, FIntPoint(1920, 1402));
+        Test.TestEqual(TEXT("Checked object count in manifest"), Data.Scene.ObjectCount, static_cast<int64>(1));
+        Test.TestEqual(TEXT("Checked triangle count in manifest"), Data.Scene.TriangleCount, static_cast<int64>(12));
     }
-    TestTrue(TEXT("Scene FBX appears next to the actual manifest"), Files.FileSize(*FBX) > 0);
-    TestEqual(TEXT("Original Sequencer time"), Sequencer->GetGlobalTime().Time, OriginalTime);
-    TestEqual(TEXT("Original playback state"), Sequencer->GetPlaybackStatus(), OriginalStatus);
-    TestTrue(TEXT("Previous actor remains selected"), Prop->IsSelectedInEditor());
-    TestFalse(TEXT("Sequence package stays clean"), AssetPackage->IsDirty());
+    Test.TestTrue(TEXT("Scene FBX appears next to the actual manifest"), Files.FileSize(*FBX) > 0);
+    Test.TestEqual(TEXT("Original Sequencer time"), Sequencer->GetGlobalTime().Time, OriginalTime);
+    Test.TestEqual(TEXT("Original playback state"), Sequencer->GetPlaybackStatus(), OriginalStatus);
+    Test.TestTrue(TEXT("Previous actor remains selected"), Prop->IsSelectedInEditor());
+    Test.TestFalse(TEXT("Sequence package stays clean"), AssetPackage->IsDirty());
 
-    TestTrue(TEXT("Create a real occupied output path"), FFileHelper::SaveStringToFile(TEXT("occupied"), *Blocker));
+    FString Screenshot;
+    if (bDesktop && FParse::Value(FCommandLine::Get(), TEXT("MtoUShotExportScreenshot="), Screenshot))
+    {
+        Search->SetText(FText::GetEmpty());
+        Window->SlatePrepass();
+        TArray<FColor> Pixels;
+        FIntVector Size;
+        if (Test.TestTrue(TEXT("Capture the visible export window"), FSlateApplication::Get().TakeScreenshot(Window.ToSharedRef(), Pixels, Size)))
+        {
+            TArray64<uint8> Png;
+            FImageUtils::PNGCompressImageArray(Size.X, Size.Y, Pixels, Png);
+            Test.TestTrue(TEXT("Write the export window screenshot"), FFileHelper::SaveArrayToFile(Png, *Screenshot));
+        }
+    }
+
+
+    Test.TestTrue(TEXT("Create a real occupied output path"), FFileHelper::SaveStringToFile(TEXT("occupied"), *Blocker));
     Directory->SetText(FText::FromString(Blocker));
     Export->SimulateClick();
-    TestTrue(TEXT("Write failure explains the output directory"),
+    Test.TestTrue(TEXT("Write failure explains the output directory"),
         Result->GetText().ToString().Contains(TEXT("无法写入相机包目录")));
     FString Remembered;
     GConfig->GetString(Section, Key, Remembered, GEditorPerProjectIni);
-    TestEqual(TEXT("Failed export retains the previous usable directory"), Remembered, SaveRoot);
+    Test.TestEqual(TEXT("Failed export retains the previous usable directory"), Remembered, SaveRoot);
 
-    MtoUShotExportWindow::Close();
-    Window.Reset();
     const TSharedRef<SWidget> Panel = FMtoUPanel::CreateWidget();
     const auto PanelButton = FindExportWidget<SButton>(Panel, "MtoUOpenShotExport");
-    if (!TestTrue(TEXT("Product panel has its camera export button"), PanelButton.IsValid()))
+    if (!Test.TestTrue(TEXT("Product panel has its camera export button"), PanelButton.IsValid()))
     {
         return false;
     }
-    PanelButton->SimulateClick();
-    const TSharedPtr<SWindow> Reopened = FindExportWindow();
-    const TSharedPtr<SEditableTextBox> ReopenedDirectory = Reopened
-        ? FindExportWidget<SEditableTextBox>(Reopened->GetContent(), "MtoUShotDirectory") : nullptr;
-    if (TestTrue(TEXT("Product panel opens the same exporter"), ReopenedDirectory.IsValid()))
+
+    TSharedPtr<SWidget> Reopened;
+    if (bDesktop)
     {
-        TestEqual(TEXT("Directory is remembered when reopened from the panel"), ReopenedDirectory->GetText().ToString(), SaveRoot);
+        FSlateApplication::Get().DestroyWindowImmediately(Window.ToSharedRef());
+        Window.Reset();
+        PanelButton->SimulateClick();
+        if (const TSharedPtr<SWindow> ReopenedWindow = FindExportWindow())
+        {
+            Reopened = ReopenedWindow->GetContent();
+        }
+    }
+    else
+    {
+        Reopened = MtoUShotExportWindow::CreateContent(Sequencer);
+    }
+    const TSharedPtr<SEditableTextBox> ReopenedDirectory = Reopened
+        ? FindExportWidget<SEditableTextBox>(Reopened.ToSharedRef(), "MtoUShotDirectory") : nullptr;
+    if (Test.TestTrue(TEXT("The exporter reopens"), ReopenedDirectory.IsValid()))
+    {
+        Test.TestEqual(TEXT("Directory is remembered on reopen"), ReopenedDirectory->GetText().ToString(), SaveRoot);
     }
     return true;
+}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUShotExportWindowTest,
+    "MtoULiveLinkEditor.ShotExport.Window",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FMtoUShotExportWindowTest::RunTest(const FString& Parameters)
+{
+    return ExerciseWindow(*this, false);
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUShotExportWindowEntriesTest,
+    "MtoUOptIn.Editor.ShotExport.WindowEntries",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FMtoUShotExportWindowEntriesTest::RunTest(const FString& Parameters)
+{
+    return TestTrue(TEXT("A rendering editor is required; remove -NullRHI"), FApp::CanEverRender())
+        && ExerciseWindow(*this, true);
 }
 
 #endif
