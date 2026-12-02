@@ -197,6 +197,7 @@ def _in_maya():
         data["scene"].update(object_count=1, triangle_count=12)
         manifest.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         cmds.currentUnit(linear="cm", time="film")
+        cmds.currentTime(13)
         cmds.loadPlugin("fbxmaya", quiet=True)
         mesh = cmds.polyCube(name="GuiPackageFixtureMesh", constructionHistory=False)[0]
         cmds.select(mesh, replace=True)
@@ -283,8 +284,9 @@ def _in_maya():
         assert camera["has_imported_scene"] and camera["scene_visible"], camera
         assert cmds.objExists(group + "|MtoU_MasterCamera") and cmds.objExists("|" + mesh)
         assert cmds.getAttr(layer + ".visibility")
+        assert cmds.currentTime(query=True) == 13
         report = gui.control(panel, "cameraImportResult").text()
-        assert "640 × 480 → 1920 × 1080" in report, report
+        assert "24 → 23.976" in report and "640 × 480 → 1920 × 1080" in report, report
         assert "最大画框偏差" in report and "画面近似项" in report, report
         result["camera_import"] = camera
         result["camera_image"] = gui.save_image(panel, evidence / "camera-import.png")
@@ -321,9 +323,18 @@ def _in_maya():
         assert cmds.objExists(group)
         assert not gui.control(panel, "removeImportedSceneButton").isVisible()
 
-        stage("reimport scene package through folder chooser")
+        stage("reimport scene package through folder chooser with a framing warning")
+        point = data["frames"][0]["checkpoints"][0]["ndc"]
+        point["x"] += 0.1 if point["x"] <= 0 else -0.1
+        manifest.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         pick(package, folder=True)
         assert cmds.objExists(layer) and cmds.objExists("|" + mesh)
+        warning = controller.snapshot()["diagnostic"]
+        assert warning["operation"] == "camera_import" and warning["outcome"] == "warning", warning
+        report = gui.control(panel, "cameraImportResult")
+        assert report.property("tone") == "amber" and "超过 2 px" in report.text(), report.text()
+        result["camera_warning"] = warning
+        result["camera_warning_image"] = gui.save_image(panel, evidence / "camera-import-warning.png")
         yield from close_panel(imported["nodes"])
         assert cmds.objExists(group) and cmds.objExists(layer) and cmds.objExists("|" + mesh)
 

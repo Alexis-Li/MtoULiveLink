@@ -309,7 +309,8 @@ preferences or scenes.
   a package from the shared corpus using the Maya **相机** page. It exercises
   both pickers, visibility, cancel and confirm on removal, persistence across
   panel close and reopen, and restoration from a saved scene. It saves
-  `camera-import.png` for layout and result inspection. Run all default
+  `camera-import.png` and `camera-import-warning.png` for result and warning inspection.
+  Run all default
   scenarios after lifecycle changes with default quit and with `--quit title-bar`.
 - **Panel visuals and scene settings**:
 
