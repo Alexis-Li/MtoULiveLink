@@ -483,13 +483,18 @@ def _is_default_scene_connection(local, remote):
         ):
             if other_node == name and other_attr.startswith(attr):
                 return True
-    if own_attr == "surfaceShader" and other_attr == "outColor":
-        # The FBX translator may connect a new shading group to Maya's
-        # original default surface instead of importing another material.
+    if other_node in ("lambert1", "standardSurface1"):
+        # FBX uses Maya's default surface for both the shading group's color
+        # and the materialInfo node's material association.
         return (
-            other_node in ("lambert1", "standardSurface1")
-            and om.MFnDependencyNode(local.node()).typeName == "shadingEngine"
+            local.isDestination
+            and remote.isSource
             and om.MFnDependencyNode(remote.node()).isDefaultNode
+            and (om.MFnDependencyNode(local.node()).typeName, own_attr, other_attr)
+            in (
+                ("shadingEngine", "surfaceShader", "outColor"),
+                ("materialInfo", "material", "message"),
+            )
         )
     if own_attr == "partition":
         return other_node == "renderPartition" and other_attr.startswith("sets[")

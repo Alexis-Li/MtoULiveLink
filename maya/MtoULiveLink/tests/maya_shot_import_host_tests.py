@@ -412,7 +412,9 @@ class ShotImportHostTests:
         # Maya's GUI FBX translator can keep this link to the original
         # default surface. It must permit layer operations and keep the shader.
         original_shader = _uuid("standardSurface1")
+        material_info = cmds.listConnections(_LAYER + ".mtouSceneNodes", type="materialInfo")[0]
         cmds.connectAttr("standardSurface1.outColor", group + ".surfaceShader", force=True)
+        cmds.connectAttr("standardSurface1.message", material_info + ".material", force=True)
         self.assertTrue(camera_import.set_imported_scene_visible(False))
         self.assertFalse(cmds.getAttr(_LAYER + ".visibility"))
         self.assertFalse(camera_import.read_imported_camera_state()["scene_visible"])
@@ -499,7 +501,29 @@ class ShotImportHostTests:
             camera_import.remove_imported_scene, "SHOT_IMPORT_SCENE_MODIFIED"
         )
         cmds.lockNode(root, lock=False)
+
+        cmds.namespace(add="Artist")
+        external_shader = cmds.shadingNode(
+            "standardSurface", asShader=True, name="Artist:standardSurface1"
+        )
+        group = cmds.listConnections(_LAYER + ".mtouSceneNodes", type="shadingEngine")[0]
+        material_info = cmds.listConnections(_LAYER + ".mtouSceneNodes", type="materialInfo")[0]
+        for source, target in (
+            ("outColor", group + ".surfaceShader"),
+            ("message", material_info + ".material"),
+        ):
+            original = cmds.connectionInfo(target, sourceFromDestination=True)
+            external_plug = external_shader + "." + source
+            cmds.connectAttr(external_plug, target, force=True)
+            self._unchanged_on_refusal(
+                camera_import.remove_imported_scene, "SHOT_IMPORT_SCENE_MODIFIED"
+            )
+            if original:
+                cmds.connectAttr(original, target, force=True)
+            else:
+                cmds.disconnectAttr(external_plug, target)
         self.assertGreater(camera_import.remove_imported_scene(), 0)
+        self.assertTrue(cmds.objExists(external_shader))
         self.assertTrue(cmds.objExists(user))
         self.assertTrue(cmds.objExists(holder))
 
