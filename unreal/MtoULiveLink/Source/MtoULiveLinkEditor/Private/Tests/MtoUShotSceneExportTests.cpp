@@ -13,7 +13,7 @@
 #include "Editor.h"
 #include "Editor/GroupActor.h"
 #include "Engine/Brush.h"
-#include "Engine/Model.h"
+#include "Model.h"
 #include "Engine/Polys.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshActor.h"

@@ -15,7 +15,7 @@
 #include "Elements/Framework/TypedElementSelectionSet.h"
 #include "Engine/Brush.h"
 #include "Engine/Level.h"
-#include "Engine/Model.h"
+#include "Model.h"
 #include "Engine/Polys.h"
 #include "Engine/Selection.h"
 #include "Engine/SkeletalMesh.h"
