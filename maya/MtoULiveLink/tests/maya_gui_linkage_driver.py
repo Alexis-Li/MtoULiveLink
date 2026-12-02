@@ -529,7 +529,7 @@ def census():
 
 def scene_state():
     """What linkage captures and must put back: time, range, gate, cameras, undo."""
-    from mtou_livelink.camera import RESOLUTION_PLUGS, model_panels, panel_camera
+    from mtou_livelink.link_camera import RESOLUTION_PLUGS, model_panels, panel_camera
     return {
         "time": cmds.currentTime(query=True),
         "range": [cmds.playbackOptions(query=True, **{flag: True})

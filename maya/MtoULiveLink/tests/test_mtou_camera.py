@@ -18,7 +18,7 @@ SCRIPTS = pathlib.Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-from mtou_livelink import camera as mtou_camera  # noqa: E402
+from mtou_livelink import camera as mtou_camera, link_camera  # noqa: E402
 
 
 def close(test, first, second, places=9, message=""):
@@ -488,7 +488,7 @@ class ValidateCameraTimeTest(unittest.TestCase):
         payload = self._payload(extra={"a": 1},
                                 camera=dict(camera_payload(), lens={"min_fstop": 1.4}),
                                 cut={"stage": "root", "name": "shotA"})
-        self.assertEqual(payload, mtou_camera.validate_camera_time(payload))
+        self.assertEqual(payload, link_camera.validate_camera_time(payload))
 
     def test_accepts_the_camera_shape_the_unreal_side_sends(self):
         payload = self._payload(camera={
@@ -507,7 +507,7 @@ class ValidateCameraTimeTest(unittest.TestCase):
             "squeeze_factor": 1.0,
             "near_clip_cm": 10.0,
         })
-        self.assertEqual(payload, mtou_camera.validate_camera_time(payload))
+        self.assertEqual(payload, link_camera.validate_camera_time(payload))
         # focus_method Manual without an explicit depth_of_field turns DOF on.
         _, notes = mtou_camera.camera_attributes(
             payload["camera"], gate_payload())
@@ -520,13 +520,13 @@ class ValidateCameraTimeTest(unittest.TestCase):
             payload = self._payload()
             del payload[field]
             with self.assertRaises(mtou_camera.PayloadError) as caught:
-                mtou_camera.validate_camera_time(payload)
+                link_camera.validate_camera_time(payload)
             self.assertEqual(caught.exception.category, mtou_camera.ERR_MISSING_FIELD)
             self.assertIn(field, caught.exception.detail)
 
     def test_empty_eval_id_is_rejected(self):
         with self.assertRaises(mtou_camera.PayloadError) as caught:
-            mtou_camera.validate_camera_time(self._payload(eval_id=""))
+            link_camera.validate_camera_time(self._payload(eval_id=""))
         self.assertEqual(caught.exception.category, mtou_camera.ERR_INVALID_FIELD)
         self.assertIn("eval_id", caught.exception.detail)
 
@@ -535,13 +535,13 @@ class ValidateCameraTimeTest(unittest.TestCase):
             payload = self._payload()
             payload[field] = float("inf")
             with self.assertRaises(mtou_camera.PayloadError) as caught:
-                mtou_camera.validate_camera_time(payload)
+                link_camera.validate_camera_time(payload)
             self.assertEqual(caught.exception.category, mtou_camera.ERR_INVALID_FIELD)
         for field in ("session_id", "eval_serial"):
             payload = self._payload()
             payload[field] = "5"
             with self.assertRaises(mtou_camera.PayloadError) as caught:
-                mtou_camera.validate_camera_time(payload)
+                link_camera.validate_camera_time(payload)
             self.assertEqual(caught.exception.category, mtou_camera.ERR_INVALID_FIELD)
 
     def test_wrong_shapes_are_rejected(self):
@@ -558,7 +558,7 @@ class ValidateCameraTimeTest(unittest.TestCase):
         for label, patch in cases.items():
             with self.subTest(case=label):
                 with self.assertRaises(mtou_camera.PayloadError):
-                    mtou_camera.validate_camera_time(self._payload(**patch))
+                    link_camera.validate_camera_time(self._payload(**patch))
 
     def test_camera_payload_rejections(self):
         cases = {
@@ -574,14 +574,14 @@ class ValidateCameraTimeTest(unittest.TestCase):
         for label, camera in cases.items():
             with self.subTest(case=label):
                 with self.assertRaises(mtou_camera.PayloadError):
-                    mtou_camera.validate_camera_time(self._payload(camera=camera))
+                    link_camera.validate_camera_time(self._payload(camera=camera))
 
     def test_bad_resolution_and_rates_are_rejected(self):
         with self.assertRaises(mtou_camera.PayloadError):
-            mtou_camera.validate_camera_time(self._payload(
+            link_camera.validate_camera_time(self._payload(
                 gate=gate_payload(output_resolution={"x": 0, "y": 1080})))
         with self.assertRaises(mtou_camera.PayloadError):
-            mtou_camera.validate_camera_time(self._payload(
+            link_camera.validate_camera_time(self._payload(
                 time={"display_frame": 10.0,
                       "display_rate": {"numerator": 30, "denominator": 0}}))
 
@@ -1090,10 +1090,10 @@ class LinkCameraHostTestBase(unittest.TestCase):
     def setUp(self):
         self.cmds = self.build_cmds()
         self.om = FakeOpenMaya(self.cmds)
-        patcher = mock.patch.multiple(mtou_camera, cmds=self.cmds, om=self.om)
+        patcher = mock.patch.multiple(link_camera, cmds=self.cmds, om=self.om)
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.camera = mtou_camera.LinkCamera()
+        self.camera = link_camera.LinkCamera()
 
     def set_matrix(self, values):
         self.cmds._matrix = list(values)
@@ -1106,7 +1106,7 @@ class LinkCameraHostTestBase(unittest.TestCase):
         # write; what matters is that this adapter created and wrote nothing.
         self.assertEqual([], self.cmds.writes)
         self.assertEqual([960, 540, 1.0, 1.7777777777777777], self.cmds.gate)
-        self.assertNotIn(mtou_camera.LINK_CAMERA_NAME,
+        self.assertNotIn(link_camera.LINK_CAMERA_NAME,
                          [write for write in self.cmds.writes
                           if write[0] == "createNode"])
 
@@ -1115,10 +1115,10 @@ class LinkCameraApplyTest(LinkCameraHostTestBase):
 
     def test_apply_creates_one_camera_and_writes_the_mapped_values(self):
         report, values = self.camera.apply(camera_payload(), gate_payload())
-        self.assertEqual(mtou_camera.LINK_CAMERA_NAME, report["camera"])
+        self.assertEqual(link_camera.LINK_CAMERA_NAME, report["camera"])
         self.assertTrue(report["created"])
-        shape = mtou_camera.LINK_CAMERA_NAME + "Shape"
-        self.assertEqual(("createNode", "transform", mtou_camera.LINK_CAMERA_NAME),
+        shape = link_camera.LINK_CAMERA_NAME + "Shape"
+        self.assertEqual(("createNode", "transform", link_camera.LINK_CAMERA_NAME),
                          self.cmds.writes[0])
         self.assertEqual(("createNode", "camera", shape), self.cmds.writes[1])
         self.assertEqual(50.0, self.cmds.nodes[shape + ".focalLength"])
@@ -1171,20 +1171,20 @@ class LinkCameraApplyTest(LinkCameraHostTestBase):
         self.assertEqual(created, [write for write in self.cmds.writes
                                    if write[0] == "createNode"])
         self.assertEqual(85.0, self.cmds.nodes[
-            mtou_camera.LINK_CAMERA_NAME + "Shape.focalLength"])
+            link_camera.LINK_CAMERA_NAME + "Shape.focalLength"])
 
     def test_apply_refuses_a_foreign_node_under_the_tool_name(self):
-        self.cmds.nodes[mtou_camera.LINK_CAMERA_NAME] = None
-        with self.assertRaises(mtou_camera.CameraSyncRefused) as caught:
+        self.cmds.nodes[link_camera.LINK_CAMERA_NAME] = None
+        with self.assertRaises(link_camera.CameraSyncRefused) as caught:
             self.camera.apply(camera_payload(), gate_payload())
-        self.assertEqual(mtou_camera.CATEGORY_CAMERA_NAME_CONFLICT,
+        self.assertEqual(link_camera.CATEGORY_CAMERA_NAME_CONFLICT,
                          caught.exception.category)
         self.assertEqual([], self.cmds.writes)
 
     def test_apply_borrows_a_camera_that_already_carries_the_tool_name(self):
         shape = "BorrowedShape"
-        self.cmds.nodes[mtou_camera.LINK_CAMERA_NAME] = None
-        self.cmds.camera_shapes[mtou_camera.LINK_CAMERA_NAME] = shape
+        self.cmds.nodes[link_camera.LINK_CAMERA_NAME] = None
+        self.cmds.camera_shapes[link_camera.LINK_CAMERA_NAME] = shape
         report, _ = self.camera.apply(camera_payload(), gate_payload())
         self.assertFalse(report["created"])
         self.assertEqual(shape, report["shape"])
@@ -1194,8 +1194,8 @@ class LinkCameraApplyTest(LinkCameraHostTestBase):
                          0.0, 0.0, 1.0, 0.0, 5.0, 6.0, 7.0, 1.0])
         self.camera.apply(camera_payload(), gate_payload())
         values = self.camera.readback()
-        self.assertEqual(mtou_camera.LINK_CAMERA_NAME, values["camera"])
-        self.assertEqual(mtou_camera.LINK_CAMERA_NAME + "Shape", values["shape"])
+        self.assertEqual(link_camera.LINK_CAMERA_NAME, values["camera"])
+        self.assertEqual(link_camera.LINK_CAMERA_NAME + "Shape", values["shape"])
         expected = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0,
                     -1.0, 0.0, 0.0, 0.0, 100.0, 300.0, 200.0, 1.0]
         self.assertEqual(len(expected), len(values["world_matrix"]))
@@ -1219,9 +1219,9 @@ class LinkCameraApplyTest(LinkCameraHostTestBase):
                           values["gate"]["device_aspect_ratio"]))
 
     def test_readback_without_an_apply_is_refused(self):
-        with self.assertRaises(mtou_camera.CameraSyncRefused) as caught:
+        with self.assertRaises(link_camera.CameraSyncRefused) as caught:
             self.camera.readback()
-        self.assertEqual(mtou_camera.CATEGORY_NO_CAMERA_YET, caught.exception.category)
+        self.assertEqual(link_camera.CATEGORY_NO_CAMERA_YET, caught.exception.category)
 
     def test_readback_reports_a_payload_without_optional_attributes(self):
         camera = camera_payload()
@@ -1248,15 +1248,15 @@ class LinkCameraStateTest(LinkCameraHostTestBase):
         self.assertEqual({"modelPanel4": "persp"}, state["panels"])
         self.assertEqual([960, 540, 1.0, 1.7777777777777777],
                          [state["resolution"][plug]
-                          for plug in mtou_camera.RESOLUTION_PLUGS])
+                          for plug in link_camera.RESOLUTION_PLUGS])
         self.assertTrue(state["undo"])
         self.assertIsNone(state["camera"])
         self.assertEqual([], self.cmds.writes)
 
     def test_capture_state_records_a_borrowed_camera(self):
         shape = "BorrowedShape"
-        self.cmds.nodes[mtou_camera.LINK_CAMERA_NAME] = None
-        self.cmds.camera_shapes[mtou_camera.LINK_CAMERA_NAME] = shape
+        self.cmds.nodes[link_camera.LINK_CAMERA_NAME] = None
+        self.cmds.camera_shapes[link_camera.LINK_CAMERA_NAME] = shape
         self.cmds.nodes[shape + ".focalLength"] = 24.0
         state = self.camera.capture_state()
         self.assertEqual(shape, state["camera"]["shape"])
@@ -1268,14 +1268,14 @@ class LinkCameraStateTest(LinkCameraHostTestBase):
         self.cmds.panels = ["modelPanel4"]
         state = self.camera.capture_state()
         self.camera.apply(camera_payload(), gate_payload())
-        self.assertEqual(mtou_camera.LINK_CAMERA_NAME,
+        self.assertEqual(link_camera.LINK_CAMERA_NAME,
                          self.cmds.panel_cameras["modelPanel4"])
         residual = self.camera.restore_state(state)
         self.assertEqual([], residual)
         self.assertEqual("persp", self.cmds.panel_cameras["modelPanel4"])
         self.assertEqual([960, 540, 1.0, 1.7777777777777777], self.cmds.gate)
-        self.assertNotIn(mtou_camera.LINK_CAMERA_NAME, self.cmds.nodes)
-        self.assertNotIn(mtou_camera.LINK_CAMERA_NAME + "Shape", self.cmds.nodes)
+        self.assertNotIn(link_camera.LINK_CAMERA_NAME, self.cmds.nodes)
+        self.assertNotIn(link_camera.LINK_CAMERA_NAME + "Shape", self.cmds.nodes)
         self.assertTrue(self.cmds.undo_state)
         # A second call changes nothing and raises nothing.
         self.assertEqual([], self.camera.restore_state(state))
@@ -1286,7 +1286,7 @@ class LinkCameraStateTest(LinkCameraHostTestBase):
         self.camera.apply(camera_payload(), gate_payload())
         residual = self.camera.restore_state(None)
         self.assertEqual([], residual)
-        self.assertNotIn(mtou_camera.LINK_CAMERA_NAME, self.cmds.nodes)
+        self.assertNotIn(link_camera.LINK_CAMERA_NAME, self.cmds.nodes)
 
     def test_restore_state_without_anything_does_nothing(self):
         self.assertEqual([], self.camera.restore_state(None))
@@ -1299,16 +1299,16 @@ class LinkCameraStateTest(LinkCameraHostTestBase):
         # A capture taken while the tool camera exists still records the node,
         # but it does not make the adapter believe it borrowed it.
         state = self.camera.capture_state()
-        self.assertEqual(mtou_camera.LINK_CAMERA_NAME, state["camera"]["transform"])
+        self.assertEqual(link_camera.LINK_CAMERA_NAME, state["camera"]["transform"])
         self.assertTrue(self.camera._created)
         residual = self.camera.restore_state(state)
         self.assertEqual([], residual)
-        self.assertNotIn(mtou_camera.LINK_CAMERA_NAME, self.cmds.nodes)
+        self.assertNotIn(link_camera.LINK_CAMERA_NAME, self.cmds.nodes)
 
     def test_restore_state_restores_a_borrowed_camera_and_keeps_the_node(self):
         shape = "BorrowedShape"
-        self.cmds.nodes[mtou_camera.LINK_CAMERA_NAME] = None
-        self.cmds.camera_shapes[mtou_camera.LINK_CAMERA_NAME] = shape
+        self.cmds.nodes[link_camera.LINK_CAMERA_NAME] = None
+        self.cmds.camera_shapes[link_camera.LINK_CAMERA_NAME] = shape
         self.cmds.nodes[shape + ".focalLength"] = 24.0
         self.cmds.nodes[shape + ".fStop"] = 1.4
         self.set_matrix([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
@@ -1323,7 +1323,7 @@ class LinkCameraStateTest(LinkCameraHostTestBase):
         self.assertEqual([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
                           0.0, 0.0, 1.0, 0.0, 11.0, 12.0, 13.0, 1.0],
                          self.cmds._matrix)
-        self.assertIn(mtou_camera.LINK_CAMERA_NAME, self.cmds.nodes)
+        self.assertIn(link_camera.LINK_CAMERA_NAME, self.cmds.nodes)
 
     def test_restore_state_reports_a_resource_it_cannot_put_back(self):
         state = self.camera.capture_state()
@@ -1332,7 +1332,7 @@ class LinkCameraStateTest(LinkCameraHostTestBase):
         residual = self.camera.restore_state(state)
         self.assertEqual(1, len(residual))
         self.assertIn("defaultResolution.width", residual[0])
-        self.assertNotIn(mtou_camera.LINK_CAMERA_NAME, self.cmds.nodes)
+        self.assertNotIn(link_camera.LINK_CAMERA_NAME, self.cmds.nodes)
 
     def test_restore_state_writes_each_changed_gate_plug_once_in_apply_order(self):
         state = self.camera.capture_state()
@@ -1344,7 +1344,7 @@ class LinkCameraStateTest(LinkCameraHostTestBase):
             ["defaultResolution.width", "defaultResolution.height",
              "defaultResolution.pixelAspect", "defaultResolution.deviceAspectRatio"],
             [write[1] for write in self.cmds.writes
-             if write[0] == "setAttr" and write[1] in mtou_camera.RESOLUTION_PLUGS])
+             if write[0] == "setAttr" and write[1] in link_camera.RESOLUTION_PLUGS])
 
     def test_restore_state_does_not_report_a_locked_gate_plug_that_was_never_changed(self):
         state = self.camera.capture_state()
@@ -1386,14 +1386,14 @@ class LinkCameraStateTest(LinkCameraHostTestBase):
         self.assertEqual("persp", self.cmds.panel_cameras["modelPanel4"])
 
     def test_apply_undoes_a_failed_read_back_comparison(self):
-        shape = mtou_camera.LINK_CAMERA_NAME + "Shape"
+        shape = link_camera.LINK_CAMERA_NAME + "Shape"
 
         def losing_verify(instance, values, attributes, notes, matrix):
-            raise mtou_camera.CameraSyncRefused(
-                mtou_camera.CATEGORY_HOST_STATE_MISMATCH, "focalLength mismatch")
+            raise link_camera.CameraSyncRefused(
+                link_camera.CATEGORY_HOST_STATE_MISMATCH, "focalLength mismatch")
 
-        with mock.patch.object(mtou_camera.LinkCamera, "_verify", losing_verify):
-            with self.assertRaises(mtou_camera.CameraSyncRefused):
+        with mock.patch.object(link_camera.LinkCamera, "_verify", losing_verify):
+            with self.assertRaises(link_camera.CameraSyncRefused):
                 self.camera.apply(camera_payload(), gate_payload())
         # The undo removed every write the chunk made: the camera shape's
         # mapped attributes and the resolution gate.
@@ -1415,25 +1415,25 @@ class LinkCameraIdentityTest(LinkCameraHostTestBase):
     def test_restore_deletes_the_created_camera_by_identity(self):
         self.camera.apply(camera_payload(), gate_payload())
         self.assertEqual([], self.camera.restore_state(None))
-        self.assertNotIn(mtou_camera.LINK_CAMERA_NAME, self.cmds.nodes)
+        self.assertNotIn(link_camera.LINK_CAMERA_NAME, self.cmds.nodes)
 
     def test_restore_keeps_a_foreign_camera_that_reuses_the_name(self):
         self.camera.apply(camera_payload(), gate_payload())
         # The open scene changed: its own camera carries the tool name.
-        self.cmds.replace_node(mtou_camera.LINK_CAMERA_NAME)
+        self.cmds.replace_node(link_camera.LINK_CAMERA_NAME)
         residual = self.camera.restore_state(None)
         self.assertEqual([], residual)
-        self.assertIn(mtou_camera.LINK_CAMERA_NAME, self.cmds.nodes)
-        self.assertNotIn(("delete", mtou_camera.LINK_CAMERA_NAME), self.cmds.writes)
+        self.assertIn(link_camera.LINK_CAMERA_NAME, self.cmds.nodes)
+        self.assertNotIn(("delete", link_camera.LINK_CAMERA_NAME), self.cmds.writes)
         self.assertFalse(self.camera._created)
 
     def test_restore_does_not_write_a_borrowed_snapshot_into_another_node(self):
         shape = "BorrowedShape"
-        self.cmds.nodes[mtou_camera.LINK_CAMERA_NAME] = None
-        self.cmds.camera_shapes[mtou_camera.LINK_CAMERA_NAME] = shape
+        self.cmds.nodes[link_camera.LINK_CAMERA_NAME] = None
+        self.cmds.camera_shapes[link_camera.LINK_CAMERA_NAME] = shape
         self.cmds.nodes[shape + ".focalLength"] = 24.0
         state = self.camera.capture_state()
-        self.cmds.replace_node(mtou_camera.LINK_CAMERA_NAME)
+        self.cmds.replace_node(link_camera.LINK_CAMERA_NAME)
         self.cmds.nodes[shape + ".focalLength"] = 85.0
         self.cmds.writes[:] = []
         self.assertEqual([], self.camera.restore_state(state))
@@ -1442,95 +1442,95 @@ class LinkCameraIdentityTest(LinkCameraHostTestBase):
 
     def test_apply_after_capture_refuses_a_node_that_took_the_name(self):
         shape = "BorrowedShape"
-        self.cmds.nodes[mtou_camera.LINK_CAMERA_NAME] = None
-        self.cmds.camera_shapes[mtou_camera.LINK_CAMERA_NAME] = shape
+        self.cmds.nodes[link_camera.LINK_CAMERA_NAME] = None
+        self.cmds.camera_shapes[link_camera.LINK_CAMERA_NAME] = shape
         self.camera.capture_state()
         self.camera.apply(camera_payload(), gate_payload())
         # The borrowed camera was deleted and another one took its name.
-        self.cmds.replace_node(mtou_camera.LINK_CAMERA_NAME)
+        self.cmds.replace_node(link_camera.LINK_CAMERA_NAME)
         self.cmds.writes[:] = []
-        with self.assertRaises(mtou_camera.CameraSyncRefused) as caught:
+        with self.assertRaises(link_camera.CameraSyncRefused) as caught:
             self.camera.apply(camera_payload(focal_length_mm=60.0), gate_payload())
-        self.assertEqual(mtou_camera.CATEGORY_CAMERA_REPLACED, caught.exception.category)
+        self.assertEqual(link_camera.CATEGORY_CAMERA_REPLACED, caught.exception.category)
         self.assertEqual([], self.cmds.writes)
 
     def test_apply_after_capture_refuses_a_replaced_shape(self):
         shape = "BorrowedShape"
-        self.cmds.nodes[mtou_camera.LINK_CAMERA_NAME] = None
-        self.cmds.camera_shapes[mtou_camera.LINK_CAMERA_NAME] = shape
+        self.cmds.nodes[link_camera.LINK_CAMERA_NAME] = None
+        self.cmds.camera_shapes[link_camera.LINK_CAMERA_NAME] = shape
         self.camera.capture_state()
         self.camera.apply(camera_payload(), gate_payload())
         self.cmds.replace_node(shape)
         self.cmds.writes[:] = []
-        with self.assertRaises(mtou_camera.CameraSyncRefused) as caught:
+        with self.assertRaises(link_camera.CameraSyncRefused) as caught:
             self.camera.apply(camera_payload(focal_length_mm=60.0), gate_payload())
-        self.assertEqual(mtou_camera.CATEGORY_CAMERA_REPLACED, caught.exception.category)
+        self.assertEqual(link_camera.CATEGORY_CAMERA_REPLACED, caught.exception.category)
         self.assertEqual([], self.cmds.writes)
 
     def test_a_deleted_created_camera_is_created_again(self):
         self.camera.apply(camera_payload(), gate_payload())
-        self.cmds.delete(mtou_camera.LINK_CAMERA_NAME)
+        self.cmds.delete(link_camera.LINK_CAMERA_NAME)
         report, unused_values = self.camera.apply(camera_payload(), gate_payload())
         self.assertTrue(self.camera._created)
-        self.assertIn(mtou_camera.LINK_CAMERA_NAME, self.cmds.nodes)
+        self.assertIn(link_camera.LINK_CAMERA_NAME, self.cmds.nodes)
 
 
 class LinkCameraRefusalTest(LinkCameraHostTestBase):
 
     def test_scene_unit_is_refused_before_anything_is_written(self):
         self.cmds.unit = "m"
-        with self.assertRaises(mtou_camera.CameraSyncRefused) as caught:
+        with self.assertRaises(link_camera.CameraSyncRefused) as caught:
             self.camera.apply(camera_payload(), gate_payload())
-        self.assertEqual(mtou_camera.CATEGORY_UNSUPPORTED_SCENE_UNIT,
+        self.assertEqual(link_camera.CATEGORY_UNSUPPORTED_SCENE_UNIT,
                          caught.exception.category)
         self.assertIn("centimetres", caught.exception.detail)
         self.assert_nothing_written()
 
     def test_locked_camera_attribute_is_refused(self):
         shape = "BorrowedShape"
-        self.cmds.nodes[mtou_camera.LINK_CAMERA_NAME] = None
-        self.cmds.camera_shapes[mtou_camera.LINK_CAMERA_NAME] = shape
+        self.cmds.nodes[link_camera.LINK_CAMERA_NAME] = None
+        self.cmds.camera_shapes[link_camera.LINK_CAMERA_NAME] = shape
         self.cmds.locked.add(shape + ".focalLength")
-        with self.assertRaises(mtou_camera.CameraSyncRefused) as caught:
+        with self.assertRaises(link_camera.CameraSyncRefused) as caught:
             self.camera.apply(camera_payload(), gate_payload())
-        self.assertEqual(mtou_camera.CATEGORY_LOCKED_ATTRIBUTE, caught.exception.category)
+        self.assertEqual(link_camera.CATEGORY_LOCKED_ATTRIBUTE, caught.exception.category)
         self.assertIn("focalLength", caught.exception.detail)
         self.assert_nothing_written()
 
     def test_driven_camera_attribute_is_refused(self):
         shape = "BorrowedShape"
-        self.cmds.nodes[mtou_camera.LINK_CAMERA_NAME] = None
-        self.cmds.camera_shapes[mtou_camera.LINK_CAMERA_NAME] = shape
+        self.cmds.nodes[link_camera.LINK_CAMERA_NAME] = None
+        self.cmds.camera_shapes[link_camera.LINK_CAMERA_NAME] = shape
         self.cmds.driven.add(shape + ".focalLength")
-        with self.assertRaises(mtou_camera.CameraSyncRefused) as caught:
+        with self.assertRaises(link_camera.CameraSyncRefused) as caught:
             self.camera.apply(camera_payload(), gate_payload())
-        self.assertEqual(mtou_camera.CATEGORY_CAMERA_INPUT_DRIVEN, caught.exception.category)
+        self.assertEqual(link_camera.CATEGORY_CAMERA_INPUT_DRIVEN, caught.exception.category)
         self.assertIn("driver", caught.exception.detail)
         self.assert_nothing_written()
 
     def test_locked_transform_attribute_is_refused(self):
-        self.cmds.nodes[mtou_camera.LINK_CAMERA_NAME] = None
-        self.cmds.camera_shapes[mtou_camera.LINK_CAMERA_NAME] = "BorrowedShape"
-        self.cmds.locked.add(mtou_camera.LINK_CAMERA_NAME + ".translateX")
-        with self.assertRaises(mtou_camera.CameraSyncRefused) as caught:
+        self.cmds.nodes[link_camera.LINK_CAMERA_NAME] = None
+        self.cmds.camera_shapes[link_camera.LINK_CAMERA_NAME] = "BorrowedShape"
+        self.cmds.locked.add(link_camera.LINK_CAMERA_NAME + ".translateX")
+        with self.assertRaises(link_camera.CameraSyncRefused) as caught:
             self.camera.apply(camera_payload(), gate_payload())
-        self.assertEqual(mtou_camera.CATEGORY_LOCKED_ATTRIBUTE, caught.exception.category)
+        self.assertEqual(link_camera.CATEGORY_LOCKED_ATTRIBUTE, caught.exception.category)
         self.assertIn("translateX", caught.exception.detail)
         self.assert_nothing_written()
 
     def test_locked_gate_attribute_is_refused(self):
         self.cmds.locked.add("defaultResolution.width")
-        with self.assertRaises(mtou_camera.CameraSyncRefused) as caught:
+        with self.assertRaises(link_camera.CameraSyncRefused) as caught:
             self.camera.apply(camera_payload(), gate_payload())
-        self.assertEqual(mtou_camera.CATEGORY_LOCKED_ATTRIBUTE, caught.exception.category)
+        self.assertEqual(link_camera.CATEGORY_LOCKED_ATTRIBUTE, caught.exception.category)
         self.assertIn("defaultResolution.width", caught.exception.detail)
         self.assert_nothing_written()
 
     def test_driven_gate_attribute_is_refused(self):
         self.cmds.driven.add("defaultResolution.deviceAspectRatio")
-        with self.assertRaises(mtou_camera.CameraSyncRefused) as caught:
+        with self.assertRaises(link_camera.CameraSyncRefused) as caught:
             self.camera.apply(camera_payload(), gate_payload())
-        self.assertEqual(mtou_camera.CATEGORY_CAMERA_INPUT_DRIVEN, caught.exception.category)
+        self.assertEqual(link_camera.CATEGORY_CAMERA_INPUT_DRIVEN, caught.exception.category)
         self.assert_nothing_written()
 
     def test_panels_are_switched_through_panel_commands_only(self):
@@ -1538,16 +1538,16 @@ class LinkCameraRefusalTest(LinkCameraHostTestBase):
         # and objExists all fail on one, so none of them may be used for it.
         self.cmds.panels = ["modelPanel1", "modelEditor1"]
         self.camera.apply(camera_payload(), gate_payload())
-        self.assertEqual(mtou_camera.LINK_CAMERA_NAME, self.cmds.panel_cameras["modelPanel1"])
-        self.assertEqual(mtou_camera.LINK_CAMERA_NAME, self.cmds.panel_cameras["modelEditor1"])
+        self.assertEqual(link_camera.LINK_CAMERA_NAME, self.cmds.panel_cameras["modelPanel1"])
+        self.assertEqual(link_camera.LINK_CAMERA_NAME, self.cmds.panel_cameras["modelEditor1"])
 
     def test_apply_switches_every_model_panel_to_the_tool_camera(self):
         self.cmds.panels = ["modelPanel4", "modelEditor1"]
         self.cmds.panel_cameras["modelEditor1"] = "otherCam"
         self.camera.apply(camera_payload(), gate_payload())
-        self.assertEqual(mtou_camera.LINK_CAMERA_NAME,
+        self.assertEqual(link_camera.LINK_CAMERA_NAME,
                          self.cmds.panel_cameras["modelPanel4"])
-        self.assertEqual(mtou_camera.LINK_CAMERA_NAME,
+        self.assertEqual(link_camera.LINK_CAMERA_NAME,
                          self.cmds.panel_cameras["modelEditor1"])
 
 

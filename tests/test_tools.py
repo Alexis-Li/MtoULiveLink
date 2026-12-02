@@ -100,9 +100,22 @@ class ProjectToolTests(unittest.TestCase):
                 "case 1 applies_to must contain maya and/or unreal",
                 "case 1 must define exactly one input source",
                 "case 1 rejected case needs a stable error_code",
+                "shot_package_cases must be a non-empty array",
             ],
             module.validate_corpus(invalid),
         )
+
+    def test_shot_corpus_edits_use_a_known_case_path_and_error_category(self):
+        module = _load_generator("generate_mtou_unreal_corpus_shots")
+        corpus = module.load_corpus()
+        cases = corpus["shot_package_cases"]
+        self.assertTrue(any("1e999" in case["json"] for case in module.shot_case_inputs(corpus)))
+        bad_case = dict(cases[1], edits=[{"path": ["frames", -1], "remove": True}])
+        with self.assertRaisesRegex(ValueError, "invalid edit"):
+            module.shot_case_inputs(dict(corpus, shot_package_cases=[cases[0], bad_case]))
+        bad_case = dict(cases[1], error_code="INVALID_MESSAGE")
+        with self.assertRaisesRegex(ValueError, "unknown error_code"):
+            module.shot_case_inputs(dict(corpus, shot_package_cases=[cases[0], bad_case]))
 
     def test_peer_versions_are_accepted_only_where_a_runner_judges_them(self):
         module = _load_generator("generate_mtou_unreal_corpus_peer_versions")

@@ -703,6 +703,137 @@ release fields); a `kind` that is neither value, or is not a string, is
 `INVALID_MESSAGE` and ends the connection. Unreal only sends `kind`, `eval_id`
 and `sample_serial`.
 
+## Shot package file contract
+
+The versioned file contract `mtou-shot-package/1` is independent of the
+connection protocol. A package directory contains one UTF-8
+`shot_package.json` manifest and, if `scene.included` is true, a nonempty
+`scene.fbx` sibling. The exporter creates a directory named after the
+sanitized root sequence under the selected save root. The FBX filename is
+exactly `scene.fbx`. Absolute paths, parent paths, and path separators are
+invalid in `scene.fbx_file`. The host importer reads the FBX with Maya's
+default import settings and preserves its world transforms.
+
+Re-export may replace a validated package for the same `source.sequence_path`.
+The writer permits one export at a time per package directory and stages the
+manifest and optional FBX before publishing. A destination that was empty when
+export began must still be free when the file is published. If manifest
+publication fails, the writer restores the previous FBX or removes the FBX it
+just created. A successful camera-only export removes the previous package's
+FBX. Other files in the directory are outside the writer's ownership.
+
+### Manifest fields
+
+Every listed field is required. Unknown optional fields are ignored at every
+level, including fields within each camera and gate. Field names and string
+identities are case-sensitive. Text fields are nonempty Unicode strings
+without NUL characters. JSON forbids bare `NaN`, `Infinity` and `-Infinity`,
+including in unknown fields. Known numeric fields must have finite values.
+Frames and dimensions use signed 32-bit integer values. A frame
+range is an object with inclusive `start_frame` and `end_frame`, where start
+does not exceed end. Resolutions and the numerator and denominator of each
+rate must be positive integers.
+
+| Object | Fields |
+| ------- | ------ |
+| Manifest | `schema` equals `"mtou-shot-package/1"`. `source` and `scene` are objects. `shots`, `frames` and `approximations` are arrays. |
+| `source` | `sequence_name`, `sequence_path` (root Unreal asset path), `exported_at` (UTC ISO 8601), `ue_host_version`, `plugin_version`, `display_rate` and `tick_resolution` (both `{numerator, denominator}`), `playback_range`, `output_resolution` (`{width, height}`), and `shots_digest`. |
+| Each `shots` entry | Unique `shot_id`, `display_name`, `camera_name`, `start_frame`, `end_frame`, `ranges` (contiguous runs of frames assigned to this shot, ordered by ascending frame), and `content_digest`. The first and last run delimit the shot's start and end. |
+| Each `frames` entry | `display_frame`, declared `shot_id`, `camera`, `gate`, and five `checkpoints` with unique IDs. |
+| `camera` | `projection_mode` equals `"perspective"`. `location` is an `{x, y, z}` vector in Unreal world centimeters. `right`, `up` and `forward` are the evaluated camera basis as `{x, y, z}` vectors in Unreal world axes. |
+| `camera` optics | Positive `focal_length_mm`, `sensor_width_mm`, `sensor_height_mm`, `sensor_aspect_ratio`, `rendered_aspect_ratio`, `squeeze_factor`, `f_stop`, and `near_clip_cm`. Signed `sensor_horizontal_offset_mm` and `sensor_vertical_offset_mm`. `aspect_axis_constraint` is `"MaintainXFOV"`, `"MaintainYFOV"` or `"MaintainMajorAxisFOV"`. `constrain_aspect_ratio` and `depth_of_field` are booleans. `focus_method` is a string and `focus_distance_cm` is nonnegative. `far_clip_cm` is null or greater than `near_clip_cm`. |
+| `gate` | `output_resolution` and `aperture_resolution` are `{x, y}` positive integer dimensions. Output matches `source.output_resolution`, and the centered aperture fits inside it. `pixel_aspect_ratio` is positive and constant across the package. Unreal exports `1.0`. |
+| Each `checkpoints` entry | `id`, `world_cm` as `{x, y, z}` in Unreal world centimeters, and `ndc` as `{x, y}` in `[-1, 1]` over the full output canvas, with +Y up. The exporter samples the effective aperture center and four quadrant points at normalized aperture coordinates `(±0.6, ±0.6)`, at depth `max(500 cm, 10 * near_clip_cm)`. |
+| `approximations` | String codes. Reporting covers `post_process_and_lens_distortion`, `depth_of_field_look`, `far_clip_default` and, when present, `camera_shake`, `overscan`, `off_center_projection`, `camera_cut_blend` and `constrained_letterbox`. |
+| `scene` | Boolean `included`, `fbx_file` (exactly `"scene.fbx"` if included, null otherwise), `object_count` and `triangle_count`. Counts are positive integers no greater than 2⁵³ − 1 when included and zero otherwise. |
+
+`exported_at` uses `YYYY-MM-DDTHH:MM:SS`, optionally followed by a decimal
+point and one or more digits, then either `Z` or `+00:00`. Use a valid
+Gregorian date in years `0001` through `9999` and a time from `00:00:00`
+through `23:59:59`.
+
+### Display frames and shot identity
+
+The root sequence playback range contributes exactly the continuous set of
+integer display frames whose converted tick lies inside Unreal's playback
+range. With Unreal's usual left-closed, right-open tick range, a display frame
+at the upper tick boundary is excluded. The manifest's inclusive range and the
+ordered `frames` array must cover every contributed frame exactly once.
+Shot assignments in `frames` determine the exact runs in `shots[].ranges`.
+
+The Unreal exporter builds a `shot_id` as
+`<subsequence path>/<CameraCutSectionName>:<CameraBindingGuid>`. The path is
+`root` for a root cut, or the complete root-to-leaf list of
+`SubTrack.SubSection` instance names joined by `/`. Reusing a camera or a
+subsequence asset across cuts still yields distinct shot IDs. Editing values
+and frame bounds preserves the ID while changing the relevant fingerprint.
+
+Maya frame numbers equal `display_frame`. Nested sequence offsets and speed
+changes are already reflected in the exported root-frame samples. Maya
+reduces the display rate as an exact rational before mapping to a time unit:
+`15/1` → `game`, `24/1` → `film`, `25/1` → `pal`, `30/1` → `ntsc`,
+`48/1` → `show`, `50/1` → `palf`, `60/1` → `ntscf`, and other supported Maya
+2024 integer rates map to `<N>fps`. Fractional rates `24000/1001`,
+`30000/1001`, `48000/1001`, and `60000/1001` map to `23.976fps`,
+`29.97fps`, `47.952fps`, and `59.94fps` respectively. Rates outside this
+mapping report `SHOT_IMPORT_UNSUPPORTED_FPS` during Maya import planning.
+Maya proposes node names from the shot display names using Maya's ASCII node
+characters. An empty result uses `Shot`. Collisions and reserved names use a
+deterministic numeric suffix. The shot display name remains available as text.
+
+For a constrained aspect, Maya's Film Fit is Horizontal when the
+`rendered_aspect_ratio` is at least the device aspect
+`(width * pixel_aspect_ratio) / height`, and Vertical otherwise.
+Maya reports the largest checkpoint error across the master and the individual
+shots. It converts each normalized-coordinate difference to Euclidean pixels
+as `hypot(width * du / 2, height * dv / 2)`. Values above `2.0 px` are a
+warning. The report does not reject the import.
+
+### Fingerprints
+
+Each fingerprint is a lowercase hex SHA-256 string. The byte layout below is
+independent of JSON field ordering, numeric spelling, and whitespace. It uses
+little-endian signed 32-bit integers, IEEE-754 binary64 numbers with both
+zero signs normalized to positive zero, and one byte per boolean (0 or 1).
+Strings are UTF-8 preceded by their byte length as a little-endian 32-bit
+integer. The field order is part of version 1.
+
+`content_digest` hashes the display rate numerator and denominator, output
+width and height, the range count and the start and end of each range, then
+the following data for each frame assigned to the shot in display-frame order:
+
+1. `display_frame` and the vectors `location`, `right`, `up`, `forward`, each
+   in x, y, z order.
+2. `focal_length_mm`, `sensor_width_mm`, `sensor_height_mm`,
+   `sensor_aspect_ratio`, `rendered_aspect_ratio`, `squeeze_factor`, `f_stop`,
+   `near_clip_cm`, `sensor_horizontal_offset_mm`, `sensor_vertical_offset_mm`.
+3. `aspect_axis_constraint`, `constrain_aspect_ratio`, `focus_method`,
+   `focus_distance_cm`, `depth_of_field`, a boolean registering the presence
+   of `far_clip_cm`, then its value when present.
+4. The aperture width and height, then `pixel_aspect_ratio`.
+
+`source.shots_digest` hashes each length-prefixed `shot_id` followed by its
+32 raw digest bytes, ordered by the UTF-8 bytes of the IDs. Export timestamps,
+version strings, display names, scene metadata and checkpoint coordinates do
+not enter these fingerprints.
+
+### Rejections and conformance
+
+| Code | Condition |
+| ---- | --------- |
+| `SHOT_PACKAGE_SCHEMA_UNSUPPORTED` | A manifest object has a missing or unsupported `schema`. |
+| `SHOT_PACKAGE_MISSING_FIELD` | A required field is absent. |
+| `SHOT_PACKAGE_INVALID_FIELD` | Invalid JSON, field type, finite value, range, fingerprint, gate, or file reference. |
+| `SHOT_PACKAGE_DUPLICATE_SHOT` | A `shot_id` is repeated in `shots`. |
+| `SHOT_PACKAGE_NON_CONTIGUOUS_FRAMES` | The frame list is empty, skips, repeats, or misorders a frame, extends beyond the playback range, or references an undeclared shot. |
+| `SHOT_PACKAGE_ORTHOGRAPHIC_CAMERA` | A nonempty string `projection_mode` differs from `"perspective"`. |
+
+`shot_package_cases` in `conformance.json` defines accepted and rejected
+manifests. A case embeds a manifest or names an earlier case and lists edits.
+The generator renders the same manifest input for Maya tests and
+`MtoULiveLinkEditor.ShotPackage.ConformanceCorpus`. Its `--check` mode verifies
+both generated Unreal test files.
+
 ## Conformance corpus
 
 `conformance.json` (`schema_version` 1, `protocol_version` 12) is executed by
