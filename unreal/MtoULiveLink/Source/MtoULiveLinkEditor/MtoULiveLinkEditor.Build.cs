@@ -11,14 +11,14 @@ public class MtoULiveLinkEditor : ModuleRules
         PublicDependencyModuleNames.AddRange(new[] { "Core", "CoreUObject", "Json", "MtoULiveLink" });
         PrivateDependencyModuleNames.AddRange(new[]
         {
-            "ApplicationCore", "AssetRegistry", "CinematicCamera", "DynamicMesh", "EditorFramework", "Engine", "GeometryCore", "GeometryFramework",
-            "GeometryScriptingCore", "ImageCore", "InputCore", "Json", "LevelSequence", "LevelSequenceEditor", "LiveLinkAnimationCore", "LiveLinkInterface", "MainFrame", "MeshDescription",
+            "ApplicationCore", "AssetRegistry", "CinematicCamera", "DesktopPlatform", "DynamicMesh", "EditorFramework", "Engine", "GeometryCore", "GeometryFramework",
+            "GeometryScriptingCore", "ImageCore", "InputCore", "Json", "Landscape", "LevelSequence", "LevelSequenceEditor", "LiveLinkAnimationCore", "LiveLinkInterface", "MainFrame", "MeshDescription",
             "MovieScene", "MovieSceneTracks", "Projects", "PropertyEditor", "RenderCore", "Sequencer", "SkeletalMeshDescription", "Slate", "SlateCore", "Sockets",
-            "StaticMeshDescription", "UMG", "UnrealEd", "WorkspaceMenuStructure"
+            "StaticMeshDescription", "ToolMenus", "TypedElementFramework", "TypedElementRuntime", "UMG", "UniversalObjectLocator", "UnrealEd", "WorkspaceMenuStructure"
         });
         // Editor automation drives an isolated Runtime source for integration tests.
         // Editor production code uses the Runtime public headers.
         PrivateIncludePaths.Add(ModuleDirectory + "/../MtoULiveLink/Private");
-        AddEngineThirdPartyPrivateStaticDependencies(Target, "OpenSSL");
+        AddEngineThirdPartyPrivateStaticDependencies(Target, "OpenSSL", "FBX");
     }
 }

@@ -1,4 +1,4 @@
-﻿// Copyright (C) 2026 Alexis-Li
+// Copyright (C) 2026 Alexis-Li
 // SPDX-License-Identifier: GPL-3.0-only
 // Licensed under the GPL with additional terms; see NOTICE.
 #pragma once
@@ -7,6 +7,7 @@
 #include "MtoUPanelState.h"
 
 struct FMtoUSetupCheckInput;
+struct FMtoUShotPackageData;
 
 struct FMtoUFormattedDiagnostic
 {
@@ -40,6 +41,7 @@ void MtoUReportEditorActionResult(bool bSucceeded, const FString& Code, const FS
 
 namespace MtoUDiagnostics
 {
+FText ShotExportSummary(const FMtoUShotPackageData& Package, const FString& Directory);
 FText SessionConnection(const FMtoUPanelSessionView& Session);
 FText TimeAuthority(const FMtoUTimeControlView& Time);
 FText SessionObjects(const FMtoUPanelSessionView& Session);

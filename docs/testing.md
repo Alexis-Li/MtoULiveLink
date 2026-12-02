@@ -39,8 +39,8 @@ directory named by a Maya GUI fixture.
 ## Opt-in tests
 
 `MtoUOptIn.*` tests are excluded from the default run because they need a real
-Maya process, a production fixture, saved production assets or a long
-measurement. (Before 2026-10-19 they used the `MtoULiveLink.` prefix, and
+Maya process, a rendering editor, a production fixture, saved production assets
+or a long measurement. (Before 2026-10-19 they used the `MtoULiveLink.` prefix, and
 `MtoUOptIn.Actor.*` kept it until 2026-10-28.) Run one with
 `Automation RunTests <name>` in the Unreal command shown in
 [AGENTS.md](../AGENTS.md).
@@ -51,8 +51,26 @@ measurement. (Before 2026-10-19 they used the `MtoULiveLink.` prefix, and
 | `MtoUOptIn.Source.MayaCacheReconnect`, `.MayaInteractivePlayback`, `.MayaCharacterPartsHost`, `.MayaLinkageHost` | Cross-host acceptance of cache, playback, character parts and linkage |
 | `MtoUOptIn.Editor.Preview.MayaRefreshPeer`, `.CharacterAcceptance` | Real Maya Preview refresh and complete-character acceptance |
 | `MtoUOptIn.Editor.Linkage.ProductionSequence` | [Linkage in a production Level Sequence copy](#productionsequence) or [Real-time Preview performance](#real-time-preview-performance) through a real Maya GUI |
+| `MtoUOptIn.Editor.ShotExport.WindowEntries` | [Both Level Sequence camera export buttons](#shotexportwindowentries) in a rendering editor |
 | `MtoUOptIn.Editor.Workflow.GuiRegression` | Real-time, cached playback, Model/Refresh/garment comparison and Animation after Model through the same Maya GUI driver; start the editor on `/Engine/Maps/Entry` |
 | `MtoUOptIn.Editor.Preview.RefreshBenchmark` | Preview refresh performance changes; `-MtoUBenchmarkCase=<case>` measures one case in a fresh process |
+
+### ShotExport.WindowEntries
+
+Run this check in a rendering editor to open the actual Level Sequence editor
+and use both Unreal entry points. On Windows, `-RenderOffscreen` runs it without
+displaying the editor. Keep the rendering device enabled.
+
+```powershell
+& '<UE>/Engine/Binaries/Win64/UnrealEditor-Cmd.exe' '<Project.uproject>' `
+  '-ExecCmds=Automation RunTests MtoUOptIn.Editor.ShotExport.WindowEntries; Quit' `
+  -unattended -nopause -nosplash -RenderOffscreen '-MtoULiveLinkPort=<dedicated-test-port>' `
+  '-ReportExportPath=<scratch>/report'
+```
+
+Pass `-MtoUShotExportScreenshot=<scratch>/shot-export.png` to save the populated
+export window after a successful write. The default `ShotExport.Window` check
+exercises the same form and file output without opening native windows.
 
 ### ProductionSequence
 

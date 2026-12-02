@@ -4,13 +4,13 @@
 #include "MtoULinkageEditor.h"
 
 #include "MtoULiveLinkActor.h"
+#include "MtoUSequenceCameraSampler.h"
 
 #include "MtoULinkage.h"
 
 #include "Subsystems/AssetEditorSubsystem.h"
 #include "Camera/CameraComponent.h"
 #include "Camera/CameraTypes.h"
-#include "CineCameraComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
@@ -55,262 +55,6 @@ constexpr int32 DefaultGateWidth = 1920;
 constexpr int32 DefaultGateHeight = 1080;
 /** Bounded sub-sequence walk: a real shot hierarchy is shallow. */
 constexpr int32 MaxSubSequenceDepth = 4;
-
-FString AxisConstraintName(uint8 Constraint)
-{
-    switch (static_cast<EAspectRatioAxisConstraint>(Constraint))
-    {
-    case EAspectRatioAxisConstraint::AspectRatio_MaintainYFOV:
-        return TEXT("MaintainYFOV");
-    case EAspectRatioAxisConstraint::AspectRatio_MajorAxisFOV:
-        return TEXT("MaintainMajorAxisFOV");
-    default:
-        return TEXT("MaintainXFOV");
-    }
-}
-
-FString FocusMethodName(ECameraFocusMethod Method)
-{
-    switch (Method)
-    {
-    case ECameraFocusMethod::Manual:
-        return TEXT("Manual");
-    case ECameraFocusMethod::Tracking:
-        return TEXT("Tracking");
-    case ECameraFocusMethod::Disable:
-        return TEXT("Disable");
-    default:
-        return TEXT("DoNotOverride");
-    }
-}
-
-/**
- * The pixel rectangle the film aperture occupies inside the output resolution.
- * A camera that constrains its aspect ratio renders its aperture inside the
- * gate and leaves the remaining pixels as bars, which is what the Maya
- * resolution gate has to reproduce.
- */
-FIntRect ComputeApertureRect(const FIntRect& FullRect, const FMinimalViewInfo& ViewInfo)
-{
-    if (!ViewInfo.bConstrainAspectRatio || ViewInfo.AspectRatio <= 0.0f
-        || FullRect.Width() <= 0 || FullRect.Height() <= 0)
-    {
-        return FullRect;
-    }
-    const double GateAspect = static_cast<double>(FullRect.Width()) / FullRect.Height();
-    if (ViewInfo.AspectRatio >= GateAspect)
-    {
-        const int32 Height = FMath::Clamp(
-            FMath::RoundToInt(FullRect.Width() / ViewInfo.AspectRatio), 1, FullRect.Height());
-        const int32 Top = FullRect.Min.Y + (FullRect.Height() - Height) / 2;
-        return FIntRect(FullRect.Min.X, Top, FullRect.Max.X, Top + Height);
-    }
-    const int32 Width = FMath::Clamp(
-        FMath::RoundToInt(FullRect.Height() * ViewInfo.AspectRatio), 1, FullRect.Width());
-    const int32 Left = FullRect.Min.X + (FullRect.Width() - Width) / 2;
-    return FIntRect(Left, FullRect.Min.Y, Left + Width, FullRect.Max.Y);
-}
-
-/** Every camera value the payload publishes, as the camera-sync prototype names them. */
-struct FMtoUCameraSample
-{
-    FString Name;
-    FString ActorName;
-    FString ComponentName;
-    FString Path;
-    bool bCineCamera = false;
-
-    FVector LocationCm = FVector::ZeroVector;
-    FRotator Rotation = FRotator::ZeroRotator;
-    FVector Right = FVector::ForwardVector;
-    FVector Up = FVector::UpVector;
-    FVector Forward = FVector::ForwardVector;
-    FVector ComponentLocationCm = FVector::ZeroVector;
-    bool bViewTransformDiffers = false;
-    FString ProjectionMode = TEXT("perspective");
-
-    double FocalLengthMm = 0.0;
-    double HorizontalFovDeg = 0.0;
-    double VerticalFovDeg = 0.0;
-
-    double SensorWidthMm = 0.0;
-    double SensorHeightMm = 0.0;
-    double SensorAspectRatio = 0.0;
-    double SensorHorizontalOffsetMm = 0.0;
-    double SensorVerticalOffsetMm = 0.0;
-
-    FString AspectAxisConstraint = TEXT("MaintainXFOV");
-    bool bConstrainAspectRatio = false;
-    double RenderedAspectRatio = 0.0;
-
-    double FStop = 0.0;
-    FString FocusMethod = TEXT("DoNotOverride");
-    double FocusDistanceCm = 0.0;
-    double ManualFocusDistanceCm = 0.0;
-    bool bDepthOfField = false;
-
-    double SqueezeFactor = 1.0;
-    double MinFocalMm = 0.0;
-    double MaxFocalMm = 0.0;
-    double MinFStop = 0.0;
-    double MaxFStop = 0.0;
-    double MinimumFocusDistanceCm = 0.0;
-
-    bool bCropEnabled = false;
-    double CropAspectRatio = 0.0;
-
-    double NearClipCm = 0.0;
-    FString NearClipSource = TEXT("view_info");
-    double CustomNearClipCm = 0.0;
-    bool bOverrideCustomNearClip = false;
-    bool bHasFarClip = false;
-    double FarClipCm = 0.0;
-
-    FVector2D OffCenterProjectionOffset = FVector2D::ZeroVector;
-    double Overscan = 0.0;
-    double OverscanResolutionFraction = 1.0;
-    double PostProcessBlendWeight = 1.0;
-
-    bool bOverrideFocalDistance = false;
-    double DofFocalDistanceCm = 0.0;
-    bool bOverrideFStop = false;
-    double DofFStop = 0.0;
-    bool bOverrideSensorWidth = false;
-    double DofSensorWidthMm = 0.0;
-    bool bOverrideSqueezeFactor = false;
-    double DofSqueezeFactor = 1.0;
-    bool bOverrideMinFStop = false;
-    double DofMinFStop = 0.0;
-    bool bOverrideBladeCount = false;
-    int32 DofBladeCount = 0;
-    bool bOverrideDepthBlurRadius = false;
-    double DofDepthBlurRadius = 0.0;
-    bool bOverrideDepthBlurAmount = false;
-    double DofDepthBlurAmount = 0.0;
-};
-
-/** Reads the evaluated state of one camera component as the renderer receives it. */
-bool CaptureCameraSample(
-    UCameraComponent& Camera,
-    const FIntPoint& OutputResolution,
-    FMtoUCameraSample& Out,
-    FString& OutError)
-{
-    FMinimalViewInfo ViewInfo;
-    Camera.GetCameraView(0.0f, ViewInfo);
-    if (OutputResolution.X <= 0 || OutputResolution.Y <= 0)
-    {
-        OutError = TEXT("the resolved output resolution is not positive");
-        return false;
-    }
-
-    const UCineCameraComponent* Cine = Cast<UCineCameraComponent>(&Camera);
-
-    Out = FMtoUCameraSample();
-    Out.Name = Camera.GetName();
-    Out.ComponentName = Camera.GetName();
-    Out.Path = Camera.GetPathName();
-    Out.bCineCamera = Cine != nullptr;
-    if (const AActor* Owner = Camera.GetOwner())
-    {
-        Out.ActorName = Owner->GetActorNameOrLabel();
-        Out.Name = Owner->GetActorNameOrLabel();
-    }
-
-    // The view transform is what renders, so it is what Maya has to reproduce.
-    Out.LocationCm = ViewInfo.Location;
-    Out.Rotation = ViewInfo.Rotation;
-    Out.Right = ViewInfo.Rotation.RotateVector(FVector::RightVector);
-    Out.Up = ViewInfo.Rotation.RotateVector(FVector::UpVector);
-    Out.Forward = ViewInfo.Rotation.RotateVector(FVector::ForwardVector);
-    Out.ComponentLocationCm = Camera.GetComponentLocation();
-    Out.bViewTransformDiffers = !Out.ComponentLocationCm.Equals(Out.LocationCm, 0.1);
-    Out.ProjectionMode = ViewInfo.ProjectionMode == ECameraProjectionMode::Orthographic
-        ? FString(TEXT("orthographic"))
-        : FString(TEXT("perspective"));
-
-    Out.AspectAxisConstraint = AxisConstraintName(
-        ViewInfo.AspectRatioAxisConstraint.Get(EAspectRatioAxisConstraint::AspectRatio_MaintainXFOV));
-    Out.bConstrainAspectRatio = ViewInfo.bConstrainAspectRatio != 0;
-    Out.RenderedAspectRatio = Out.bConstrainAspectRatio
-        ? ViewInfo.AspectRatio
-        : static_cast<double>(OutputResolution.X) / static_cast<double>(OutputResolution.Y);
-
-    Out.NearClipCm = ViewInfo.GetFinalPerspectiveNearClipPlane();
-    Out.NearClipSource = ViewInfo.PerspectiveNearClipPlane > 0.0f
-        ? FString(TEXT("view_info"))
-        : FString(TEXT("engine_default"));
-    Out.OffCenterProjectionOffset = ViewInfo.OffCenterProjectionOffset;
-    Out.Overscan = ViewInfo.GetOverscan();
-    Out.OverscanResolutionFraction = ViewInfo.OverscanResolutionFraction;
-    Out.PostProcessBlendWeight = Camera.PostProcessBlendWeight;
-
-    if (Cine)
-    {
-        Out.FocalLengthMm = Cine->CurrentFocalLength;
-        Out.FStop = Cine->CurrentAperture;
-        Out.HorizontalFovDeg = Cine->GetHorizontalFieldOfView();
-        Out.VerticalFovDeg = Cine->GetVerticalFieldOfView();
-
-        Out.SensorWidthMm = Cine->Filmback.SensorWidth;
-        Out.SensorHeightMm = Cine->Filmback.SensorHeight;
-        Out.SensorAspectRatio = Cine->Filmback.SensorAspectRatio;
-        Out.SensorHorizontalOffsetMm = Cine->Filmback.SensorHorizontalOffset;
-        Out.SensorVerticalOffsetMm = Cine->Filmback.SensorVerticalOffset;
-
-        Out.FocusMethod = FocusMethodName(Cine->FocusSettings.FocusMethod);
-        Out.ManualFocusDistanceCm = Cine->FocusSettings.ManualFocusDistance;
-        Out.bDepthOfField = Cine->FocusSettings.FocusMethod != ECameraFocusMethod::Disable;
-
-        Out.SqueezeFactor = Cine->LensSettings.SqueezeFactor;
-        Out.MinFocalMm = Cine->LensSettings.MinFocalLength;
-        Out.MaxFocalMm = Cine->LensSettings.MaxFocalLength;
-        Out.MinFStop = Cine->LensSettings.MinFStop;
-        Out.MaxFStop = Cine->LensSettings.MaxFStop;
-        Out.MinimumFocusDistanceCm = Cine->LensSettings.MinimumFocusDistance;
-
-        Out.CropAspectRatio = Cine->CropSettings.AspectRatio;
-        Out.bCropEnabled = Cine->CropSettings.AspectRatio > 0.0f;
-
-        Out.CustomNearClipCm = Cine->CustomNearClippingPlane;
-        Out.bOverrideCustomNearClip = Cine->bOverride_CustomNearClippingPlane;
-    }
-    else
-    {
-        Out.FocalLengthMm = 0.0;
-        Out.HorizontalFovDeg = ViewInfo.FOV;
-        Out.VerticalFovDeg = ViewInfo.FOV;
-        Out.bDepthOfField = ViewInfo.PostProcessSettings.bOverride_DepthOfFieldFstop != 0;
-    }
-
-    const FPostProcessSettings& PostProcess = ViewInfo.PostProcessSettings;
-    Out.FocusDistanceCm = PostProcess.bOverride_DepthOfFieldFocalDistance
-        ? PostProcess.DepthOfFieldFocalDistance
-        : (Cine ? Cine->CurrentFocusDistance : 0.0);
-    // The camera's view information carries no far plane in this engine
-    // generation, so the field is reported as unbounded and the receiving side
-    // substitutes its documented default instead of guessing a number here.
-    Out.bHasFarClip = false;
-    Out.FarClipCm = 0.0;
-
-    Out.bOverrideFocalDistance = PostProcess.bOverride_DepthOfFieldFocalDistance != 0;
-    Out.DofFocalDistanceCm = PostProcess.DepthOfFieldFocalDistance;
-    Out.bOverrideFStop = PostProcess.bOverride_DepthOfFieldFstop != 0;
-    Out.DofFStop = PostProcess.DepthOfFieldFstop;
-    Out.bOverrideSensorWidth = PostProcess.bOverride_DepthOfFieldSensorWidth != 0;
-    Out.DofSensorWidthMm = PostProcess.DepthOfFieldSensorWidth;
-    Out.bOverrideSqueezeFactor = PostProcess.bOverride_DepthOfFieldSqueezeFactor != 0;
-    Out.DofSqueezeFactor = PostProcess.DepthOfFieldSqueezeFactor;
-    Out.bOverrideMinFStop = PostProcess.bOverride_DepthOfFieldMinFstop != 0;
-    Out.DofMinFStop = PostProcess.DepthOfFieldMinFstop;
-    Out.bOverrideBladeCount = PostProcess.bOverride_DepthOfFieldBladeCount != 0;
-    Out.DofBladeCount = PostProcess.DepthOfFieldBladeCount;
-    Out.bOverrideDepthBlurRadius = PostProcess.bOverride_DepthOfFieldDepthBlurRadius != 0;
-    Out.DofDepthBlurRadius = PostProcess.DepthOfFieldDepthBlurRadius;
-    Out.bOverrideDepthBlurAmount = PostProcess.bOverride_DepthOfFieldDepthBlurAmount != 0;
-    Out.DofDepthBlurAmount = PostProcess.DepthOfFieldDepthBlurAmount;
-    return true;
-}
 
 TSharedRef<FJsonObject> SerializeVector(const FVector& Value)
 {
@@ -1005,8 +749,9 @@ bool FMtoULinkageEditor::EvaluateCameraTime(
     FString ResolutionSource;
     const FIntPoint OutputResolution = ResolveOutputResolution(ResolutionSource);
     FMtoUCameraSample CameraSample;
-    if (!CaptureCameraSample(
-            *const_cast<UCameraComponent*>(Camera), OutputResolution, CameraSample, OutError))
+    FMinimalViewInfo ViewInfo;
+    if (!FMtoUSequenceCameraSampler::CaptureCamera(
+            *const_cast<UCameraComponent*>(Camera), OutputResolution, CameraSample, ViewInfo, OutError))
     {
         return false;
     }
@@ -1085,9 +830,7 @@ bool FMtoULinkageEditor::EvaluateCameraTime(
     const FMtoUCutSample Cut = DescribeCut(
         Source.Sequence, DisplayRate, TickResolution, DisplayFrame, Camera);
 
-    FMinimalViewInfo ViewInfo;
-    const_cast<UCameraComponent*>(Camera)->GetCameraView(0.0f, ViewInfo);
-    const FIntRect ApertureRect = ComputeApertureRect(
+    const FIntRect ApertureRect = FMtoUSequenceCameraSampler::ComputeApertureRect(
         FIntRect(FIntPoint::ZeroValue, OutputResolution), ViewInfo);
 
     OutTarget.EvalId = Identity;
