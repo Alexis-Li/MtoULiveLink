@@ -303,7 +303,8 @@ cameras in place. The result lists any shots retained from a previous import.
 An included FBX adds geometry at its world transforms, as with Maya's
 **File > Import** in **Add** mode. Existing objects with matching names are
 kept and the incoming objects are renamed. An included FBX replaces the
-previously imported geometry. A camera-only package keeps that geometry.
+previously imported geometry. Maya's FBX import clears the existing undo and
+redo history. A camera-only package keeps the previously imported geometry.
 Use **显示导入场景** or **隐藏导入场景** to switch its visibility, or
 **移除导入场景** to remove it after confirming. Save the Maya scene to keep the
 imported cameras and geometry.
