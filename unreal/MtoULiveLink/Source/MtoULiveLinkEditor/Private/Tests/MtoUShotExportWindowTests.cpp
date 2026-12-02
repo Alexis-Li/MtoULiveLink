@@ -188,7 +188,8 @@ bool FMtoUShotExportWindowTest::RunTest(const FString& Parameters)
     USequencerToolMenuContext* Context = NewObject<USequencerToolMenuContext>();
     Context->WeakSequencer = Sequencer;
     UToolMenu* ToolBar = UToolMenus::Get()->GenerateMenu("Sequencer.MainToolBar", FToolMenuContext(Context));
-    FToolMenuEntry* Command = ToolBar ? ToolBar->FindEntry("MtoUExportShotPackage") : nullptr;
+    FToolMenuSection* ExportSection = ToolBar ? ToolBar->FindSection("MtoUShotExport") : nullptr;
+    FToolMenuEntry* Command = ExportSection ? ExportSection->FindEntry("MtoUExportShotPackage") : nullptr;
     if (!TestNotNull(TEXT("Export action in the product Sequencer toolbar"), Command)
         || !TestTrue(TEXT("Execute the toolbar command"), Command->TryExecuteToolUIAction(ToolBar->Context)))
     {
