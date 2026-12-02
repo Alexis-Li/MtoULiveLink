@@ -172,7 +172,7 @@ const TMap<FString, FDiagnosticText>& DiagnosticTexts()
         MTOU_DIAGNOSTIC(SHOT_EXPORT_SCENE_EMPTY, "请勾选要导出的场景对象",
             "已启用「同时导出场景」，目前没有选中的可导出对象。", "请在场景列表勾选对象。仅需镜头时可关闭「同时导出场景」。"),
         MTOU_DIAGNOSTIC(SHOT_EXPORT_SCENE_CHANGED, "已勾选的场景对象发生变化",
-            "某个对象已被移除或已无法导出。", "请重新打开导出窗口，再勾选当前关卡中的对象。"),
+            "已刷新场景列表和三角面数，并保留仍可导出的勾选项。", "请核对已选对象和面数，再点击导出。"),
         MTOU_DIAGNOSTIC(SHOT_EXPORT_PATH_UNWRITABLE, "无法写入相机包目录",
             "目录不可写，或同名文件夹已被其他内容占用。", "请检查保存目录权限及已有文件，或选择另一个保存根目录。"),
         MTOU_DIAGNOSTIC(SHOT_EXPORT_FBX_FAILED, "场景 FBX 导出失败",

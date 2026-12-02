@@ -339,16 +339,17 @@ private:
                 SceneActors = MtoUShotSceneExport::Gather(*World);
                 PersistentLevelPath = World->PersistentLevel->GetOutermost()->GetName();
             }
-            RebuildSceneTree(FString());
+            RebuildSceneTree();
         }
     }
 
     void SearchChanged(const FText& Text)
     {
-        RebuildSceneTree(Text.ToString().TrimStartAndEnd());
+        SceneFilter = Text.ToString().TrimStartAndEnd();
+        RebuildSceneTree();
     }
 
-    void RebuildSceneTree(const FString& Filter)
+    void RebuildSceneTree()
     {
         SceneTree->ClearExpandedItems();
         SceneRoots.Reset();
@@ -362,8 +363,8 @@ private:
                     FText::FromString(FPackageName::GetShortName(Actor.LevelPath))).ToString()
                 : FPackageName::GetShortName(Actor.LevelPath);
             const FString FolderName = Actor.FolderPath.IsEmpty() ? LOCTEXT("NoFolder", "未分文件夹").ToString() : Actor.FolderPath;
-            if (!Filter.IsEmpty() && !Actor.Label.Contains(Filter) && !FolderName.Contains(Filter)
-                && !LevelName.Contains(Filter) && !Actor.LevelPath.Contains(Filter))
+            if (!SceneFilter.IsEmpty() && !Actor.Label.Contains(SceneFilter) && !FolderName.Contains(SceneFilter)
+                && !LevelName.Contains(SceneFilter) && !Actor.LevelPath.Contains(SceneFilter))
             {
                 continue;
             }
@@ -546,26 +547,40 @@ private:
         if (bIncludeScene)
         {
             // The window is modeless. Re-read the checked objects after sampling returns the world to its prior state.
-            TSet<TWeakObjectPtr<AActor>> Chosen;
+            TMap<TWeakObjectPtr<AActor>, int64> Chosen;
             for (const int32 Index : CheckedActors)
             {
-                Chosen.Add(SceneActors[Index].Actor);
+                const FMtoUShotSceneActor& Actor = SceneActors[Index];
+                Chosen.Add(Actor.Actor, Actor.TriangleCount);
             }
-            for (FMtoUShotSceneActor& Actor : MtoUShotSceneExport::Gather(*World))
+            TArray<FMtoUShotSceneActor> CurrentActors = MtoUShotSceneExport::Gather(*World);
+            TSet<int32> CurrentChecks;
+            bool bChanged = false;
+            for (int32 Index = 0; Index < CurrentActors.Num(); ++Index)
             {
-                if (Chosen.Contains(Actor.Actor))
+                const FMtoUShotSceneActor& Actor = CurrentActors[Index];
+                if (const int64* TriangleCount = Chosen.Find(Actor.Actor))
                 {
-                    Package.Scene.TriangleCount += Actor.TriangleCount;
-                    Selected.Add(MoveTemp(Actor));
+                    CurrentChecks.Add(Index);
+                    bChanged |= *TriangleCount != Actor.TriangleCount;
                 }
             }
-            if (Selected.Num() != Chosen.Num())
+            if (bChanged || CurrentChecks.Num() != Chosen.Num())
             {
+                SceneActors = MoveTemp(CurrentActors);
+                CheckedActors = MoveTemp(CurrentChecks);
+                PersistentLevelPath = World->PersistentLevel->GetOutermost()->GetName();
+                RebuildSceneTree();
                 ShowError({TEXT("SHOT_EXPORT_SCENE_CHANGED"), {}});
                 return FReply::Handled();
             }
+            for (const int32 Index : CurrentChecks)
+            {
+                Selected.Add(MoveTemp(CurrentActors[Index]));
+            }
             Package.Scene.bIncluded = true;
             Package.Scene.ObjectCount = Selected.Num();
+            Package.Scene.TriangleCount = CheckedTriangles;
         }
 
         const FString Directory = FPaths::Combine(SaveRoot, FPaths::MakeValidFileName(Package.Source.SequenceName, TEXT('_')));
@@ -606,6 +621,7 @@ private:
     TSet<int32> CheckedActors;
     int64 CheckedTriangles = 0;
     FString PersistentLevelPath;
+    FString SceneFilter;
     FText Result;
     bool bIncludeScene = false;
     bool bLoadedActors = false;

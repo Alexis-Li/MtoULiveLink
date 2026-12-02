@@ -51,6 +51,8 @@ UMtoUShotExportTestSequence::UMtoUShotExportTestSequence(const FObjectInitialize
 #include "Bindings/MovieSceneReplaceableDirectorBlueprintBinding.h"
 #include "Bindings/MovieSceneSpawnableActorBinding.h"
 #include "Camera/CameraComponent.h"
+#include "Camera/CameraShakeSourceActor.h"
+#include "Camera/CameraShakeSourceComponent.h"
 #include "Channels/MovieSceneChannelProxy.h"
 #include "Channels/MovieSceneDoubleChannel.h"
 #include "CineCameraActor.h"
@@ -79,6 +81,7 @@ UMtoUShotExportTestSequence::UMtoUShotExportTestSequence(const FObjectInitialize
 #include "Sections/MovieSceneFloatSection.h"
 #include "Tracks/MovieScene3DTransformTrack.h"
 #include "Tracks/MovieSceneCameraCutTrack.h"
+#include "Tracks/MovieSceneCameraShakeSourceShakeTrack.h"
 #include "Tracks/MovieSceneCameraShakeTrack.h"
 #include "Tracks/MovieSceneCinematicShotTrack.h"
 #include "Tracks/MovieSceneFloatTrack.h"
@@ -380,6 +383,212 @@ bool FMtoUShotExportCamerasTest::RunTest(const FString& Parameters)
     }
     TestEqual(TEXT("the active cut survives write and read"), Reloaded.Frames[2].ShotId, FirstNestedId);
     TestEqual(TEXT("the checksums are populated"), Reloaded.Source.ShotsDigest.Len(), 64);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FMtoUShotExportCameraStartingStateTest, "MtoULiveLinkEditor.ShotExport.CameraStartingState",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUShotExportCameraStartingStateTest::RunTest(const FString& Parameters)
+{
+    FShotTestWorld Fixture;
+    UWorld& World = *Fixture.World;
+    ACineCameraActor* Camera = World.SpawnActor<ACineCameraActor>();
+    UCineCameraComponent* Lens = Camera->GetCineCameraComponent();
+    Camera->SetActorLocation(FVector(12.0, 3.0, 4.0));
+    Lens->SetCurrentFocalLength(35.0f);
+
+    ULevelSequence& Root = Fixture.MakeSequence(TEXT("Root"), FFrameRate(24000, 1), 0, 6006);
+    const FGuid CameraId = Bind(Root, *Camera, World);
+    UMovieSceneCameraCutSection& CutSection = AddCut(Root, CameraId, 0, 6006);
+    ULevelSequence& Child = Fixture.MakeSequence(TEXT("Child"), FFrameRate(24000, 1), 0, 2002);
+    const FGuid ChildCameraId = Bind(Child, *Camera, World);
+    const FGuid ChildLensId = Bind(Child, *Lens, *Camera);
+    Child.GetMovieScene()->FindPossessable(ChildLensId)->SetParent(ChildCameraId, Child.GetMovieScene());
+    auto* Focal = Child.GetMovieScene()->AddTrack<UMovieSceneFloatTrack>(ChildLensId);
+    Focal->SetPropertyNameAndPath(TEXT("CurrentFocalLength"), TEXT("CurrentFocalLength"));
+    auto* FocalSection = CastChecked<UMovieSceneFloatSection>(Focal->CreateNewSection());
+    FocalSection->SetRange(TRange<FFrameNumber>::All());
+    FocalSection->SetCompletionMode(EMovieSceneCompletionMode::RestoreState);
+    FocalSection->GetChannel().SetDefault(85.0f);
+    Focal->AddSection(*FocalSection);
+    auto* Transform = Child.GetMovieScene()->AddTrack<UMovieScene3DTransformTrack>(ChildCameraId);
+    auto* TransformSection = CastChecked<UMovieScene3DTransformSection>(Transform->CreateNewSection());
+    TransformSection->SetRange(TRange<FFrameNumber>::All());
+    TransformSection->SetCompletionMode(EMovieSceneCompletionMode::RestoreState);
+    TransformSection->GetChannelProxy().GetChannel<FMovieSceneDoubleChannel>(0)->SetDefault(94.0);
+    Transform->AddSection(*TransformSection);
+    AddShot(*Root.GetMovieScene()->AddTrack<UMovieSceneCinematicShotTrack>(), Child, 3003, 2002, TEXT("Lens and truck"));
+
+    ACineCameraActor* OtherCamera = World.SpawnActor<ACineCameraActor>();
+    UCineCameraComponent* OtherLens = OtherCamera->GetCineCameraComponent();
+    const FGuid OtherCameraId = Bind(Root, *OtherCamera, World);
+    const FGuid OtherLensId = Bind(Root, *OtherLens, *OtherCamera);
+    Root.GetMovieScene()->FindPossessable(OtherLensId)->SetParent(OtherCameraId, Root.GetMovieScene());
+    auto* RetainedFocal = Root.GetMovieScene()->AddTrack<UMovieSceneFloatTrack>(OtherLensId);
+    RetainedFocal->SetPropertyNameAndPath(TEXT("CurrentFocalLength"), TEXT("CurrentFocalLength"));
+    auto* RetainedSection = CastChecked<UMovieSceneFloatSection>(RetainedFocal->CreateNewSection());
+    RetainedSection->SetRange(TRange<FFrameNumber>(FFrameNumber(0), FFrameNumber(1001)));
+    RetainedSection->SetCompletionMode(EMovieSceneCompletionMode::KeepState);
+    RetainedSection->GetChannel().SetDefault(70.0f);
+    RetainedFocal->AddSection(*RetainedSection);
+
+    FSequencerInitParams Init;
+    Init.RootSequence = &Root;
+    Init.PlaybackContext.BindLambda([&World]() -> UObject* { return &World; });
+    Init.ViewParams.UniqueName = TEXT("MtoUShotExportCameraStartingStateTests");
+    Init.SpawnRegister = MakeShared<FLevelSequenceSpawnRegister>();
+    TSharedRef<ISequencer> Sequencer = FModuleManager::LoadModuleChecked<ISequencerModule>(TEXT("Sequencer"))
+        .CreateSequencer(Init);
+    ON_SCOPE_EXIT { Sequencer->Close(); };
+    const auto GoTo = [&](int32 DisplayFrame)
+    {
+        Sequencer->SetGlobalTime(FFrameNumber(DisplayFrame * 1001));
+        Sequencer->ForceEvaluate();
+    };
+
+    GoTo(0);
+    GoTo(4);
+    TestNearlyEqual(TEXT("native lens keeps a completed animation value"), OtherLens->CurrentFocalLength, 70.0f);
+    TestNearlyEqual(TEXT("native lens at the late playhead"), Lens->CurrentFocalLength, 85.0f);
+    TestNearlyEqual(TEXT("native X at the late playhead"), Camera->GetActorLocation().X, 94.0);
+    Lens->SetCurrentAperture(5.6f);
+    World.GetPackage()->MarkPackageDirty();
+    Fixture.Package->SetDirtyFlag(false);
+
+    FString LateDigest;
+    for (const int32 Start : {4, 1})
+    {
+        GoTo(Start);
+        const FQualifiedFrameTime Time = Sequencer->GetGlobalTime();
+        const auto Status = Sequencer->GetPlaybackStatus();
+        const auto Cut = Sequencer->GetLastEvaluatedCameraCut();
+        const FVector Location = Camera->GetActorLocation();
+        const float FocalLength = Lens->CurrentFocalLength;
+        FMtoUShotPackageData Exported;
+        FMtoUShotPackageError Error;
+        if (!FMtoUSequenceCameraSampler::SampleSequenceRange(*Sequencer, Canvas, Exported, Error))
+        {
+            AddError(FString::Printf(TEXT("%s %s"), *Error.Code, *Error.Detail));
+            return false;
+        }
+        TestEqual(TEXT("playhead restored"), Sequencer->GetGlobalTime().Time, Time.Time);
+        TestEqual(TEXT("playback status restored"), Sequencer->GetPlaybackStatus(), Status);
+        TestTrue(TEXT("active editor cut restored"), Sequencer->GetLastEvaluatedCameraCut() == Cut);
+        TestEqual(TEXT("live focal length restored"), Lens->CurrentFocalLength, FocalLength);
+        TestEqual(TEXT("live position restored"), Camera->GetActorLocation(), Location);
+        TestEqual(TEXT("unsaved aperture edit preserved"), Lens->CurrentAperture, 5.6f);
+        TestNearlyEqual(TEXT("completed Keep State value preserved"), OtherLens->CurrentFocalLength, 70.0f);
+        TestTrue(TEXT("level keeps its unsaved edit"), World.GetPackage()->IsDirty());
+        TestFalse(TEXT("sequence package stays clean"), Fixture.Package->IsDirty());
+
+        for (const FMtoUShotFrame& Frame : Exported.Frames)
+        {
+            GoTo(Frame.DisplayFrame);
+            const UCineCameraComponent* Native = Cast<UCineCameraComponent>(Sequencer->GetLastEvaluatedCameraCut().Get());
+            if (!TestTrue(TEXT("native Sequencer resolves the level camera"), Native == Lens))
+            {
+                return false;
+            }
+            const FString AtFrame = FString::Printf(TEXT(" (started %d, frame %d)"), Start, Frame.DisplayFrame);
+            TestNearlyEqual(TEXT("focal length matches native Sequencer") + AtFrame, Frame.Camera.FocalLengthMm,
+                static_cast<double>(Native->CurrentFocalLength));
+            TestTrue(TEXT("location matches native Sequencer") + AtFrame,
+                Frame.Camera.LocationCm.Equals(Native->GetComponentLocation(), 0.001));
+            TestNearlyEqual(TEXT("export includes unsaved aperture") + AtFrame, Frame.Camera.FStop, 5.6, 0.001);
+        }
+
+        const FString Directory = FPaths::CreateTempFilename(*FPaths::ProjectSavedDir(), TEXT("MtoUShotStartingState"), TEXT(""));
+        ON_SCOPE_EXIT { IFileManager::Get().DeleteDirectory(*Directory, false, true); };
+        FString Json;
+        FMtoUShotPackageData Reloaded;
+        if (!FMtoUShotPackage::Write(Directory, Exported, [](const FString&, FString&) { return false; }, Error)
+            || !FFileHelper::LoadFileToString(Json, *(Directory / TEXT("shot_package.json")))
+            || !FMtoUShotPackage::Parse(Json, Reloaded, Error))
+        {
+            AddError(FString::Printf(TEXT("Unable to reload the exported package: %s %s"), *Error.Code, *Error.Detail));
+            return false;
+        }
+        if (Start == 4)
+        {
+            LateDigest = Reloaded.Source.ShotsDigest;
+        }
+        else
+        {
+            TestEqual(TEXT("camera fingerprint independent of the editor playhead"), Reloaded.Source.ShotsDigest, LateDigest);
+        }
+    }
+    CutSection.SetRange(TRange<FFrameNumber>(FFrameNumber(0), FFrameNumber(5005)));
+    GoTo(4);
+    FMtoUShotPackageData FailedPackage;
+    FMtoUShotPackageError Error;
+    TestFalse(TEXT("a later cut gap makes export fail"), FMtoUSequenceCameraSampler::SampleSequenceRange(
+        *Sequencer, Canvas, FailedPackage, Error));
+    TestEqual(TEXT("missing frame diagnostic"), Error.Code, FString(TEXT("SHOT_EXPORT_UNCOVERED_FRAMES")));
+    TestEqual(TEXT("failed export leaves the original playhead"), Sequencer->GetGlobalTime().Time, FFrameTime(4004));
+    TestNearlyEqual(TEXT("failed export restores the active focal length"), Lens->CurrentFocalLength, 85.0f);
+    TestNearlyEqual(TEXT("failed export restores the active position"), Camera->GetActorLocation().X, 94.0);
+    TestNearlyEqual(TEXT("failed export preserves the unsaved aperture"), Lens->CurrentAperture, 5.6f);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FMtoUShotExportCameraShakeSourceTest, "MtoULiveLinkEditor.ShotExport.CameraShakeSource",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUShotExportCameraShakeSourceTest::RunTest(const FString& Parameters)
+{
+    FShotTestWorld Fixture;
+    UWorld& World = *Fixture.World;
+    ACameraActor* Camera = World.SpawnActor<ACameraActor>();
+    ACameraShakeSourceActor* Source = World.SpawnActor<ACameraShakeSourceActor>();
+    UCameraShakeSourceComponent* Component = Source->GetCameraShakeSourceComponent();
+    const FFrameRate Rate(24000, 1);
+    ULevelSequence& Root = Fixture.MakeSequence(TEXT("Root"), Rate, 0, 4004);
+    AddCut(Root, Bind(Root, *Camera, World), 0, 4004);
+    ULevelSequence& Mid = Fixture.MakeSequence(TEXT("Mid"), Rate, 0, 2002);
+    ULevelSequence& Leaf = Fixture.MakeSequence(TEXT("Leaf"), Rate, 0, 1001);
+    UMovieSceneCinematicShotSection& NestedShot = AddShot(
+        *Mid.GetMovieScene()->AddTrack<UMovieSceneCinematicShotTrack>(), Leaf, 1001, 1001, TEXT("Leaf"));
+    UMovieSceneCinematicShotSection& OuterShot = AddShot(
+        *Root.GetMovieScene()->AddTrack<UMovieSceneCinematicShotTrack>(), Mid, 1001, 2002, TEXT("Mid"));
+
+    const auto AddSourceTrack = [&](ULevelSequence& Sequence)
+    {
+        const FGuid SourceId = Bind(Sequence, *Source, World);
+        const FGuid ComponentId = Bind(Sequence, *Component, *Source);
+        Sequence.GetMovieScene()->FindPossessable(ComponentId)->SetParent(SourceId, Sequence.GetMovieScene());
+        auto* Track = Sequence.GetMovieScene()->AddTrack<UMovieSceneCameraShakeSourceShakeTrack>(ComponentId);
+        Track->AddNewCameraShake(FFrameNumber(0), UMtoUShotExportTestShake::StaticClass(), false);
+    };
+    const auto CheckExport = [&](const TCHAR* Label, bool bExpectedShake)
+    {
+        FMtoUShotPackageData Package;
+        FMtoUShotPackageError Error;
+        if (!FMtoUSequenceCameraSampler::SampleSequenceRange(Root, World, Canvas, Package, Error))
+        {
+            AddError(FString::Printf(TEXT("%s: %s %s"), Label, *Error.Code, *Error.Detail));
+            return;
+        }
+        TestEqual(Label, Package.Approximations.Contains(TEXT("camera_shake")), bExpectedShake);
+        for (const FMtoUShotFrame& Frame : Package.Frames)
+        {
+            TestTrue(TEXT("level shake source does not offset the camera component"),
+                Frame.Camera.LocationCm.Equals(Camera->GetActorLocation(), 0.001)
+                && Frame.Camera.Right.Equals(Camera->GetActorRightVector(), 0.001));
+        }
+    };
+
+    AddSourceTrack(Leaf);
+    CheckExport(TEXT("a nested shake source is reported while its root cut stays active"), true);
+    NestedShot.SetIsActive(false);
+    CheckExport(TEXT("a muted nested shot does not contribute a shake warning"), false);
+    NestedShot.SetIsActive(true);
+    OuterShot.SetRange(TRange<FFrameNumber>(FFrameNumber(5005), FFrameNumber(7007)));
+    CheckExport(TEXT("a nested shot outside the export range does not contribute a shake warning"), false);
+    AddSourceTrack(Root);
+    CheckExport(TEXT("a root-level shake source is reported without offsetting the camera"), true);
     return true;
 }
 

@@ -7,18 +7,23 @@
 #include "Algo/Sort.h"
 #include "Bindings/MovieSceneSpawnableActorBinding.h"
 #include "Camera/CameraComponent.h"
+#include "Camera/CameraShakeSourceComponent.h"
 #include "Camera/CameraTypes.h"
 #include "CineCameraComponent.h"
 #include "Engine/Engine.h"
 #include "Engine/World.h"
+#include "EntitySystem/BuiltInComponentTypes.h"
 #include "EntitySystem/MovieSceneEntitySystemLinker.h"
+#include "EntitySystem/MovieSceneEntitySystemTask.h"
 #include "EntitySystem/MovieSceneInstanceRegistry.h"
 #include "EntitySystem/MovieSceneSequenceInstance.h"
+#include "EntitySystem/MovieSceneSpawnablesSystem.h"
 #include "EntitySystem/TrackInstance/MovieSceneTrackInstanceSystem.h"
 #include "Evaluation/CameraCutPlaybackCapability.h"
 #include "Evaluation/MovieSceneEvaluationTemplateInstance.h"
 #include "Evaluation/MovieScenePlayback.h"
 #include "Evaluation/MovieSceneSequenceHierarchy.h"
+#include "Evaluation/PreAnimatedState/MovieScenePreAnimatedObjectGroupManager.h"
 #include "GameFramework/Actor.h"
 #include "Interfaces/IPluginManager.h"
 #include "ISequencer.h"
@@ -26,6 +31,7 @@
 #include "LevelSequenceSpawnRegister.h"
 #include "Misc/EngineVersion.h"
 #include "MovieScene.h"
+#include "MovieSceneBinding.h"
 #include "MovieSceneBindingReferences.h"
 #include "MovieSceneCommonHelpers.h"
 #include "MovieSceneSpawnable.h"
@@ -40,6 +46,8 @@
 #include "Settings/LevelEditorViewportSettings.h"
 #include "Systems/MovieSceneEventSystems.h"
 #include "TrackInstances/MovieSceneCameraCutTrackInstance.h"
+#include "Tracks/MovieSceneCameraShakeSourceShakeTrack.h"
+#include "Tracks/MovieSceneCameraShakeTrack.h"
 #include "UniversalObjectLocatorResolveParams.h"
 
 UWorld* UMtoUShotEvaluationContext::GetWorld() const
@@ -364,6 +372,12 @@ public:
         RestorePreAnimatedState();
         SpawnRegister.CleanUp(GetSharedPlaybackState());
         Template.TearDown();
+        if (bResetSourceAnimation)
+        {
+            SourceSequencer->EnterSilentMode();
+            SourceSequencer->ForceEvaluate();
+            SourceSequencer->ExitSilentMode();
+        }
         for (const auto& Pair : OriginalAdditiveStates)
         {
             if (UCameraComponent* Camera = Pair.Key.Get())
@@ -387,6 +401,11 @@ public:
 
     void Evaluate(FFrameTime Tick, FFrameRate TickResolution)
     {
+        if (!bEvaluated)
+        {
+            ResetSourceAnimation();
+            bEvaluated = true;
+        }
         ActiveCamera.Reset();
         FMovieSceneContext Context(
             FMovieSceneEvaluationRange(Tick, TickResolution), EMovieScenePlayerStatus::Scrubbing);
@@ -436,16 +455,9 @@ public:
         for (UObject* Object : OutObjects)
         {
             UCameraComponent* Camera = MovieSceneHelpers::CameraComponentFromRuntimeObject(Object);
-            // The engine shake system clears the additive camera state on restore.
-            // Keep the existing offsets and post effects of the open Sequencer.
-            if (Camera && Camera->GetWorld() != PreviewWorld && !OriginalAdditiveStates.Contains(Camera))
+            if (Camera && Camera->GetWorld() != PreviewWorld)
             {
-                FCameraAdditiveState& Saved = OriginalAdditiveStates.Add(Camera);
-                Camera->GetAdditiveOffset(Saved.Offset, Saved.FovOffset);
-                Saved.bUsesOffset = !Saved.Offset.Equals(FTransform::Identity) || Saved.FovOffset != 0.0f;
-                Camera->GetExtraPostProcessBlends(Saved.PostProcess, Saved.Weights);
-                Camera->ClearAdditiveOffset();
-                Camera->ClearExtraPostProcessBlends();
+                ResetCameraAdditiveState(*Camera);
             }
         }
     }
@@ -458,6 +470,79 @@ public:
     UCameraComponent* GetActiveCamera() const { return ActiveCamera.Get(); }
 
 private:
+    void ResetCameraAdditiveState(UCameraComponent& Camera) const
+    {
+        if (OriginalAdditiveStates.Contains(&Camera))
+        {
+            return;
+        }
+        // The engine shake system clears the additive camera state on restore.
+        FCameraAdditiveState& Saved = OriginalAdditiveStates.Add(&Camera);
+        Camera.GetAdditiveOffset(Saved.Offset, Saved.FovOffset);
+        Saved.bUsesOffset = !Saved.Offset.Equals(FTransform::Identity) || Saved.FovOffset != 0.0f;
+        Camera.GetExtraPostProcessBlends(Saved.PostProcess, Saved.Weights);
+        Camera.ClearAdditiveOffset();
+        Camera.ClearExtraPostProcessBlends();
+    }
+
+    void ResetSourceAnimation()
+    {
+        if (!SourceSequencer)
+        {
+            return;
+        }
+        UMovieSceneEntitySystemLinker* Linker = SourceSequencer->PreAnimatedState.GetLinker();
+        const TSharedPtr<FPreAnimatedObjectGroupManager> Groups = Linker
+            ? Linker->PreAnimatedState.FindGroupManager<FPreAnimatedObjectGroupManager>() : nullptr;
+        if (!Groups)
+        {
+            return;
+        }
+
+        // An object with a finished Keep State section can still have a
+        // cached baseline. Only reset bindings that are now driving objects.
+        TSet<UObject*> ActiveObjects;
+        const FBuiltInComponentTypes* Components = FBuiltInComponentTypes::Get();
+        FEntityTaskBuilder().Read(Components->BoundObject)
+            .FilterNone({Components->Tags.NeedsUnlink})
+            .Iterate_PerEntity(&Linker->EntityManager, [&](UObject* Object)
+            {
+                if (IsValid(Object) && Object->GetWorld() == SourceContext.GetWorld())
+                {
+                    ActiveObjects.Add(Object);
+                    if (USceneComponent* Component = MovieSceneHelpers::SceneComponentFromRuntimeObject(Object))
+                    {
+                        ActiveObjects.Add(Component);
+                    }
+                }
+            });
+
+        const FMovieSceneAnimTypeID SpawnToken = UMovieSceneSpawnablesSystem::GetAnimTypeID();
+        for (UObject* Object : ActiveObjects)
+        {
+            if (!Groups->FindGroupForKey(Object) || Object->IsA<UCameraShakeSourceComponent>())
+            {
+                continue;
+            }
+            if (UCameraComponent* Camera = Cast<UCameraComponent>(Object))
+            {
+                ResetCameraAdditiveState(*Camera);
+            }
+            // The per-object restore keeps the editor's cached values. Leave
+            // the spawn token alone so the open Sequencer keeps its live actor.
+            if (FMovieSceneSpawnableAnnotation::Find(Object))
+            {
+                SourceSequencer->PreAnimatedState.RestorePreAnimatedState(*Object,
+                    [SpawnToken](FMovieSceneAnimTypeID Type) { return Type != SpawnToken; });
+            }
+            else
+            {
+                SourceSequencer->PreAnimatedState.RestorePreAnimatedState(*Object);
+            }
+            bResetSourceAnimation = true;
+        }
+    }
+
     UObject& SourceContext;
     ISequencer* SourceSequencer;
     UWorld* PreviewWorld = nullptr;
@@ -466,6 +551,8 @@ private:
     FMovieSceneRootEvaluationTemplateInstance Template;
     TWeakObjectPtr<UCameraComponent> ActiveCamera;
     mutable TMap<TWeakObjectPtr<UCameraComponent>, FCameraAdditiveState> OriginalAdditiveStates;
+    bool bEvaluated = false;
+    bool bResetSourceAnimation = false;
 };
 
 struct FCutInput
@@ -602,6 +689,46 @@ bool HasCameraCuts(const UMovieSceneSequence& Sequence)
 {
     const UMovieSceneTrack* CutTrack = Sequence.GetMovieScene()->GetCameraCutTrack();
     return CutTrack && !CutTrack->GetAllSections().IsEmpty();
+}
+
+bool HasShakeTracks(const UMovieScene& Scene)
+{
+    const auto IsShakeTrack = [](const UMovieSceneTrack* Track)
+    {
+        return Track && (Track->IsA<UMovieSceneCameraShakeTrack>() || Track->IsA<UMovieSceneCameraShakeSourceShakeTrack>());
+    };
+    if (Scene.GetTracks().ContainsByPredicate(IsShakeTrack))
+    {
+        return true;
+    }
+    return Scene.GetBindings().ContainsByPredicate([&](const FMovieSceneBinding& Binding)
+    {
+        return Binding.GetTracks().ContainsByPredicate(IsShakeTrack);
+    });
+}
+
+bool HasEvaluatedShakeTracks(FShotEvaluationPlayer& Player, TMap<const UMovieSceneSequence*, bool>& SequenceCache)
+{
+    const UMovieSceneEntitySystemLinker* Linker = Player.GetEvaluationTemplate().GetEntitySystemLinker();
+    for (const FSequenceInstance& Instance : Linker->GetInstanceRegistry()->GetSparseInstances())
+    {
+        const FMovieSceneContext& Context = Instance.GetContext();
+        if (Instance.HasFinished() || Context.IsPreRoll() || Context.IsPostRoll())
+        {
+            continue;
+        }
+        const UMovieSceneSequence* Sequence = Instance.GetSharedPlaybackState()->GetSequence(Instance.GetSequenceID());
+        if (Sequence)
+        {
+            const bool* Cached = SequenceCache.Find(Sequence);
+            const bool bHasShake = Cached ? *Cached : SequenceCache.Add(Sequence, HasShakeTracks(*Sequence->GetMovieScene()));
+            if (bHasShake)
+            {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 bool InitializeSource(ULevelSequence& Sequence, FShotEvaluationPlayer& Player,
@@ -820,6 +947,7 @@ bool SampleRange(ULevelSequence& Sequence, UObject& PlaybackContext, ISequencer*
     Package.Approximations = {TEXT("post_process_and_lens_distortion"), TEXT("depth_of_field_look"),
         TEXT("far_clip_default")};
     TMap<FString, int32> ShotIndices;
+    TMap<const UMovieSceneSequence*, bool> ShakeTracksBySequence;
     for (int32 DisplayFrame = Package.Source.PlaybackRange.StartFrame;
          DisplayFrame <= Package.Source.PlaybackRange.EndFrame; ++DisplayFrame)
     {
@@ -854,6 +982,10 @@ bool SampleRange(ULevelSequence& Sequence, UObject& PlaybackContext, ISequencer*
         {
             return Fail(Error, TEXT("SHOT_EXPORT_INVALID_CAMERA"),
                 FString::Printf(TEXT("%d: %s"), DisplayFrame, *Camera.GetName()));
+        }
+        if (!Package.Approximations.Contains(TEXT("camera_shake")) && HasEvaluatedShakeTracks(Player, ShakeTracksBySequence))
+        {
+            Package.Approximations.Add(TEXT("camera_shake"));
         }
         const FString Name = GetShotName(*Cut, Player.GetEvaluationTemplate().GetHierarchy(),
             Sample.Name, Frame.ShotId);

@@ -15,6 +15,7 @@
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshActor.h"
 #include "Engine/World.h"
+#include "FbxImporter.h"
 #include "Framework/Application/SlateApplication.h"
 #include "HAL/FileManager.h"
 #include "ILevelSequenceEditorToolkit.h"
@@ -126,12 +127,16 @@ bool ExerciseWindow(FAutomationTestBase& Test, bool bDesktop)
     AssetPackage->SetDirtyFlag(false);
 
     UStaticMesh* Cube = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
-    if (!Test.TestNotNull(TEXT("Engine cube"), Cube))
+    UStaticMesh* Sphere = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Sphere.Sphere"));
+    if (!Test.TestNotNull(TEXT("Engine cube"), Cube) || !Test.TestNotNull(TEXT("Engine sphere"), Sphere))
     {
         return false;
     }
     const int32 FixtureTriangles = Cube->GetNumTriangles(0);
+    const int32 ReplacementTriangles = Sphere->GetNumTriangles(0);
     Test.TestTrue(TEXT("Fixture has renderable triangles"), FixtureTriangles > 0);
+    Test.TestTrue(TEXT("Replacement mesh has a different triangle count"),
+        ReplacementTriangles > 0 && ReplacementTriangles != FixtureTriangles);
     auto* Wall = World->SpawnActor<AStaticMeshActor>();
     Wall->SetActorLabel(TEXT("NorthWall"));
     Wall->SetFolderPath(TEXT("Environment/Walls"));
@@ -281,24 +286,36 @@ bool ExerciseWindow(FAutomationTestBase& Test, bool bDesktop)
         Result->GetText().ToString().Contains(TEXT("请勾选要导出的场景对象")));
     Test.TestFalse(TEXT("Empty scene selection does not publish"), Files.FileExists(*Manifest));
 
-    const auto ShowsTotals = [&Totals, FixtureTriangles](int32 ObjectCount)
+    const auto ShowsTotals = [&Totals](int32 ObjectCount, int32 Triangles)
     {
         const FString Expected = FString::Printf(TEXT("已选 %d 个对象 · %d 个三角面"),
-            ObjectCount, ObjectCount * FixtureTriangles);
+            ObjectCount, Triangles);
         return Totals->GetText().ToString().Contains(Expected);
     };
     Search->SetText(FText::FromString(TEXT("Environment/Walls")));
     SelectAll->SimulateClick();
     Test.TestTrue(TEXT("Folder filtering selects only the matching mesh"),
-        ShowsTotals(1));
+        ShowsTotals(1, FixtureTriangles));
     Search->SetText(FText::GetEmpty());
     SelectAll->SimulateClick();
     Test.TestTrue(TEXT("All loaded scene mesh objects selected"),
-        ShowsTotals(2));
+        ShowsTotals(2, 2 * FixtureTriangles));
     Search->SetText(FText::FromString(TEXT("Lamp")));
     ClearAll->SimulateClick();
     Test.TestTrue(TEXT("Clearing the visible match leaves the other checked object"),
-        ShowsTotals(1));
+        ShowsTotals(1, FixtureTriangles));
+
+    Wall->GetStaticMeshComponent()->SetStaticMesh(Sphere);
+    Export->SimulateClick();
+    Test.TestTrue(TEXT("Export reports that the scene changed and the list was refreshed"),
+        Result->GetText().ToString().Contains(TEXT("已刷新场景列表和三角面数")));
+    Test.TestFalse(TEXT("Changed scene does not publish a manifest"), Files.FileExists(*Manifest));
+    Test.TestFalse(TEXT("Changed scene does not publish an FBX"), Files.FileExists(*FBX));
+    Test.TestTrue(TEXT("The same actor remains checked with its updated triangle count"),
+        ShowsTotals(1, ReplacementTriangles));
+    Test.TestEqual(TEXT("The active scene filter remains in place"), Search->GetText().ToString(), FString(TEXT("Lamp")));
+    ClearAll->SimulateClick();
+    Test.TestTrue(TEXT("The refreshed list still filters out the checked wall"), ShowsTotals(1, ReplacementTriangles));
 
     Export->SimulateClick();
     const FString Summary = Result->GetText().ToString();
@@ -314,9 +331,23 @@ bool ExerciseWindow(FAutomationTestBase& Test, bool bDesktop)
         Test.TestEqual(TEXT("Exported correct sequence"), Data.Source.SequencePath, Sequence->GetPathName());
         Test.TestEqual(TEXT("Resolution used in the saved camera package"), Data.Source.OutputResolution, FIntPoint(1920, 1402));
         Test.TestEqual(TEXT("Checked object count in manifest"), Data.Scene.ObjectCount, static_cast<int64>(1));
-        Test.TestEqual(TEXT("Checked triangle count in manifest"), Data.Scene.TriangleCount, static_cast<int64>(FixtureTriangles));
+        Test.TestEqual(TEXT("Updated checked triangle count in manifest"), Data.Scene.TriangleCount,
+            static_cast<int64>(ReplacementTriangles));
     }
     Test.TestTrue(TEXT("Scene FBX appears next to the actual manifest"), Files.FileSize(*FBX) > 0);
+    fbxsdk::FbxManager* Manager = fbxsdk::FbxManager::Create();
+    ON_SCOPE_EXIT { Manager->Destroy(); };
+    Manager->SetIOSettings(fbxsdk::FbxIOSettings::Create(Manager, IOSROOT));
+    auto* Reader = fbxsdk::FbxImporter::Create(Manager, "");
+    auto* FbxScene = fbxsdk::FbxScene::Create(Manager, "WindowReadback");
+    if (Test.TestTrue(TEXT("Read back the updated scene FBX"),
+        Reader->Initialize(TCHAR_TO_UTF8(*FBX), -1, Manager->GetIOSettings()) && Reader->Import(FbxScene))
+        && Test.TestEqual(TEXT("Only the checked actor's mesh was exported"), FbxScene->GetSrcObjectCount<fbxsdk::FbxMesh>(), 1))
+    {
+        const fbxsdk::FbxMesh* FbxMesh = FbxScene->GetSrcObject<fbxsdk::FbxMesh>(0);
+        Test.TestEqual(TEXT("Exported FBX polygon count matches the refreshed manifest"),
+            static_cast<int64>(FbxMesh->GetPolygonCount()), Data.Scene.TriangleCount);
+    }
     Test.TestEqual(TEXT("Original Sequencer time"), Sequencer->GetGlobalTime().Time, OriginalTime);
     Test.TestEqual(TEXT("Original playback state"), Sequencer->GetPlaybackStatus(), OriginalStatus);
     Test.TestTrue(TEXT("Previous actor remains selected"), Prop->IsSelectedInEditor());
