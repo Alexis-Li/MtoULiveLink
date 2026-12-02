@@ -715,18 +715,21 @@ invalid in `scene.fbx_file`. The host importer reads the FBX with Maya's
 default import settings and preserves its world transforms.
 
 Re-export may replace a validated package for the same `source.sequence_path`.
-The writer stages the new manifest and optional FBX before atomically replacing
-the manifest. A failed publish restores the previous FBX. A successful
-camera-only export removes the previous package's FBX. Other files in the
-directory are outside the writer's ownership.
+The writer permits one export at a time per package directory and stages the
+manifest and optional FBX before publishing. A destination that was empty when
+export began must still be free when the file is published. If manifest
+publication fails, the writer restores the previous FBX or removes the FBX it
+just created. A successful camera-only export removes the previous package's
+FBX. Other files in the directory are outside the writer's ownership.
 
 ### Manifest fields
 
 Every listed field is required. Unknown optional fields are ignored at every
 level, including fields within each camera and gate. Field names and string
 identities are case-sensitive. Text fields are nonempty Unicode strings
-without NUL characters. JSON numbers must be finite for all known numeric
-fields. Frames and dimensions use signed 32-bit integer values. A frame
+without NUL characters. JSON forbids bare `NaN`, `Infinity` and `-Infinity`,
+including in unknown fields. Known numeric fields must have finite values.
+Frames and dimensions use signed 32-bit integer values. A frame
 range is an object with inclusive `start_frame` and `end_frame`, where start
 does not exceed end. Resolutions and the numerator and denominator of each
 rate must be positive integers.
@@ -743,6 +746,11 @@ rate must be positive integers.
 | Each `checkpoints` entry | `id`, `world_cm` as `{x, y, z}` in Unreal world centimeters, and `ndc` as `{x, y}` in `[-1, 1]` over the full output canvas, with +Y up. The exporter samples the effective aperture center and four quadrant points at normalized aperture coordinates `(±0.6, ±0.6)`, at depth `max(500 cm, 10 * near_clip_cm)`. |
 | `approximations` | String codes. Reporting covers `post_process_and_lens_distortion`, `depth_of_field_look`, `far_clip_default` and, when present, `camera_shake`, `overscan`, `off_center_projection`, `camera_cut_blend` and `constrained_letterbox`. |
 | `scene` | Boolean `included`, `fbx_file` (exactly `"scene.fbx"` if included, null otherwise), `object_count` and `triangle_count`. Counts are positive integers no greater than 2⁵³ − 1 when included and zero otherwise. |
+
+`exported_at` uses `YYYY-MM-DDTHH:MM:SS`, optionally followed by a decimal
+point and one or more digits, then either `Z` or `+00:00`. Use a valid
+Gregorian date in years `0001` through `9999` and a time from `00:00:00`
+through `23:59:59`.
 
 ### Display frames and shot identity
 

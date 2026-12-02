@@ -59,6 +59,19 @@ class ShotPackageTests(unittest.TestCase):
             scene.write_bytes(b"fixture FBX payload")
             self.assertEqual(scene, shot_package.load_and_validate_shot_package(directory).scene_path)
 
+    def test_reader_rejects_bare_non_json_constants_even_in_unknown_fields(self):
+        base = self.corpus["two-shots-with-a-returning-cut"]["json"]
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = Path(directory) / shot_package.MANIFEST
+            for constant in ("NaN", "Infinity", "-Infinity"):
+                with self.subTest(constant=constant):
+                    manifest.write_text(base[:-1] + ',"future":' + constant + "}", encoding="utf-8")
+                    with self.assertRaises(shot_package.ShotPackageError) as caught:
+                        shot_package.load_and_validate_shot_package(manifest)
+                    self.assertEqual("SHOT_PACKAGE_INVALID_FIELD", caught.exception.code)
+                    manifest.write_text(base[:-1] + ',"future":' + json.dumps(constant) + "}", encoding="utf-8")
+                    self.assertEqual(self.package, shot_package.load_and_validate_shot_package(manifest))
+
     def test_time_unit_keeps_exact_rationals_and_accepts_only_supported_rates(self):
         rates = {
             (15, 1): "game", (24, 1): "film", (25, 1): "pal", (30, 1): "ntsc",
@@ -130,6 +143,19 @@ class ShotPackageTests(unittest.TestCase):
         plan = shot_package.build_import_plan(shot_package.validate_shot_package(manifest))
         self.assertEqual(0.5, plan.pixel_aspect)
         self.assertEqual(camera.FILM_FIT_HORIZONTAL, plan.shots[1].keys[0].attributes["filmFit"])
+
+    def test_gate_resolution_extensions_do_not_change_the_import_plan(self):
+        manifest = deepcopy(self.manifest)
+        for frame in manifest["frames"]:
+            frame["gate"]["aperture_resolution"] = dict(frame["gate"]["output_resolution"])
+        self._rehash(manifest)
+        expected = shot_package.build_import_plan(shot_package.validate_shot_package(manifest))
+        self.assertNotIn("constrained_letterbox", expected.approximations)
+
+        for frame in manifest["frames"]:
+            frame["gate"]["aperture_resolution"]["future"] = {"width_mode": "custom"}
+        actual = shot_package.build_import_plan(shot_package.validate_shot_package(manifest))
+        self.assertEqual(expected, actual)
 
     @staticmethod
     def _rehash(manifest):

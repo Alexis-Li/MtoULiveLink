@@ -5,6 +5,7 @@
 
 from collections import Counter
 from dataclasses import dataclass
+from datetime import datetime
 from fractions import Fraction
 import hashlib
 import json
@@ -30,6 +31,8 @@ _INVALID = "SHOT_PACKAGE_INVALID_FIELD"
 _DUPLICATE = "SHOT_PACKAGE_DUPLICATE_SHOT"
 _FRAME_COVERAGE = "SHOT_PACKAGE_NON_CONTIGUOUS_FRAMES"
 _ORTHOGRAPHIC = "SHOT_PACKAGE_ORTHOGRAPHIC_CAMERA"
+_EXPORTED_AT_PATTERN = re.compile(
+    r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]+)?(?:Z|\+00:00)")
 
 _POSITIVE_CAMERA_FIELDS = (
     "focal_length_mm", "sensor_width_mm", "sensor_height_mm",
@@ -162,6 +165,16 @@ def _digest(value, path):
     return value
 
 
+def _exported_at(value, path):
+    match = _EXPORTED_AT_PATTERN.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        _invalid(path, "must be a UTC ISO 8601 timestamp")
+    try:
+        datetime(*map(int, match.groups()))
+    except ValueError:
+        _invalid(path, "must contain a valid UTC calendar date and time")
+
+
 def _boolean(value, path):
     if not isinstance(value, bool):
         _invalid(path, "must be a boolean")
@@ -291,7 +304,10 @@ def validate_shot_package(value):
     if value.get("schema") != SCHEMA:
         raise ShotPackageError(_SCHEMA_UNSUPPORTED, f"schema must be {SCHEMA!r}")
     source = _field(value, "source", "", _object)
-    for key in ("sequence_name", "sequence_path", "exported_at", "ue_host_version", "plugin_version"):
+    for key in ("sequence_name", "sequence_path"):
+        _field(source, key, "source", _text)
+    _field(source, "exported_at", "source", _exported_at)
+    for key in ("ue_host_version", "plugin_version"):
         _field(source, key, "source", _text)
     _field(source, "display_rate", "source", _rate)
     _field(source, "tick_resolution", "source", _rate)
@@ -404,6 +420,10 @@ def _content_digests(source, shots, frames):
     return per_shot, root.hexdigest()
 
 
+def _reject_json_constant(value):
+    _invalid(MANIFEST, f"contains an invalid JSON constant ({value})")
+
+
 def load_and_validate_shot_package(package_or_json_path):
     """Open the manifest from its directory or from the fixed manifest filename."""
     manifest = Path(package_or_json_path)
@@ -412,7 +432,8 @@ def load_and_validate_shot_package(package_or_json_path):
     if manifest.name != MANIFEST:
         _invalid("manifest", f"must be named {MANIFEST!r}")
     try:
-        package = validate_shot_package(json.loads(manifest.read_text(encoding="utf-8")))
+        package = validate_shot_package(json.loads(
+            manifest.read_text(encoding="utf-8"), parse_constant=_reject_json_constant))
     except (OSError, UnicodeError, json.JSONDecodeError, RecursionError) as error:
         raise ShotPackageError(_INVALID, f"cannot read {manifest.name}: {error}") from error
     if not package.scene["included"]:
@@ -485,7 +506,8 @@ def build_import_plan(package):
             aspect = sample["rendered_aspect_ratio"]
             attributes["filmFit"] = (camera.FILM_FIT_HORIZONTAL if aspect >= device_aspect
                                      else camera.FILM_FIT_VERTICAL)
-            if frame["gate"]["aperture_resolution"] != frame["gate"]["output_resolution"]:
+            aperture = frame["gate"]["aperture_resolution"]
+            if (aperture["x"], aperture["y"]) != resolution:
                 approximations["constrained_letterbox"] = None
         if notes["far_clip_substituted"]:
             approximations["far_clip_default"] = None

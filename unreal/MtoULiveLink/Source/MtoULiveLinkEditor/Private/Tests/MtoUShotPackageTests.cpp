@@ -45,6 +45,8 @@ bool FMtoUShotPackageConformanceTest::RunTest(const FString& Parameters)
             TestEqual(CaseId + TEXT(" matches the independent corpus fingerprint"),
                 Reloaded.Source.ShotsDigest, Data.Source.ShotsDigest);
             TestEqual(CaseId + TEXT(" retains the display frames"), Reloaded.Frames.Num(), Data.Frames.Num());
+            TestEqual(CaseId + TEXT(" retains the UTC export timestamp"), Reloaded.Source.ExportedAt,
+                Data.Source.ExportedAt);
         }
         else
         {
@@ -100,6 +102,10 @@ bool FMtoUShotPackageDigestTest::RunTest(const FString& Parameters)
         Updated.Shots[0].ContentDigest, Data.Shots[0].ContentDigest);
     TestNotEqual(TEXT("the affected shot has a different fingerprint"),
         Updated.Shots[1].ContentDigest, Data.Shots[1].ContentDigest);
+
+    Data.Source.ExportedAt = TEXT("2026-12-02T24:00:00Z");
+    TestFalse(TEXT("serialization rejects an invalid export timestamp"), FMtoUShotPackage::Serialize(Data, Serialized, Error));
+    TestEqual(TEXT("the timestamp error category is stable"), Error.Code, FString(TEXT("SHOT_PACKAGE_INVALID_FIELD")));
     return true;
 }
 
@@ -156,6 +162,51 @@ bool FMtoUShotPackageWriteTest::RunTest(const FString& Parameters)
     Files.DeleteFile(*Manifest);
 
     Data.Scene = {true, 1, 100};
+    const TArray<uint8> UserManifest = {0x00, 0xff, 0x41};
+    const TArray<uint8> UserScene = {0xff, 0x00, 0x42};
+    const auto ReadBytes = [](const FString& Path)
+    {
+        TArray<uint8> Contents;
+        FFileHelper::LoadFileToArray(Contents, *Path);
+        return Contents;
+    };
+    const auto CheckLateFiles = [&](bool bAddManifest, bool bAddScene)
+    {
+        const auto AddUserFiles = [&](const FString& Staged, FString& Detail)
+        {
+            return CompleteFbx(Staged, Detail)
+                && (!bAddManifest || FFileHelper::SaveArrayToFile(UserManifest, *Manifest))
+                && (!bAddScene || FFileHelper::SaveArrayToFile(UserScene, *Scene));
+        };
+        TestFalse(TEXT("an export refuses a filename occupied during staging"),
+            FMtoUShotPackage::Write(Directory, Data, AddUserFiles, Error));
+        TestEqual(TEXT("a late filename conflict reports the path error"), Error.Code,
+            FString(TEXT("SHOT_EXPORT_PATH_UNWRITABLE")));
+        TestTrue(TEXT("a late manifest keeps its exact bytes, or remains absent"),
+            bAddManifest ? ReadBytes(Manifest) == UserManifest : !Files.FileExists(*Manifest));
+        TestTrue(TEXT("a late scene keeps its exact bytes, or the export removes its new scene"),
+            bAddScene ? ReadBytes(Scene) == UserScene : !Files.FileExists(*Scene));
+        if (bAddManifest)
+        {
+            Files.DeleteFile(*Manifest);
+        }
+        if (bAddScene)
+        {
+            Files.DeleteFile(*Scene);
+        }
+    };
+    CheckLateFiles(false, true);
+    CheckLateFiles(true, false);
+    CheckLateFiles(true, true);
+
+#if PLATFORM_WINDOWS
+    const FString LockPath = Directory / TEXT(".mtou-shot-package.lock");
+    TestTrue(TEXT("create a user file matching the lock filename"), FFileHelper::SaveArrayToFile(UserManifest, *LockPath));
+    TestFalse(TEXT("an occupied lock filename blocks export"), FMtoUShotPackage::Write(Directory, Data, NoFbx, Error));
+    TestTrue(TEXT("the user file matching the lock filename keeps its exact bytes"), ReadBytes(LockPath) == UserManifest);
+    Files.DeleteFile(*LockPath);
+#endif
+
     if (!TestTrue(TEXT("writes the manifest and its staged scene"),
         FMtoUShotPackage::Write(Directory, Data, CompleteFbx, Error)))
     {
@@ -181,6 +232,22 @@ bool FMtoUShotPackageWriteTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("the previous scene stays intact"), Read(Scene), FString(TEXT("staged scene")));
 
 #if PLATFORM_WINDOWS
+    const auto CompetingWrite = [&](const FString&, FString& Detail)
+    {
+        FMtoUShotPackageError CompetingError;
+        TestFalse(TEXT("a competing re-export cannot enter the same directory"),
+            FMtoUShotPackage::Write(Directory / TEXT("."), Data, NoFbx, CompetingError));
+        TestEqual(TEXT("competition reports the path error"), CompetingError.Code,
+            FString(TEXT("SHOT_EXPORT_PATH_UNWRITABLE")));
+        Detail = TEXT("outer export stops after checking the directory lock");
+        return false;
+    };
+    TestFalse(TEXT("stop the outer export after testing the competing writer"),
+        FMtoUShotPackage::Write(Directory, Data, CompetingWrite, Error));
+    TestFalse(TEXT("the directory lock is removed after a failed export"), Files.FileExists(*LockPath));
+    TestEqual(TEXT("competing re-export preserves the previous manifest"), Read(Manifest), Original);
+    TestEqual(TEXT("competing re-export preserves the previous scene"), Read(Scene), FString(TEXT("staged scene")));
+
     TUniquePtr<IFileHandle> OpenManifest;
     const auto LockedManifest = [&](const FString& File, FString& Detail)
     {

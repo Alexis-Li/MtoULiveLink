@@ -6,11 +6,11 @@
 #include "Containers/StringConv.h"
 #include "Dom/JsonObject.h"
 #include "HAL/PlatformFileManager.h"
+#include "Misc/DateTime.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Guid.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
-#include "Misc/ScopeLock.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 
@@ -21,7 +21,9 @@ THIRD_PARTY_INCLUDES_END
 #if PLATFORM_WINDOWS
 #include "Windows/WindowsHWrapper.h"
 #else
+#include "Misc/ScopeLock.h"
 #include <cstdio>
+#include <unistd.h>
 #endif
 
 namespace
@@ -115,6 +117,57 @@ bool IsDigest(const FString& Value)
         }
     }
     return true;
+}
+
+bool IsAsciiDigit(TCHAR Character)
+{
+    return Character >= '0' && Character <= '9';
+}
+
+bool IsUtcTimestamp(const FString& Value)
+{
+    if (Value.Len() < 20 || Value[4] != '-' || Value[7] != '-' || Value[10] != 'T'
+        || Value[13] != ':' || Value[16] != ':')
+    {
+        return false;
+    }
+
+    const auto ReadDigits = [&Value](int32 Start, int32 Count)
+    {
+        int32 Number = 0;
+        for (int32 Index = Start; Index < Start + Count; ++Index)
+        {
+            if (!IsAsciiDigit(Value[Index]))
+            {
+                return -1;
+            }
+            Number = Number * 10 + (Value[Index] - '0');
+        }
+        return Number;
+    };
+    if (!FDateTime::Validate(ReadDigits(0, 4), ReadDigits(5, 2), ReadDigits(8, 2),
+        ReadDigits(11, 2), ReadDigits(14, 2), ReadDigits(17, 2), 0))
+    {
+        return false;
+    }
+
+    int32 SuffixStart = 19;
+    if (Value[SuffixStart] == '.')
+    {
+        const int32 FractionStart = ++SuffixStart;
+        while (SuffixStart < Value.Len() && IsAsciiDigit(Value[SuffixStart]))
+        {
+            ++SuffixStart;
+        }
+        if (SuffixStart == FractionStart)
+        {
+            return false;
+        }
+    }
+
+    const FStringView Suffix(*Value + SuffixStart, Value.Len() - SuffixStart);
+    return Suffix.Equals(TEXT("Z"), ESearchCase::CaseSensitive)
+        || Suffix.Equals(TEXT("+00:00"), ESearchCase::CaseSensitive);
 }
 
 /** One field definition drives both directions and checks required fields without JSON type coercion. */
@@ -427,6 +480,8 @@ bool CodeSource(FShotObjectCodec& Object, FMtoUShotPackageSource& Source)
     return Object.String(TEXT("sequence_name"), Source.SequenceName)
         && Object.String(TEXT("sequence_path"), Source.SequencePath)
         && Object.String(TEXT("exported_at"), Source.ExportedAt)
+        && (IsUtcTimestamp(Source.ExportedAt)
+            || Object.Reject(TEXT("exported_at"), TEXT("must be a valid UTC ISO 8601 timestamp")))
         && Object.String(TEXT("ue_host_version"), Source.UEHostVersion)
         && Object.String(TEXT("plugin_version"), Source.PluginVersion)
         && CodeRate(Object, TEXT("display_rate"), Source.DisplayRate)
@@ -750,14 +805,45 @@ bool IsLink(IPlatformFile& Files, const FString& Path)
     return Files.IsSymlink(*Path) == ESymlinkResult::Symlink;
 }
 
-bool AtomicReplace(const FString& To, const FString& From)
+bool AtomicPublish(const FString& To, const FString& From, bool bReplace)
 {
 #if PLATFORM_WINDOWS
-    return ::MoveFileExW(*From, *To, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    const DWORD Flags = MOVEFILE_WRITE_THROUGH | (bReplace ? MOVEFILE_REPLACE_EXISTING : 0);
+    return ::MoveFileExW(*From, *To, Flags) != 0;
 #else
-    return std::rename(TCHAR_TO_UTF8(*From), TCHAR_TO_UTF8(*To)) == 0;
+    return bReplace ? std::rename(TCHAR_TO_UTF8(*From), TCHAR_TO_UTF8(*To)) == 0
+        : ::link(TCHAR_TO_UTF8(*From), TCHAR_TO_UTF8(*To)) == 0;
 #endif
 }
+
+#if PLATFORM_WINDOWS
+bool PublishNewScene(const FString& To, const FString& From, HANDLE& PublishedFile)
+{
+    // Retain the file handle through manifest publication so rollback can
+    // remove this exact file, and no other writer can delete or rename it first.
+    const HANDLE File = ::CreateFileW(*From, DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (File == INVALID_HANDLE_VALUE)
+    {
+        return false;
+    }
+    FString Target = To;
+    FPaths::MakePlatformFilename(Target);
+    const DWORD PathBytes = Target.Len() * sizeof(TCHAR);
+    TArray<uint8> Buffer;
+    Buffer.SetNumZeroed(sizeof(FILE_RENAME_INFO) + PathBytes);
+    FILE_RENAME_INFO& Rename = *reinterpret_cast<FILE_RENAME_INFO*>(Buffer.GetData());
+    Rename.FileNameLength = PathBytes;
+    FMemory::Memcpy(Rename.FileName, *Target, PathBytes);
+    if (!::SetFileInformationByHandle(File, FileRenameInfo, &Rename, Buffer.Num()))
+    {
+        ::CloseHandle(File);
+        return false;
+    }
+    PublishedFile = File;
+    return true;
+}
+#endif
 }
 
 bool FMtoUShotPackage::Parse(const FString& Json, FMtoUShotPackageData& OutData, FMtoUShotPackageError& OutError)
@@ -835,9 +921,6 @@ bool FMtoUShotPackage::Write(const FString& Directory, const FMtoUShotPackageDat
         return false;
     }
 
-    // Two staged operations must never publish to the same directory in one editor.
-    static FCriticalSection Publishing;
-    FScopeLock PublishLock(&Publishing);
     IPlatformFile& Files = FPlatformFileManager::Get().GetPlatformFile();
     FString FullDirectory = FPaths::ConvertRelativePathToFull(Directory);
     FPaths::NormalizeDirectoryName(FullDirectory);
@@ -845,6 +928,22 @@ bool FMtoUShotPackage::Write(const FString& Directory, const FMtoUShotPackageDat
     {
         return Fail(OutError, PathUnwritable, TEXT("could not use the selected package directory"));
     }
+
+#if PLATFORM_WINDOWS
+    // Exclusive creation serializes writers in this directory across editors
+    // without claiming a pre-existing file. The OS removes our lock on close.
+    const FString LockPath = FullDirectory / TEXT(".mtou-shot-package.lock");
+    const HANDLE PublishLock = ::CreateFileW(*LockPath, DELETE, 0, nullptr, CREATE_NEW,
+        FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (PublishLock == INVALID_HANDLE_VALUE)
+    {
+        return Fail(OutError, PathUnwritable, TEXT("could not acquire the package directory lock"));
+    }
+    ON_SCOPE_EXIT { ::CloseHandle(PublishLock); };
+#else
+    static FCriticalSection Publishing;
+    FScopeLock PublishLock(&Publishing);
+#endif
 
     const FString Manifest = FullDirectory / ManifestName;
     const FString Fbx = FullDirectory / SceneName;
@@ -908,18 +1007,45 @@ bool FMtoUShotPackage::Write(const FString& Directory, const FMtoUShotPackageDat
     {
         return Fail(OutError, PathUnwritable, TEXT("could not preserve the previous scene.fbx"));
     }
-    if (Data.Scene.bIncluded ? !AtomicReplace(Fbx, StagedFbx) : bHasScene && !Files.DeleteFile(*Fbx))
+#if PLATFORM_WINDOWS
+    HANDLE PublishedScene = INVALID_HANDLE_VALUE;
+    ON_SCOPE_EXIT
+    {
+        if (PublishedScene != INVALID_HANDLE_VALUE)
+        {
+            ::CloseHandle(PublishedScene);
+        }
+    };
+    const auto PublishScene = [&]()
+    {
+        return bHasScene ? AtomicPublish(Fbx, StagedFbx, true) : PublishNewScene(Fbx, StagedFbx, PublishedScene);
+    };
+    const auto RollbackNewScene = [&]()
+    {
+        FILE_DISPOSITION_INFO RemoveOnClose = {true};
+        return ::SetFileInformationByHandle(PublishedScene, FileDispositionInfo,
+            &RemoveOnClose, sizeof(RemoveOnClose)) != 0;
+    };
+#else
+    const auto PublishScene = [&]() { return AtomicPublish(Fbx, StagedFbx, bHasScene); };
+    const auto RollbackNewScene = [&]() { return Files.DeleteFile(*Fbx); };
+#endif
+    if (Data.Scene.bIncluded ? !PublishScene() : bHasScene && !Files.DeleteFile(*Fbx))
     {
         return Fail(OutError, PathUnwritable, TEXT("could not update scene.fbx"));
     }
-    if (!AtomicReplace(Manifest, StagedJson))
+    if (!AtomicPublish(Manifest, StagedJson, bHasManifest))
     {
-        const bool bRestored = bHasScene ? AtomicReplace(Fbx, PreviousFbx)
-            : !Data.Scene.bIncluded || Files.DeleteFile(*Fbx);
+        const bool bRestored = bHasScene ? AtomicPublish(Fbx, PreviousFbx, true)
+            : !Data.Scene.bIncluded || RollbackNewScene();
         bKeepBackup = bHasScene && !bRestored;
-        return Fail(OutError, PathUnwritable, bKeepBackup
-            ? TEXT("could not publish the manifest or restore scene.fbx; previous scene retained at ") + PreviousFbx
-            : TEXT("could not publish shot_package.json"));
+        if (bKeepBackup)
+        {
+            return Fail(OutError, PathUnwritable,
+                TEXT("could not publish the manifest or restore scene.fbx; previous scene retained at ") + PreviousFbx);
+        }
+        return Fail(OutError, PathUnwritable, bRestored ? TEXT("could not publish shot_package.json")
+            : TEXT("could not publish shot_package.json or remove the newly published scene.fbx"));
     }
     return true;
 }

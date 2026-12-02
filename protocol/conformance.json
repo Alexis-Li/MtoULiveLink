@@ -11602,6 +11602,156 @@
           "value": 55
         }
       ]
+    },
+    {
+      "id": "utc-leap-day-and-fractions",
+      "base": "two-shots-with-a-returning-cut",
+      "edits": [
+        {
+          "path": [
+            "source",
+            "exported_at"
+          ],
+          "value": "2024-02-29T23:59:59.123456789Z"
+        }
+      ]
+    },
+    {
+      "id": "utc-zero-offset",
+      "base": "two-shots-with-a-returning-cut",
+      "edits": [
+        {
+          "path": [
+            "source",
+            "exported_at"
+          ],
+          "value": "2026-12-02T21:30:00.123+00:00"
+        }
+      ]
+    },
+    {
+      "id": "utc-minimum-year",
+      "base": "two-shots-with-a-returning-cut",
+      "edits": [
+        {
+          "path": [
+            "source",
+            "exported_at"
+          ],
+          "value": "0001-01-01T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "id": "utc-maximum-year",
+      "base": "two-shots-with-a-returning-cut",
+      "edits": [
+        {
+          "path": [
+            "source",
+            "exported_at"
+          ],
+          "value": "9999-12-31T23:59:59Z"
+        }
+      ]
+    },
+    {
+      "id": "invalid-exported-at-text",
+      "base": "two-shots-with-a-returning-cut",
+      "error_code": "SHOT_PACKAGE_INVALID_FIELD",
+      "edits": [
+        {
+          "path": [
+            "source",
+            "exported_at"
+          ],
+          "value": "yesterday"
+        }
+      ]
+    },
+    {
+      "id": "invalid-utc-non-leap-century",
+      "base": "two-shots-with-a-returning-cut",
+      "error_code": "SHOT_PACKAGE_INVALID_FIELD",
+      "edits": [
+        {
+          "path": [
+            "source",
+            "exported_at"
+          ],
+          "value": "1900-02-29T21:30:00Z"
+        }
+      ]
+    },
+    {
+      "id": "invalid-utc-nonzero-offset",
+      "base": "two-shots-with-a-returning-cut",
+      "error_code": "SHOT_PACKAGE_INVALID_FIELD",
+      "edits": [
+        {
+          "path": [
+            "source",
+            "exported_at"
+          ],
+          "value": "2026-12-02T21:30:00+01:00"
+        }
+      ]
+    },
+    {
+      "id": "invalid-utc-empty-fraction",
+      "base": "two-shots-with-a-returning-cut",
+      "error_code": "SHOT_PACKAGE_INVALID_FIELD",
+      "edits": [
+        {
+          "path": [
+            "source",
+            "exported_at"
+          ],
+          "value": "2026-12-02T21:30:00.Z"
+        }
+      ]
+    },
+    {
+      "id": "invalid-utc-midnight-hour",
+      "base": "two-shots-with-a-returning-cut",
+      "error_code": "SHOT_PACKAGE_INVALID_FIELD",
+      "edits": [
+        {
+          "path": [
+            "source",
+            "exported_at"
+          ],
+          "value": "2026-12-02T24:00:00Z"
+        }
+      ]
+    },
+    {
+      "id": "invalid-utc-leap-second",
+      "base": "two-shots-with-a-returning-cut",
+      "error_code": "SHOT_PACKAGE_INVALID_FIELD",
+      "edits": [
+        {
+          "path": [
+            "source",
+            "exported_at"
+          ],
+          "value": "2016-12-31T23:59:60Z"
+        }
+      ]
+    },
+    {
+      "id": "invalid-utc-year-zero",
+      "base": "two-shots-with-a-returning-cut",
+      "error_code": "SHOT_PACKAGE_INVALID_FIELD",
+      "edits": [
+        {
+          "path": [
+            "source",
+            "exported_at"
+          ],
+          "value": "0000-01-01T00:00:00Z"
+        }
+      ]
     }
   ]
 }
