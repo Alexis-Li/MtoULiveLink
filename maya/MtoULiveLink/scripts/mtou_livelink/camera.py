@@ -56,8 +56,10 @@ class PayloadError(ValueError):
 # Axis conversion
 # --------------------------------------------------------------------------
 
-def ue_to_maya_point(x, y, z):
-    """Map an Unreal vector/point to Maya coordinates: (x, z, y)."""
+def ue_to_maya_point(x, y, z, *, up_axis="y"):
+    """Map an Unreal vector or point to the Maya scene's world axes."""
+    if up_axis == "z":
+        return (float(x), -float(y), float(z))
     return (float(x), float(z), float(y))
 
 
@@ -84,7 +86,7 @@ def ue_basis_vectors(rotation_deg):
     return (right, up, forward)
 
 
-def ue_basis_to_maya_matrix(right, up, forward, location):
+def ue_basis_to_maya_matrix(right, up, forward, location, *, up_axis="y"):
     """Build a Maya world matrix from an Unreal basis and location.
 
     Returns a row-major tuple of 16 floats (``cmds.xform(matrix=...)`` order)
@@ -93,11 +95,11 @@ def ue_basis_to_maya_matrix(right, up, forward, location):
     ``maya_z = -forward``, each through :func:`ue_to_maya_point`, because Maya
     cameras look down their local ``-Z``.
     """
-    maya_x = ue_to_maya_point(*right)
-    maya_y = ue_to_maya_point(*up)
+    maya_x = ue_to_maya_point(*right, up_axis=up_axis)
+    maya_y = ue_to_maya_point(*up, up_axis=up_axis)
     negated_forward = (-float(forward[0]), -float(forward[1]), -float(forward[2]))
-    maya_z = ue_to_maya_point(*negated_forward)
-    maya_t = ue_to_maya_point(*location)
+    maya_z = ue_to_maya_point(*negated_forward, up_axis=up_axis)
+    maya_t = ue_to_maya_point(*location, up_axis=up_axis)
     return (
         maya_x[0], maya_x[1], maya_x[2], 0.0,
         maya_y[0], maya_y[1], maya_y[2], 0.0,
@@ -206,7 +208,7 @@ def film_fit(aspect_axis_constraint, constrain_aspect_ratio,
     if constraint == "maintain_major_axis_fov":
         aspect = (float(sensor_aspect_ratio) if constrain_aspect_ratio
                   else float(output_aspect_ratio))
-        return FILM_FIT_HORIZONTAL if aspect >= 1.0 else FILM_FIT_VERTICAL
+        return FILM_FIT_HORIZONTAL if aspect > 1.0 else FILM_FIT_VERTICAL
     return FILM_FIT_FILL
 
 
@@ -230,7 +232,7 @@ def film_fit_reason(aspect_axis_constraint, constrain_aspect_ratio,
               else float(output_aspect_ratio))
     source = "constrained sensor aspect" if constrain_aspect_ratio else "output aspect"
     return ("{0} (MaintainMajorAxisFOV: the {1} {2:.4f} is {3})".format(
-        name, source, aspect, "landscape" if aspect >= 1.0 else "portrait"))
+        name, source, aspect, "landscape" if aspect > 1.0 else "square or portrait"))
 
 
 def film_gate_extent_inches(aperture_inches, film_fit_value, resolution,
