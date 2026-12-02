@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from copy import deepcopy
 import json
 from pathlib import Path
 
@@ -17,6 +18,9 @@ OUTPUT_PATH = (
     / "Private"
     / "Tests"
     / "MtoUConformanceCorpus.inl"
+)
+SHOT_OUTPUT_PATH = (
+    OUTPUT_PATH.parents[3] / "MtoULiveLinkEditor" / "Private" / "Tests" / "MtoUShotPackageCorpus.inl"
 )
 # Every wire operation protocol/README.md defines: negotiation, realtime frames,
 # the cache upload and its outcomes, the linkage pairing, the exclusive
@@ -83,6 +87,12 @@ OBJECT_IDS = {"character", "secondary"}
 # ``error.kind`` that reply carries.
 ERROR_KINDS = {"scheduling", "failure"}
 PROTOCOL_VERSION = 12
+SHOT_ERRORS = {
+    "SHOT_PACKAGE_SCHEMA_UNSUPPORTED", "SHOT_PACKAGE_MISSING_FIELD",
+    "SHOT_PACKAGE_INVALID_FIELD", "SHOT_PACKAGE_DUPLICATE_SHOT",
+    "SHOT_PACKAGE_NON_CONTIGUOUS_FRAMES", "SHOT_PACKAGE_ORTHOGRAPHIC_CAMERA",
+}
+_OVERFLOW_MARKER = "-mtou-corpus-number-overflow-"
 
 
 def load_corpus(path: Path = CORPUS_PATH) -> dict:
@@ -176,7 +186,70 @@ def validate_corpus(corpus: object) -> list[str]:
             errors.extend(validate_linkage_state(prefix, case))
         if operation == "resource_limit":
             errors.extend(validate_resource_case(prefix, case, limits))
+    try:
+        shot_case_inputs(corpus)
+    except ValueError as exc:
+        errors.append(str(exc))
     return errors
+
+
+def shot_case_inputs(corpus: dict) -> list[dict]:
+    """Expand manifest edits into identically encoded test inputs for both hosts."""
+    cases = corpus.get("shot_package_cases")
+    if not isinstance(cases, list) or not cases:
+        raise ValueError("shot_package_cases must be a non-empty array")
+    manifests = {}
+    inputs = []
+    for index, case in enumerate(cases):
+        if not isinstance(case, dict):
+            raise ValueError(f"shot package case {index} must be an object")
+        case_id = case.get("id")
+        if not isinstance(case_id, str) or not case_id or case_id in manifests:
+            raise ValueError(f"shot package case {index} must have a unique non-empty id")
+        error = case.get("error_code")
+        if error is not None and (not isinstance(error, str) or error not in SHOT_ERRORS):
+            raise ValueError(f"shot package case {case_id} has an unknown error_code")
+        if "manifest" in case and "base" not in case and "edits" not in case:
+            manifest = case["manifest"]
+            if not isinstance(manifest, dict):
+                raise ValueError(f"shot package case {case_id} manifest must be an object")
+        else:
+            base = case.get("base")
+            edits = case.get("edits")
+            if (not isinstance(base, str) or base not in manifests
+                    or not isinstance(edits, list) or not edits or "manifest" in case):
+                raise ValueError(f"shot package case {case_id} must name an earlier base and edits")
+            manifest = deepcopy(manifests[base])
+            for edit in edits:
+                try:
+                    _apply_manifest_edit(manifest, edit)
+                except (KeyError, IndexError, TypeError, ValueError) as exc:
+                    raise ValueError(f"shot package case {case_id} has an invalid edit: {edit!r}") from exc
+        manifests[case_id] = manifest
+        raw = json.dumps(manifest, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        raw = raw.replace(json.dumps(_OVERFLOW_MARKER), "1e999")
+        inputs.append({"id": case_id, "json": raw, "error_code": error})
+    return inputs
+
+
+def _apply_manifest_edit(manifest, edit):
+    path = edit["path"]
+    if (not isinstance(path, list) or not path
+            or any(type(part) not in (str, int) or (type(part) is int and part < 0)
+                   for part in path)):
+        raise ValueError("invalid edit path")
+    target = manifest
+    for part in path[:-1]:
+        target = target[part]
+    field = path[-1]
+    if set(edit) == {"path", "value"}:
+        target[field] = edit["value"]
+    elif set(edit) == {"path", "remove"} and edit["remove"] is True:
+        del target[field]
+    elif set(edit) == {"path", "overflow"} and edit["overflow"] is True:
+        target[field] = _OVERFLOW_MARKER
+    else:
+        raise ValueError("edit must set, remove or overflow one value")
 
 
 def validate_peer_versions(prefix: str, case: dict) -> list[str]:
@@ -273,32 +346,75 @@ def validate_resource_case(prefix: str, case: dict, limits: dict) -> list[str]:
 
 def generated_text(corpus_path: Path = CORPUS_PATH) -> str:
     corpus = load_corpus(corpus_path)
-    canonical = json.dumps(corpus, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    wire = {key: value for key, value in corpus.items() if key != "shot_package_cases"}
+    return _generated_bytes(wire, "GMtoUConformanceCorpus")
+
+
+def shot_generated_text(corpus_path: Path = CORPUS_PATH) -> str:
+    rows = [
+        "struct FMtoUShotPackageCorpusCase",
+        "{",
+        "    const ANSICHAR* Id;",
+        "    const ANSICHAR* Json;",
+        "    const ANSICHAR* ErrorCode;",
+        "};",
+        "",
+        "static constexpr FMtoUShotPackageCorpusCase GMtoUShotPackageCorpus[] = {",
+    ]
+    for case in shot_case_inputs(load_corpus(corpus_path)):
+        rows.append("    { " + _cpp_bytes(case["id"].encode("utf-8")) + ",")
+        manifest = case["json"].encode("utf-8")
+        for offset in range(0, len(manifest), 96):
+            rows.append("        " + _cpp_bytes(manifest[offset:offset + 96]))
+        error = case["error_code"]
+        rows.append("    , " + (_cpp_bytes(error.encode("ascii")) if error else "nullptr") + " },")
+    return _GENERATED_HEADER + "\n".join(rows) + "\n};\n"
+
+
+def _cpp_bytes(raw: bytes) -> str:
+    escapes = {ord('"'): '\\"', ord("\\"): "\\\\"}
+    return '"' + "".join(
+        escapes.get(value, chr(value) if 32 <= value < 127 else f"\\{value:03o}")
+        for value in raw
+    ) + '"'
+
+
+_GENERATED_HEADER = (
+    "// Copyright (C) 2026 Alexis-Li\n"
+    "// SPDX-License-Identifier: GPL-3.0-only\n"
+    "// Licensed under the GPL with additional terms; see NOTICE.\n"
+    "// Generated by protocol/generate_unreal_corpus.py; do not edit.\n"
+)
+
+
+def _generated_bytes(data, array_name):
+    canonical = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     rows = []
     for offset in range(0, len(canonical), 16):
         rows.append("    " + ", ".join(str(value) for value in canonical[offset:offset + 16]) + ",")
     return (
-        "// Copyright (C) 2026 Alexis-Li\n"
-        "// SPDX-License-Identifier: GPL-3.0-only\n"
-        "// Licensed under the GPL with additional terms; see NOTICE.\n"
-        "// Generated by protocol/generate_unreal_corpus.py; do not edit.\n"
-        "static const uint8 GMtoUConformanceCorpus[] = {\n"
+        _GENERATED_HEADER
+        + f"static const uint8 {array_name}[] = {{\n"
         + "\n".join(rows)
         + "\n};\n"
     )
 
 
 def check_generated(
-    corpus_path: Path = CORPUS_PATH, output_path: Path = OUTPUT_PATH
+    corpus_path: Path = CORPUS_PATH, output_path: Path = OUTPUT_PATH,
+    shot_output_path: Path = SHOT_OUTPUT_PATH,
 ) -> list[str]:
-    expected = generated_text(corpus_path)
-    try:
-        actual = output_path.read_text(encoding="utf-8")
-    except OSError:
-        return ["missing generated Unreal conformance data: {0}".format(output_path)]
-    if actual != expected:
-        return ["stale generated Unreal conformance data: {0}".format(output_path)]
-    return []
+    errors = []
+    for path, generate in ((output_path, generated_text), (shot_output_path, shot_generated_text)):
+        expected = generate(corpus_path)
+        try:
+            actual = path.read_text(encoding="utf-8")
+        except OSError:
+            errors.append(f"missing generated Unreal conformance data: {path}")
+            continue
+        if actual != expected:
+            errors.append(f"stale generated Unreal conformance data: {path}")
+    return errors
 
 
 def main(argv=None) -> int:
@@ -310,9 +426,9 @@ def main(argv=None) -> int:
         for error in errors:
             print(error)
         return 1 if errors else 0
-    OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    OUTPUT_PATH.write_text(generated_text(), encoding="utf-8", newline="\n")
-    print(OUTPUT_PATH)
+    for path, generate in ((OUTPUT_PATH, generated_text), (SHOT_OUTPUT_PATH, shot_generated_text)):
+        path.write_text(generate(), encoding="utf-8", newline="\n")
+        print(path)
     return 0
 
 

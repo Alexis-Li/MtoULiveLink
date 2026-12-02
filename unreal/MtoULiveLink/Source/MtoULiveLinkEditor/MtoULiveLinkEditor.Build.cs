@@ -19,5 +19,6 @@ public class MtoULiveLinkEditor : ModuleRules
         // Editor automation drives an isolated Runtime source for integration tests.
         // Editor production code uses the Runtime public headers.
         PrivateIncludePaths.Add(ModuleDirectory + "/../MtoULiveLink/Private");
+        AddEngineThirdPartyPrivateStaticDependencies(Target, "OpenSSL");
     }
 }

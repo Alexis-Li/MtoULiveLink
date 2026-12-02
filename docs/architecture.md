@@ -14,7 +14,7 @@ UE Live Link Source → 连接协商 → Binding / Actor → 角色预览
                             Editor 预览生成与 Sequencer 联动
 ```
 
-Maya 与 Unreal 分别安装，只通过线上协议协作，不读取另一端的源码或配置。
+Maya 与 Unreal 分别安装，通过线上协议和离线相机包协作，各自读取共同契约定义的数据。
 `protocol/`、`docs/`、`tools/`、`tests/` 不随插件安装。协议语料是双端检查输入，
 不是共享运行时。运行时行为与 UE 编辑器专用行为分属两个模块。
 
@@ -30,7 +30,8 @@ Maya 与 Unreal 分别安装，只通过线上协议协作，不读取另一端�
 | `mtou_livelink/session.py` | 一条实际连接的 Streaming session、采样和资源；会话拥有实时去重和采样统计，发送线程处理协议、协商、独立截止检查并记录实际发送 |
 | `mtou_livelink/protocol.py` | Maya 端消息构造与验证；契约正文在 protocol/ |
 | `mtou_livelink/cache.py` | Cached Playback |
-| `mtou_livelink/linkage.py`、`timecontrol.py`、`camera.py` | 联动会话、时间控制和相机相关行为 |
+| `mtou_livelink/linkage.py`、`timecontrol.py`、`link_host.py`、`link_camera.py` | 联动会话、时间控制与临时联动相机的宿主管理 |
+| `mtou_livelink/camera.py`、`shot_package.py` | 无宿主依赖的相机数学、相机包校验、关键帧计划及画框偏差计算 |
 | `mtou_livelink/preferences.py` | Maya 用户偏好中的场景设置，按规范化的场景路径分开保存 |
 | `mtou_livelink/diagnostics.py`、`strings.py` | 最近操作结果和中文界面、诊断与恢复文案 |
 | `mtou_livelink/ui/`、`qt_compat.py` | 原生 Qt 四页主窗和完整诊断窗口，Qt 绑定和 Maya 主窗包装集中在兼容层 |
@@ -54,6 +55,7 @@ Maya 与 Unreal 分别安装，只通过线上协议协作，不读取另一端�
 | `MtoULiveLink` / `MtoUCacheSession.*`、`MtoULinkageSession.*` | 缓存播放与联动会话状态 |
 | `MtoULiveLinkEditor` / `MtoULiveLinkPreview.cpp`、`MtoUDriverGarmentSurface.*` | 编辑器预览生成及 Driver garment surface 解析 |
 | `MtoULiveLinkEditor` / `MtoULinkageEditor.*` | 编辑器联动边界 |
+| `MtoULiveLinkEditor` / `MtoUShotPackage.*` | 离线相机包的结构、指纹、序列化、校验和文件写入 |
 | `MtoULiveLinkEditor` / `MtoUPanel.*` | 工具菜单和可停靠面板，读会话快照并调用会话级操作 |
 | `MtoULiveLinkEditor` / `MtoUSetupCheck.*` | 当前编辑器关卡的 Binding Actor、首次设置判断、选中与定位 |
 | `MtoULiveLinkEditor` / `MtoUDiagnostics.*` | 共享状态显示、错误码中文词典、界面操作诊断与完整诊断复制 |

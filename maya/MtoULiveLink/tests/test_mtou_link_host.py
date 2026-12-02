@@ -11,7 +11,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import test_mtou_camera as camera_fixtures  # noqa: E402
-from mtou_livelink import camera as mtou_camera  # noqa: E402
+from mtou_livelink import link_camera as mtou_camera  # noqa: E402
 from mtou_livelink import config as mtou_config  # noqa: E402
 from mtou_livelink import link_host as mtou_link_host  # noqa: E402
 from mtou_livelink import linkage as mtou_linkage  # noqa: E402
@@ -59,12 +59,6 @@ class FakeCamera(object):
 class FakeCameraModule(object):
     def __init__(self, camera):
         self.LinkCamera = lambda name=None: camera
-
-    @staticmethod
-    def maya_time_for_frame(display_frame, playback_start, display_rate,
-                            maya_fps, maya_origin):
-        return maya_origin + (display_frame - playback_start) * maya_fps / (
-            float(display_rate["numerator"]) / float(display_rate["denominator"]))
 
 
 def fake_cmds(time_value=1.0, playing=False):

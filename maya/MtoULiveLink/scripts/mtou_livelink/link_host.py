@@ -12,6 +12,7 @@ adapter owns the resolution gate it writes (capture and restore); this adapter
 owns the time and playback state.
 """
 
+from .camera import maya_time_for_frame
 from .mayaapi import cmds, om
 from .scene import require_maya
 
@@ -27,14 +28,10 @@ SCENE_IDENTITY_NODE = "defaultResolution"
 
 
 def camera_module():
-    """The camera adapter, imported when linkage actually starts.
+    """Load the borrowed-camera adapter only when linkage uses it."""
+    from . import link_camera
 
-    Keeping the import inside the call lets this module stay importable while
-    the panel is built, and keeps the Maya camera dependency in one place.
-    """
-    from . import camera
-
-    return camera
+    return link_camera
 
 
 class MayaLinkageHost(object):
@@ -110,7 +107,7 @@ class MayaLinkageHost(object):
         require_maya()
         camera = self._camera_adapter()
         camera.apply(camera_payload, gate_payload)
-        maya_time = camera_module().maya_time_for_frame(
+        maya_time = maya_time_for_frame(
             time_payload["display_frame"],
             time_payload["playback_range"]["start"],
             time_payload["display_rate"],

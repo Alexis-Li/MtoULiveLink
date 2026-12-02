@@ -1865,7 +1865,7 @@ class MayaHostTests(unittest.TestCase):
         # before anything is written; a target that applies is undone by the
         # restore (time, playback range, gate, undo state, tool camera).
         import test_mtou_camera as payloads
-        from mtou_livelink import camera as mtou_camera
+        from mtou_livelink import link_camera as mtou_camera
         host = self._linkage_host()
         cmds.playbackOptions(minTime=10, maxTime=90)
         cmds.currentTime(37)
@@ -1977,7 +1977,7 @@ class MayaHostTests(unittest.TestCase):
                 round(cmds.getAttr(transform + ".translateX"), 3))
 
     def test_borrowed_camera_restore_follows_a_rename(self):
-        from mtou_livelink import camera as mtou_camera
+        from mtou_livelink import link_camera as mtou_camera
 
         name = mtou_config.LINK_CAMERA_NAME
         self._camera(name, 35.0, 0.0)
@@ -1996,7 +1996,7 @@ class MayaHostTests(unittest.TestCase):
         self.assertEqual((35.0, 0.0), self._camera_values(renamed))
 
     def test_borrowed_camera_with_a_replaced_shape_is_refused(self):
-        from mtou_livelink import camera as mtou_camera
+        from mtou_livelink import link_camera as mtou_camera
 
         name = mtou_config.LINK_CAMERA_NAME
         transform, shape = self._camera(name, 35.0, 0.0)
@@ -2014,7 +2014,7 @@ class MayaHostTests(unittest.TestCase):
     def _captured_and_applied_camera(self):
         """A borrowed tool camera after capture and one real apply."""
         import test_mtou_camera as payloads
-        from mtou_livelink import camera as mtou_camera
+        from mtou_livelink import link_camera as mtou_camera
 
         self._camera(mtou_config.LINK_CAMERA_NAME, 35.0, 0.0)
         link = mtou_camera.LinkCamera()
@@ -2041,7 +2041,7 @@ class MayaHostTests(unittest.TestCase):
         self.assertEqual((85.0, 1000.0), self._camera_values(name))
 
     def test_apply_refuses_a_camera_that_replaced_the_deleted_one(self):
-        from mtou_livelink import camera as mtou_camera
+        from mtou_livelink import link_camera as mtou_camera
 
         name = mtou_config.LINK_CAMERA_NAME
         link, snapshot, payloads = self._captured_and_applied_camera()
@@ -2056,7 +2056,7 @@ class MayaHostTests(unittest.TestCase):
         self.assertEqual((85.0, 1000.0), self._camera_values(name))
 
     def test_apply_refuses_a_borrowed_camera_whose_shape_was_replaced(self):
-        from mtou_livelink import camera as mtou_camera
+        from mtou_livelink import link_camera as mtou_camera
 
         name = mtou_config.LINK_CAMERA_NAME
         link, snapshot, payloads = self._captured_and_applied_camera()

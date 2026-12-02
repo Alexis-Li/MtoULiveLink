@@ -10794,5 +10794,814 @@
     "max_cache_payload_bytes": 1073741824,
     "max_cache_frame_count": 20000,
     "max_set_objects": 2
-  }
+  },
+  "shot_package_cases": [
+    {
+      "id": "two-shots-with-a-returning-cut",
+      "manifest": {
+        "schema": "mtou-shot-package/1",
+        "source": {
+          "sequence_name": "过场",
+          "sequence_path": "/Game/Scenes/LS_One.LS_One",
+          "display_rate": {
+            "numerator": 24000,
+            "denominator": 1001
+          },
+          "tick_resolution": {
+            "numerator": 24000,
+            "denominator": 1
+          },
+          "playback_range": {
+            "start_frame": -1,
+            "end_frame": 2
+          },
+          "output_resolution": {
+            "width": 1920,
+            "height": 1080
+          },
+          "exported_at": "2026-12-02T21:30:00Z",
+          "ue_host_version": "5.7.4",
+          "plugin_version": "1.0.0",
+          "shots_digest": "c1615147fc699f01ccca98c168b3dc125ced062245a6a6f3d3d29f86bc0fc487"
+        },
+        "shots": [
+          {
+            "shot_id": "root/CameraCut_1:0123456789ABCDEF0123456789ABCDEF",
+            "display_name": "同名镜头",
+            "camera_name": "Camera",
+            "start_frame": -1,
+            "end_frame": 2,
+            "ranges": [
+              {
+                "start_frame": -1,
+                "end_frame": 0
+              },
+              {
+                "start_frame": 2,
+                "end_frame": 2
+              }
+            ],
+            "content_digest": "6e323dad9cda5adde910b7429e28e38e2585c2e1ce7cbb03ff1969d7a29c6d02"
+          },
+          {
+            "shot_id": "Shots_0.场景_0/CameraCut_2:FEDCBA9876543210FEDCBA9876543210",
+            "display_name": "同名镜头",
+            "camera_name": "Camera",
+            "start_frame": 1,
+            "end_frame": 1,
+            "ranges": [
+              {
+                "start_frame": 1,
+                "end_frame": 1
+              }
+            ],
+            "content_digest": "d886efebe97bc17eef68c9b6282660b456aade33ffc5405c2f0084bff3b43136"
+          }
+        ],
+        "frames": [
+          {
+            "display_frame": -1,
+            "shot_id": "root/CameraCut_1:0123456789ABCDEF0123456789ABCDEF",
+            "camera": {
+              "projection_mode": "perspective",
+              "location": {
+                "x": -10,
+                "y": 0,
+                "z": 0
+              },
+              "right": {
+                "x": 0,
+                "y": 1,
+                "z": 0
+              },
+              "up": {
+                "x": 0,
+                "y": 0,
+                "z": 1
+              },
+              "forward": {
+                "x": 1,
+                "y": 0,
+                "z": 0
+              },
+              "focal_length_mm": 32.7512345678913,
+              "sensor_width_mm": 36,
+              "sensor_height_mm": 20.25,
+              "sensor_aspect_ratio": 1.7777777777777777,
+              "rendered_aspect_ratio": 1.7777777777777777,
+              "squeeze_factor": 1,
+              "near_clip_cm": 10,
+              "far_clip_cm": null,
+              "f_stop": 4,
+              "focus_method": "Manual",
+              "focus_distance_cm": 390,
+              "sensor_horizontal_offset_mm": -0.0,
+              "sensor_vertical_offset_mm": 0,
+              "depth_of_field": true,
+              "aspect_axis_constraint": "MaintainXFOV",
+              "constrain_aspect_ratio": false
+            },
+            "gate": {
+              "output_resolution": {
+                "x": 1920,
+                "y": 1080
+              },
+              "aperture_resolution": {
+                "x": 1920,
+                "y": 1080
+              },
+              "pixel_aspect_ratio": 1.0
+            },
+            "checkpoints": [
+              {
+                "id": "center",
+                "world_cm": {
+                  "x": 490,
+                  "y": 0.0,
+                  "z": 0.0
+                },
+                "ndc": {
+                  "x": 0,
+                  "y": 0
+                }
+              },
+              {
+                "id": "tl",
+                "world_cm": {
+                  "x": 490,
+                  "y": -164.87928077355772,
+                  "z": 92.74459543512623
+                },
+                "ndc": {
+                  "x": -0.6,
+                  "y": 0.6
+                }
+              },
+              {
+                "id": "tr",
+                "world_cm": {
+                  "x": 490,
+                  "y": 164.87928077355772,
+                  "z": 92.74459543512623
+                },
+                "ndc": {
+                  "x": 0.6,
+                  "y": 0.6
+                }
+              },
+              {
+                "id": "bl",
+                "world_cm": {
+                  "x": 490,
+                  "y": -164.87928077355772,
+                  "z": -92.74459543512623
+                },
+                "ndc": {
+                  "x": -0.6,
+                  "y": -0.6
+                }
+              },
+              {
+                "id": "br",
+                "world_cm": {
+                  "x": 490,
+                  "y": 164.87928077355772,
+                  "z": -92.74459543512623
+                },
+                "ndc": {
+                  "x": 0.6,
+                  "y": -0.6
+                }
+              }
+            ]
+          },
+          {
+            "display_frame": 0,
+            "shot_id": "root/CameraCut_1:0123456789ABCDEF0123456789ABCDEF",
+            "camera": {
+              "projection_mode": "perspective",
+              "location": {
+                "x": 0,
+                "y": 0,
+                "z": 0
+              },
+              "right": {
+                "x": 0,
+                "y": 1,
+                "z": 0
+              },
+              "up": {
+                "x": 0,
+                "y": 0,
+                "z": 1
+              },
+              "forward": {
+                "x": 1,
+                "y": 0,
+                "z": 0
+              },
+              "focal_length_mm": 35,
+              "sensor_width_mm": 36,
+              "sensor_height_mm": 20.25,
+              "sensor_aspect_ratio": 1.7777777777777777,
+              "rendered_aspect_ratio": 1.7777777777777777,
+              "squeeze_factor": 1,
+              "near_clip_cm": 10,
+              "far_clip_cm": null,
+              "f_stop": 4,
+              "focus_method": "Manual",
+              "focus_distance_cm": 400,
+              "sensor_horizontal_offset_mm": -0.0,
+              "sensor_vertical_offset_mm": 0,
+              "depth_of_field": true,
+              "aspect_axis_constraint": "MaintainXFOV",
+              "constrain_aspect_ratio": false
+            },
+            "gate": {
+              "output_resolution": {
+                "x": 1920,
+                "y": 1080
+              },
+              "aperture_resolution": {
+                "x": 1920,
+                "y": 1080
+              },
+              "pixel_aspect_ratio": 1.0
+            },
+            "checkpoints": [
+              {
+                "id": "center",
+                "world_cm": {
+                  "x": 500,
+                  "y": 0.0,
+                  "z": 0.0
+                },
+                "ndc": {
+                  "x": 0,
+                  "y": 0
+                }
+              },
+              {
+                "id": "tl",
+                "world_cm": {
+                  "x": 500,
+                  "y": -154.28571428571425,
+                  "z": 86.78571428571429
+                },
+                "ndc": {
+                  "x": -0.6,
+                  "y": 0.6
+                }
+              },
+              {
+                "id": "tr",
+                "world_cm": {
+                  "x": 500,
+                  "y": 154.28571428571425,
+                  "z": 86.78571428571429
+                },
+                "ndc": {
+                  "x": 0.6,
+                  "y": 0.6
+                }
+              },
+              {
+                "id": "bl",
+                "world_cm": {
+                  "x": 500,
+                  "y": -154.28571428571425,
+                  "z": -86.78571428571429
+                },
+                "ndc": {
+                  "x": -0.6,
+                  "y": -0.6
+                }
+              },
+              {
+                "id": "br",
+                "world_cm": {
+                  "x": 500,
+                  "y": 154.28571428571425,
+                  "z": -86.78571428571429
+                },
+                "ndc": {
+                  "x": 0.6,
+                  "y": -0.6
+                }
+              }
+            ]
+          },
+          {
+            "display_frame": 1,
+            "shot_id": "Shots_0.场景_0/CameraCut_2:FEDCBA9876543210FEDCBA9876543210",
+            "camera": {
+              "projection_mode": "perspective",
+              "location": {
+                "x": 10,
+                "y": 0,
+                "z": 0
+              },
+              "right": {
+                "x": 0,
+                "y": 1,
+                "z": 0
+              },
+              "up": {
+                "x": 0,
+                "y": 0,
+                "z": 1
+              },
+              "forward": {
+                "x": 1,
+                "y": 0,
+                "z": 0
+              },
+              "focal_length_mm": 30,
+              "sensor_width_mm": 24,
+              "sensor_height_mm": 24,
+              "sensor_aspect_ratio": 1,
+              "rendered_aspect_ratio": 1,
+              "squeeze_factor": 1,
+              "near_clip_cm": 10,
+              "far_clip_cm": 75000,
+              "f_stop": 2.8,
+              "focus_method": "Manual",
+              "focus_distance_cm": 410,
+              "sensor_horizontal_offset_mm": -0.0,
+              "sensor_vertical_offset_mm": 0,
+              "depth_of_field": true,
+              "aspect_axis_constraint": "MaintainXFOV",
+              "constrain_aspect_ratio": true
+            },
+            "gate": {
+              "output_resolution": {
+                "x": 1920,
+                "y": 1080
+              },
+              "aperture_resolution": {
+                "x": 1080,
+                "y": 1080
+              },
+              "pixel_aspect_ratio": 1.0
+            },
+            "checkpoints": [
+              {
+                "id": "center",
+                "world_cm": {
+                  "x": 510,
+                  "y": 0.0,
+                  "z": 0.0
+                },
+                "ndc": {
+                  "x": 0.0,
+                  "y": 0
+                }
+              },
+              {
+                "id": "tl",
+                "world_cm": {
+                  "x": 510,
+                  "y": -119.99999999999999,
+                  "z": 119.99999999999999
+                },
+                "ndc": {
+                  "x": -0.3375,
+                  "y": 0.6
+                }
+              },
+              {
+                "id": "tr",
+                "world_cm": {
+                  "x": 510,
+                  "y": 119.99999999999999,
+                  "z": 119.99999999999999
+                },
+                "ndc": {
+                  "x": 0.3375,
+                  "y": 0.6
+                }
+              },
+              {
+                "id": "bl",
+                "world_cm": {
+                  "x": 510,
+                  "y": -119.99999999999999,
+                  "z": -119.99999999999999
+                },
+                "ndc": {
+                  "x": -0.3375,
+                  "y": -0.6
+                }
+              },
+              {
+                "id": "br",
+                "world_cm": {
+                  "x": 510,
+                  "y": 119.99999999999999,
+                  "z": -119.99999999999999
+                },
+                "ndc": {
+                  "x": 0.3375,
+                  "y": -0.6
+                }
+              }
+            ]
+          },
+          {
+            "display_frame": 2,
+            "shot_id": "root/CameraCut_1:0123456789ABCDEF0123456789ABCDEF",
+            "camera": {
+              "projection_mode": "perspective",
+              "location": {
+                "x": 20,
+                "y": 0,
+                "z": 0
+              },
+              "right": {
+                "x": 0,
+                "y": 1,
+                "z": 0
+              },
+              "up": {
+                "x": 0,
+                "y": 0,
+                "z": 1
+              },
+              "forward": {
+                "x": 1,
+                "y": 0,
+                "z": 0
+              },
+              "focal_length_mm": 50,
+              "sensor_width_mm": 36,
+              "sensor_height_mm": 20.25,
+              "sensor_aspect_ratio": 1.7777777777777777,
+              "rendered_aspect_ratio": 1.7777777777777777,
+              "squeeze_factor": 1,
+              "near_clip_cm": 10,
+              "far_clip_cm": null,
+              "f_stop": 4,
+              "focus_method": "Manual",
+              "focus_distance_cm": 420,
+              "sensor_horizontal_offset_mm": -0.0,
+              "sensor_vertical_offset_mm": 0,
+              "depth_of_field": true,
+              "aspect_axis_constraint": "MaintainXFOV",
+              "constrain_aspect_ratio": false
+            },
+            "gate": {
+              "output_resolution": {
+                "x": 1920,
+                "y": 1080
+              },
+              "aperture_resolution": {
+                "x": 1920,
+                "y": 1080
+              },
+              "pixel_aspect_ratio": 1.0
+            },
+            "checkpoints": [
+              {
+                "id": "center",
+                "world_cm": {
+                  "x": 520,
+                  "y": 0.0,
+                  "z": 0.0
+                },
+                "ndc": {
+                  "x": 0,
+                  "y": 0
+                }
+              },
+              {
+                "id": "tl",
+                "world_cm": {
+                  "x": 520,
+                  "y": -107.99999999999999,
+                  "z": 60.75
+                },
+                "ndc": {
+                  "x": -0.6,
+                  "y": 0.6
+                }
+              },
+              {
+                "id": "tr",
+                "world_cm": {
+                  "x": 520,
+                  "y": 107.99999999999999,
+                  "z": 60.75
+                },
+                "ndc": {
+                  "x": 0.6,
+                  "y": 0.6
+                }
+              },
+              {
+                "id": "bl",
+                "world_cm": {
+                  "x": 520,
+                  "y": -107.99999999999999,
+                  "z": -60.75
+                },
+                "ndc": {
+                  "x": -0.6,
+                  "y": -0.6
+                }
+              },
+              {
+                "id": "br",
+                "world_cm": {
+                  "x": 520,
+                  "y": 107.99999999999999,
+                  "z": -60.75
+                },
+                "ndc": {
+                  "x": 0.6,
+                  "y": -0.6
+                }
+              }
+            ]
+          }
+        ],
+        "approximations": [
+          "post_process_and_lens_distortion",
+          "depth_of_field_look",
+          "far_clip_default"
+        ],
+        "scene": {
+          "included": false,
+          "fbx_file": null,
+          "object_count": 0,
+          "triangle_count": 0
+        }
+      }
+    },
+    {
+      "id": "unknown-optional-fields",
+      "base": "two-shots-with-a-returning-cut",
+      "error_code": null,
+      "edits": [
+        {
+          "path": [
+            "future_field"
+          ],
+          "value": {
+            "name": "未来"
+          }
+        },
+        {
+          "path": [
+            "source",
+            "future_source"
+          ],
+          "value": true
+        },
+        {
+          "path": [
+            "frames",
+            0,
+            "camera",
+            "future_camera"
+          ],
+          "value": [
+            "ignored"
+          ]
+        },
+        {
+          "path": [
+            "frames",
+            0,
+            "camera",
+            "FOCAL_LENGTH_MM"
+          ],
+          "value": "ignored"
+        },
+        {
+          "path": [
+            "frames",
+            1,
+            "gate",
+            "future_gate"
+          ],
+          "value": 9
+        }
+      ]
+    },
+    {
+      "id": "scene-included",
+      "base": "two-shots-with-a-returning-cut",
+      "error_code": null,
+      "edits": [
+        {
+          "path": [
+            "scene"
+          ],
+          "value": {
+            "included": true,
+            "fbx_file": "scene.fbx",
+            "object_count": 4,
+            "triangle_count": 760
+          }
+        }
+      ]
+    },
+    {
+      "id": "missing-version",
+      "base": "two-shots-with-a-returning-cut",
+      "error_code": "SHOT_PACKAGE_SCHEMA_UNSUPPORTED",
+      "edits": [
+        {
+          "path": [
+            "schema"
+          ],
+          "remove": true
+        }
+      ]
+    },
+    {
+      "id": "unknown-version",
+      "base": "two-shots-with-a-returning-cut",
+      "error_code": "SHOT_PACKAGE_SCHEMA_UNSUPPORTED",
+      "edits": [
+        {
+          "path": [
+            "schema"
+          ],
+          "value": "mtou-shot-package/2"
+        }
+      ]
+    },
+    {
+      "id": "missing-field",
+      "base": "two-shots-with-a-returning-cut",
+      "error_code": "SHOT_PACKAGE_MISSING_FIELD",
+      "edits": [
+        {
+          "path": [
+            "frames",
+            0,
+            "camera",
+            "focal_length_mm"
+          ],
+          "remove": true
+        }
+      ]
+    },
+    {
+      "id": "numeric-string",
+      "base": "two-shots-with-a-returning-cut",
+      "error_code": "SHOT_PACKAGE_INVALID_FIELD",
+      "edits": [
+        {
+          "path": [
+            "frames",
+            0,
+            "camera",
+            "focal_length_mm"
+          ],
+          "value": "35"
+        }
+      ]
+    },
+    {
+      "id": "non-finite",
+      "base": "two-shots-with-a-returning-cut",
+      "error_code": "SHOT_PACKAGE_INVALID_FIELD",
+      "edits": [
+        {
+          "path": [
+            "frames",
+            0,
+            "camera",
+            "sensor_width_mm"
+          ],
+          "overflow": true
+        }
+      ]
+    },
+    {
+      "id": "zero-pixel-aspect",
+      "base": "two-shots-with-a-returning-cut",
+      "error_code": "SHOT_PACKAGE_INVALID_FIELD",
+      "edits": [
+        {
+          "path": [
+            "frames",
+            0,
+            "gate",
+            "pixel_aspect_ratio"
+          ],
+          "value": 0
+        }
+      ]
+    },
+    {
+      "id": "duplicate-shot",
+      "base": "two-shots-with-a-returning-cut",
+      "error_code": "SHOT_PACKAGE_DUPLICATE_SHOT",
+      "edits": [
+        {
+          "path": [
+            "shots",
+            1,
+            "shot_id"
+          ],
+          "value": "root/CameraCut_1:0123456789ABCDEF0123456789ABCDEF"
+        }
+      ]
+    },
+    {
+      "id": "missing-frame",
+      "base": "two-shots-with-a-returning-cut",
+      "error_code": "SHOT_PACKAGE_NON_CONTIGUOUS_FRAMES",
+      "edits": [
+        {
+          "path": [
+            "frames",
+            1
+          ],
+          "remove": true
+        }
+      ]
+    },
+    {
+      "id": "undeclared-shot",
+      "base": "two-shots-with-a-returning-cut",
+      "error_code": "SHOT_PACKAGE_NON_CONTIGUOUS_FRAMES",
+      "edits": [
+        {
+          "path": [
+            "frames",
+            0,
+            "shot_id"
+          ],
+          "value": "missing"
+        }
+      ]
+    },
+    {
+      "id": "wrong-shot-range",
+      "base": "two-shots-with-a-returning-cut",
+      "error_code": "SHOT_PACKAGE_INVALID_FIELD",
+      "edits": [
+        {
+          "path": [
+            "shots",
+            0,
+            "ranges",
+            0,
+            "end_frame"
+          ],
+          "value": -1
+        }
+      ]
+    },
+    {
+      "id": "orthographic",
+      "base": "two-shots-with-a-returning-cut",
+      "error_code": "SHOT_PACKAGE_ORTHOGRAPHIC_CAMERA",
+      "edits": [
+        {
+          "path": [
+            "frames",
+            0,
+            "camera",
+            "projection_mode"
+          ],
+          "value": "orthographic"
+        }
+      ]
+    },
+    {
+      "id": "unsafe-fbx-filename",
+      "base": "scene-included",
+      "error_code": "SHOT_PACKAGE_INVALID_FIELD",
+      "edits": [
+        {
+          "path": [
+            "scene",
+            "fbx_file"
+          ],
+          "value": "../scene.fbx"
+        }
+      ]
+    },
+    {
+      "id": "stale-content-digest",
+      "base": "two-shots-with-a-returning-cut",
+      "error_code": "SHOT_PACKAGE_INVALID_FIELD",
+      "edits": [
+        {
+          "path": [
+            "frames",
+            0,
+            "camera",
+            "focal_length_mm"
+          ],
+          "value": 55
+        }
+      ]
+    }
+  ]
 }

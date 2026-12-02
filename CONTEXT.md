@@ -247,6 +247,30 @@ camera and the output gate, identified by an evaluation identity that changes
 with time, cut or camera content. Heartbeats repeat an unchanged target.
 _Avoid_: Camera frame, sync packet, keyframe
 
+**Shot package**:
+A versioned directory containing one Unreal Level Sequence's evaluated cameras
+at every root display frame and an optional scene FBX. The frame numbers carry
+directly into Maya, and camera positions use the Unreal level's world space.
+_Avoid_: Scene reference, camera FBX, linkage cache
+
+**Shot identity**:
+The stable combination of the full nested sequence instance path, camera cut
+section and camera binding. Reusing one camera across cuts supplies distinct
+shot identities. Changes to a cut's timing or camera keys change its content
+fingerprint while retaining its identity.
+_Avoid_: Camera name, shot label, content fingerprint
+
+**Master camera**:
+The Maya camera that follows the active shot on every display frame of a shot
+package. At cut boundaries its keyed transform and framing jump together.
+_Avoid_: Linkage camera, combined shot
+
+**Checkpoint**:
+A world-space point paired with its location on Unreal's output canvas at one
+display frame. Maya uses the same point on the master and active shot cameras
+to report the largest framing difference in output pixels.
+_Avoid_: Locator, tracking marker, anchor
+
 **Pose group**:
 The complete pose answer to one camera/time target: every object of the current
 set with its full bone and Morph values plus the actual camera and time Maya
