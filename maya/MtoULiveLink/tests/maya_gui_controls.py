@@ -6,10 +6,14 @@ CONNECTION, PREVIEW, CAMERA, DIAGNOSTIC_PAGE = range(4)
 
 
 def windows(name, visible_only=True):
-    from mtou_livelink.qt_compat import QtWidgets
+    """Find named plugin windows without wrapping unrelated Maya widgets."""
+    from mtou_livelink.qt_compat import QtWidgets, maya_main_window
 
-    return [window for window in QtWidgets.QApplication.topLevelWidgets()
-            if window.objectName() == name and (window.isVisible() or not visible_only)]
+    owner = maya_main_window()
+    if owner is None:
+        return []
+    return [window for window in owner.findChildren(QtWidgets.QWidget, name)
+            if window.isWindow() and (window.isVisible() or not visible_only)]
 
 
 def control(parent, name):

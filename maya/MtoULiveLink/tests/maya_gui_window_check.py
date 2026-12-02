@@ -51,7 +51,7 @@ def _in_maya():
 
     callbacks = gui.CallbackCensus.install()
     import MtoULiveLink
-    from mtou_livelink.qt_compat import QtCore, QtWidgets, maya_main_window
+    from mtou_livelink.qt_compat import QtCore, QtWidgets, isValid, maya_main_window
 
     result = {"step": step, "pid": os.getpid(), "maya_version": cmds.about(version=True),
               "app_dir": Path(os.environ["MAYA_APP_DIR"]).name,
@@ -112,8 +112,8 @@ def _in_maya():
     def close_natively(widget, object_name):
         stage("title-bar close " + object_name)
         post_close(widget)
-        yield wait(object_name + " destroyed",
-                   lambda: not gui.windows(object_name, visible_only=False))
+        yield wait(object_name + " destroyed", lambda:
+                   not isValid(widget) and not gui.windows(object_name, visible_only=False))
 
     def until_idle(label):
         done = []
@@ -131,9 +131,11 @@ def _in_maya():
         return details
 
     def close_panel(persistent_nodes=()):
+        details = gui.windows(gui.DIAGNOSTICS, visible_only=False)
         yield from close_natively(panel, gui.MAIN)
-        yield wait("owned diagnostics destroyed",
-                   lambda: not gui.windows(gui.DIAGNOSTICS, visible_only=False))
+        yield wait("owned diagnostics destroyed", lambda:
+                   not any(isValid(window) for window in details)
+                   and not gui.windows(gui.DIAGNOSTICS, visible_only=False))
         entry = snapshot("all windows closed")
         assert controller.closed and not any(entry["windows"].values()), entry
         assert not entry["script_jobs"] and not entry["callback_ids"], entry
