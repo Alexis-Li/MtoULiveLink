@@ -480,6 +480,7 @@ def _owned_layer(strict=False):
         name for name in cmds.ls(type="displayLayer") or []
         if _has_marker(name, _SCENE_OWNED)
         and cmds.attributeQuery(_SCENE_MEMBERS, node=name, exists=True)
+        and not cmds.referenceQuery(name, isNodeReferenced=True)
     ]
     if len(owned) == 1:
         return _dependency(owned[0])

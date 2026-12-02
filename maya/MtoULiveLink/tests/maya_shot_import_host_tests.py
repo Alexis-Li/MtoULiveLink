@@ -600,6 +600,121 @@ class ShotImportHostTests:
         self.assertFalse(_owned_geometry_matrices())
         self.assertTrue(cmds.objExists(_MASTER))
 
+    def test_renamed_local_shot_layer_is_managed_alongside_a_referenced_package(self):
+        directory = self._shot_directory()
+        _fbx_fixture(directory / shot_package.SCENE_FBX)
+        manifest = _manifest(with_scene=True)
+        path = _write(directory, manifest)
+        first = camera_import.import_shot_package(path)
+        reference_path = directory / "referenced_shot.ma"
+        cmds.file(rename=str(reference_path))
+        cmds.file(save=True, type="mayaAscii")
+        _new_scene()
+
+        camera_import.import_shot_package(path)
+        local_layer = cmds.rename(_LAYER, "AnimatorSceneLayer")
+        local_layer_id = _uuid(local_layer)
+        local_members = local_layer + ".mtouSceneNodes"
+        local_nodes = {_uuid(node) for node in cmds.listConnections(local_members)}
+        local_master_id = _uuid(_MASTER)
+
+        cmds.file(str(reference_path), reference=True, namespace="OtherTake")
+        reference_layer = "OtherTake:" + _LAYER
+        reference_root = "|OtherTake:AssetRoot"
+        reference_master = "|OtherTake:MtoU_Cameras|OtherTake:MtoU_MasterCamera"
+        reference_shape = _shape(reference_master)
+        reference_plugs = ("camera", "model")
+        user = cmds.createNode("network", name="AnimatorReferenceUse")
+        for attr, source in zip(reference_plugs, (reference_shape, reference_root)):
+            cmds.addAttr(user, longName=attr, attributeType="message")
+            cmds.connectAttr(source + ".message", f"{user}.{attr}")
+        self.assertTrue(cmds.referenceQuery(reference_layer, isNodeReferenced=True))
+        self.assertTrue(cmds.referenceQuery(reference_master, isNodeReferenced=True))
+
+        def reference_snapshot():
+            return (
+                _uuid(reference_layer),
+                cmds.getAttr(reference_layer + ".visibility"),
+                sorted(cmds.editDisplayLayerMembers(reference_layer, q=True, fullNames=True)),
+                {_uuid(node) for node in cmds.listConnections(reference_layer + ".mtouSceneNodes")},
+                _matrix(reference_root),
+                tuple(_uuid(node) for node in (reference_master, reference_shape)),
+                _frames(reference_shape + ".focalLength"),
+                _values(reference_shape + ".focalLength"),
+                tuple(
+                    cmds.connectionInfo(f"{user}.{attr}", sourceFromDestination=True)
+                    for attr in reference_plugs
+                ),
+                cmds.referenceQuery(reference_layer, editStrings=True),
+            )
+
+        before_reference = reference_snapshot()
+        state = camera_import.read_imported_camera_state()
+        self.assertTrue(state["has_imported_scene"])
+        self.assertEqual(first.state["camera_count"], state["camera_count"])
+        self.assertTrue(camera_import.set_imported_scene_visible(False))
+        self.assertFalse(cmds.getAttr(local_layer + ".visibility"))
+        self.assertFalse(camera_import.read_imported_camera_state()["scene_visible"])
+        self.assertEqual(before_reference, reference_snapshot())
+
+        for frame in manifest["frames"]:
+            frame["camera"]["focal_length_mm"] = 70.0
+        replaced = camera_import.import_shot_package(_write(directory, manifest))
+        self.assertTrue(replaced.scene_replaced)
+        self.assertFalse(replaced.state["scene_visible"])
+        self.assertEqual(local_layer_id, _uuid(local_layer))
+        self.assertEqual(local_master_id, _uuid(_MASTER))
+        self.assertEqual(
+            [70.0] * len(manifest["frames"]), _values(_shape(_MASTER) + ".focalLength")
+        )
+        self.assertTrue(
+            local_nodes.isdisjoint(_uuid(node) for node in cmds.listConnections(local_members))
+        )
+        self.assertEqual(before_reference, reference_snapshot())
+
+        self.assertTrue(camera_import.set_imported_scene_visible(True))
+        self.assertTrue(cmds.getAttr(local_layer + ".visibility"))
+        self.assertGreater(camera_import.remove_imported_scene(), 0)
+        self.assertFalse(cmds.objExists(local_layer))
+        self.assertEqual(local_master_id, _uuid(_MASTER))
+        self.assertFalse(camera_import.read_imported_camera_state()["has_imported_scene"])
+        self.assertFalse(camera_import.set_imported_scene_visible(False))
+        self.assertEqual(0, camera_import.remove_imported_scene())
+        self.assertEqual(before_reference, reference_snapshot())
+
+        # Open the reference in an otherwise empty scene before importing a local copy.
+        _new_scene()
+        cmds.currentUnit(time=replaced.time_unit, updateAnimation=False)
+        cmds.file(str(reference_path), reference=True, namespace="OtherTake")
+        state = camera_import.read_imported_camera_state()
+        self.assertFalse(state["has_imported_scene"])
+        self.assertEqual(0, state["camera_count"])
+        self.assertFalse(camera_import.set_imported_scene_visible(False))
+        self.assertEqual(0, camera_import.remove_imported_scene())
+        local = camera_import.import_shot_package(path)
+        self.assertFalse(local.scene_replaced)
+        self.assertTrue(local.state["has_imported_scene"])
+        self.assertTrue(cmds.objExists(_LAYER))
+        self.assertTrue(cmds.getAttr(reference_layer + ".visibility"))
+
+    def test_multiple_local_shot_layers_still_block_scene_operations(self):
+        directory = self._shot_directory()
+        _fbx_fixture(directory / shot_package.SCENE_FBX)
+        path = _write(directory, _manifest(with_scene=True))
+        camera_import.import_shot_package(path)
+        duplicate = cmds.createDisplayLayer(name="AnotherShotLayer", empty=True)
+        cmds.addAttr(duplicate, longName="mtouSceneOwned", attributeType="bool", defaultValue=True)
+        cmds.addAttr(duplicate, longName="mtouSceneNodes", attributeType="message", multi=True)
+        self.assertFalse(camera_import.read_imported_camera_state()["has_imported_scene"])
+        for action in (
+            camera_import.remove_imported_scene,
+            lambda: camera_import.import_shot_package(path),
+            lambda: camera_import.set_imported_scene_visible(False),
+        ):
+            detail = self._unchanged_on_refusal(action, "SHOT_IMPORT_SCENE_MODIFIED")
+            self.assertIn("multiple imported scene layers", detail)
+            self.assertIn(duplicate, detail)
+
     def test_shot_import_scene_operations_refuse_a_user_child_connection_or_layer_member(self):
         _new_scene()
         directory = self._shot_directory()
