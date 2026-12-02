@@ -21,6 +21,7 @@ SCRIPTS = pathlib.Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+from maya_shot_import_host_tests import ShotImportHostTests
 from mtou_livelink import (  # noqa: E402
     cache as mtou_cache,
 )
@@ -42,10 +43,10 @@ from mtou_livelink import (
 from mtou_livelink import (
     scene as mtou_scene,
 )
-from mtou_livelink import timecontrol  # noqa: E402
 from mtou_livelink import (
     session as mtou_session,
 )
+from mtou_livelink import timecontrol  # noqa: E402
 from mtou_livelink import (
     timeline as mtou_timeline,
 )
@@ -101,7 +102,7 @@ def patch_global(name, value=mock.DEFAULT, **kwargs):
 
 
 @unittest.skipUnless(MAYA_AVAILABLE, "requires Maya mayapy")
-class MayaHostTests(unittest.TestCase):
+class MayaHostTests(ShotImportHostTests, unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         maya.standalone.initialize(name="python")

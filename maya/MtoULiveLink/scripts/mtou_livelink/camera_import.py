@@ -5,6 +5,7 @@
 
 import json
 import math
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import count
@@ -47,23 +48,54 @@ _TRANSLATION = ("translateX", "translateY", "translateZ")
 _ROTATION = ("rotateX", "rotateY", "rotateZ")
 _TRANSFORM_KEYS = _TRANSLATION + _ROTATION
 _OTHER_TRANSFORM = (
-    "rotateOrder", "inheritsTransform", "offsetParentMatrix",
-    "scaleX", "scaleY", "scaleZ",
-    "shearXY", "shearXZ", "shearYZ",
-    "rotateAxisX", "rotateAxisY", "rotateAxisZ",
-    "rotatePivotX", "rotatePivotY", "rotatePivotZ",
-    "rotatePivotTranslateX", "rotatePivotTranslateY", "rotatePivotTranslateZ",
-    "scalePivotX", "scalePivotY", "scalePivotZ",
-    "scalePivotTranslateX", "scalePivotTranslateY", "scalePivotTranslateZ",
+    "rotateOrder",
+    "inheritsTransform",
+    "offsetParentMatrix",
+    "scaleX",
+    "scaleY",
+    "scaleZ",
+    "shearXY",
+    "shearXZ",
+    "shearYZ",
+    "rotateAxisX",
+    "rotateAxisY",
+    "rotateAxisZ",
+    "rotatePivotX",
+    "rotatePivotY",
+    "rotatePivotZ",
+    "rotatePivotTranslateX",
+    "rotatePivotTranslateY",
+    "rotatePivotTranslateZ",
+    "scalePivotX",
+    "scalePivotY",
+    "scalePivotZ",
+    "scalePivotTranslateX",
+    "scalePivotTranslateY",
+    "scalePivotTranslateZ",
 )
 _SHAPE_KEYS = (
-    "focalLength", "horizontalFilmAperture", "verticalFilmAperture",
-    "horizontalFilmOffset", "verticalFilmOffset", "filmFit", "lensSqueezeRatio",
-    "fStop", "focusDistance", "nearClipPlane", "farClipPlane", "displayFilmGate",
+    "focalLength",
+    "horizontalFilmAperture",
+    "verticalFilmAperture",
+    "horizontalFilmOffset",
+    "verticalFilmOffset",
+    "filmFit",
+    "lensSqueezeRatio",
+    "fStop",
+    "focusDistance",
+    "nearClipPlane",
+    "farClipPlane",
+    "displayFilmGate",
 )
-_RESOLUTION = tuple("defaultResolution." + name for name in (
-    "width", "height", "pixelAspect", "deviceAspectRatio",
-))
+_RESOLUTION = tuple(
+    "defaultResolution." + name
+    for name in (
+        "width",
+        "height",
+        "pixelAspect",
+        "deviceAspectRatio",
+    )
+)
 _PLAYBACK = ("minTime", "maxTime", "animationStartTime", "animationEndTime")
 
 
@@ -100,14 +132,17 @@ class _Interaction:
         )
 
     def restore_timeline(self):
-        if any(cmds.playbackOptions(query=True, **{flag: True}) != value
-               for flag, value in self.playback.items()):
+        if any(
+            cmds.playbackOptions(query=True, **{flag: True}) != value
+            for flag, value in self.playback.items()
+        ):
             cmds.playbackOptions(**self.playback)
         _set_frame(self.frame)
 
-    def restore(self):
+    def restore(self, curves):
         if cmds.currentUnit(query=True, time=True) != self.time_unit:
             cmds.currentUnit(time=self.time_unit, updateAnimation=False)
+        _restore_curve_times(curves)
         for plug, value in zip(_RESOLUTION, self.resolution):
             if cmds.getAttr(plug) != value:
                 cmds.setAttr(plug, value)
@@ -117,9 +152,11 @@ class _Interaction:
 
 
 def _has_marker(node, marker):
-    return (cmds.attributeQuery(marker, node=node, exists=True)
-            and cmds.getAttr(f"{node}.{marker}", type=True) == "bool"
-            and bool(cmds.getAttr(f"{node}.{marker}")))
+    return (
+        cmds.attributeQuery(marker, node=node, exists=True)
+        and cmds.getAttr(f"{node}.{marker}", type=True) == "bool"
+        and bool(cmds.getAttr(f"{node}.{marker}"))
+    )
 
 
 def _mark(node, attribute):
@@ -168,16 +205,22 @@ def _id(obj):
 
 
 def _editable(node):
-    if cmds.referenceQuery(node, isNodeReferenced=True) or cmds.lockNode(node, query=True, lock=True)[0]:
+    if (
+        cmds.referenceQuery(node, isNodeReferenced=True)
+        or cmds.lockNode(node, query=True, lock=True)[0]
+    ):
         raise ShotPackageError(_MODIFIED, f"{node} is locked or referenced")
 
 
 def _owned_group(strict=False):
     if not cmds.objExists(_GROUP):
         if strict:
-            for node in cmds.ls(f"*.{_SEQUENCE_PATH}", objectsOnly=True, recursive=True, long=True) or []:
-                if (_has_marker(node, _CAMERA_OWNED)
-                        and not cmds.referenceQuery(node, isNodeReferenced=True)):
+            for node in (
+                cmds.ls(f"*.{_SEQUENCE_PATH}", objectsOnly=True, recursive=True, long=True) or []
+            ):
+                if _has_marker(node, _CAMERA_OWNED) and not cmds.referenceQuery(
+                    node, isNodeReferenced=True
+                ):
                     raise ShotPackageError(_MODIFIED, f"{node} must remain at {_GROUP}")
         return False
     if cmds.nodeType(_GROUP) == "transform" and _has_marker(_GROUP, _CAMERA_OWNED):
@@ -192,9 +235,12 @@ def _camera_inventory(package):
         return {}, {}, set()
     _editable(_GROUP)
     if _text(_GROUP, _SEQUENCE_PATH) != package.source["sequence_path"]:
-        raise ShotPackageError(_CONFLICT, "the existing cameras come from a different Unreal sequence")
-    if (len(_paths(_dag_path(_GROUP).node())) != 1
-            or not _dag_path(_GROUP).inclusiveMatrix().isEquivalent(om.MMatrix(), 1e-10)):
+        raise ShotPackageError(
+            _CONFLICT, "the existing cameras come from a different Unreal sequence"
+        )
+    if len(_paths(_dag_path(_GROUP).node())) != 1 or not _dag_path(
+        _GROUP
+    ).inclusiveMatrix().isEquivalent(om.MMatrix(), 1e-10):
         raise ShotPackageError(_MODIFIED, f"{_GROUP} must remain an untransformed world group")
     owned, names, foreign = {}, {}, set()
     for node in cmds.listRelatives(_GROUP, children=True, fullPath=True) or []:
@@ -216,11 +262,18 @@ def _incoming(plug):
 
 def _checked_camera(transform, setup):
     _editable(transform)
-    shapes = [shape for shape in (cmds.listRelatives(
-        transform, shapes=True, fullPath=True, type="camera") or [])
-        if _has_marker(shape, _CAMERA_OWNED)]
-    if (len(shapes) != 1 or len(_paths(_dag_path(transform).node())) != 1
-            or len(_paths(_dag_path(shapes[0]).node())) != 1):
+    shapes = [
+        shape
+        for shape in (
+            cmds.listRelatives(transform, shapes=True, fullPath=True, type="camera") or []
+        )
+        if _has_marker(shape, _CAMERA_OWNED)
+    ]
+    if (
+        len(shapes) != 1
+        or len(_paths(_dag_path(transform).node())) != 1
+        or len(_paths(_dag_path(shapes[0]).node())) != 1
+    ):
         raise ShotPackageError(_MODIFIED, f"{transform} has an altered or instanced camera shape")
     shape = shapes[0]
     _editable(shape)
@@ -236,8 +289,9 @@ def _checked_camera(transform, setup):
             if not source:
                 continue
             curve = source.rsplit(".", 1)[0]
-            if (not cmds.nodeType(curve).startswith("animCurveT")
-                    or not _has_marker(curve, _CAMERA_OWNED)):
+            if not cmds.nodeType(curve).startswith("animCurveT") or not _has_marker(
+                curve, _CAMERA_OWNED
+            ):
                 raise ShotPackageError(_MODIFIED, f"{plug} is driven by a scene connection")
             _editable(curve)
             # The tool keeps this curve in place. Connections reading it remain valid.
@@ -266,8 +320,11 @@ def _camera_targets(package, plan):
                 suffix += 1
         names[name] = None
         result.append((entry, f"{_GROUP}|{name}", None))
-    retained = tuple(_text(node, _SHOT_NAME) or node.rsplit("|", 1)[-1]
-                     for shot_id, node in existing.items() if shot_id not in active_ids)
+    retained = tuple(
+        _text(node, _SHOT_NAME) or node.rsplit("|", 1)[-1]
+        for shot_id, node in existing.items()
+        if shot_id not in active_ids
+    )
     return result, retained
 
 
@@ -306,9 +363,16 @@ def _write_camera(entry, transform, shape, setup, radians):
                 value = key.attributes[attr]
                 if radians and attr in _ROTATION:
                     value = math.radians(value)
-                if not cmds.setKeyframe(plug, time=key.display_frame, value=value,
-                                        inTangentType="linear", outTangentType=key.out_tangent):
-                    raise ShotPackageError(_APPLY_FAILED, f"could not key {plug} at {key.display_frame}")
+                if not cmds.setKeyframe(
+                    plug,
+                    time=key.display_frame,
+                    value=value,
+                    inTangentType="linear",
+                    outTangentType=key.out_tangent,
+                ):
+                    raise ShotPackageError(
+                        _APPLY_FAILED, f"could not key {plug} at {key.display_frame}"
+                    )
             if old:
                 last = len(entry.keys)
                 cmds.cutKey(plug, index=(last, last), clear=True, animation="objects")
@@ -340,8 +404,10 @@ def _project_points(path, aspect, points):
         if local.z >= 0.0 or right == left or top == bottom:
             return None
         scale = near / -local.z
-        return (2.0 * (local.x * scale - left) / (right - left) - 1.0,
-                2.0 * (local.y * scale - bottom) / (top - bottom) - 1.0)
+        return (
+            2.0 * (local.x * scale - left) / (right - left) - 1.0,
+            2.0 * (local.y * scale - bottom) / (top - bottom) - 1.0,
+        )
 
     return (project(point) for point in points)
 
@@ -352,9 +418,14 @@ def _measure(package, cameras, up_axis):
 
     def project_frame(number, shot_id, checkpoints):
         _set_frame(number)
-        points = [om.MPoint(*camera.ue_to_maya_point(
-            *(point["world_cm"][axis] for axis in "xyz"), up_axis=up_axis))
-                  for point in checkpoints]
+        points = [
+            om.MPoint(
+                *camera.ue_to_maya_point(
+                    *(point["world_cm"][axis] for axis in "xyz"), up_axis=up_axis
+                )
+            )
+            for point in checkpoints
+        ]
         yield "master", _project_points(cameras[""], aspect, points)
         yield "shot", _project_points(cameras[shot_id], aspect, points)
 
@@ -363,16 +434,20 @@ def _measure(package, cameras, up_axis):
 
 def _set_render_resolution(resolution, pixel_aspect):
     width, height = resolution
-    for plug, value in zip(_RESOLUTION, (width, height, pixel_aspect, width * pixel_aspect / height)):
+    for plug, value in zip(
+        _RESOLUTION, (width, height, pixel_aspect, width * pixel_aspect / height)
+    ):
         cmds.setAttr(plug, value)
-
 
 
 def _owned_layer(strict=False):
     if not cmds.objExists(_LAYER):
         return None
-    if (cmds.nodeType(_LAYER) == "displayLayer" and _has_marker(_LAYER, _SCENE_OWNED)
-            and cmds.attributeQuery(_SCENE_MEMBERS, node=_LAYER, exists=True)):
+    if (
+        cmds.nodeType(_LAYER) == "displayLayer"
+        and _has_marker(_LAYER, _SCENE_OWNED)
+        and cmds.attributeQuery(_SCENE_MEMBERS, node=_LAYER, exists=True)
+    ):
         return _dependency(_LAYER)
     if strict:
         raise ShotPackageError(_CONFLICT, f"{_LAYER[1:]} already belongs to the scene")
@@ -398,13 +473,24 @@ def _is_default_scene_connection(local, remote):
     other_node, other_attr = remote.name().split(".", 1)
     if own_attr == "message":
         if other_node == "lightLinker1":
-            return ((other_attr.startswith("link[") and other_attr.endswith(".object"))
-                    or (other_attr.startswith("shadowLink[") and other_attr.endswith(".shadowObject")))
-        for name, attr in (("defaultShaderList1", "shaders["),
-                           ("defaultTextureList1", "textures["),
-                           ("defaultRenderUtilityList1", "utilities[")):
+            return (other_attr.startswith("link[") and other_attr.endswith(".object")) or (
+                other_attr.startswith("shadowLink[") and other_attr.endswith(".shadowObject")
+            )
+        for name, attr in (
+            ("defaultShaderList1", "shaders["),
+            ("defaultTextureList1", "textures["),
+            ("defaultRenderUtilityList1", "utilities["),
+        ):
             if other_node == name and other_attr.startswith(attr):
                 return True
+    if own_attr == "surfaceShader" and other_attr == "outColor":
+        # The FBX translator may connect a new shading group to Maya's
+        # original default surface instead of importing another material.
+        return (
+            other_node in ("lambert1", "standardSurface1")
+            and om.MFnDependencyNode(local.node()).typeName == "shadingEngine"
+            and om.MFnDependencyNode(remote.node()).isDefaultNode
+        )
     if own_attr == "partition":
         return other_node == "renderPartition" and other_attr.startswith("sets[")
     if own_attr.startswith("instObjGroups"):
@@ -413,8 +499,12 @@ def _is_default_scene_connection(local, remote):
         return other_node == "defaultLayer" and other_attr == "drawInfo"
     if own_attr == "identification":
         return other_node == "layerManager" and other_attr.startswith("displayLayerId[")
-    return (own_attr == "input" and local.node().hasFn(om.MFn.kAnimCurve)
-            and other_node == "time1" and other_attr == "outTime")
+    return (
+        own_attr == "input"
+        and local.node().hasFn(om.MFn.kAnimCurve)
+        and other_node == "time1"
+        and other_attr == "outTime"
+    )
 
 
 def _protect_scene(layer, members):
@@ -433,7 +523,9 @@ def _protect_scene(layer, members):
                 parent = om.MDagPath(path)
                 parent.pop()
                 if _id(parent.node()) not in members:
-                    raise ShotPackageError(_MODIFIED, f"{path.fullPathName()} has a parent outside the import")
+                    raise ShotPackageError(
+                        _MODIFIED, f"{path.fullPathName()} has a parent outside the import"
+                    )
         if len(paths):
             dag = om.MFnDagNode(node)
             for index in range(dag.childCount()):
@@ -442,8 +534,12 @@ def _protect_scene(layer, members):
                     raise ShotPackageError(_MODIFIED, f"{_name(child)} is attached to {name}")
         for local in om.MFnDependencyNode(node).getConnections():
             for remote in local.connectedTo(True, True):
-                if _id(remote.node()) not in permitted and not _is_default_scene_connection(local, remote):
-                    raise ShotPackageError(_MODIFIED, f"{local.name()} is connected to {remote.name()}")
+                if _id(remote.node()) not in permitted and not _is_default_scene_connection(
+                    local, remote
+                ):
+                    raise ShotPackageError(
+                        _MODIFIED, f"{local.name()} is connected to {remote.name()}"
+                    )
 
 
 def _scene_inventory():
@@ -465,25 +561,30 @@ def _added_nodes(before):
     return {identifier: node for identifier, node in _node_ids() if identifier not in before}
 
 
-def _import_fbx(path):
+@contextmanager
+def _fbx_defaults():
     try:
-        if not cmds.pluginInfo("fbxmaya", query=True, loaded=True):
-            cmds.loadPlugin("fbxmaya", quiet=True)
+        cmds.loadPlugin("fbxmaya", quiet=True)
         mel.eval("FBXPushSettings;")
         try:
             # Keep Maya's native transform/material behavior and protect existing
             # same-name objects by giving the newly imported objects unique names.
             mel.eval('FBXResetImport; FBXImportMode -v "add";')
-            cmds.file(str(path.resolve()), i=True, type="FBX", returnNewNodes=True)
+            yield
         finally:
             mel.eval("FBXPopSettings;")
     except (OSError, RuntimeError, ValueError) as error:
-        raise ShotPackageError(_FBX_FAILED, f"could not import {path.name}: {error}") from error
+        raise ShotPackageError(_FBX_FAILED, f"could not import scene.fbx: {error}") from error
+
+
+def _import_fbx(path):
+    cmds.file(str(path.resolve()), i=True, type="FBX", returnNewNodes=True)
 
 
 def _require_geometry(nodes):
-    if not any(node.hasFn(om.MFn.kMesh) and om.MFnMesh(node).numPolygons > 0
-               for node in nodes.values()):
+    if not any(
+        node.hasFn(om.MFn.kMesh) and om.MFnMesh(node).numPolygons > 0 for node in nodes.values()
+    ):
         raise ShotPackageError(_FBX_FAILED, "scene.fbx produced no polygon geometry in Maya")
 
 
@@ -499,8 +600,11 @@ def _attach_scene(layer, added):
         cmds.addAttr(_LAYER, longName=_SCENE_MEMBERS, attributeType="message", multi=True)
         layer = _dependency(_LAYER)
     array = layer.findPlug(_SCENE_MEMBERS, False)
-    occupied = {index for index in array.getExistingArrayAttributeIndices()
-                if array.elementByLogicalIndex(index).isDestination}
+    occupied = {
+        index
+        for index in array.getExistingArrayAttributeIndices()
+        if array.elementByLogicalIndex(index).isDestination
+    }
     indices = (index for index in count() if index not in occupied)
     roots = []
     for index, node in zip(indices, added.values()):
@@ -513,12 +617,26 @@ def _attach_scene(layer, added):
 
 
 def _empty_state():
-    return dict(sequence_name=None, sequence_path=None, shots_digest=None, segments=[],
-                camera_count=0, start_frame=None, end_frame=None, display_rate=None,
-                output_resolution=None, last_imported_at=None, has_imported_scene=False,
-                scene_visible=False, max_error_px=None, max_error_frame=None,
-                max_error_shot_id=None, max_error_camera=None, approximations=[],
-                retained_shots=[])
+    return dict(
+        sequence_name=None,
+        sequence_path=None,
+        shots_digest=None,
+        segments=[],
+        camera_count=0,
+        start_frame=None,
+        end_frame=None,
+        display_rate=None,
+        output_resolution=None,
+        last_imported_at=None,
+        has_imported_scene=False,
+        scene_visible=False,
+        max_error_px=None,
+        max_error_frame=None,
+        max_error_shot_id=None,
+        max_error_camera=None,
+        approximations=[],
+        retained_shots=[],
+    )
 
 
 def _summary(package, plan, report, retained, targets):
@@ -526,16 +644,30 @@ def _summary(package, plan, report, retained, targets):
         sequence_name=package.source["sequence_name"],
         camera_count=len(targets) + len(retained),
         segments=sorted(
-            (dict(shot_id=shot["shot_id"], display_name=shot["display_name"],
-                  start_frame=segment["start_frame"], end_frame=segment["end_frame"])
-             for shot in package.shots for segment in shot["ranges"]),
-            key=lambda segment: segment["start_frame"]),
+            (
+                dict(
+                    shot_id=shot["shot_id"],
+                    display_name=shot["display_name"],
+                    start_frame=segment["start_frame"],
+                    end_frame=segment["end_frame"],
+                )
+                for shot in package.shots
+                for segment in shot["ranges"]
+            ),
+            key=lambda segment: segment["start_frame"],
+        ),
         start_frame=package.source["playback_range"]["start_frame"],
         end_frame=package.source["playback_range"]["end_frame"],
-        display_rate=dict(zip(("numerator", "denominator"),
-                              (package.source["display_rate"][key] for key in ("numerator", "denominator")))),
+        display_rate=dict(
+            zip(
+                ("numerator", "denominator"),
+                (package.source["display_rate"][key] for key in ("numerator", "denominator")),
+            )
+        ),
         output_resolution=dict(zip(("width", "height"), plan.resolution)),
-        last_imported_at=datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        last_imported_at=datetime.now(timezone.utc)
+        .isoformat(timespec="seconds")
+        .replace("+00:00", "Z"),
         max_error_px=report.max_error_px if math.isfinite(report.max_error_px) else "Infinity",
         max_error_frame=report.display_frame,
         max_error_shot_id=report.shot_id,
@@ -549,10 +681,19 @@ def _validate_summary(summary):
     if not isinstance(summary, dict):
         return {}
     fields = {
-        "sequence_name": str, "camera_count": int, "segments": list, "start_frame": int,
-        "end_frame": int, "display_rate": dict, "output_resolution": dict,
-        "last_imported_at": str, "max_error_px": (float, int, str), "max_error_frame": int,
-        "max_error_shot_id": str, "max_error_camera": str, "approximations": list,
+        "sequence_name": str,
+        "camera_count": int,
+        "segments": list,
+        "start_frame": int,
+        "end_frame": int,
+        "display_rate": dict,
+        "output_resolution": dict,
+        "last_imported_at": str,
+        "max_error_px": (float, int, str),
+        "max_error_frame": int,
+        "max_error_shot_id": str,
+        "max_error_camera": str,
+        "approximations": list,
         "retained_shots": list,
     }
     if not all(isinstance(summary.get(key), types) for key, types in fields.items()):
@@ -561,10 +702,28 @@ def _validate_summary(summary):
         if summary["max_error_px"] != "Infinity":
             return {}
         summary["max_error_px"] = math.inf
+    for key, names in (
+        ("display_rate", ("numerator", "denominator")),
+        ("output_resolution", ("width", "height")),
+    ):
+        if not all(isinstance(summary[key].get(name), int) for name in names):
+            return {}
+    try:
+        timestamp = datetime.fromisoformat(summary["last_imported_at"].replace("Z", "+00:00"))
+    except ValueError:
+        return {}
+    if timestamp.utcoffset() != timezone.utc.utcoffset(None):
+        return {}
     for segment in summary["segments"]:
         if not isinstance(segment, dict) or not all(
-                isinstance(segment.get(key), types) for key, types in (
-                    ("shot_id", str), ("display_name", str), ("start_frame", int), ("end_frame", int))):
+            isinstance(segment.get(key), types)
+            for key, types in (
+                ("shot_id", str),
+                ("display_name", str),
+                ("start_frame", int),
+                ("end_frame", int),
+            )
+        ):
             return {}
     for key in ("approximations", "retained_shots"):
         if not all(isinstance(value, str) for value in summary[key]):
@@ -595,7 +754,9 @@ def read_imported_camera_state():
 
 def _require_top_level():
     if cmds.undoInfo(query=True, chunkName=True):
-        raise ShotPackageError(_APPLY_FAILED, "finish the open Maya undo operation before importing")
+        raise ShotPackageError(
+            _APPLY_FAILED, "finish the open Maya undo operation before importing"
+        )
 
 
 def _record_selection():
@@ -628,7 +789,9 @@ def _with_undo(action, label):
             # restores the original selection by API, which does not affect undo.
             _record_selection()
         except RuntimeError as rollback:
-            raise ShotPackageError(_ROLLBACK_FAILED, f"{error}; recovery failed: {rollback}") from rollback
+            raise ShotPackageError(
+                _ROLLBACK_FAILED, f"{error}; recovery failed: {rollback}"
+            ) from rollback
         raise
     finally:
         if not enabled:
@@ -639,8 +802,10 @@ def _preflight(package):
     _require_top_level()
     linear = cmds.currentUnit(query=True, linear=True)
     if linear != "cm":
-        raise ShotPackageError("SHOT_IMPORT_UNSUPPORTED_SCENE_UNIT",
-                               f"Maya linear unit is {linear!r}; the shot package uses centimetres")
+        raise ShotPackageError(
+            "SHOT_IMPORT_UNSUPPORTED_SCENE_UNIT",
+            f"Maya linear unit is {linear!r}; the shot package uses centimetres",
+        )
     _editable("defaultResolution")
     for plug in _RESOLUTION:
         if not cmds.getAttr(plug, settable=True) or _incoming(plug):
@@ -656,13 +821,51 @@ def _preflight(package):
     return None, {}
 
 
-def _restore_interaction(interaction, before):
+def _curve_times():
+    iterator = om.MItDependencyNodes(om.MFn.kAnimCurve)
+    curves = []
+    while not iterator.isDone():
+        node = iterator.thisNode()
+        curve = oma.MFnAnimCurve(node)
+        if curve.isTimeInput and curve.numKeys:
+            curves.append(
+                (
+                    om.MObjectHandle(node),
+                    tuple(curve.input(index) for index in range(curve.numKeys)),
+                )
+            )
+        iterator.next()
+    return curves
+
+
+def _restore_curve_times(curves):
+    # In fractional units, undoing currentUnit(updateAnimation=False) can
+    # shift the round-trip by a Maya tick. Restore the pre-import times exactly.
+    for handle, original in curves:
+        if not handle.isValid() or not handle.isAlive():
+            continue
+        curve = oma.MFnAnimCurve(handle.object())
+        if curve.numKeys != len(original):
+            raise RuntimeError(f"{curve.name()} has a different key count after undo")
+        observed = [curve.input(index).asUnits(value.unit) for index, value in enumerate(original)]
+        # Move earlier keys first when going left and later keys first when
+        # going right, leaving space even for immediately adjacent keyframes.
+        for index, value in enumerate(original):
+            if value.value < observed[index]:
+                curve.setInput(index, value)
+        for index in reversed(range(len(original))):
+            value = original[index]
+            if value.value > observed[index]:
+                curve.setInput(index, value)
+
+
+def _restore_interaction(interaction, before, curves=()):
     enabled = cmds.undoInfo(query=True, state=True)
     cmds.undoInfo(stateWithoutFlush=False)
     try:
         if before is not None:
             _delete_nodes(_added_nodes(before).values())
-        interaction.restore()
+        interaction.restore(curves)
     finally:
         cmds.undoInfo(stateWithoutFlush=enabled)
 
@@ -678,25 +881,38 @@ def import_shot_package(package_or_json_path):
     targets, retained = _camera_targets(package, plan)
     interaction = _Interaction.capture()
     before = None
+    retimed_curves = ()
 
     def apply():
+        nonlocal retimed_curves
         if not _owned_group():
             cmds.createNode("transform", name=":MtoU_Cameras", skipSelect=True)
             _mark(_GROUP, _CAMERA_OWNED)
             for attr in (*_TRANSFORM_KEYS, *_OTHER_TRANSFORM):
                 cmds.setAttr(f"{_GROUP}.{attr}", lock=True)
         if cmds.currentUnit(query=True, time=True) != plan.time_unit:
+            retimed_curves = _curve_times()
             cmds.currentUnit(time=plan.time_unit, updateAnimation=False)
         _set_render_resolution(plan.resolution, plan.pixel_aspect)
         radians = cmds.currentUnit(query=True, angle=True) == "rad"
-        cameras = {entry.shot_id: _write_camera(
-            entry, transform, shape, plan.static_camera_attributes, radians)
-                   for entry, transform, shape in targets}
+        cameras = {
+            entry.shot_id: _write_camera(
+                entry, transform, shape, plan.static_camera_attributes, radians
+            )
+            for entry, transform, shape in targets
+        }
         report = _measure(package, cameras, up_axis)
         _set_text(_GROUP, _SEQUENCE_PATH, package.source["sequence_path"])
         _set_text(_GROUP, _SHOTS_DIGEST, package.source["shots_digest"])
-        _set_text(_GROUP, _SUMMARY, json.dumps(_summary(package, plan, report, retained, targets),
-                                             ensure_ascii=False, allow_nan=False))
+        _set_text(
+            _GROUP,
+            _SUMMARY,
+            json.dumps(
+                _summary(package, plan, report, retained, targets),
+                ensure_ascii=False,
+                allow_nan=False,
+            ),
+        )
         if before is not None:
             _attach_scene(layer, added)
         interaction.restore_timeline()
@@ -708,16 +924,19 @@ def import_shot_package(package_or_json_path):
 
     try:
         if package.scene_path is not None:
-            before = {identifier for identifier, _ in _node_ids()}
-            _import_fbx(package.scene_path)
+            with _fbx_defaults():
+                before = {identifier for identifier, _ in _node_ids()}
+                _import_fbx(package.scene_path)
             added = _added_nodes(before)
             _require_geometry(added)
         report = _with_undo(apply, "MtoU Import Shot Package")
     except Exception as error:
         try:
-            _restore_interaction(interaction, before)
+            _restore_interaction(interaction, before, retimed_curves)
         except Exception as rollback:
-            raise ShotPackageError(_ROLLBACK_FAILED, f"{error}; recovery failed: {rollback}") from rollback
+            raise ShotPackageError(
+                _ROLLBACK_FAILED, f"{error}; recovery failed: {rollback}"
+            ) from rollback
         if isinstance(error, ShotPackageError):
             raise
         raise ShotPackageError(_APPLY_FAILED, str(error)) from error
@@ -727,8 +946,14 @@ def import_shot_package(package_or_json_path):
             # Do not leave a camera-stage undo that can expose a partial import.
             cmds.flushUndo()
     return ShotImportResult(
-        read_imported_camera_state(), report, retained, interaction.time_unit,
-        plan.time_unit, bool(scene_members), interaction.resolution[:2], plan.resolution,
+        read_imported_camera_state(),
+        report,
+        retained,
+        interaction.time_unit,
+        plan.time_unit,
+        bool(scene_members),
+        interaction.resolution[:2],
+        plan.resolution,
     )
 
 

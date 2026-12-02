@@ -3,21 +3,20 @@
 # Licensed under the GPL with additional terms; see NOTICE.
 """Validate an offline shot package and plan its Maya keys without a Maya host."""
 
+import hashlib
+import json
+import math
+import re
+import struct
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from fractions import Fraction
-import hashlib
-import json
-import math
 from pathlib import Path
-import re
-import struct
-import unicodedata
 
 from . import camera
 from .config import LINK_CAMERA_NAME
-
 
 SCHEMA = "mtou-shot-package/1"
 MANIFEST = "shot_package.json"
@@ -344,7 +343,8 @@ def validate_shot_package(value):
         number = _field(frame, "display_frame", path, _integer)
         identifier = _field(frame, "shot_id", path, _text)
         if number != start + index or identifier not in actual_ranges:
-            raise ShotPackageError(_FRAME_COVERAGE, f"{path} must contain the next frame and a declared shot")
+            raise ShotPackageError(
+                _FRAME_COVERAGE, f"{path} must contain the next frame and a declared shot")
         ranges = actual_ranges[identifier]
         if ranges and ranges[-1][1] + 1 == number:
             ranges[-1] = (ranges[-1][0], number)

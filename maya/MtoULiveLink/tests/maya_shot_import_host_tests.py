@@ -1,0 +1,605 @@
+# Copyright (C) 2026 Alexis-Li
+# SPDX-License-Identifier: GPL-3.0-only
+# Licensed under the GPL with additional terms; see NOTICE.
+"""Offline camera acceptance cases included by the Maya host suite."""
+
+import json
+import tempfile
+from copy import deepcopy
+from pathlib import Path
+from unittest import mock
+
+from mtou_livelink import camera_import, link_camera, shot_package
+from mtou_livelink.mayaapi import cmds, om
+from test_mtou_camera import camera_payload, gate_payload
+from test_mtou_shot_package import corpus_inputs
+
+_GROUP = "|MtoU_Cameras"
+_MASTER = f"{_GROUP}|MtoU_MasterCamera"
+_LAYER = "MtoU_Scene_Layer"
+_POSE_PLUGS = ("tx", "ty", "tz", "rx", "ry", "rz")
+_OPTICS = (
+    "focalLength",
+    "horizontalFilmAperture",
+    "verticalFilmAperture",
+    "horizontalFilmOffset",
+    "verticalFilmOffset",
+    "filmFit",
+    "lensSqueezeRatio",
+    "fStop",
+    "focusDistance",
+    "nearClipPlane",
+    "farClipPlane",
+    "displayFilmGate",
+)
+
+
+def _uuid(node):
+    return cmds.ls(node, uuid=True)[0]
+
+
+def _shape(transform):
+    return cmds.listRelatives(transform, shapes=True, type="camera", fullPath=True)[0]
+
+
+def _write(directory, manifest):
+    source, shots, frames = (manifest[key] for key in ("source", "shots", "frames"))
+    per_shot, source["shots_digest"] = shot_package._content_digests(source, shots, frames)
+    for shot in shots:
+        shot["content_digest"] = per_shot[shot["shot_id"]]
+    path = directory / shot_package.MANIFEST
+    path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def _manifest(with_scene=False):
+    case = "scene-included" if with_scene else "two-shots-with-a-returning-cut"
+    return json.loads(corpus_inputs()[case]["json"])
+
+
+def _new_scene(axis="y"):
+    cmds.file(new=True, force=True)
+    cmds.upAxis(axis=axis, rotateView=False)
+    cmds.currentUnit(linear="cm", angle="deg", time="film", updateAnimation=False)
+    cmds.undoInfo(state=True, infinity=True)
+
+
+def _user_scene():
+    cube = cmds.polyCube(name="AnimatorCube", ch=False)[0]
+    cmds.setKeyframe(cube + ".tx", time=7, value=8)
+    cmds.setKeyframe(cube + ".tx", time=21, value=23)
+    cmds.currentTime(11.25)
+    cmds.playbackOptions(minTime=3, maxTime=56, animationStartTime=-11, animationEndTime=120)
+    cmds.select(f"{cube}.vtx[1]")
+    return cube
+
+
+def _fbx_fixture(path):
+    from maya import mel
+
+    _new_scene(axis="z")
+    cmds.loadPlugin("fbxmaya", quiet=True)
+    root = cmds.createNode("transform", name="AssetRoot")
+    cube = cmds.polyCube(name="AssetMesh", width=2, height=3, depth=5, ch=False)[0]
+    cube = cmds.parent(cube, root)[0]
+    instance = cmds.instance(cube, name="AssetInstance")[0]
+    cmds.setAttr(root + ".translate", 15, -29, 136)
+    cmds.setAttr(root + ".rotate", 9, -22, 37)
+    cmds.setAttr(cube + ".translate", 2, 8, 21)
+    cmds.setAttr(cube + ".scale", 1.25, 0.65, 2.1)
+    cmds.setAttr(instance + ".translate", 6, 3, -15)
+    material = cmds.shadingNode("lambert", asShader=True, name="AssetMaterial")
+    group = cmds.sets(renderable=True, noSurfaceShader=True, name="AssetMeshSG", empty=True)
+    cmds.setAttr(material + ".color", 0.25, 0.5, 0.75, type="double3")
+    cmds.connectAttr(material + ".outColor", group + ".surfaceShader")
+    cmds.sets(cube, instance, edit=True, forceElement=group)
+    cmds.select(root)
+    mel.eval(
+        "FBXResetExport; FBXExportFileVersion -v FBX202000; "
+        "FBXExportInAscii -v false; FBXExportUpAxis z;"
+    )
+    mel.eval(f'FBXExport -f "{path.as_posix()}" -s;')
+    _new_scene()
+
+
+def _matrix(node):
+    selection = om.MSelectionList()
+    selection.add(node)
+    return tuple(round(value, 6) for value in selection.getDagPath(0).inclusiveMatrix())
+
+
+def _curve(plug):
+    return cmds.connectionInfo(plug, sourceFromDestination=True).rsplit(".", 1)[0]
+
+
+def _frames(plug):
+    return [round(frame, 5) for frame in cmds.keyframe(_curve(plug), q=True, timeChange=True) or []]
+
+
+def _values(plug):
+    return cmds.keyframe(_curve(plug), q=True, valueChange=True)
+
+
+def _owned_geometry_matrices():
+    matrices = []
+    for name in cmds.ls(dag=True, allPaths=True, long=True, type="mesh"):
+        if cmds.objExists(name + ".mtouSceneOwned"):
+            matrices.append(_matrix(name))
+    return sorted(matrices)
+
+
+def _snapshot():
+    """Read the real scene rather than relying on the importer's undo status."""
+    graph = {}
+    iterator = om.MItDependencyNodes()
+    while not iterator.isDone():
+        node = iterator.thisNode()
+        fn = om.MFnDependencyNode(node)
+        path = fn.name()
+        if node.hasFn(om.MFn.kDagNode):
+            path = sorted(entry.fullPathName() for entry in om.MFnDagNode(node).getAllPaths())
+        graph[fn.uuid().asString()] = path
+        iterator.next()
+    return {
+        "graph": graph,
+        "state": camera_import.read_imported_camera_state(),
+        "unit": cmds.currentUnit(q=True, time=True),
+        "frame": cmds.currentTime(q=True),
+        "bounds": [
+            cmds.playbackOptions(q=True, **{flag: True})
+            for flag in ("minTime", "maxTime", "animationStartTime", "animationEndTime")
+        ],
+        "selection": cmds.ls(selection=True, long=True),
+        "resolution": [
+            cmds.getAttr("defaultResolution." + name)
+            for name in (
+                "width",
+                "height",
+                "pixelAspect",
+                "deviceAspectRatio",
+                "lockDeviceAspectRatio",
+            )
+        ],
+        "user_keys": cmds.keyframe("AnimatorCube.tx", query=True, timeChange=True)
+        if cmds.objExists("AnimatorCube")
+        else None,
+        "camera_keys": _values(_shape(_MASTER) + ".focalLength")
+        if cmds.objExists(_MASTER)
+        else None,
+        "geometry": _owned_geometry_matrices(),
+        "dirty": cmds.file(q=True, modified=True),
+    }
+
+
+class ShotImportHostTests:
+    """Shared standalone host setup lives in maya_host_tests.py."""
+
+    def _shot_directory(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        return Path(temporary.name)
+
+    def _unchanged_on_refusal(self, action, code):
+        before = _snapshot()
+        with self.assertRaises(shot_package.ShotPackageError) as caught:
+            action()
+        self.assertEqual(code, caught.exception.code, str(caught.exception))
+        self.assertEqual(before, _snapshot())
+
+    def test_shot_import_keys_the_master_and_shots_without_retiming_user_animation(self):
+        _new_scene()
+        user = _user_scene()
+        directory = self._shot_directory()
+        manifest = _manifest()
+        _write(directory, manifest)
+        selection = cmds.ls(sl=True, long=True)
+        result = camera_import.import_shot_package(directory)
+        self.assertEqual(("film", "23.976fps"), (result.previous_time_unit, result.time_unit))
+        self.assertEqual("23.976fps", cmds.currentUnit(q=True, time=True))
+        self.assertEqual(result.resolution, (1920, 1080))
+        self.assertEqual([7.0, 21.0], _frames(user + ".tx"))
+        self.assertEqual(selection, cmds.ls(sl=True, long=True))
+        self.assertAlmostEqual(11.25, cmds.currentTime(q=True))
+        self.assertAlmostEqual(56, cmds.playbackOptions(q=True, maxTime=True))
+        self.assertAlmostEqual(120, cmds.playbackOptions(q=True, animationEndTime=True))
+        self.assertEqual(1920, cmds.getAttr("defaultResolution.width"))
+        self.assertEqual(1080, cmds.getAttr("defaultResolution.height"))
+        self.assertAlmostEqual(1920 / 1080, cmds.getAttr("defaultResolution.deviceAspectRatio"))
+        self.assertFalse(cmds.getAttr("defaultResolution.width", lock=True))
+
+        for transform, frames in (
+            (_MASTER, [-1, 0, 1, 2]),
+            (f"{_GROUP}|Shot_01", [-1, 0, 2]),
+            (f"{_GROUP}|Shot_02", [1]),
+        ):
+            shape = _shape(transform)
+            plugs = [f"{transform}.{attr}" for attr in _POSE_PLUGS] + [
+                f"{shape}.{attr}" for attr in _OPTICS
+            ]
+            for plug in plugs:
+                self.assertEqual(frames, _frames(plug), plug)
+                self.assertTrue(cmds.getAttr(plug, lock=True), plug)
+                for cut_end in {0, 1}.intersection(frames):
+                    self.assertEqual(
+                        ["step"],
+                        cmds.keyTangent(
+                            _curve(plug), q=True, time=(cut_end, cut_end), outTangentType=True
+                        ),
+                        plug,
+                    )
+            self.assertTrue(cmds.getAttr(shape + ".displayResolution"))
+            self.assertTrue(cmds.getAttr(shape + ".displayGateMask"))
+            self.assertFalse(cmds.getAttr(shape + ".depthOfField"))
+        self.assertTrue(cmds.getAttr(_GROUP + ".offsetParentMatrix", lock=True))
+        self.assertTrue(cmds.getAttr(_GROUP + ".scaleZ", lock=True))
+        self.assertEqual(list(om.MMatrix()), cmds.xform(_GROUP, q=True, ws=True, matrix=True))
+        master = _shape(_MASTER)
+        self.assertEqual(30, cmds.getAttr(master + ".focalLength", time=1))
+        self.assertAlmostEqual(2.8, cmds.getAttr(master + ".fStop", time=1), places=5)
+        self.assertEqual(410, cmds.getAttr(master + ".focusDistance", time=1))
+        self.assertEqual(10, cmds.getAttr(master + ".nearClipPlane", time=1))
+        self.assertEqual(75000, cmds.getAttr(master + ".farClipPlane", time=1))
+        self.assertAlmostEqual(
+            24 / 25.4, cmds.getAttr(master + ".horizontalFilmAperture", time=1), places=6
+        )
+        self.assertTrue(cmds.getAttr(master + ".displayFilmGate", time=1))
+        self.assertIn("constrained_letterbox", result.state["approximations"])
+        self.assertLess(result.checkpoint_report.max_error_px, 0.01)
+        self.assertEqual(3, result.state["camera_count"])
+        self.assertEqual(
+            [-1, 1, 2], [segment["start_frame"] for segment in result.state["segments"]]
+        )
+
+    def test_shot_import_reads_both_cameras_and_reports_mismatch_without_rejecting(self):
+        _new_scene()
+        directory = self._shot_directory()
+        manifest = _manifest()
+        path = _write(directory, manifest)
+        original = camera_import._write_camera
+
+        def change_one_camera(*args):
+            path = original(*args)
+            if args[0].shot_id == manifest["shots"][1]["shot_id"]:
+                node = path.fullPathName()
+                # This deliberately tests readback differing from the import plan.
+                plug = node + ".focalLength"
+                cmds.setAttr(plug, lock=False)
+                cmds.setKeyframe(plug, time=1, value=33)
+                cmds.setAttr(plug, lock=True)
+            return path
+
+        with mock.patch.object(camera_import, "_write_camera", side_effect=change_one_camera):
+            result = camera_import.import_shot_package(path)
+        report = result.checkpoint_report
+        self.assertTrue(report.warning)
+        self.assertGreater(report.max_error_px, 40)
+        self.assertEqual((1, "shot"), (report.display_frame, report.camera))
+        self.assertEqual(report.max_error_px, result.state["max_error_px"])
+        self.assertEqual(30, cmds.getAttr(_shape(_MASTER) + ".focalLength", time=1))
+
+    def test_shot_import_square_major_axis_and_z_up_use_the_real_camera(self):
+        _new_scene(axis="z")
+        cmds.currentUnit(angle="rad")
+        directory = self._shot_directory()
+        manifest = _manifest()
+        manifest["source"]["output_resolution"] = {"width": 1080, "height": 1080}
+        for frame in manifest["frames"]:
+            sample = frame["camera"]
+            sample.update(
+                constrain_aspect_ratio=False,
+                sensor_width_mm=36,
+                sensor_height_mm=18,
+                sensor_aspect_ratio=2,
+                rendered_aspect_ratio=1,
+                squeeze_factor=1,
+                sensor_horizontal_offset_mm=0,
+                sensor_vertical_offset_mm=0,
+                aspect_axis_constraint="MaintainMajorAxisFOV",
+                location=dict(x=20, y=-30, z=60),
+                right=dict(x=0, y=1, z=0),
+                up=dict(x=0, y=0, z=1),
+                forward=dict(x=1, y=0, z=0),
+            )
+            for key in ("output_resolution", "aperture_resolution"):
+                frame["gate"][key] = {"x": 1080, "y": 1080}
+            # Square Unreal canvases retain the vertical FOV in MajorAxis mode.
+            half_extent = 500 * 0.5 * sample["sensor_height_mm"] / sample["focal_length_mm"]
+            for point in frame["checkpoints"]:
+                ndc = point["ndc"]
+                point["world_cm"] = dict(
+                    x=520, y=-30 + half_extent * ndc["x"], z=60 + half_extent * ndc["y"]
+                )
+        result = camera_import.import_shot_package(_write(directory, manifest))
+        self.assertLess(result.checkpoint_report.max_error_px, 0.01)
+        self.assertEqual(2, cmds.getAttr(_shape(_MASTER) + ".filmFit", time=0))
+        self.assertEqual(((20.0, 30.0, 60.0),), tuple(cmds.getAttr(_MASTER + ".translate", time=0)))
+
+    def test_shot_import_updates_by_sequence_and_shot_identity_and_survives_scene_reload(self):
+        _new_scene()
+        directory = self._shot_directory()
+        manifest = _manifest()
+        path = _write(directory, manifest)
+        camera_import.import_shot_package(path)
+        kept = cmds.rename(f"{_GROUP}|Shot_01", "PreservedShot")
+        kept = cmds.ls(kept, long=True)[0]
+        removed = f"{_GROUP}|Shot_02"
+        kept_shape = _shape(kept)
+        focal_plug = kept_shape + ".focalLength"
+        curve = cmds.listConnections(focal_plug, source=True, destination=False)[0]
+        ids_before = tuple(_uuid(node) for node in (_MASTER, kept, kept_shape, removed, curve))
+        holder = cmds.createNode("network", name="ExistingShotUse")
+        cmds.addAttr(holder, longName="camera", attributeType="message")
+        cmds.connectAttr(kept + ".message", holder + ".camera")
+        cmds.addAttr(holder, longName="focalLength", attributeType="double")
+        cmds.connectAttr(curve + ".output", holder + ".focalLength")
+
+        only_shot = manifest["shots"][0]
+        only_shot.update(
+            display_name="Revised name",
+            ranges=[dict(start_frame=0, end_frame=2)],
+            start_frame=0,
+            end_frame=2,
+        )
+        manifest["source"]["playback_range"]["start_frame"] = 0
+        manifest["shots"] = [only_shot]
+        manifest["frames"] = manifest["frames"][1:]
+        for frame in manifest["frames"]:
+            frame["shot_id"] = only_shot["shot_id"]
+            frame["camera"]["focal_length_mm"] = 70.0
+        result = camera_import.import_shot_package(_write(directory, manifest))
+        self.assertEqual(3, result.state["camera_count"])
+        self.assertEqual(1, len(result.retained_shots))
+        self.assertEqual(
+            ids_before, tuple(_uuid(node) for node in (_MASTER, kept, kept_shape, removed, curve))
+        )
+        self.assertEqual([0, 1, 2], _frames(focal_plug))
+        self.assertEqual([70, 70, 70], _values(focal_plug))
+        self.assertEqual([1], _frames(_shape(removed) + ".focalLength"))
+        self.assertEqual(_uuid(kept), _uuid(cmds.listConnections(holder + ".camera")[0]))
+        self.assertEqual(_uuid(curve), _uuid(cmds.listConnections(holder + ".focalLength")[0]))
+        different_source = deepcopy(manifest)
+        different_source["source"]["sequence_path"] = "/Game/New/LS_One.LS_One"
+        self._unchanged_on_refusal(
+            lambda: camera_import.import_shot_package(_write(directory, different_source)),
+            "SHOT_IMPORT_SCENE_CONFLICT",
+        )
+
+        scene = directory / "work.ma"
+        cmds.file(rename=str(scene))
+        cmds.file(save=True, type="mayaAscii", force=True)
+        _new_scene()
+        self.assertFalse(camera_import.read_imported_camera_state()["sequence_name"])
+        cmds.file(str(scene), open=True, force=True)
+        self.assertEqual(result.state, camera_import.read_imported_camera_state())
+        self.assertEqual(
+            ids_before, tuple(_uuid(node) for node in (_MASTER, kept, kept_shape, removed, curve))
+        )
+        cmds.setAttr(_GROUP + ".mtouShotSummary", lock=False)
+        cmds.setAttr(_GROUP + ".mtouShotSummary", '{"segments":null}', type="string")
+        self.assertEqual(0, camera_import.read_imported_camera_state()["camera_count"])
+
+    def test_shot_import_preserves_real_fbx_geometry_and_limits_layer_operations_to_owned_nodes(
+        self,
+    ):
+        _new_scene()
+        directory = self._shot_directory()
+        fbx_path = directory / shot_package.SCENE_FBX
+        package = _write(directory, _manifest(with_scene=True))
+        _fbx_fixture(fbx_path)
+        from maya import mel
+
+        mel.eval("FBXResetImport;")
+        cmds.file(str(fbx_path), i=True, type="FBX")
+        manual = sorted(
+            _matrix(node) for node in cmds.ls(dag=True, allPaths=True, long=True, type="mesh")
+        )
+        self.assertEqual(2, len(manual))
+        _new_scene()
+        user = _user_scene()
+        old_root = cmds.polyCube(name="AssetRoot", ch=False)[0]
+        old_uuid = _uuid(old_root)
+        cmds.setAttr(old_root + ".tx", 821)
+        cmds.select(f"{user}.vtx[1]")
+        found = camera_import.import_shot_package(package)
+        self.assertEqual(manual, _owned_geometry_matrices())
+        self.assertTrue(found.state["has_imported_scene"])
+        self.assertFalse(found.scene_replaced)
+        self.assertEqual([f"|{user}.vtx[1]"], cmds.ls(selection=True, long=True))
+        layer_id, camera_id = _uuid(_LAYER), _uuid(_MASTER)
+        self.assertEqual(old_uuid, _uuid(old_root))
+        self.assertEqual(821, cmds.getAttr(old_root + ".tx"))
+        group = cmds.listConnections(_LAYER + ".mtouSceneNodes", type="shadingEngine")[0]
+        # Maya's GUI FBX translator can keep this link to the original
+        # default surface. It must permit layer operations and keep the shader.
+        original_shader = _uuid("standardSurface1")
+        cmds.connectAttr("standardSurface1.outColor", group + ".surfaceShader", force=True)
+        self.assertTrue(camera_import.set_imported_scene_visible(False))
+        self.assertFalse(cmds.getAttr(_LAYER + ".visibility"))
+        self.assertFalse(camera_import.read_imported_camera_state()["scene_visible"])
+        owners = {_uuid(node) for node in cmds.listConnections(_LAYER + ".mtouSceneNodes")}
+        replaced = camera_import.import_shot_package(package)
+        self.assertTrue(replaced.scene_replaced)
+        self.assertEqual(manual, _owned_geometry_matrices())
+        self.assertEqual(layer_id, _uuid(_LAYER))
+        self.assertFalse(replaced.state["scene_visible"])
+        self.assertTrue(
+            owners.isdisjoint(
+                {_uuid(node) for node in cmds.listConnections(_LAYER + ".mtouSceneNodes")}
+            )
+        )
+        packet_only = camera_import.import_shot_package(_write(directory, _manifest()))
+        self.assertTrue(packet_only.state["has_imported_scene"])
+        self.assertEqual(manual, _owned_geometry_matrices())
+        self.assertGreater(camera_import.remove_imported_scene(), 0)
+        self.assertFalse(cmds.objExists(_LAYER))
+        self.assertFalse(_owned_geometry_matrices())
+        self.assertEqual(camera_id, _uuid(_MASTER))
+        self.assertEqual(old_uuid, _uuid(old_root))
+        self.assertEqual(original_shader, _uuid("standardSurface1"))
+        self.assertTrue(cmds.objExists(user))
+
+    def test_shot_import_protects_external_nodes_and_preflight_leaves_scene_untouched(self):
+        _new_scene()
+        directory = self._shot_directory()
+        manifest = _manifest()
+        path = _write(directory, manifest)
+        _user_scene()
+        cmds.createNode("transform", name="MtoU_Cameras")
+        self.assertFalse(camera_import.read_imported_camera_state()["sequence_name"])
+        self._unchanged_on_refusal(
+            lambda: camera_import.import_shot_package(path), "SHOT_IMPORT_SCENE_CONFLICT"
+        )
+        cmds.delete(_GROUP)
+        cmds.currentUnit(linear="m")
+        self._unchanged_on_refusal(
+            lambda: camera_import.import_shot_package(path), "SHOT_IMPORT_UNSUPPORTED_SCENE_UNIT"
+        )
+        cmds.currentUnit(linear="cm")
+        cmds.setAttr("defaultResolution.width", lock=True)
+        self._unchanged_on_refusal(
+            lambda: camera_import.import_shot_package(path), "SHOT_IMPORT_SCENE_MODIFIED"
+        )
+        cmds.setAttr("defaultResolution.width", lock=False)
+        manifest["source"]["display_rate"]["numerator"] = 13
+        self._unchanged_on_refusal(
+            lambda: camera_import.import_shot_package(_write(directory, manifest)),
+            "SHOT_IMPORT_UNSUPPORTED_FPS",
+        )
+
+    def test_shot_import_scene_operations_refuse_a_user_child_connection_or_layer_member(self):
+        _new_scene()
+        directory = self._shot_directory()
+        _fbx_fixture(directory / shot_package.SCENE_FBX)
+        path = _write(directory, _manifest(with_scene=True))
+        camera_import.import_shot_package(path)
+        root = "|AssetRoot"
+        user = cmds.createNode("transform", name="AnimatorAttachment")
+        attachment = cmds.parent(user, root, relative=True)[0]
+        for action in (
+            camera_import.remove_imported_scene,
+            lambda: camera_import.import_shot_package(path),
+            lambda: camera_import.set_imported_scene_visible(False),
+        ):
+            self._unchanged_on_refusal(action, "SHOT_IMPORT_SCENE_MODIFIED")
+        cmds.parent(attachment, world=True)
+        holder = cmds.createNode("network", name="AnimatorReference")
+        cmds.addAttr(holder, longName="scene", attributeType="message")
+        cmds.connectAttr(root + ".message", holder + ".scene")
+        self._unchanged_on_refusal(
+            camera_import.remove_imported_scene, "SHOT_IMPORT_SCENE_MODIFIED"
+        )
+        cmds.disconnectAttr(root + ".message", holder + ".scene")
+        cmds.editDisplayLayerMembers(_LAYER, user, noRecurse=True)
+        self._unchanged_on_refusal(
+            camera_import.remove_imported_scene, "SHOT_IMPORT_SCENE_MODIFIED"
+        )
+        cmds.editDisplayLayerMembers("defaultLayer", user, noRecurse=True)
+        cmds.lockNode(root, lock=True)
+        self._unchanged_on_refusal(
+            camera_import.remove_imported_scene, "SHOT_IMPORT_SCENE_MODIFIED"
+        )
+        cmds.lockNode(root, lock=False)
+        self.assertGreater(camera_import.remove_imported_scene(), 0)
+        self.assertTrue(cmds.objExists(user))
+        self.assertTrue(cmds.objExists(holder))
+
+    def test_shot_import_recovers_camera_scene_and_user_state_from_native_failures(self):
+        _new_scene()
+        directory = self._shot_directory()
+        fbx_path = directory / shot_package.SCENE_FBX
+        path = _write(directory, _manifest(with_scene=True))
+        _fbx_fixture(fbx_path)
+        original_file = fbx_path.read_bytes()
+        _user_scene()
+        camera_import.import_shot_package(path)
+        camera_import.set_imported_scene_visible(False)
+        master = _shape(_MASTER)
+        holder = cmds.createNode("network", name="AnimatorCameraView")
+        cmds.addAttr(holder, longName="camera", attributeType="message")
+        cmds.connectAttr(master + ".message", holder + ".camera")
+        cmds.currentUnit(time="ntsc", updateAnimation=False)
+        cmds.currentTime(12.25)
+        cmds.file(modified=False)
+
+        with self.subTest("native translator silently returns no geometry"):
+            fbx_path.write_bytes(original_file[: len(original_file) // 2])
+            self._unchanged_on_refusal(
+                lambda: camera_import.import_shot_package(path), "SHOT_IMPORT_FBX_FAILED"
+            )
+        fbx_path.write_bytes(original_file)
+
+        def fail_after_translation(*args):
+            native_import(*args)
+            raise RuntimeError("injected after actual Maya FBX translation")
+
+        native_import = camera_import._import_fbx
+        with mock.patch.object(camera_import, "_import_fbx", side_effect=fail_after_translation):
+            self._unchanged_on_refusal(
+                lambda: camera_import.import_shot_package(path), "SHOT_IMPORT_FBX_FAILED"
+            )
+
+        def fail_after_attachment(*args):
+            native_attach(*args)
+            cmds.setAttr(master + ".focalLength", 110)
+
+        native_attach = camera_import._attach_scene
+        with mock.patch.object(camera_import, "_attach_scene", side_effect=fail_after_attachment):
+            self._unchanged_on_refusal(
+                lambda: camera_import.import_shot_package(path), "SHOT_IMPORT_APPLY_FAILED"
+            )
+        self.assertEqual(_uuid(master), _uuid(_curve(holder + ".camera")))
+        self.assertTrue(cmds.undoInfo(q=True, redoQueueEmpty=True))
+
+        def unreadable_fbx(file, *args, **kwargs):
+            if file == fbx_path:
+                raise PermissionError("test: no access to scene.fbx")
+            return original_open(file, *args, **kwargs)
+
+        original_open = Path.open
+        with mock.patch.object(Path, "open", unreadable_fbx):
+            self._unchanged_on_refusal(
+                lambda: camera_import.import_shot_package(path), "SHOT_IMPORT_FBX_FAILED"
+            )
+
+    def test_shot_import_camera_only_failure_recovers_with_undo_recording_disabled(self):
+        _new_scene()
+        directory = self._shot_directory()
+        path = _write(directory, _manifest())
+        _user_scene()
+        camera_import.import_shot_package(path)
+        cmds.currentUnit(time="ntsc", updateAnimation=False)
+        cmds.currentTime(13.125)
+        cmds.undoInfo(stateWithoutFlush=False)
+        self.addCleanup(lambda: cmds.undoInfo(stateWithoutFlush=True))
+        cmds.file(modified=False)
+        native_measure = camera_import._measure
+
+        def fail_after_measure(*args):
+            native_measure(*args)
+            cmds.setAttr(_shape(_MASTER) + ".focalLength", 99)
+
+        with mock.patch.object(camera_import, "_measure", side_effect=fail_after_measure):
+            self._unchanged_on_refusal(
+                lambda: camera_import.import_shot_package(path), "SHOT_IMPORT_APPLY_FAILED"
+            )
+        self.assertFalse(cmds.undoInfo(q=True, state=True))
+        self.assertTrue(cmds.undoInfo(q=True, redoQueueEmpty=True))
+
+    def test_shot_import_and_existing_linkage_do_not_change_each_others_cameras(self):
+        _new_scene()
+        directory = self._shot_directory()
+        path = _write(directory, _manifest())
+        camera_import.import_shot_package(path)
+        state = camera_import.read_imported_camera_state()
+        master = (_uuid(_MASTER), _uuid(_shape(_MASTER)))
+        keys = _values(_shape(_MASTER) + ".focalLength")
+        link = link_camera.LinkCamera()
+        link_state = link.capture_state()
+        link.apply(camera_payload(), gate_payload())
+        self.assertTrue(cmds.objExists(link.name))
+        self.assertEqual([], link.restore_state(link_state))
+        self.assertFalse(cmds.objExists(link.name))
+        self.assertEqual(master, (_uuid(_MASTER), _uuid(_shape(_MASTER))))
+        self.assertEqual(keys, _values(_shape(_MASTER) + ".focalLength"))
+        self.assertEqual(state, camera_import.read_imported_camera_state())
+        self.assertEqual(1920, cmds.getAttr("defaultResolution.width"))
