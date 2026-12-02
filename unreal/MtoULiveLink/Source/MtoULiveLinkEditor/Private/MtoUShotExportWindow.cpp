@@ -675,9 +675,12 @@ void MtoUShotExportWindow::RegisterSequencerToolbar()
         }
         FToolMenuSection& Section = Toolbar->FindOrAddSection("MtoUShotExport");
         Section.AddEntry(FToolMenuEntry::InitToolBarButton("MtoUExportShotPackage",
-            FUIAction(FExecuteAction::CreateLambda([WeakSequencer = Context->WeakSequencer]()
+            FToolUIAction(FToolMenuExecuteAction::CreateLambda([](const FToolMenuContext& ActionContext)
             {
-                Open(WeakSequencer.Pin());
+                if (const USequencerToolMenuContext* ActionSequencer = ActionContext.FindContext<USequencerToolMenuContext>())
+                {
+                    Open(ActionSequencer->WeakSequencer.Pin());
+                }
             })),
             ExportTitle, LOCTEXT("ToolbarTooltip", "逐帧导出当前 Level Sequence 的镜头，可选附带场景。"),
             FSlateIcon(FAppStyle::GetAppStyleSetName(), "Icons.Toolbar.Export")));
