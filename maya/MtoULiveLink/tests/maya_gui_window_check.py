@@ -285,14 +285,18 @@ def _in_maya():
         assert cmds.objExists(group + "|MtoU_MasterCamera") and cmds.objExists("|" + mesh)
         assert cmds.getAttr(layer + ".visibility")
         assert cmds.currentTime(query=True) == 13
-        report = gui.control(panel, "cameraImportResult").text()
+        report_field = gui.control(panel, "cameraImportResult")
+        report = report_field.toPlainText()
         assert "24 → 23.976" in report and "640 × 480 → 1920 × 1080" in report, report
+        yield wait("complete import report fits its text", lambda:
+                        report_field.height() >= report_field.document().size().height())
         assert "最大画框偏差" in report and "画面近似项" in report, report
         result["camera_import"] = camera
         result["camera_image"] = gui.save_image(panel, evidence / "camera-import.png")
 
+        stage("hide the imported scene from the camera page")
         gui.click(panel, "toggleImportedSceneButton")
-        assert not cmds.getAttr(layer + ".visibility")
+        assert not cmds.getAttr(layer + ".visibility"), controller.snapshot()["diagnostic"]
         assert gui.control(panel, "toggleImportedSceneButton").text() == "显示导入场景"
         confirm_removal(False)
         assert cmds.objExists(layer) and cmds.objExists("|" + mesh)
@@ -317,9 +321,9 @@ def _in_maya():
         assert controller.snapshot()["camera_import"]["sequence_name"] == camera["sequence_name"]
         assert not cmds.getAttr(layer + ".visibility")
         gui.click(panel, "toggleImportedSceneButton")
-        assert cmds.getAttr(layer + ".visibility")
+        assert cmds.getAttr(layer + ".visibility"), controller.snapshot()["diagnostic"]
         confirm_removal(True)
-        assert not cmds.objExists(layer) and not cmds.objExists("|" + mesh)
+        assert not cmds.objExists(layer) and not cmds.objExists("|" + mesh), controller.snapshot()["diagnostic"]
         assert cmds.objExists(group)
         assert not gui.control(panel, "removeImportedSceneButton").isVisible()
 
@@ -332,7 +336,8 @@ def _in_maya():
         warning = controller.snapshot()["diagnostic"]
         assert warning["operation"] == "camera_import" and warning["outcome"] == "warning", warning
         report = gui.control(panel, "cameraImportResult")
-        assert report.property("tone") == "amber" and "超过 2 px" in report.text(), report.text()
+        assert report.property("tone") == "amber" and "超过 2 px" in report.toPlainText()
+        yield wait("warning report fits its text", lambda: report.height() >= report.document().size().height())
         result["camera_warning"] = warning
         result["camera_warning_image"] = gui.save_image(panel, evidence / "camera-import-warning.png")
         yield from close_panel(imported["nodes"])

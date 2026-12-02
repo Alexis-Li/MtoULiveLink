@@ -247,8 +247,7 @@ class PanelWindow(QtWidgets.QDialog):
         self._remove_scene = button(text("remove_imported_scene"), "removeImportedSceneButton",
                                     c.remove_imported_scene, "ghost")
         camera.addLayout(row(self._toggle_scene, self._remove_scene, None))
-        self._camera_result = label(name="cameraImportResult", tone="dim", wrap=True)
-        self._camera_result.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self._camera_result = named(WrappingNote(), "cameraImportResult")
         camera.addWidget(self._camera_result)
         page.addWidget(frame)
 
@@ -542,7 +541,8 @@ class PanelWindow(QtWidgets.QDialog):
             result = "\n".join(filter(None, (camera_retained_text(camera.get("retained_shots")),
                                              camera_quality_text(camera))))
             tone = "amber" if camera_checkpoint_warning(camera) else "dim"
-        self._camera_result.setText(result)
+        if self._camera_result.toPlainText() != result:
+            self._camera_result.setPlainText(result)
         self._camera_result.setVisible(bool(result))
         refresh_style(self._camera_result, "tone", tone)
         active = state["mode"] == LINKAGE_MODE
