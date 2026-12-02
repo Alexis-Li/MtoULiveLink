@@ -89,14 +89,13 @@ bool FMtoUShotSceneFbxTest::RunTest(const FString& Parameters)
         GEditor->SelectNone(false, true, false);
     };
 
+    ABrush* Brush = World->SpawnBrush();
+    Brush->SetActorLabel(TEXT("UncheckedBsp"));
     UCubeBuilder* BrushBuilder = NewObject<UCubeBuilder>();
-    if (!TestTrue(TEXT("Build BSP fixture"), BrushBuilder->Build(World, World->GetDefaultBrush())))
+    if (!TestTrue(TEXT("Build BSP fixture"), BrushBuilder->Build(World, Brush)))
     {
         return false;
     }
-    ABrush* Brush = World->SpawnBrush();
-    Brush->SetActorLabel(TEXT("UncheckedBsp"));
-    GEditor->csgCopyBrush(Brush, World->GetDefaultBrush(), 0, RF_Transactional, true, true);
     Brush->BrushType = Brush_Add;
     UModel* Model = World->GetModel();
     GEditor->bspBrushCSG(Brush, Model, 0, Brush_Add, CSG_Add, true, true, true, false);
