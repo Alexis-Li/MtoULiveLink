@@ -67,15 +67,15 @@ TSharedPtr<WidgetType> FindExportWidget(const TSharedRef<SWidget>& Root, const F
     return nullptr;
 }
 
-TSharedPtr<SWindow> FindExportWindow(const TSharedRef<SWindow>& Root)
+TSharedPtr<SWindow> FindExportWindow(const TSharedRef<SWindow>& Root, const SWindow* Excluded)
 {
-    if (FindExportWidget<SButton>(Root->GetContent(), "MtoUShotPublish"))
+    if (&Root.Get() != Excluded && FindExportWidget<SButton>(Root->GetContent(), "MtoUShotPublish"))
     {
         return Root;
     }
     for (const TSharedRef<SWindow>& Child : Root->GetChildWindows())
     {
-        if (TSharedPtr<SWindow> Window = FindExportWindow(Child))
+        if (TSharedPtr<SWindow> Window = FindExportWindow(Child, Excluded))
         {
             return Window;
         }
@@ -83,11 +83,11 @@ TSharedPtr<SWindow> FindExportWindow(const TSharedRef<SWindow>& Root)
     return nullptr;
 }
 
-TSharedPtr<SWindow> FindExportWindow()
+TSharedPtr<SWindow> FindExportWindow(const SWindow* Excluded = nullptr)
 {
     for (const TSharedRef<SWindow>& Root : FSlateApplication::Get().GetInteractiveTopLevelWindows())
     {
-        if (TSharedPtr<SWindow> Window = FindExportWindow(Root))
+        if (TSharedPtr<SWindow> Window = FindExportWindow(Root, Excluded))
         {
             return Window;
         }
@@ -294,7 +294,7 @@ bool ExerciseWindow(FAutomationTestBase& Test, bool bDesktop)
 
     Export->SimulateClick();
     const FString Summary = Result->GetText().ToString();
-    Test.TestTrue(FString::Printf(TEXT("Export success describes shots, frames, rate and directory (%s)"), *Summary),
+    const bool bSucceeded = Test.TestTrue(FString::Printf(TEXT("Export success describes shots, frames, rate and directory (%s)"), *Summary),
         Summary.Contains(TEXT("已导出 1 个镜头")) && Summary.Contains(TEXT("2–4"))
         && Summary.Contains(TEXT("24000/1001")) && Summary.Contains(PackageDirectory));
     FMtoUShotPackageData Data;
@@ -315,7 +315,7 @@ bool ExerciseWindow(FAutomationTestBase& Test, bool bDesktop)
     Test.TestFalse(TEXT("Sequence package stays clean"), AssetPackage->IsDirty());
 
     FString Screenshot;
-    if (bDesktop && FParse::Value(FCommandLine::Get(), TEXT("MtoUShotExportScreenshot="), Screenshot))
+    if (bDesktop && bSucceeded && FParse::Value(FCommandLine::Get(), TEXT("MtoUShotExportScreenshot="), Screenshot))
     {
         Search->SetText(FText::GetEmpty());
         Window->SlatePrepass();
@@ -349,10 +349,9 @@ bool ExerciseWindow(FAutomationTestBase& Test, bool bDesktop)
     TSharedPtr<SWidget> Reopened;
     if (bDesktop)
     {
-        FSlateApplication::Get().DestroyWindowImmediately(Window.ToSharedRef());
-        Window.Reset();
+        MtoUShotExportWindow::Close();
         PanelButton->SimulateClick();
-        if (const TSharedPtr<SWindow> ReopenedWindow = FindExportWindow())
+        if (const TSharedPtr<SWindow> ReopenedWindow = FindExportWindow(Window.Get()))
         {
             Reopened = ReopenedWindow->GetContent();
         }
