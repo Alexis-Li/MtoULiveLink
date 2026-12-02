@@ -74,12 +74,12 @@ def _user_scene():
     return cube
 
 
-def _fbx_fixture(path):
+def _fbx_fixture(path, root_name="AssetRoot"):
     from maya import mel
 
     _new_scene(axis="z")
     cmds.loadPlugin("fbxmaya", quiet=True)
-    root = cmds.createNode("transform", name="AssetRoot")
+    root = cmds.createNode("transform", name=root_name)
     cube = cmds.polyCube(name="AssetMesh", width=2, height=3, depth=5, ch=False)[0]
     cube = cmds.parent(cube, root)[0]
     instance = cmds.instance(cube, name="AssetInstance")[0]
@@ -185,6 +185,7 @@ class ShotImportHostTests:
             action()
         self.assertEqual(code, caught.exception.code, str(caught.exception))
         self.assertEqual(before, _snapshot())
+        return caught.exception.detail
 
     def test_shot_import_keys_the_master_and_shots_without_retiming_user_animation(self):
         _new_scene()
@@ -467,6 +468,137 @@ class ShotImportHostTests:
             lambda: camera_import.import_shot_package(_write(directory, manifest)),
             "SHOT_IMPORT_UNSUPPORTED_FPS",
         )
+
+    def test_shot_import_rolls_back_when_fbx_occupies_the_camera_group_path(self):
+        directory = self._shot_directory()
+        _fbx_fixture(directory / shot_package.SCENE_FBX, root_name=_GROUP[1:])
+        path = _write(directory, _manifest(with_scene=True))
+        _user_scene()
+        cmds.file(modified=False)
+        native_import = camera_import._import_fbx
+
+        def import_with_conflict(fbx_path):
+            native_import(fbx_path)
+            self.assertEqual("transform", cmds.nodeType(_GROUP))
+            self.assertFalse(cmds.objExists(_GROUP + ".mtouShotPackageOwned"))
+            self.assertNotEqual(tuple(om.MMatrix()), _matrix(_GROUP))
+
+        with mock.patch.object(camera_import, "_import_fbx", side_effect=import_with_conflict):
+            detail = self._unchanged_on_refusal(
+                lambda: camera_import.import_shot_package(path), "SHOT_IMPORT_SCENE_CONFLICT"
+            )
+        self.assertIn(_GROUP, detail)
+        self.assertFalse(cmds.objExists(_GROUP))
+        self.assertFalse(cmds.objExists(_LAYER))
+
+    def test_shot_import_rejects_the_actual_group_name_returned_by_maya_if_it_differs(self):
+        _new_scene()
+        directory = self._shot_directory()
+        path = _write(directory, _manifest())
+        native_create = cmds.createNode
+
+        def occupy_group_name(node_type, **kwargs):
+            if kwargs.get("name") == ":" + _GROUP[1:]:
+                native_create("transform", name=_GROUP[1:], skipSelect=True)
+                created = native_create(node_type, **kwargs)
+                self.assertEqual("MtoU_Cameras1", created)
+                return created
+            return native_create(node_type, **kwargs)
+
+        with mock.patch.object(cmds, "createNode", side_effect=occupy_group_name):
+            detail = self._unchanged_on_refusal(
+                lambda: camera_import.import_shot_package(path), "SHOT_IMPORT_SCENE_CONFLICT"
+            )
+        self.assertIn("|MtoU_Cameras1", detail)
+
+    def test_shot_reimport_refuses_external_edits_to_locked_static_camera_transforms(self):
+        _new_scene()
+        directory = self._shot_directory()
+        path = _write(directory, _manifest())
+        _user_scene()
+        camera_import.import_shot_package(path)
+        offset = list(om.MMatrix())
+        offset[12] = 100.0
+        shot = f"{_GROUP}|Shot_01"
+        for plug, edited, default, options, relock in (
+            (shot + ".rotateOrder", (2,), (0,), {}, True),
+            (shot + ".offsetParentMatrix", offset, list(om.MMatrix()), {"type": "matrix"}, True),
+            (_MASTER + ".scaleX", (), (), {}, False),
+            (_GROUP + ".rotatePivotY", (), (), {}, False),
+        ):
+            with self.subTest(plug=plug):
+                try:
+                    cmds.setAttr(plug, lock=False)
+                    if edited:
+                        cmds.setAttr(plug, *edited, **options)
+                    if relock:
+                        cmds.setAttr(plug, lock=True)
+                    before = (cmds.getAttr(plug), cmds.getAttr(plug, lock=True))
+                    detail = self._unchanged_on_refusal(
+                        lambda: camera_import.import_shot_package(path),
+                        "SHOT_IMPORT_SCENE_MODIFIED",
+                    )
+                    self.assertIn(plug, detail)
+                    self.assertEqual(before, (cmds.getAttr(plug), cmds.getAttr(plug, lock=True)))
+                finally:
+                    cmds.setAttr(plug, lock=False)
+                    if default:
+                        cmds.setAttr(plug, *default, **options)
+                    cmds.setAttr(plug, lock=True)
+
+    def test_shot_reimport_refuses_a_moved_camera_and_keeps_its_external_connection(self):
+        _new_scene()
+        directory = self._shot_directory()
+        path = _write(directory, _manifest())
+        _user_scene()
+        camera_import.import_shot_package(path)
+        shot = f"{_GROUP}|Shot_01"
+        shape, identity = _shape(shot), _uuid(shot)
+        holder = cmds.createNode("network", name="AnimatorShotUse")
+        cmds.addAttr(holder, longName="camera", attributeType="message")
+        cmds.connectAttr(shape + ".message", holder + ".camera")
+        shape_id = _uuid(shape)
+        parent = cmds.createNode("transform", name="AnimatorCameras")
+        cmds.parent(shot, parent, relative=True)
+        moved = f"|{parent}|Shot_01"
+        detail = self._unchanged_on_refusal(
+            lambda: camera_import.import_shot_package(path), "SHOT_IMPORT_SCENE_MODIFIED"
+        )
+        self.assertIn(moved, detail)
+        self.assertEqual(identity, _uuid(moved))
+        self.assertEqual(shape_id, _uuid(_curve(holder + ".camera")))
+        self.assertFalse(cmds.objExists(shot))
+
+    def test_renamed_imported_display_layer_controls_replacement_visibility_and_removal(self):
+        directory = self._shot_directory()
+        _fbx_fixture(directory / shot_package.SCENE_FBX)
+        path = _write(directory, _manifest(with_scene=True))
+        camera_import.import_shot_package(path)
+        renamed = cmds.rename(_LAYER, "AnimatorSceneLayer")
+        identity = _uuid(renamed)
+        geometry = _owned_geometry_matrices()
+        members = {_uuid(node) for node in cmds.listConnections(renamed + ".mtouSceneNodes")}
+        self.assertTrue(camera_import.read_imported_camera_state()["has_imported_scene"])
+        self.assertTrue(camera_import.set_imported_scene_visible(False))
+        self.assertFalse(cmds.getAttr(renamed + ".visibility"))
+        self.assertFalse(camera_import.read_imported_camera_state()["scene_visible"])
+        replaced = camera_import.import_shot_package(path)
+        self.assertTrue(replaced.scene_replaced)
+        self.assertFalse(replaced.state["scene_visible"])
+        self.assertEqual(geometry, _owned_geometry_matrices())
+        self.assertEqual(identity, _uuid(renamed))
+        self.assertFalse(cmds.objExists(_LAYER))
+        self.assertTrue(
+            members.isdisjoint(
+                _uuid(node) for node in cmds.listConnections(renamed + ".mtouSceneNodes")
+            )
+        )
+        self.assertTrue(camera_import.set_imported_scene_visible(True))
+        self.assertTrue(cmds.getAttr(renamed + ".visibility"))
+        self.assertGreater(camera_import.remove_imported_scene(), 0)
+        self.assertFalse(cmds.objExists(renamed))
+        self.assertFalse(_owned_geometry_matrices())
+        self.assertTrue(cmds.objExists(_MASTER))
 
     def test_shot_import_scene_operations_refuse_a_user_child_connection_or_layer_member(self):
         _new_scene()

@@ -108,6 +108,7 @@ class Controller:
         self._status = ""
         self._cache_status = ""
         self._camera_import = {}
+        self._show_camera_result = True
         self._pending_connect_attempt = None
         self._pending_secondary_removal = None
         self._cache_attempt = None
@@ -133,6 +134,8 @@ class Controller:
         self._maya_version = cmds.about(version=True)
         self._preferences = ScenePreferences(cmds.internalVar(userPrefDir=True))
         self._script_jobs.append(cmds.scriptJob(event=["timeUnitChanged", self._on_time_unit_changed]))
+        for event in ("Undo", "Redo"):
+            self._script_jobs.append(cmds.scriptJob(event=[event, self._on_undo_redo]))
         messages = getattr(om, "MSceneMessage", None)
         if messages is not None:
             self._maya_exit_callback = messages.addCallback(messages.kMayaExiting, self._on_maya_exiting)
@@ -193,6 +196,7 @@ class Controller:
             except (RuntimeError, ValueError, TypeError):
                 pass
         linkage = self.linkage_status()
+        diagnostic = self._diagnostics.latest
         return MappingProxyType({
             "connection": "reconnecting" if self._restart is not None else self._connection,
             "status": self._status, "mode": linkage["mode"],
@@ -208,7 +212,8 @@ class Controller:
             "settings": self.settings, "cache": self._cached_view,
             "cache_status": self._cache_status, "linkage": linkage,
             "camera_import": deepcopy(self._camera_import),
-            "diagnostic": self._diagnostics.latest,
+            "camera_diagnostic": diagnostic if self._show_camera_result else {},
+            "diagnostic": diagnostic,
             "connection_difference": dict(self._difference) if self._difference else None,
             "versions": {
                 "maya_host": self._maya_version,
@@ -439,7 +444,16 @@ class Controller:
     def _refresh_camera_import(self):
         from .camera_import import read_imported_camera_state
 
-        self._camera_import = read_imported_camera_state()
+        state = read_imported_camera_state()
+        changed = state != self._camera_import
+        self._camera_import = state
+        return changed
+
+    def _on_undo_redo(self, *unused):
+        if not self.closed and self._refresh_camera_import():
+            # The last operation's result stays in Diagnostics after history changes the scene.
+            self._show_camera_result = False
+            self._publish()
 
     def _camera_import_block_reason(self):
         return text("camera_import_linkage_busy") if self._linkage_active() else ""
@@ -448,6 +462,7 @@ class Controller:
         """Import an offline camera package into the current Maya scene."""
         if self.closed:
             return
+        self._show_camera_result = True
         if self._camera_import_block_reason():
             self._show_error(make_diagnostic("SHOT_IMPORT_LINKAGE_ACTIVE"), operation="camera_import")
             return
@@ -476,6 +491,7 @@ class Controller:
         try:
             set_imported_scene_visible(not self._camera_import["scene_visible"])
         except ShotPackageError as error:
+            self._show_camera_result = True
             self._show_error(make_diagnostic(error.code, details=error.detail), operation="camera_scene_visibility")
             return
         self._refresh_camera_import()
@@ -492,6 +508,7 @@ class Controller:
 
         from .camera_import import remove_imported_scene
 
+        self._show_camera_result = True
         try:
             removed = remove_imported_scene()
         except ShotPackageError as error:

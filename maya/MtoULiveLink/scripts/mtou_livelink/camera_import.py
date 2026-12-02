@@ -47,32 +47,39 @@ _ROLLBACK_FAILED = "SHOT_IMPORT_ROLLBACK_FAILED"
 _TRANSLATION = ("translateX", "translateY", "translateZ")
 _ROTATION = ("rotateX", "rotateY", "rotateZ")
 _TRANSFORM_KEYS = _TRANSLATION + _ROTATION
-_OTHER_TRANSFORM = (
-    "rotateOrder",
-    "inheritsTransform",
-    "offsetParentMatrix",
-    "scaleX",
-    "scaleY",
-    "scaleZ",
-    "shearXY",
-    "shearXZ",
-    "shearYZ",
-    "rotateAxisX",
-    "rotateAxisY",
-    "rotateAxisZ",
-    "rotatePivotX",
-    "rotatePivotY",
-    "rotatePivotZ",
-    "rotatePivotTranslateX",
-    "rotatePivotTranslateY",
-    "rotatePivotTranslateZ",
-    "scalePivotX",
-    "scalePivotY",
-    "scalePivotZ",
-    "scalePivotTranslateX",
-    "scalePivotTranslateY",
-    "scalePivotTranslateZ",
+_IDENTITY_MATRIX = (
+    1, 0, 0, 0,
+    0, 1, 0, 0,
+    0, 0, 1, 0,
+    0, 0, 0, 1,
 )
+_STATIC_TRANSFORM = {
+    "rotateOrder": 0,
+    "inheritsTransform": True,
+    "offsetParentMatrix": _IDENTITY_MATRIX,
+    "scaleX": 1,
+    "scaleY": 1,
+    "scaleZ": 1,
+    "shearXY": 0,
+    "shearXZ": 0,
+    "shearYZ": 0,
+    "rotateAxisX": 0,
+    "rotateAxisY": 0,
+    "rotateAxisZ": 0,
+    "rotatePivotX": 0,
+    "rotatePivotY": 0,
+    "rotatePivotZ": 0,
+    "rotatePivotTranslateX": 0,
+    "rotatePivotTranslateY": 0,
+    "rotatePivotTranslateZ": 0,
+    "scalePivotX": 0,
+    "scalePivotY": 0,
+    "scalePivotZ": 0,
+    "scalePivotTranslateX": 0,
+    "scalePivotTranslateY": 0,
+    "scalePivotTranslateZ": 0,
+}
+_GROUP_TRANSFORM = {**dict.fromkeys(_TRANSFORM_KEYS, 0), **_STATIC_TRANSFORM}
 _SHAPE_KEYS = (
     "focalLength",
     "horizontalFilmAperture",
@@ -238,6 +245,7 @@ def _camera_inventory(package):
         raise ShotPackageError(
             _CONFLICT, "the existing cameras come from a different Unreal sequence"
         )
+    _check_static_transform(_GROUP, _GROUP_TRANSFORM)
     if len(_paths(_dag_path(_GROUP).node())) != 1 or not _dag_path(
         _GROUP
     ).inclusiveMatrix().isEquivalent(om.MMatrix(), 1e-10):
@@ -260,15 +268,33 @@ def _incoming(plug):
     return cmds.connectionInfo(plug, sourceFromDestination=True) or ""
 
 
-def _checked_camera(transform, setup):
-    _editable(transform)
-    shapes = [
+def _check_static_transform(node, attributes):
+    for attr, expected in attributes.items():
+        plug = f"{node}.{attr}"
+        if _incoming(plug):
+            raise ShotPackageError(_MODIFIED, f"{plug} is driven by a scene connection")
+        if not cmds.getAttr(plug, lock=True):
+            raise ShotPackageError(_MODIFIED, f"{plug} was unlocked")
+        actual = cmds.getAttr(plug)
+        if attr == "offsetParentMatrix":
+            actual = tuple(actual)
+        if actual != expected:
+            raise ShotPackageError(_MODIFIED, f"{plug} differs from its imported value")
+
+
+def _owned_camera_shapes(transform):
+    return [
         shape
         for shape in (
             cmds.listRelatives(transform, shapes=True, fullPath=True, type="camera") or []
         )
         if _has_marker(shape, _CAMERA_OWNED)
     ]
+
+
+def _checked_camera(transform, setup):
+    _editable(transform)
+    shapes = _owned_camera_shapes(transform)
     if (
         len(shapes) != 1
         or len(_paths(_dag_path(transform).node())) != 1
@@ -277,11 +303,11 @@ def _checked_camera(transform, setup):
         raise ShotPackageError(_MODIFIED, f"{transform} has an altered or instanced camera shape")
     shape = shapes[0]
     _editable(shape)
-    for node, attrs in ((transform, _OTHER_TRANSFORM), (shape, setup)):
-        for attr in attrs:
-            plug = f"{node}.{attr}"
-            if _incoming(plug):
-                raise ShotPackageError(_MODIFIED, f"{plug} is driven by a scene connection")
+    _check_static_transform(transform, _STATIC_TRANSFORM)
+    for attr in setup:
+        plug = f"{shape}.{attr}"
+        if _incoming(plug):
+            raise ShotPackageError(_MODIFIED, f"{plug} is driven by a scene connection")
     for node, attributes in ((transform, _TRANSFORM_KEYS), (shape, _SHAPE_KEYS)):
         for attr in attributes:
             plug = f"{node}.{attr}"
@@ -303,6 +329,15 @@ def _camera_targets(package, plan):
     planned = (plan.master, *plan.shots)
     reserved = {entry.name for entry in planned}
     active_ids = {entry.shot_id for entry in planned}
+    identified = cmds.ls(f"*.{_SHOT_ID}", objectsOnly=True, recursive=True, long=True) or []
+    for node in identified:
+        if (
+            node.rsplit("|", 1)[0] != _GROUP
+            and _has_marker(node, _CAMERA_OWNED)
+            and _text(node, _SHOT_ID) in active_ids
+            and not cmds.referenceQuery(node, isNodeReferenced=True)
+        ):
+            raise ShotPackageError(_MODIFIED, f"{node} must remain directly under {_GROUP}")
     result = []
     for entry in planned:
         if entry.shot_id in existing:
@@ -335,7 +370,7 @@ def _create_camera(path):
     shape = f"{path}|{shape_name.rsplit('|', 1)[-1]}"
     for node in (path, shape):
         _mark(node, _CAMERA_OWNED)
-    for attr in _OTHER_TRANSFORM:
+    for attr in _STATIC_TRANSFORM:
         cmds.setAttr(f"{path}.{attr}", lock=True)
     return shape
 
@@ -441,15 +476,16 @@ def _set_render_resolution(resolution, pixel_aspect):
 
 
 def _owned_layer(strict=False):
-    if not cmds.objExists(_LAYER):
-        return None
-    if (
-        cmds.nodeType(_LAYER) == "displayLayer"
-        and _has_marker(_LAYER, _SCENE_OWNED)
-        and cmds.attributeQuery(_SCENE_MEMBERS, node=_LAYER, exists=True)
-    ):
-        return _dependency(_LAYER)
-    if strict:
+    owned = [
+        name for name in cmds.ls(type="displayLayer") or []
+        if _has_marker(name, _SCENE_OWNED)
+        and cmds.attributeQuery(_SCENE_MEMBERS, node=name, exists=True)
+    ]
+    if len(owned) == 1:
+        return _dependency(owned[0])
+    if strict and owned:
+        raise ShotPackageError(_MODIFIED, f"multiple imported scene layers: {', '.join(owned)}")
+    if strict and cmds.objExists(_LAYER):
         raise ShotPackageError(_CONFLICT, f"{_LAYER[1:]} already belongs to the scene")
     return None
 
@@ -515,7 +551,6 @@ def _is_default_scene_connection(local, remote):
 def _protect_scene(layer, members):
     if layer is None:
         return
-    _editable(_LAYER)
     permitted = {*members, _id(layer.object())}
     for node in (layer.object(), *members.values()):
         name = _name(node)
@@ -600,10 +635,11 @@ def _delete_nodes(nodes):
 
 def _attach_scene(layer, added):
     if layer is None:
-        cmds.createDisplayLayer(name=_LAYER, empty=True)
-        _mark(_LAYER, _SCENE_OWNED)
-        cmds.addAttr(_LAYER, longName=_SCENE_MEMBERS, attributeType="message", multi=True)
-        layer = _dependency(_LAYER)
+        name = cmds.createDisplayLayer(name=_LAYER, empty=True)
+        _mark(name, _SCENE_OWNED)
+        cmds.addAttr(name, longName=_SCENE_MEMBERS, attributeType="message", multi=True)
+        layer = _dependency(name)
+    layer_name = layer.name()
     array = layer.findPlug(_SCENE_MEMBERS, False)
     occupied = {
         index
@@ -615,10 +651,10 @@ def _attach_scene(layer, added):
     for index, node in zip(indices, added.values()):
         name = _name(node)
         _mark(name, _SCENE_OWNED)
-        cmds.connectAttr(f"{name}.message", f"{_LAYER}.{_SCENE_MEMBERS}[{index}]")
+        cmds.connectAttr(f"{name}.message", f"{layer_name}.{_SCENE_MEMBERS}[{index}]")
         roots.extend(path.fullPathName() for path in _paths(node) if path.length() == 1)
     if roots:
-        cmds.editDisplayLayerMembers(_LAYER, *roots, noRecurse=True)
+        cmds.editDisplayLayerMembers(layer_name, *roots, noRecurse=True)
 
 
 def _empty_state():
@@ -644,10 +680,9 @@ def _empty_state():
     )
 
 
-def _summary(package, plan, report, retained, targets):
+def _summary(package, plan, report, retained):
     return dict(
         sequence_name=package.source["sequence_name"],
-        camera_count=len(targets) + len(retained),
         segments=sorted(
             (
                 dict(
@@ -687,7 +722,6 @@ def _validate_summary(summary):
         return {}
     fields = {
         "sequence_name": str,
-        "camera_count": int,
         "segments": list,
         "start_frame": int,
         "end_frame": int,
@@ -748,12 +782,19 @@ def read_imported_camera_state():
                 state.update(summary)
                 state["sequence_path"] = _text(_GROUP, _SEQUENCE_PATH)
                 state["shots_digest"] = _text(_GROUP, _SHOTS_DIGEST)
+                state["camera_count"] = sum(
+                    bool(_owned_camera_shapes(node))
+                    for node in cmds.listRelatives(
+                        _GROUP, children=True, fullPath=True, type="transform"
+                    ) or []
+                    if _has_marker(node, _CAMERA_OWNED)
+                )
         except (ValueError, TypeError, RuntimeError):
             state = _empty_state()
     layer = _owned_layer()
     if layer is not None and _layer_members(layer):
         state["has_imported_scene"] = True
-        state["scene_visible"] = bool(cmds.getAttr(f"{_LAYER}.visibility"))
+        state["scene_visible"] = bool(cmds.getAttr(f"{layer.name()}.visibility"))
     return state
 
 
@@ -884,17 +925,28 @@ def import_shot_package(package_or_json_path):
     plan = build_import_plan(package, up_axis=up_axis)
     layer, scene_members = _preflight(package)
     targets, retained = _camera_targets(package, plan)
+    group = _dag_path(_GROUP).node() if _owned_group() else None
     interaction = _Interaction.capture()
     before = None
     retimed_curves = ()
 
     def apply():
         nonlocal retimed_curves
-        if not _owned_group():
-            cmds.createNode("transform", name=":MtoU_Cameras", skipSelect=True)
-            _mark(_GROUP, _CAMERA_OWNED)
-            for attr in (*_TRANSFORM_KEYS, *_OTHER_TRANSFORM):
-                cmds.setAttr(f"{_GROUP}.{attr}", lock=True)
+        group_exists = cmds.objExists(_GROUP)
+        if group_exists != (group is not None) or (
+            group_exists and _dag_path(_GROUP).node() != group
+        ):
+            raise ShotPackageError(_CONFLICT, f"reserved group path {_GROUP} changed during import")
+        if group is None:
+            created = cmds.createNode("transform", name=f":{_GROUP[1:]}", skipSelect=True)
+            group_path = _dag_path(created).fullPathName()
+            if group_path != _GROUP:
+                raise ShotPackageError(
+                    _CONFLICT, f"could not create {_GROUP}: Maya created {group_path}"
+                )
+            _mark(group_path, _CAMERA_OWNED)
+            for attr in _GROUP_TRANSFORM:
+                cmds.setAttr(f"{group_path}.{attr}", lock=True)
         if cmds.currentUnit(query=True, time=True) != plan.time_unit:
             retimed_curves = _curve_times()
             cmds.currentUnit(time=plan.time_unit, updateAnimation=False)
@@ -913,7 +965,7 @@ def import_shot_package(package_or_json_path):
             _GROUP,
             _SUMMARY,
             json.dumps(
-                _summary(package, plan, report, retained, targets),
+                _summary(package, plan, report, retained),
                 ensure_ascii=False,
                 allow_nan=False,
             ),
@@ -967,7 +1019,7 @@ def set_imported_scene_visible(visible):
     layer, members = _scene_inventory()
     if not members:
         return False
-    plug = f"{_LAYER}.visibility"
+    plug = f"{layer.name()}.visibility"
     if not cmds.getAttr(plug, settable=True) or _incoming(plug):
         raise ShotPackageError(_MODIFIED, f"{plug} is locked or driven by a scene connection")
     cmds.setAttr(plug, bool(visible))

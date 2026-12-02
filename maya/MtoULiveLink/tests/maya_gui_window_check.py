@@ -104,7 +104,7 @@ def _in_maya():
         again = snapshot("repeated run and main")
         for field in ("windows", "script_jobs", "callback_ids"):
             assert again[field] == saved[field], (field, saved, again)
-        assert saved["script_jobs"] == 1, saved
+        assert saved["script_jobs"] == 3, saved
         assert len(saved["scene_callbacks"]) == 9, saved
         assert saved["exit_callback"] in saved["callback_ids"], saved
         assert set(saved["scene_callbacks"]).issubset(saved["callback_ids"]), saved
@@ -187,7 +187,7 @@ def _in_maya():
                 assert not panel.controller.objects_state()["secondary"]
                 yield from open_diagnostics()
             entry = snapshot("scene replacement round " + str(cycle + 1))
-            assert entry["script_jobs"] == 1 and len(entry["callback_ids"]) == 10, entry
+            assert entry["script_jobs"] == 3 and len(entry["callback_ids"]) == 10, entry
 
     def shot_package():
         from test_mtou_shot_package import corpus_inputs
@@ -310,6 +310,7 @@ def _in_maya():
         assert cmds.objExists(group) and cmds.objExists(layer) and cmds.objExists("|" + mesh)
         yield from open_panel()
         gui.page(panel, gui.CAMERA)
+        report_field = gui.control(panel, "cameraImportResult")
         assert controller.snapshot()["camera_import"]["sequence_name"] == camera["sequence_name"]
         assert not controller.snapshot()["camera_import"]["scene_visible"]
 
@@ -329,6 +330,39 @@ def _in_maya():
         assert cmds.objExists(group)
         assert not gui.control(panel, "removeImportedSceneButton").isVisible()
 
+        stage("undo and redo removal from the camera page")
+        cmds.undo()
+        yield from until_idle("undo removal")
+        assert cmds.objExists(layer) and cmds.objExists("|" + mesh)
+        assert controller.snapshot()["camera_import"] == camera
+        for button in ("toggleImportedSceneButton", "removeImportedSceneButton"):
+            assert gui.control(panel, button).isVisible() and gui.control(panel, button).isEnabled()
+        assert gui.control(panel, "toggleImportedSceneButton").text() == "隐藏导入场景"
+        assert "已移除" not in report_field.toPlainText()
+        cmds.redo()
+        yield from until_idle("redo removal")
+        assert not cmds.objExists(layer) and not cmds.objExists("|" + mesh)
+        assert controller.snapshot()["camera_import"]["camera_count"] == camera["camera_count"]
+        for button in ("toggleImportedSceneButton", "removeImportedSceneButton"):
+            assert not gui.control(panel, button).isVisible()
+
+        stage("change restored scene visibility after undoing removal")
+        cmds.undo()
+        yield from until_idle("restore scene again")
+        gui.click(panel, "toggleImportedSceneButton")
+        assert not cmds.getAttr(layer + ".visibility")
+        assert gui.control(panel, "toggleImportedSceneButton").text() == "显示导入场景"
+        assert "已移除" not in report_field.toPlainText()
+        cmds.undo()
+        yield from until_idle("undo scene visibility")
+        assert cmds.getAttr(layer + ".visibility")
+        assert gui.control(panel, "toggleImportedSceneButton").text() == "隐藏导入场景"
+        cmds.redo()
+        yield from until_idle("redo scene visibility")
+        assert not cmds.getAttr(layer + ".visibility")
+        assert gui.control(panel, "toggleImportedSceneButton").text() == "显示导入场景"
+        confirm_removal(True)
+
         stage("reimport scene package through folder chooser with a framing warning")
         point = data["frames"][0]["checkpoints"][0]["ndc"]
         point["x"] += 0.1 if point["x"] <= 0 else -0.1
@@ -342,8 +376,43 @@ def _in_maya():
         yield wait("warning report fits its text", lambda: report.height() >= report.document().size().height())
         result["camera_warning"] = warning
         result["camera_warning_image"] = gui.save_image(panel, evidence / "camera-import-warning.png")
-        yield from close_panel(imported["nodes"])
         assert cmds.objExists(group) and cmds.objExists(layer) and cmds.objExists("|" + mesh)
+
+        stage("undo and redo a camera-only import through native Maya history")
+        cmds.file(new=True, force=True)
+        yield from until_idle("new scene for the camera-only package")
+        cmds.currentUnit(linear="cm", time="film")
+        camera_manifest = corpus_inputs()["two-shots-with-a-returning-cut"]["json"]
+        manifest.write_text(camera_manifest, encoding="utf-8")
+        pick(manifest)
+        cameras_only = controller.snapshot()["camera_import"]
+        assert cameras_only["camera_count"] == 3 and not cameras_only["has_imported_scene"]
+        camera_range = gui.control(panel, "cameraRange")
+        assert camera_range.isVisible() and camera_range.text().startswith("3 台相机")
+        cmds.undo()
+        yield from until_idle("undo camera-only import")
+        assert not cmds.objExists(group)
+        assert not controller.snapshot()["camera_import"]["sequence_name"]
+        assert controller.snapshot()["camera_import"]["camera_count"] == 0
+        assert not camera_range.isVisible() and not report_field.isVisible()
+        cmds.redo()
+        yield from until_idle("redo camera-only import")
+        assert cmds.objExists(group)
+        assert controller.snapshot()["camera_import"] == cameras_only
+        assert camera_range.isVisible() and camera_range.text().startswith("3 台相机")
+
+        stage("refresh the camera count when Maya restores a deleted shot")
+        shot = group + "|Shot_01"
+        cmds.delete(shot)
+        cmds.undo()
+        yield from until_idle("undo shot deletion")
+        assert cmds.objExists(shot) and controller.snapshot()["camera_import"]["camera_count"] == 3
+        cmds.redo()
+        yield from until_idle("redo shot deletion")
+        assert not cmds.objExists(shot)
+        assert controller.snapshot()["camera_import"]["camera_count"] == 2
+        assert camera_range.text().startswith("2 台相机")
+        yield from close_panel(snapshot("camera-only persistent nodes")["nodes"])
 
     def visual_scenario():
         yield from open_panel()

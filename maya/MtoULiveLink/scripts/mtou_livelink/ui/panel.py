@@ -533,7 +533,7 @@ class PanelWindow(QtWidgets.QDialog):
         self._toggle_scene.setText(text("hide_imported_scene" if camera.get("scene_visible")
                                         else "show_imported_scene"))
 
-        diagnosis = state["diagnostic"]
+        diagnosis = state["camera_diagnostic"]
         if diagnosis.get("operation") in ("camera_import", "camera_scene_remove", "camera_scene_visibility"):
             result = diagnostic_result(diagnosis)
             tone = {"failure": "coral", "warning": "amber"}.get(diagnosis["outcome"], "dim")
