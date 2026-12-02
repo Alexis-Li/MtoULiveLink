@@ -125,7 +125,9 @@ bool FMtoUShotSceneFbxTest::RunTest(const FString& Parameters)
     }
     TestEqual(TEXT("Folder path"), Entry->FolderPath, FString(TEXT("Environment/Foreground")));
     TestEqual(TEXT("Level path"), Entry->LevelPath, World->PersistentLevel->GetOutermost()->GetName());
-    TestEqual(TEXT("Cube triangles"), Entry->TriangleCount, static_cast<int64>(12));
+    const int32 FixtureTriangles = Cube->GetNumTriangles(0);
+    TestTrue(TEXT("Fixture has renderable triangles"), FixtureTriangles > 0);
+    TestEqual(TEXT("Cube triangles"), Entry->TriangleCount, static_cast<int64>(FixtureTriangles));
     TestFalse(TEXT("Transient geometry and Binding are absent"), Available.ContainsByPredicate(
         [Transient, Binding](const FMtoUShotSceneActor& Item)
         {

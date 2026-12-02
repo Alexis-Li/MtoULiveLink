@@ -130,6 +130,8 @@ bool ExerciseWindow(FAutomationTestBase& Test, bool bDesktop)
     {
         return false;
     }
+    const int32 FixtureTriangles = Cube->GetNumTriangles(0);
+    Test.TestTrue(TEXT("Fixture has renderable triangles"), FixtureTriangles > 0);
     auto* Wall = World->SpawnActor<AStaticMeshActor>();
     Wall->SetActorLabel(TEXT("NorthWall"));
     Wall->SetFolderPath(TEXT("Environment/Walls"));
@@ -279,18 +281,24 @@ bool ExerciseWindow(FAutomationTestBase& Test, bool bDesktop)
         Result->GetText().ToString().Contains(TEXT("请勾选要导出的场景对象")));
     Test.TestFalse(TEXT("Empty scene selection does not publish"), Files.FileExists(*Manifest));
 
+    const auto ShowsTotals = [&Totals, FixtureTriangles](int32 ObjectCount)
+    {
+        const FString Expected = FString::Printf(TEXT("已选 %d 个对象 · %d 个三角面"),
+            ObjectCount, ObjectCount * FixtureTriangles);
+        return Totals->GetText().ToString().Contains(Expected);
+    };
     Search->SetText(FText::FromString(TEXT("Environment/Walls")));
     SelectAll->SimulateClick();
     Test.TestTrue(TEXT("Folder filtering selects only the matching mesh"),
-        Totals->GetText().ToString().Contains(TEXT("已选 1 个对象 · 12 个三角面")));
+        ShowsTotals(1));
     Search->SetText(FText::GetEmpty());
     SelectAll->SimulateClick();
     Test.TestTrue(TEXT("All loaded scene mesh objects selected"),
-        Totals->GetText().ToString().Contains(TEXT("已选 2 个对象 · 24 个三角面")));
+        ShowsTotals(2));
     Search->SetText(FText::FromString(TEXT("Lamp")));
     ClearAll->SimulateClick();
     Test.TestTrue(TEXT("Clearing the visible match leaves the other checked object"),
-        Totals->GetText().ToString().Contains(TEXT("已选 1 个对象 · 12 个三角面")));
+        ShowsTotals(1));
 
     Export->SimulateClick();
     const FString Summary = Result->GetText().ToString();
@@ -306,7 +314,7 @@ bool ExerciseWindow(FAutomationTestBase& Test, bool bDesktop)
         Test.TestEqual(TEXT("Exported correct sequence"), Data.Source.SequencePath, Sequence->GetPathName());
         Test.TestEqual(TEXT("Resolution used in the saved camera package"), Data.Source.OutputResolution, FIntPoint(1920, 1402));
         Test.TestEqual(TEXT("Checked object count in manifest"), Data.Scene.ObjectCount, static_cast<int64>(1));
-        Test.TestEqual(TEXT("Checked triangle count in manifest"), Data.Scene.TriangleCount, static_cast<int64>(12));
+        Test.TestEqual(TEXT("Checked triangle count in manifest"), Data.Scene.TriangleCount, static_cast<int64>(FixtureTriangles));
     }
     Test.TestTrue(TEXT("Scene FBX appears next to the actual manifest"), Files.FileSize(*FBX) > 0);
     Test.TestEqual(TEXT("Original Sequencer time"), Sequencer->GetGlobalTime().Time, OriginalTime);
