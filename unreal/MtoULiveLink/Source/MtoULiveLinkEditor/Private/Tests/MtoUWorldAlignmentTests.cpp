@@ -571,12 +571,9 @@ private:
             MeasureError(TEXT("live_to_maya_change_deg"), Angle(LiveChange, MayaChange), Degrees);
             MeasureError(TEXT("live_to_native_change_deg"), Angle(LiveChange, NativeChange), Degrees);
             Row->SetNumberField(TEXT("native_to_maya_absolute_deg"), Angle(NativeQ, MayaQ));
-            Row->SetNumberField(TEXT("live_to_native_absolute_deg"), Angle(LiveQ, NativeQ));
             Row->SetNumberField(TEXT("live_to_maya_absolute_deg"), Angle(LiveQ, MayaQ));
-            if (Bone == Root)
-            {
-                CheckError(Where, TEXT("live/Maya absolute root rotation"), Angle(LiveQ, MayaQ), Degrees);
-            }
+            // Both Unreal displays use the same imported reference skeleton.
+            MeasureError(TEXT("live_to_native_absolute_deg"), Angle(LiveQ, NativeQ), Degrees);
             Errors->SetObjectField(Name, Row);
         }
         Record.SetObjectField(TEXT("errors"), Errors);

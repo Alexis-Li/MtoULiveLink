@@ -210,9 +210,11 @@ the movement frame, `view-<frame>-moved.png`. These use the same camera and disp
 only the measured character in each picture. The report
 `world-alignment.json` keeps each original, Maya and live sample, raw world
 matrices, Binding placement, and the difference for each landmark. Position is
-compared directly in centimetres. It records absolute bone axes separately from
-the world rotation change measured relative to each host's first sample. The live
-root also checks its absolute Maya orientation in Unreal axes.
+compared directly in centimetres. The two Unreal displays use the same imported
+skeleton and are checked for matching absolute bone orientations. The Maya-to-
+Unreal orientation check uses world rotation changes relative to each host's first
+sample to account for fixed bone-axis differences. The raw axes are kept in the
+report.
 
 
 ### Real-time Preview performance
