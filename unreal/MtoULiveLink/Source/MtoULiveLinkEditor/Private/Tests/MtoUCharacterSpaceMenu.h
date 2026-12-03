@@ -5,6 +5,7 @@
 
 #if WITH_DEV_AUTOMATION_TESTS
 #include "MtoUGuiAcceptance.h"
+#include "RenderingThread.h"
 #include "Widgets/Input/SComboButton.h"
 #include "UObject/StrongObjectPtr.h"
 #include "Widgets/SVirtualWindow.h"
@@ -91,7 +92,10 @@ private:
             Open(Actor, Size);
         }
         FWidgetRenderer Renderer(true, false);
-        Renderer.DrawWindow(Target.Get(), Window->GetHittestGrid(), Window.ToSharedRef(), 1.0f, Size, 1.0f / 30.0f);
+        Renderer.DrawWindow(Target.Get(), Window->GetHittestGrid(), Window.ToSharedRef(), 1.0f, Size, 1.0f / 30.0f,
+            /*bDeferRenderTargetUpdate=*/false);
+        // Complete the queued draw while the renderer, window and target are still alive.
+        FlushRenderingCommands();
     }
 
     void Open(AMtoULiveLinkActor& Actor, FVector2D Size)
