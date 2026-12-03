@@ -40,6 +40,8 @@ Commands (``{"id": n, "action": ...}``): ``enter``, ``connect``, ``disconnect``,
 ``leave`` (with ``target`` ``realtime``/``end``), ``workflow`` (``target``
 ``animation``/``model``), ``mode`` (``target`` ``realtime``/``cached``),
 ``capture`` (``range`` ``[start, end]``), ``time`` (``frame``), ``snapshot``,
+``motion_start`` (``name``, half-open ``frames`` range and ``timeout_seconds``),
+``motion_stop`` (returns the complete evaluated frame trace in ``motion``),
 ``fatal_protocol`` (send a malformed frame over this test session),
 ``panel_shot`` (with ``name``, reads the visible 诊断详情 text into
 ``panel_diagnostics`` under the shot name), ``stage`` (with ``name``: every dialog is
@@ -817,6 +819,10 @@ CALLBACKS = None
 DIALOG_OBSERVER = None
 LAST_ID = [-1]
 TIMER = [None]
+MOTION_TIMER = [None]
+# Pace the controlled input at a target 10 Hz. The evidence measures the
+# actual rate and slow evaluations never skip frames or trigger catch-up bursts.
+MOTION_INTERVAL_MS = 100
 
 
 def record_plugins():
@@ -989,6 +995,51 @@ def probe_realtime_performance(command):
     }
 
 
+def start_motion(command):
+    if MOTION_TIMER[0] is not None:
+        raise RuntimeError("Maya producer motion is already running")
+    timer = QtCore.QTimer()
+    timer.setTimerType(QtCore.Qt.PreciseTimer)
+    timer.setSingleShot(True)
+    started = time.perf_counter()
+    deadline = started + command["timeout_seconds"]
+    RESULT["motion"] = {"stage": command["name"], "frames": command["frames"],
+                        "started_seconds": started, "samples": []}
+    timer.timeout.connect(lambda: step_motion(deadline))
+    MOTION_TIMER[0] = timer
+    timer.start(MOTION_INTERVAL_MS)
+
+
+def step_motion(deadline):
+    try:
+        started = time.perf_counter()
+        if started >= deadline:
+            raise RuntimeError("Maya producer motion timed out waiting for motion_stop")
+        motion = RESULT["motion"]
+        samples = motion["samples"]
+        first, end = motion["frames"]
+        frame = first + len(samples) % (end - first)
+        cmds.currentTime(frame, update=True)
+        actual = cmds.currentTime(query=True)
+        evaluated = time.perf_counter()
+        samples.append({"frame": actual, "seconds": evaluated})
+        # Return to Qt after each synchronous evaluation so Maya and the
+        # product can service their usual callbacks, timers and display work.
+        interval = max(1, math.ceil(MOTION_INTERVAL_MS - (evaluated - started) * 1000))
+        MOTION_TIMER[0].start(interval)
+    except Exception:
+        stop_motion()
+        fail(traceback.format_exc()[-1500:])
+
+
+def stop_motion():
+    if MOTION_TIMER[0] is None:
+        return
+    MOTION_TIMER[0].stop()
+    MOTION_TIMER[0] = None
+    RESULT["motion"]["stopped_seconds"] = time.perf_counter()
+
+
 def run_command(command):
     action = command.get("action")
     if action == "enter":
@@ -1005,6 +1056,10 @@ def run_command(command):
         # Names the scenario the following dialogs belong to.
         RESULT["stage"] = command.get("name") or "startup"
         record_plugins()
+    elif action == "motion_start":
+        start_motion(command)
+    elif action == "motion_stop":
+        stop_motion()
     elif action == "realtime_performance":
         probe_realtime_performance(command)
     elif action == "snapshot":
@@ -1177,8 +1232,27 @@ def control_states():
             for name, control in PANEL_CONTROLS}
 
 
+def poll_command():
+    try:
+        command = json.loads(Path(FIXTURE["command"]).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    if command.get("id", -1) <= LAST_ID[0]:
+        return False
+    LAST_ID[0] = command["id"]
+    run_command(command)
+    RESULT["ack"] = command["id"]
+    return True
+
+
 def tick():
     try:
+        if MOTION_TIMER[0] is not None:
+            # Dialog and connection observers stay subscribed. Pause the test
+            # census and its result writes while the local timer drives motion.
+            if poll_command():
+                write_result()
+            return
         status = CONTROLLER.linkage_status()
         RESULT["status"] = status
         RESULT["objects"] = CONTROLLER.objects_state()
@@ -1208,14 +1282,7 @@ def tick():
             "cached_state": getattr(view, "state", None) if view else None,
             "status": panel_status(),
             "controls": control_states()}
-        try:
-            command = json.loads(Path(FIXTURE["command"]).read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            command = {}
-        if command.get("id", -1) > LAST_ID[0]:
-            LAST_ID[0] = command["id"]
-            run_command(command)
-            RESULT["ack"] = command["id"]
+        poll_command()
         write_result()
     except Exception:
         RESULT["errors"].append(traceback.format_exc()[-1500:])
@@ -1224,6 +1291,7 @@ def tick():
 
 def quit_maya():
     TIMER[0].stop()
+    stop_motion()
     RESULT["phase"] = "quitting"
     try:
         if gui.windows(gui.MAIN):

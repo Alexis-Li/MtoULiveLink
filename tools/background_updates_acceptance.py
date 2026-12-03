@@ -214,8 +214,11 @@ def editor_main():
                     state["stage"] = command["name"]
                     state["samples"] = []
                     state["before"] = snapshot(command["name"] + "-before")
+                    state["started_seconds"] = time.perf_counter()
                 elif action == "end":
+                    stopped = time.perf_counter()
                     result = {"stage": state["stage"], "before": state["before"],
+                              "started_seconds": state["started_seconds"], "stopped_seconds": stopped,
                               "after": snapshot(state["stage"] + "-after"), "samples": state["samples"]}
                     write_json(out / (state["stage"] + ".json"), result)
                     state["samples"] = []
@@ -438,6 +441,35 @@ def prepare_motion(box, frames):
     return prepared
 
 
+def summarize_producer(motion, frames, data):
+    if motion.get("stage") != data["stage"]:
+        raise RuntimeError("Maya producer trace belongs to a different stage")
+    # In Windows Python 3.10+ both hosts' perf_counter use the same clock.
+    started, stopped = motion.get("started_seconds"), motion.get("stopped_seconds")
+    editor_start, editor_stop = data["started_seconds"], data["stopped_seconds"]
+    if (not all(type(value) in (int, float) and math.isfinite(value)
+                for value in (started, stopped, editor_start, editor_stop))
+            or not started <= editor_start < editor_stop <= stopped):
+        raise RuntimeError("Maya producer trace does not cover the complete Editor stage")
+    first, end = frames
+    previous = started
+    count = 0
+    for index, sample in enumerate(motion.get("samples", [])):
+        expected_frame = first + index % (end - first)
+        if sample.get("frame") != expected_frame:
+            raise RuntimeError("Maya producer frame sequence differs at sample %s: expected %s, got %r" %
+                               (index, expected_frame, sample.get("frame")))
+        seconds = sample.get("seconds")
+        if type(seconds) not in (int, float) or not previous < seconds <= stopped:
+            raise RuntimeError("Maya producer sample times must be monotonic and within the trace")
+        previous = seconds
+        if editor_start <= seconds < editor_stop:
+            count += 1
+    if count == 0:
+        raise RuntimeError("No Maya producer samples in the measured Editor stage")
+    return {"producer_samples": count, "producer_hz": count / (editor_stop - editor_start)}
+
+
 def check_connected_cadence(value, reference, baseline, limits):
     if value["frame_hz"] < max(limits["connected_min_hz"], reference["frame_hz"] * limits["reference_ratio_min"]):
         raise RuntimeError("Background frame cadence failed the declared same-run reference limits")
@@ -555,34 +587,30 @@ def run(args):
                 except RuntimeError:
                     return False
             wait_for(ready, name + " host state", 30)
-            editor_box.send("begin", name=name)
-            started = time.monotonic()
-            acknowledgements = []
-            next_pose = 0
-            while time.monotonic() - started < args.seconds:
-                if foreground_pid() != foreground:
-                    raise RuntimeError(name + " lost required foreground PID")
-                if win32().IsIconic(window) or not win32().IsWindowVisible(window):
-                    raise RuntimeError(name + " Editor stopped being visible and restored")
-                if produce:
-                    # Consecutive frames remain distinct within the fixture's
-                    # keyed motion. Count actual acknowledgements, not requests.
-                    frame = fixture["motion_frames"][0] + next_pose % (fixture["motion_frames"][1] - fixture["motion_frames"][0])
-                    response = maya_box.send("time", frame=frame)
-                    evaluated = response["time_evaluated"]
-                    if evaluated["frame"] != frame:
-                        raise RuntimeError("Maya did not evaluate the requested producer frame")
-                    acknowledgements.append(dict(evaluated, acknowledged_seconds=time.perf_counter()))
-                    next_pose += 1
-                else:
+            if produce:
+                maya_box.send("motion_start", name=name, frames=fixture["motion_frames"],
+                              timeout_seconds=args.seconds + 15)
+            try:
+                editor_box.send("begin", name=name)
+                started = time.monotonic()
+                while time.monotonic() - started < args.seconds:
+                    if foreground_pid() != foreground:
+                        raise RuntimeError(name + " lost required foreground PID")
+                    if win32().IsIconic(window) or not win32().IsWindowVisible(window):
+                        raise RuntimeError(name + " Editor stopped being visible and restored")
                     time.sleep(0.02)
-            editor_box.send("end")
+                editor_box.send("end")
+            finally:
+                if produce:
+                    motion = maya_box.send("motion_stop")["motion"]
+                    write_json(out / (name + "-producer.json"), motion)
             data = read_json(out / (name + ".json"))
+            if data["stopped_seconds"] - data["started_seconds"] < args.seconds:
+                raise RuntimeError(name + " did not capture the full Editor measurement window")
             value = summarize(data, foreground, required_meshes if connected else None)
             value["editor_restored"] = not bool(win32().IsIconic(window))
-            value["producer_hz"] = ((len(acknowledgements) - 1) / (acknowledgements[-1]["seconds"] - acknowledgements[0]["seconds"])
-                                    if len(acknowledgements) > 1 else 0)
-            write_json(out / (name + "-producer.json"), acknowledgements)
+            value.update(summarize_producer(motion, fixture["motion_frames"], data)
+                         if produce else {"producer_samples": 0, "producer_hz": 0})
             summary["stages"][name] = value
             write_json(out / "summary.json", summary)
             if value["foreground_fraction"] != 1 or not value["all_preferences_true"]:

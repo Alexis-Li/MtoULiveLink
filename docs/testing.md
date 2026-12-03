@@ -386,9 +386,13 @@ python tools/background_updates_acceptance.py --editor '<UE>/Engine/Binaries/Win
   without injecting input. Real Maya-foreground and Editor-foreground states
   must occur externally with the Editor visible and restored; no Automation or
   `-unattended` flag runs.
+- Maya evaluates the configured frames in order on its main thread, at a
+  target 10 Hz for the controlled input. Each producer file contains the full
+  evaluated-frame trace. Producer Hz counts the recorded evaluations inside
+  the Editor's start and stop timestamps and divides by the full stage time.
 - `summary.json` records thresholds, product SHA, input/settings hashes,
-  frame/pose-change Hz, durations, producer acks, stable-pose errors (cm) and
-  exit codes; per-stage files keep transforms and C++ snapshots (checking
+  frame/pose-change Hz, durations, producer sample counts, stable-pose errors
+  (cm) and exit codes. Per-stage files keep transforms and C++ snapshots (checking
   ordinary-editor flags, preserved `EditorPerformanceSettings`, owned CPU
   registration count, throttle decision and viewport realtime recovery). Exit 0
   and `ok=true` require all checks.
