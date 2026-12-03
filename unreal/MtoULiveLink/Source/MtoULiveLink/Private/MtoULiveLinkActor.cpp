@@ -161,7 +161,9 @@ void AMtoULiveLinkActor::PostLoadSubobjects(FObjectInstancingGraph* OuterInstanc
         // would try to attach PlacementRoot to its own display child on a
         // directly placed actor. Keep the mesh's loaded placement until all
         // components are registered and we can transfer it with its socket.
-        SetRootComponent(PlacementRoot);
+        // A Blueprint instance may still reference its template's root until
+        // the parent fixup creates the component owned by this actor.
+        SetRootComponent(PlacementRoot && PlacementRoot->GetOwner() == this ? PlacementRoot.Get() : nullptr);
     }
     Super::PostLoadSubobjects(OuterInstanceGraph);
     if (bMigrateLegacyPlacement)
