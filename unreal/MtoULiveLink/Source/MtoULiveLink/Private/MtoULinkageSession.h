@@ -93,6 +93,9 @@ public:
     /** Current status snapshot for the panel and the editor pump. */
     FMtoULinkageView GetView() const;
     int32 GetModeRevision() const { return ModeRevision; }
+    bool IsAwaitingEndAck() const { return EndAckRevision > 0; }
+    bool NoteEndAck(const FMtoULinkageEndAck& Ack);
+    void CancelEndAck() { EndAckRevision = 0; }
 
     /** Scheduling measurement since the session began or the last reset. */
     const FMtoULinkageScheduleStats& GetScheduleStats() const { return Stats; }
@@ -236,6 +239,7 @@ private:
         const TCHAR* Code = TEXT("TARGET_UNKNOWN"));
     void RestoreBorrowedWriters(FString& OutResidual);
     void EndPreview(FString& OutResidual);
+    void FenceExplicitExit(const FString& Target, int32 ExitRevision);
     // Writes what a restore could not hand back into the view and, the first
     // time it is reported, into the log.
     void ReportResidual(const FString& Residual, const TCHAR* Context);
@@ -255,6 +259,8 @@ private:
     FString Mode = TEXT("realtime");
     FString Control = TEXT("maya");
     int32 ModeRevision = 0;
+    int32 EndAckRevision = 0;
+    bool bLinkageEndAck = false;
     int32 RejectedMayaEntryRevision = 0;
     bool bTransitioning = false;
     double TransitionStartedSeconds = 0.0;

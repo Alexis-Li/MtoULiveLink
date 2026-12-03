@@ -200,6 +200,37 @@ def install_pose_wire_recorder():
     SenderWorker._send_packet = record
 
 
+def install_end_reply_delay(seconds):
+    """Delay the UI's real end statement while the sender and timers run."""
+    from mtou_livelink.controller import Controller
+
+    original = Controller._on_remote_mode_state
+
+    def route(controller, reply, received_session=None):
+        if reply.get("leave_target") != "end":
+            return original(controller, reply, received_session)
+        RESULT["end_reply_delay"] = {"revision": reply["mode_revision"], "started": time.perf_counter()}
+        def release():
+            RESULT["end_reply_delay"]["released"] = time.perf_counter()
+            original(controller, reply, received_session)
+        QtCore.QTimer.singleShot(round(seconds * 1000), release)
+
+    Controller._on_remote_mode_state = route
+
+
+def same_frame_morph_edit():
+    """Key an already test-owned expression without changing the Maya time."""
+    name = RESULT["keyed_morphs"][0]
+    plugs = morph_plugs(name)
+    now = cmds.currentTime(query=True)
+    before = cmds.getAttr(plugs[0], time=now)
+    value = 0.01 if before > 0.5 else 0.99
+    for plug in plugs:
+        cmds.setKeyframe(plug, time=now, value=value)
+    cmds.currentTime(now, update=True)
+    RESULT["end_pose_edit"] = {"curve": name, "time": now, "value": value, "before": before}
+
+
 def request_realtime_pose(command):
     """Sample one fully evaluated stop and identify its expected pose bytes."""
     global POSE_SEND_DELAY
@@ -985,6 +1016,8 @@ def run_command(command):
         write_pose_evidence(command["name"])
     elif action == "pose_realtime":
         request_realtime_pose(command)
+    elif action == "end_pose_edit":
+        same_frame_morph_edit()
     elif action == "cache_evidence":
         write_cache_evidence(command["name"])
     elif action == "sample_plugins":
@@ -1216,6 +1249,8 @@ def start():
         install_session_census()
         if FIXTURE.get("pose_evidence") is True:
             install_pose_wire_recorder()
+        if FIXTURE.get("pose_end_reply_delay"):
+            install_end_reply_delay(FIXTURE["pose_end_reply_delay"])
         launch_panel()
         if FIXTURE.get("legacy_display"):
             prepare_root_only()

@@ -101,6 +101,10 @@ public:
     bool QueueRealtime(FMtoUDisplayGroup Group, FMtoUPrepareDisplayPose Prepare,
         FMtoUDisplayCompletion Complete = {});
     void ClearRealtime();
+    // Sum over the negotiated displays and all LODs they can use during replay.
+    TOptional<int64> GetCacheMemoryBytes(TConstArrayView<FName> AcceptedMorphs) const;
+    static int64 CacheTargetMemoryBytes(int32 Bones, int32 MeshMorphs, int32 AcceptedMorphs,
+        int32 LODs, int32 LinkedGraphs, int32 SavedMorphOverrides, bool bFollower);
     // The complete group displayed in this epoch. The pointer lasts until the next modifying call.
     const FMtoUAppliedDisplayGroup* GetLastApplied() const;
 

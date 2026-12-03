@@ -1062,6 +1062,11 @@ private:
     {
         const auto Maya = Fixture->GetObjectField(TEXT("maya"));
         Maya->SetBoolField(TEXT("pose_evidence"), bPoseEvidence);
+        double EndDelay = 0.0;
+        if (FParse::Value(FCommandLine::Get(), TEXT("MtoUPoseEndReplyDelay="), EndDelay) && EndDelay > 0.0)
+        {
+            Maya->SetNumberField(TEXT("pose_end_reply_delay"), EndDelay);
+        }
         bMayaStarted = Driver.Start(*Test, Maya, EvidenceDir);
         return bMayaStarted;
     }
@@ -1312,6 +1317,7 @@ private:
     {
         TMap<FName, FVector> World;
         TArray<FTransform> ComponentPose;
+        FName Writer;
         bool bSequenceWriter = false;
     };
 
@@ -1385,7 +1391,19 @@ private:
                     const bool bSuppress = SamplePhase == ESequenceSamplePhase::Disconnected && FrameIndex > 0
                         && FParse::Param(FCommandLine::Get(), TEXT("MtoUPoseNegativeRecovery"));
                     EnablePreviewViewportRealtime();
-                    if (!SetTimeAndSettle(Frame, 0.5, !bSuppress))
+                    if (bSuppress && NegativeRecoveryTicks.IsEmpty())
+                    {
+                        for (AMtoULiveLinkActor* Owner : {Actor.Get(), SecondaryActor.Get()})
+                        {
+                            if (Owner)
+                            {
+                                auto* Display = Owner->GetSkeletalMeshComponent();
+                                NegativeRecoveryTicks.Add(Display, Display->IsComponentTickEnabled());
+                                Display->SetComponentTickEnabled(false);
+                            }
+                        }
+                    }
+                    if (!SetTimeAndSettle(Frame, 0.5))
                     {
                         return false;
                     }
@@ -1434,6 +1452,17 @@ private:
         Record->SetNumberField(TEXT("requested_frame"), Frame);
         Record->SetNumberField(TEXT("sequencer_frame"), ShownFrame);
         Record->SetBoolField(TEXT("suppressed_evaluation"), bSuppress);
+        const int32 UeSession = MtoUGetLinkageView().Identity.SessionId;
+        Record->SetNumberField(TEXT("unreal_session_id"), UeSession);
+        if (Phase == ESequenceSamplePhase::Ended)
+        {
+            const auto Status = MayaStatus();
+            int32 MayaSession = 0;
+            const bool bValidMayaSession = Status && Status->TryGetNumberField(TEXT("session_id"), MayaSession);
+            Record->SetNumberField(TEXT("maya_session_id"), MayaSession);
+            Test->TestTrue(*(Tag + TEXT(": both hosts retained the same session through the preview end")),
+                bValidMayaSession && MayaSession == RecoverySessionId && UeSession == RecoverySessionId);
+        }
         Record->SetNumberField(TEXT("editor_frame"), GFrameCounter);
         Record->SetNumberField(TEXT("editor_world_seconds"), WorldPtr->GetRealTimeSeconds());
         const TSharedPtr<FJsonObject>* MayaDelivery = nullptr;
@@ -1479,6 +1508,7 @@ private:
             const FName Writer = Anim ? Anim->GetClass()->GetFName() : NAME_None;
             const UAnimMontage* Montage = Anim ? Anim->GetCurrentActiveMontage() : nullptr;
             FSequencePose Sample;
+            Sample.Writer = Writer;
             Sample.bSequenceWriter = Writer == TEXT("AnimSequencerInstance") || Montage != nullptr;
             Sample.ComponentPose = Display->GetComponentSpaceTransforms();
             RecordWriterPose(Sample.World, bSecondary);
@@ -1539,7 +1569,8 @@ private:
                     *Tag, Index, *Writer.ToString(), Motion, Delta));
                 const bool bRecovered = bSameBones && Delta < Tolerance
                     && Sample.ComponentPose.Num() == Before.ComponentPose.Num()
-                    && ComponentMotion(Before, Sample) < Tolerance && Sample.bSequenceWriter == Before.bSequenceWriter;
+                    && ComponentMotion(Before, Sample) < Tolerance && Sample.bSequenceWriter && Before.bSequenceWriter
+                    && Sample.Writer == Before.Writer;
                 Test->TestTrue(*(Tag + TEXT(": the restored original writer shows the same natural pose")), bRecovered);
             }
             Samples.Add(MoveTemp(Sample));
@@ -1819,7 +1850,10 @@ private:
             }
             else
             {
-                AddExit(TEXT("maya_end"), Tag, true);
+                const TCHAR* Exit = FParse::Param(FCommandLine::Get(), TEXT("MtoUPoseFastUnrealEnd"))
+                    ? TEXT("fast_end") : FParse::Param(FCommandLine::Get(), TEXT("MtoUPoseUnrealEnd"))
+                    ? TEXT("end") : TEXT("maya_end");
+                AddExit(Exit, Tag, true);
             }
             return;
         }
@@ -5552,6 +5586,15 @@ private:
 
     void AddExit(const FString& Scenario, const FString& Tag, bool bSampleNaturalRecovery = false)
     {
+        if (bSampleNaturalRecovery)
+        {
+            Add(Tag + TEXT("identify the connected session before the preview ends"), 30.0, [this]()
+            {
+                RecoverySessionId = MtoUGetLinkageView().Identity.SessionId;
+                Test->TestTrue(TEXT("the production preview ended from a live session"), RecoverySessionId > 0);
+                return true;
+            });
+        }
         Add(Tag + TEXT("leave"), 120.0, [this, Scenario]() { return Leave(Scenario); });
         Add(Tag + TEXT("both hosts restored"), 120.0, [this, Scenario, Tag]()
         {
@@ -5604,6 +5647,43 @@ private:
         if (bSampleNaturalRecovery)
         {
             AddNaturalSequenceSamples(ESequenceSamplePhase::Ended);
+            if (FParse::Param(FCommandLine::Get(), TEXT("MtoUPoseEditAfterEnd")))
+            {
+                Add(Tag + TEXT("a new same-frame Maya edit drives the real display again"), 60.0, [this]()
+                {
+                    const TSharedPtr<FJsonObject>* Delivery = nullptr;
+                    if (!MayaResult->TryGetObjectField(TEXT("pose_delivery"), Delivery))
+                    {
+                        return false;
+                    }
+                    int32 Sent = 0;
+                    (*Delivery)->TryGetNumberField(TEXT("sent"), Sent);
+                    if (EndEditId < 0)
+                    {
+                        DeliveriesBeforeEndEdit = Sent;
+                        EndEditId = SendMaya(TEXT("end_pose_edit"));
+                        return false;
+                    }
+                    const TSharedPtr<FJsonObject>* Edit = nullptr;
+                    if (!MayaAcked(EndEditId) || Sent <= DeliveriesBeforeEndEdit
+                        || !MayaResult->TryGetObjectField(TEXT("end_pose_edit"), Edit)
+                        || !MtoUEditorPoseTest::UsesMayaPose(*Actor->GetSkeletalMeshComponent()))
+                    {
+                        return false;
+                    }
+                    const double Weight = (*Edit)->GetNumberField(TEXT("value"));
+                    const FString Curve = (*Edit)->GetStringField(TEXT("curve"));
+                    const TArray<double> Shown = MtoUGuiAcceptance::DisplayedMorphWeights(*Actor, FName(*Curve));
+                    if (Shown.IsEmpty() || Shown.ContainsByPredicate([Weight](double Received)
+                        { return FMath::Abs(Received - Weight) >= 0.01; }))
+                    {
+                        return false;
+                    }
+                    Test->TestEqual(TEXT("a single real edit published one new pose"), Sent, DeliveriesBeforeEndEdit + 1);
+                    WriteJsonFile(FPaths::Combine(EvidenceDir, TEXT("same-frame-end-edit.json")), (*Edit).ToSharedRef());
+                    return true;
+                });
+            }
             Add(Tag + TEXT("disconnect Maya before observing the restored sequence"), 120.0, [this, Tag]()
             {
                 if (RecoveryDisconnectId < 0)
@@ -5656,6 +5736,14 @@ private:
         else if (Scenario == TEXT("maya_end"))
         {
             SendMaya(TEXT("leave"), TEXT("end"));
+        }
+        else if (Scenario == TEXT("fast_end"))
+        {
+            Test->TestTrue(TEXT("Unreal returns realtime before ending preview"),
+                MtoURequestLinkageLeave(TEXT("realtime"), View.Identity.ModeRevision + 1, Error));
+            const FMtoULinkageView Realtime = MtoUGetLinkageView();
+            Test->TestTrue(TEXT("Unreal ends the still-borrowed preview immediately"),
+                MtoURequestLinkageLeave(TEXT("end"), Realtime.Identity.ModeRevision + 1, Error));
         }
         else if (Scenario == TEXT("close_sequencer"))
         {
@@ -5775,6 +5863,13 @@ private:
 
     void Finish()
     {
+        for (const auto& Entry : NegativeRecoveryTicks)
+        {
+            if (auto* Display = Entry.Key.Get())
+            {
+                Display->SetComponentTickEnabled(Entry.Value);
+            }
+        }
         RestorePreviewViewportRealtime();
         StopFrameWatch();
         MtoUSetLinkageApplyProbe(nullptr);
@@ -5885,7 +5980,9 @@ private:
     TArray<bool> OriginalSequenceFlags;
     TSet<FLevelEditorViewportClient*> SavedPreviewViewportRealtime;
     TArray<FSequencePose> OriginalSequencePoses[2], EndedSequencePoses[2], RecoveredSequencePoses[2];
-    int32 RecoveryDisconnectId = -1;
+    int32 RecoveryDisconnectId = -1, RecoverySessionId = 0;
+    int32 EndEditId = -1, DeliveriesBeforeEndEdit = 0;
+    TMap<TWeakObjectPtr<USkeletalMeshComponent>, bool> NegativeRecoveryTicks;
     TWeakObjectPtr<USkeletalMeshComponent> NegativeMorphDisplay;
     const UMorphTarget* NegativeMorphTarget = nullptr;
     int32 NegativeMorphIndex = INDEX_NONE;

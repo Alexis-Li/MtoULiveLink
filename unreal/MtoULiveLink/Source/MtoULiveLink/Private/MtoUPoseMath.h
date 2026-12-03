@@ -75,7 +75,7 @@ struct FMtoUTargetPose
     TArray<float> Curves;
 };
 
-/** Immutable mapping for one mesh and LOD. Input indices are target compact pose order. */
+/** Immutable mapping for one target hierarchy in parent-first order. */
 class FMtoUTargetPoseBinding
 {
 public:
@@ -87,6 +87,7 @@ public:
     bool Evaluate(const FMtoUEvaluatedSourcePose& Source, TConstArrayView<float> SourceCurveValues,
         EMtoUCharacterSpace Space, const TOptional<FMatrix>& StructuralRootCorrection,
         FMtoUTargetPose& OutPose, FMtoUPoseMathFailure& OutFailure) const;
+    TConstArrayView<int32> GetParents() const { return Parents; }
 
 private:
     TArray<int32> Parents;

@@ -43,12 +43,14 @@ ANSWER_SECONDS = 1.0
 class FakeScene(object):
     """One sampleable character; Maya's scene is not involved."""
 
+    pose = sample(REVISION, (BIND,), (0.0,))
+
     def snapshot(self):
         return mtou_scene.CharacterSnapshot(
             REVISION, "|root", "Clothes", [("root", -1)], ["Smile"], (), (), [(BIND, None)], 0)
 
     def sample_world(self, previous=None, timings=None):
-        return previous if previous is not None else sample(REVISION, (BIND,), (0.0,))
+        return self.pose
 
     def close(self):
         pass
@@ -75,7 +77,7 @@ class UnrealSocket(object):
     ``cache_clear`` the way Unreal does.
     """
 
-    def __init__(self):
+    def __init__(self, end_ack=False):
         self._lock = threading.Lock()
         self._inbound = bytearray()
         self.sent = []
@@ -85,7 +87,7 @@ class UnrealSocket(object):
         self.hung_up = False
         self.push({"type": "hello_ack", "pose_contract": "world_matrix_v1", "source_instance_id": "ue-source", "version": mtou_config.PROTOCOL_VERSION,
                    "session_id": SESSION_ID,
-                   "capabilities": dict(mtou_protocol.DEFAULT_CAPABILITIES),
+                   "capabilities": dict(mtou_protocol.DEFAULT_CAPABILITIES, linkage_end_ack=end_ack),
                    "targets": [],
                    "space": level_world()})
         self.push({"type": "ready", "target_instance_id": "hero-target", "session_id": SESSION_ID,
@@ -151,11 +153,13 @@ class UnrealSocket(object):
 class ConnectionHarness(unittest.TestCase):
     """A connected panel whose sender thread talks to :class:`UnrealSocket`."""
 
+    END_ACK = False
+
     def setUp(self):
         self.deferred = collections.deque()
         self.timers = {}
         self.timer_ids = iter(range(1, 1000000))
-        self.socket = UnrealSocket()
+        self.socket = UnrealSocket(self.END_ACK)
         self.fake_cmds = self._fake_cmds()
         self.fake_om = self._fake_om()
         for module in list(sys.modules.values()):
@@ -462,6 +466,63 @@ def mode_state(revision, mode="linkage"):
     if mode == "linkage":
         message.update(linkage_space())
     return message
+
+
+class LinkageEndAckTests(ConnectionHarness):
+    END_ACK = True
+
+    def confirm(self, revision, target="end", session_id=SESSION_ID):
+        reply = mode_state(revision, mode="realtime")
+        reply.update(leave_target=target, session_id=session_id)
+        self.socket.push(reply)
+
+    def edit_at_same_frame(self):
+        self.controller._scene.pose = sample(REVISION, (BIND,), (0.75,))
+        self.tick()
+
+    def test_local_end_holds_real_edits_until_the_exact_acknowledged_revision(self):
+        self.answer_unreal_entry(len(self.socket.types()))
+        mark = len(self.socket.types())
+        self.controller.leave_linkage("end")
+        mark = self.wait_for_sent(mark, ["leave_linkage"], "the explicit end")
+        self.edit_at_same_frame()
+        self.confirm(1)
+        self.confirm(2, session_id=SESSION_ID + 1)
+        for _ in range(4):
+            self.tick()
+            time.sleep(0.05)
+        self.assertEqual([], self.sent_after(mark))
+        self.confirm(2)
+        mark = self.wait_for_sent(mark, ["extension", "realtime_pose"], "ack before the changed pose")
+        self.confirm(2)
+        self.tick()
+        self.assertEqual([], self.sent_after(mark))
+
+    def test_remote_end_keeps_the_restored_pose_silent_until_the_next_edit(self):
+        self.answer_unreal_entry(len(self.socket.types()))
+        mark = len(self.socket.types())
+        self.confirm(2)
+        mark = self.wait_for_sent(mark, ["extension"], "the remote end acknowledgment")
+        self.tick()
+        self.assertEqual([], self.sent_after(mark))
+        self.edit_at_same_frame()
+        self.wait_for_sent(mark, ["realtime_pose"], "one genuinely changed pose")
+
+    def test_return_realtime_immediately_publishes_then_an_end_requests_a_barrier(self):
+        self.answer_unreal_entry(len(self.socket.types()))
+        mark = len(self.socket.types())
+        self.confirm(2, target="realtime")
+        self.confirm(3)
+        self.wait_until(lambda: "extension" in self.sent_after(mark), "end after the rapid return")
+        self.assertIn(self.sent_after(mark), (["extension"], ["realtime_pose", "extension"]))
+        self.tick()
+        self.assertEqual("extension", self.socket.types()[-1])
+
+    def test_return_realtime_alone_publishes_immediately(self):
+        self.answer_unreal_entry(len(self.socket.types()))
+        mark = len(self.socket.types())
+        self.confirm(2, target="realtime")
+        self.wait_for_sent(mark, ["realtime_pose"], "the current realtime pose")
 
 
 class UnrealDuringCachedTests(ConnectionHarness):

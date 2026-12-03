@@ -3,7 +3,9 @@
 // Licensed under the GPL with additional terms; see NOTICE.
 #include "MtoUCacheSession.h"
 
+#include "HAL/PlatformMemory.h"
 #include "HAL/PlatformTime.h"
+#include "MtoUCacheMemory.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogMtoUCacheSession, Log, All);
 
@@ -26,10 +28,42 @@ const TCHAR* ToString(EMtoUCacheState State)
     return TEXT("Unknown");
 }
 
-// Bounded queue plus decoder, in-flight pose, and display scratch.
-constexpr int64 FixedCacheOverhead = FMtoUProtocol::MaxQueuedCacheBytes
-    + 12 * FMtoUProtocol::MaxMessageBytes + 2 * 1024 * 1024;
 } // namespace
+
+int64 MtoUCacheMemory::Required(int64 PayloadBytes, int32 SourceBones, int32 SourceCurves, int64 PlaybackBytes)
+{
+    if (PayloadBytes < 0 || PayloadBytes > FMtoUProtocol::MaxCachePayloadBytes
+        || SourceBones < 0 || SourceCurves < 0 || PlaybackBytes < 0 || PlaybackBytes > Limit)
+    {
+        return OverLimit;
+    }
+
+    constexpr int64 FrameSlots = FMtoUProtocol::MaxQueuedCacheFrames;
+    constexpr int64 ControlSlots = FMtoUProtocol::MaxControlQueue;
+    constexpr int64 PendingWire = FMtoUProtocol::MaxQueuedCacheBytes;
+    constexpr int64 Message = FMtoUProtocol::MaxMessageBytes;
+    // Framing allocates each queued payload from empty. Allow the allocator's
+    // growth slack and one allocation bin per record in addition to wire bytes.
+    const int64 BinnedBytes = FPlatformMemory::GetConstants().OsAllocationGranularity;
+    const int64 QueuePayloads = PendingWire
+        + PendingWire * UE_CONTAINER_SLACK_GROWTH_FACTOR_NUMERATOR / UE_CONTAINER_SLACK_GROWTH_FACTOR_DENOMINATOR
+        + (16 + BinnedBytes) * FrameSlots;
+    const int64 QueueSlots = 2 * Array<FMtoUCacheCommand>(FrameSlots + ControlSlots);
+    // The decoder can resize while retaining the old allocation. It receives
+    // at most one chunk past the end of an incomplete maximum-sized frame.
+    const int64 Decoder = 2 * Array<uint8>(Message + sizeof(uint64) + ReceiveChunkBytes);
+    // One raw held cache record, one consumed record, and the latest live and
+    // linkage packets can coexist while intake has already refilled.
+    const int64 PendingPackets = (4 + FMtoUProtocol::MaxPendingCameraTargets) * Array<uint8>(Message);
+    // Each cache frame is decoded once, then source evaluation retains the
+    // decoded matrices, local transforms, and calculated component matrices.
+    const int64 DecodeAndEvaluate = 2 * Array<FMatrix>(SourceBones)
+        + Array<FTransform>(SourceBones) + Array<float>(SourceCurves);
+    // Frames is one exact-capacity Reserve with an implicit fixed-width index.
+    // Recapture frees the old buffer before requesting the new allocation.
+    const int64 Resident = FMemory::QuantizeSize(static_cast<SIZE_T>(PayloadBytes), alignof(uint8));
+    return Resident + QueuePayloads + QueueSlots + Decoder + PendingPackets + DecodeAndEvaluate + PlaybackBytes;
+}
 
 FMtoUCacheSession::FMtoUCacheSession()
     : Now([]() { return FPlatformTime::Seconds(); })
@@ -102,11 +136,13 @@ void FMtoUCacheSession::EndSession()
     ErrorDetails.Reset();
 }
 
-int32 FMtoUCacheSession::CurrentSourceFrame() const
+TOptional<int32> FMtoUCacheSession::CurrentSourceFrame() const
 {
-    return LastAppliedIndex == INDEX_NONE
-        ? INDEX_NONE
-        : Begin.StartFrame + LastAppliedIndex;
+    if (LastAppliedIndex == INDEX_NONE)
+    {
+        return {};
+    }
+    return Begin.StartFrame + LastAppliedIndex;
 }
 
 void FMtoUCacheSession::BeginAttempt(int32 PlayId)
@@ -149,9 +185,9 @@ FMtoUCachePlaybackView FMtoUCacheSession::GetView() const
     View.LoopRound = LoopRound;
     View.bPositionedBySeek = bPositionedBySeek;
     View.ErrorDetails = ErrorDetails;
-    if (LastAppliedIndex != INDEX_NONE)
+    if (const TOptional<int32> SourceFrame = CurrentSourceFrame(); SourceFrame.IsSet())
     {
-        View.CurrentSourceFrame = Begin.StartFrame + LastAppliedIndex;
+        View.CurrentSourceFrame = SourceFrame.GetValue();
         View.bHasAppliedSourceFrame = true;
     }
     return View;
@@ -206,7 +242,7 @@ FMtoUCacheTransition FMtoUCacheSession::SetLocalLoop(bool bEnabled)
     return HandleCommand(Command);
 }
 
-FMtoUCacheTransition FMtoUCacheSession::HandleCommand(const FMtoUCacheCommand& Command)
+FMtoUCacheTransition FMtoUCacheSession::HandleCommand(const FMtoUCacheCommand& Command, TOptional<int64> PlaybackBytes)
 {
     using EKind = FMtoUCacheTransition::EKind;
     FMtoUCacheTransition Result;
@@ -221,7 +257,7 @@ FMtoUCacheTransition FMtoUCacheSession::HandleCommand(const FMtoUCacheCommand& C
             break;
         case FMtoUCacheCommand::EKind::Begin:
             Result.UploadId = Command.Begin.UploadId;
-            bAccepted = HandleBegin(Command, Result.ErrorCode, Result.Details);
+            bAccepted = HandleBegin(Command, PlaybackBytes, Result.ErrorCode, Result.Details);
             Result.Kind = EKind::Receiving;
             Result.FrameCount = Begin.FrameCount;
             break;
@@ -353,6 +389,7 @@ bool FMtoUCacheSession::HandleEnter(
 
 bool FMtoUCacheSession::HandleBegin(
     const FMtoUCacheCommand& Command,
+    TOptional<int64> PlaybackBytes,
     FString& OutErrorCode,
     FString& OutDetails)
 {
@@ -387,15 +424,33 @@ bool FMtoUCacheSession::HandleBegin(
         ResetToIdle();
         return false;
     }
+    if (!PlaybackBytes.IsSet())
+    {
+        OutErrorCode = TEXT("CACHE_INVALID_STATE");
+        OutDetails = TEXT("The negotiated displays are unavailable for Cached Playback.");
+        ResetToIdle();
+        return false;
+    }
     const int64 PerFrameBytes = 64 + static_cast<int64>(ExpectedTransformCount) * 128
         + static_cast<int64>(ExpectedCurveCount) * 4;
-    const int64 ExpectedBytes = static_cast<int64>(Incoming.FrameCount) * PerFrameBytes;
-    if (PerFrameBytes > FMtoUProtocol::MaxMessageBytes
-        || ExpectedBytes > FMtoUProtocol::MaxCachePayloadBytes
-        || ExpectedBytes > FMtoUProtocol::MaxCacheParsedMemoryBytes - FixedCacheOverhead)
+    // Check the operands before multiplying or reserving. The worker already
+    // validates the range; this is the final gate at the allocation site.
+    if (PerFrameBytes > FMtoUProtocol::MaxMessageBytes || ExpectedTransformCount < 0 || ExpectedCurveCount < 0
+        || Incoming.FrameCount <= 0 || Incoming.FrameCount > FMtoUProtocol::MaxCacheFrameCount)
     {
         OutErrorCode = TEXT("CACHE_PAYLOAD_TOO_LARGE");
-        OutDetails = TEXT("The fixed-width pose records exceed the cache memory budget.");
+        OutDetails = TEXT("The fixed-width pose records exceed the cache frame budget.");
+        ResetToIdle();
+        return false;
+    }
+    const int64 ExpectedBytes = static_cast<int64>(Incoming.FrameCount) * PerFrameBytes;
+    const int64 RequiredBytes = MtoUCacheMemory::Required(
+        ExpectedBytes, ExpectedTransformCount, ExpectedCurveCount, PlaybackBytes.GetValue());
+    if (RequiredBytes > MtoUCacheMemory::Limit)
+    {
+        OutErrorCode = TEXT("CACHE_PAYLOAD_TOO_LARGE");
+        OutDetails = FString::Printf(TEXT("The fixed-width pose records and display staging exceed the %lld byte cache budget."),
+            MtoUCacheMemory::Limit);
         ResetToIdle();
         return false;
     }

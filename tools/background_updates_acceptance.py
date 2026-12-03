@@ -188,7 +188,10 @@ def editor_main():
         unreal.SystemLibrary.execute_console_command(
             unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world(),
             'MtoU.BackgroundSnapshot "%s"' % path.as_posix())
-        return read_json(path)
+        value = read_json(path)
+        if not value:
+            raise RuntimeError("MtoU.BackgroundSnapshot did not return editor state. Use the matching test build.")
+        return value
 
     def publish():
         write_json(out / "editor-state.json", {key: value for key, value in state.items() if key != "samples"})
@@ -464,7 +467,7 @@ def run(args):
     config = {"fixture": str(Path(args.fixture).resolve()), "evidence": str(out)}
     write_json(out / "run.json", config)
     env = dict(os.environ, MTOU_BACKGROUND_EDITOR="1", MTOU_BACKGROUND_RUN=str(out / "run.json"))
-    command = [args.editor, args.project, "/Engine/Maps/Entry", "-nop4", "-nosplash", "-nocef",
+    command = [args.editor, args.project, "/Engine/Maps/Entry", "-nop4", "-nosplash",
                "-MtoULiveLinkPort=%s" % args.port,
                "-ini:EditorSettings:[/Script/UnrealEd.EditorPerformanceSettings]:bThrottleCPUWhenNotForeground=True",
                "-ExecutePythonScript=" + str(Path(__file__).resolve()), "-abslog=" + str(out / "editor.log")]

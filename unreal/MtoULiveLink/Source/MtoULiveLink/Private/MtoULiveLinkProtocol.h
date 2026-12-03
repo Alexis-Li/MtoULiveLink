@@ -4,6 +4,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Misc/Optional.h"
 #include "MtoUPoseMath.h"
 #include "MtoUCharacterSpace.h"
 #include "MtoUConnectionNegotiator.h"
@@ -74,6 +75,12 @@ struct FMtoUObjectIds
 };
 
 /** Connection greeting: version, scene units and declared capabilities. */
+struct FMtoULinkageEndAck
+{
+    int32 SessionId = 0;
+    int32 ModeRevision = 0;
+};
+
 struct FMtoUHelloMessage
 {
     int32 Version = 0;
@@ -94,6 +101,7 @@ struct FMtoUHelloMessage
     bool bCache = false;
     bool bModel = false;
     bool bRealtimeMetrics = false;
+    bool bLinkageEndAck = false;
 };
 
 /** Coordination shape only: the Source owns session/phase/token admission. */
@@ -303,7 +311,8 @@ public:
      * whatever state the connection is in.
      */
     static bool IsDefinedMessageType(const FString& Type);
-    static bool ParseExtension(const TArray<uint8>& Payload, FString& OutCapability, FString& OutError);
+    static bool ParseExtension(const TArray<uint8>& Payload, FString& OutCapability, FString& OutError,
+        FMtoULinkageEndAck* OutEndAck = nullptr);
     static bool ParseCapabilityDiagnostic(const TArray<uint8>& Payload,
         FString& OutMessage, FString& OutDetails, FString& OutError);
     /** The diagnostic for a `type` that is not defined. */
@@ -344,7 +353,7 @@ public:
         const TArray<FMtoUHelloTarget>& Targets,
         const FMtoUCharacterSpace& CharacterSpace,
         const FString& SourceInstanceId = FString(),
-        bool bRealtimeMetrics = false);
+        bool bRealtimeMetrics = false, bool bLinkageEndAck = false);
     static TArray<uint8> EncodeRealtimeMetrics(
         int32 SessionId, int32 SetRevision, int32 EditorFPS, TOptional<double> ApplyMs);
     /** Unreal removed the second object and confirms the new set revision. */
@@ -364,7 +373,7 @@ public:
         const FString& Mode,
         const FString& Control,
         const FString& Detail,
-        const FMtoUCharacterSpace& CharacterSpace);
+        const FMtoUCharacterSpace& CharacterSpace, const FString& LeaveTarget = FString());
     /** The current linkage target the editor evaluated from its sequence. */
     static TArray<uint8> EncodeCameraTime(
         int32 SessionId,
@@ -388,8 +397,8 @@ public:
     static TArray<uint8> EncodeCacheProgress(int32 PlayId, int32 AppliedFrames);
     // Paused and resumed carry no source frame while the attempt has not
     // applied a pose yet; INDEX_NONE omits the field instead of inventing one.
-    static TArray<uint8> EncodeCachePaused(int32 PlayId, int32 AppliedFrames, int32 SourceFrame);
-    static TArray<uint8> EncodeCacheResumed(int32 PlayId, int32 AppliedFrames, int32 SourceFrame);
+    static TArray<uint8> EncodeCachePaused(int32 PlayId, int32 AppliedFrames, TOptional<int32> SourceFrame);
+    static TArray<uint8> EncodeCacheResumed(int32 PlayId, int32 AppliedFrames, TOptional<int32> SourceFrame);
     static TArray<uint8> EncodeCacheSeeked(int32 PlayId, int32 SourceFrame, int32 AppliedFrames);
     static TArray<uint8> EncodeCacheLooped(int32 PlayId, int32 Round, int32 SourceFrame);
     static TArray<uint8> EncodeCacheLoopChanged(int32 PlayId, bool bLoopEnabled);

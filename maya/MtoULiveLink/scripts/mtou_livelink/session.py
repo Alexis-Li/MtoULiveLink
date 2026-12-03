@@ -50,6 +50,7 @@ from .protocol import (
     make_restart_cancel_message,
     make_restart_prepared_message,
     make_restart_request_message,
+    make_linkage_end_ack,
     negotiated_capabilities,
     recv_message,
     required_capability,
@@ -411,6 +412,24 @@ class SenderWorker(threading.Thread):
                         self._ue_metrics = None
                 if discard_latest:
                     self._latest.take()
+
+    def discard_pending_realtime(self):
+        """Remove unwritten realtime poses without reordering controls."""
+        with self._send_lock:
+            with self._lock:
+                self._latest.take()
+                for pending in (self._carryover, self._ordered):
+                    kept = []
+                    while True:
+                        try:
+                            item = pending.get_nowait()
+                        except queue.Empty:
+                            break
+                        pending.task_done()
+                        if not item[1]:
+                            kept.append(item)
+                    for item in kept:
+                        pending.put(item)
 
     def supports(self, capability):
         with self._lock:
@@ -1220,6 +1239,7 @@ class StreamingSession(object):
         self._revision = None
         self._last_sample_time = None
         self._last_frames = (None, None)
+        self._linkage_end_fenced = False
         self._sample_timings = StageTimings()
         self._samples = 0
         self._unchanged_samples = 0
@@ -1613,6 +1633,31 @@ class StreamingSession(object):
                 or not self._worker.submit_ordered(packet, pose_capability="linkage")):
             raise StreamingSessionError("STREAM_INTERRUPTED", text("linkage_requires_connection"))
 
+    def supports_linkage_end_ack(self):
+        return self._worker is not None and self._worker.supports("linkage_end_ack")
+
+    def fence_linkage_end(self):
+        self._linkage_end_fenced = True
+        self._worker.discard_pending_realtime()
+
+    def capture_linkage_end_baseline(self):
+        if self._time_control.cache_holds_connection():
+            return
+        if not self._sample_and_submit(force=True, capture_only=True) and self.is_ready:
+            self._request_failure(
+                make_diagnostic("SAMPLING_FAILED", "The restored Maya pose could not be read."),
+                recapture_scene=False)
+
+    def complete_linkage_end(self, revision=None, *, republish=False):
+        if not self._linkage_end_fenced:
+            return
+        if revision is not None and self.is_ready:
+            self._worker.submit_control(make_linkage_end_ack(self._worker.session_id, revision),
+                                        discard_latest=True)
+        self._linkage_end_fenced = False
+        if not self._sampling_paused and (revision is not None or republish):
+            self._sample_and_submit(force=republish, immediate=True)
+
     def submit_linkage(self, message):
         """Queue one ordered linkage message; False when the worker is gone."""
         if not self.is_ready or self._worker is None:
@@ -1810,8 +1855,8 @@ class StreamingSession(object):
             return True
         return False
 
-    def _sample_and_submit(self, force=False, *, immediate=False):
-        """Sample immediately when requested. Force also republishes an unchanged pose."""
+    def _sample_and_submit(self, force=False, *, immediate=False, capture_only=False):
+        """Sample immediately when requested. Force also bypasses pose reuse."""
         if self._outcome is not None or self._worker is None:
             return
         state, detail, warning, diagnostic = self._worker.status()
@@ -1827,6 +1872,8 @@ class StreamingSession(object):
             self._emit(StreamingSessionEvent("ready", warning=warning, automatic=automatic))
             if not self.is_ready:
                 return
+        if self._linkage_end_fenced and not capture_only:
+            return
         if self._removal_pending is not None:
             # The old set is closed; the new one starts with Unreal's answer.
             return
@@ -1845,13 +1892,13 @@ class StreamingSession(object):
 
         self._samples += 1
         try:
-            self._sample_frame_set(force, record)
+            return self._sample_frame_set(force, record, capture_only=capture_only)
         finally:
             for stage, elapsed in stages.items():
                 self._sample_timings.add(stage, elapsed)
             self._sample_timings.add("sample_total", time.perf_counter() - started)
 
-    def _sample_frame_set(self, republish, record):
+    def _sample_frame_set(self, republish, record, *, capture_only=False):
         set_revision = self._set_revision
         previous, previous_secondary = (None, None) if republish else self._last_frames
         try:
@@ -1912,6 +1959,9 @@ class StreamingSession(object):
                             self._secondary_revision, secondary.revision)),
                     recapture_scene=False)
                 return
+        if capture_only:
+            self._last_frames = frame, secondary
+            return True
         if frame is previous and secondary is previous_secondary:
             self._unchanged_samples += 1
             return

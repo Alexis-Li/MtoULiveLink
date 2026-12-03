@@ -92,8 +92,9 @@ struct FMtoUCacheTransition
     int32 FrameCount = 0;
     int32 AppliedFramesThisTick = 0;
     double ElapsedSeconds = 0.0;
-    // Held or positioned source frame for pause, resume, seek, and loop.
-    int32 SourceFrame = INDEX_NONE;
+    // Held or positioned frame for pause, resume, seek, and loop. Pause and
+    // resume can be acknowledged before any pose has been displayed.
+    TOptional<int32> SourceFrame;
     // Frames applied in the segment the outcome belongs to.
     int32 AppliedFrames = 0;
     // Loop transitions only.
@@ -161,7 +162,9 @@ public:
 
     // Captures identities before destructive transitions; callers never need
     // to reconstruct an outcome from the command and post-transition getters.
-    FMtoUCacheTransition HandleCommand(const FMtoUCacheCommand& Command);
+    // The source supplies the negotiated composition and display staging bound
+    // for Begin. An unset bound means the negotiated displays are unavailable.
+    FMtoUCacheTransition HandleCommand(const FMtoUCacheCommand& Command, TOptional<int64> PlaybackBytes = int64{0});
 
     // Advances local replay and emits completion/failure only on the tick
     // that enters that terminal state. Later ticks produce no outcome.
@@ -182,7 +185,7 @@ private:
     void ResetToIdle();
 
     bool HandleEnter(const FMtoUCacheCommand& Command, FString& OutErrorCode, FString& OutDetails);
-    bool HandleBegin(const FMtoUCacheCommand& Command, FString& OutErrorCode, FString& OutDetails);
+    bool HandleBegin(const FMtoUCacheCommand& Command, TOptional<int64> PlaybackBytes, FString& OutErrorCode, FString& OutDetails);
     bool HandleFrame(const FMtoUCacheCommand& Command, FString& OutErrorCode, FString& OutDetails);
     bool HandleEnd(const FMtoUCacheCommand& Command, FString& OutErrorCode, FString& OutDetails);
     bool HandlePlay(const FMtoUCacheCommand& Command, FString& OutErrorCode, FString& OutDetails);
@@ -212,7 +215,7 @@ private:
     void BeginAttempt(int32 PlayId);
     void BeginSegment(int32 StartIndex, int32 FrameCount, int32 StartSlot);
     int32 AppliedInSegment() const { return ScheduleSlots - SegmentStartSlot; }
-    int32 CurrentSourceFrame() const;
+    TOptional<int32> CurrentSourceFrame() const;
     EStep ApplyNextPose();
     EStep FinishSegment();
     void FailPerformance(const FString& Details);

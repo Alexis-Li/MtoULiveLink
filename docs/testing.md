@@ -394,9 +394,9 @@ python tools/background_updates_acceptance.py --editor '<UE>/Engine/Binaries/Win
   and `ok=true` require all checks.
 - The default scenario tests reconnect/recovery across malformed protocol
   frame, participating Actor deletion, world replacement (unsaved blank map),
-  and real Maya exit. To check preset isolation manually, apply an empty Unreal
-  Live Link preset while Maya is connected, change the Maya pose, and confirm
-  that the Binding Actor displays the new pose on the same connection. The `editor_exit`
+  and real Maya exit. It also applies an empty Unreal Live Link preset while
+  Maya is connected and checks that the same connection continues displaying
+  both controlled motion and the expected stopped poses. The `editor_exit`
   scenario closes the Editor while connected. Inspect visible viewport and
   minimize/restore behavior separately in the real GUI.
 

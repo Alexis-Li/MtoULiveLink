@@ -271,6 +271,8 @@ void FMtoULinkageSession::BeginSession(int32 InSessionId)
     Mode = TEXT("realtime");
     Control = TEXT("maya");
     ModeRevision = 0;
+    EndAckRevision = 0;
+    bLinkageEndAck = false;
     RejectedMayaEntryRevision = 0;
     bTransitioning = false;
     bWritersBorrowed = false;
@@ -304,6 +306,7 @@ void FMtoULinkageSession::BeginSession(int32 InSessionId)
 
 void FMtoULinkageSession::EndSession()
 {
+    CancelEndAck();
     // The takeover is keyed on what is actually borrowed, not on the mode: a
     // disconnect while the writers are muted must hand them back even when the
     // session already returned to realtime. A restore that failed earlier
@@ -388,13 +391,14 @@ void FMtoULinkageSession::NoteHello(const FMtoUHelloMessage& Hello, const FStrin
             Target.Generation = Pairing->Generation;
         }
     }
+    bLinkageEndAck = Hello.bLinkage && Hello.bLinkageEndAck;
     SendControl(FMtoUProtocol::EncodeHelloAck(
         SessionId,
         Hello.bLinkage,
         Hello.bCache,
         Hello.bModel,
         Targets,
-        CharacterSpace, SourceInstanceId, Hello.bRealtimeMetrics));
+        CharacterSpace, SourceInstanceId, Hello.bRealtimeMetrics, bLinkageEndAck));
     Detail = FString::Printf(TEXT("Greeted %s (Maya %s)."), *Hello.Host, *Hello.MayaVersion);
     PublishView();
 }
@@ -709,10 +713,15 @@ void FMtoULinkageSession::NoteLeaveLinkage(
         // transition): the exit is idempotent. 结束预览 hands back any writer
         // still borrowed; both targets adopt Maya's newer revision and confirm
         // the current mode instead of failing an exit that already happened.
+        const bool bNewExit = Message.ModeRevision > ModeRevision;
         FString Residual;
-        if (Message.Target == TEXT("end"))
+        if (bNewExit || !bLinkageEndAck)
         {
-            EndPreview(Residual);
+            FenceExplicitExit(Message.Target, Message.ModeRevision);
+            if (Message.Target == TEXT("end"))
+            {
+                EndPreview(Residual);
+            }
         }
         ModeRevision = FMath::Max(ModeRevision, Message.ModeRevision);
         Error = Residual.IsEmpty() ? FString() : Residual;
@@ -723,7 +732,8 @@ void FMtoULinkageSession::NoteLeaveLinkage(
                 ? TEXT("The preview ended and the original writers were restored.")
                 : TEXT("Maya restored its own state; Unreal already follows Maya's time.");
         SendControl(FMtoUProtocol::EncodeModeState(
-            SessionId, ModeRevision, Mode, Control, Detail, CharacterSpace));
+            SessionId, ModeRevision, Mode, Control, Detail, CharacterSpace,
+            bNewExit && bLinkageEndAck && Residual.IsEmpty() ? Message.Target : FString()));
         PublishView();
         return;
     }
@@ -743,6 +753,7 @@ void FMtoULinkageSession::NoteLeaveLinkage(
     bConverged = false;
 
     FString Residual;
+    FenceExplicitExit(Message.Target, ModeRevision);
     if (Message.Target == TEXT("end"))
     {
         EndPreview(Residual);
@@ -765,7 +776,8 @@ void FMtoULinkageSession::NoteLeaveLinkage(
             : TEXT("Maya restored its own state; Unreal keeps its takeover.");
     }
     SendControl(FMtoUProtocol::EncodeModeState(
-        SessionId, ModeRevision, Mode, Control, Detail, CharacterSpace));
+        SessionId, ModeRevision, Mode, Control, Detail, CharacterSpace,
+        bLinkageEndAck && Residual.IsEmpty() ? Message.Target : FString()));
     PublishView();
 }
 
@@ -938,7 +950,12 @@ bool FMtoULinkageSession::RequestLeave(
         {
             return Refuse(TEXT("LINKAGE_NOT_ACTIVE"), TEXT("Linkage is not active."));
         }
+        if (bLinkageEndAck && InModeRevision <= ModeRevision)
+        {
+            return Refuse(TEXT("MODE_CONFLICT"), TEXT("The end requires a newer mode revision."));
+        }
         FString Residual;
+        FenceExplicitExit(Target, InModeRevision);
         EndPreview(Residual);
         ModeRevision = InModeRevision;
         Mode = TEXT("realtime");
@@ -947,7 +964,8 @@ bool FMtoULinkageSession::RequestLeave(
         ErrorCode = Residual.IsEmpty() ? FString() : TEXT("RECOVERY_REFUSED");
         Detail = TEXT("The preview ended and the original writers were restored.");
         SendControl(FMtoUProtocol::EncodeModeState(
-            SessionId, ModeRevision, Mode, Control, Detail, CharacterSpace));
+            SessionId, ModeRevision, Mode, Control, Detail, CharacterSpace,
+            bLinkageEndAck && Residual.IsEmpty() ? Target : FString()));
         PublishView();
         return true;
     }
@@ -969,6 +987,7 @@ bool FMtoULinkageSession::RequestLeave(
     bConverged = false;
 
     FString Residual;
+    FenceExplicitExit(Target, InModeRevision);
     if (Target == TEXT("end"))
     {
         EndPreview(Residual);
@@ -988,7 +1007,8 @@ bool FMtoULinkageSession::RequestLeave(
             ? TEXT("Preview ended; every borrowed writer was restored.")
             : TEXT("Returned to realtime; Unreal keeps its takeover.");
     }
-    SendControl(FMtoUProtocol::EncodeModeState(SessionId, ModeRevision, Mode, Control, Detail, CharacterSpace));
+    SendControl(FMtoUProtocol::EncodeModeState(SessionId, ModeRevision, Mode, Control, Detail, CharacterSpace,
+        bLinkageEndAck && Residual.IsEmpty() ? Target : FString()));
     PublishView();
     return true;
 }
@@ -1186,6 +1206,7 @@ bool FMtoULinkageSession::BeginTakeover(
         OutErrorCode = ErrorCode;
         return false;
     }
+    CancelEndAck();
     bWritersBorrowed = true;
     bWritersRestored = false;
     // This takeover answers for its own writers: what an earlier restore could
@@ -1280,6 +1301,25 @@ void FMtoULinkageSession::EndForLostTakeover(const FString& Reason, const TCHAR*
     PublishView();
 }
 
+void FMtoULinkageSession::FenceExplicitExit(const FString& Target, int32 ExitRevision)
+{
+    EndAckRevision = bLinkageEndAck && Target == TEXT("end") ? ExitRevision : 0;
+    if (IsAwaitingEndAck() && !bWritersBorrowed && ReturnPreviewDisplay)
+    {
+        ReturnPreviewDisplay();
+    }
+}
+
+bool FMtoULinkageSession::NoteEndAck(const FMtoULinkageEndAck& Ack)
+{
+    if (!IsAwaitingEndAck() || Ack.SessionId != SessionId || Ack.ModeRevision != EndAckRevision)
+    {
+        return false;
+    }
+    CancelEndAck();
+    return true;
+}
+
 void FMtoULinkageSession::EndPreview(FString& OutResidual)
 {
     if (bWritersBorrowed && ReturnPreviewDisplay)
@@ -1287,6 +1327,10 @@ void FMtoULinkageSession::EndPreview(FString& OutResidual)
         ReturnPreviewDisplay();
     }
     RestoreBorrowedWriters(OutResidual);
+    if (!OutResidual.IsEmpty())
+    {
+        CancelEndAck();
+    }
 }
 
 void FMtoULinkageSession::RestoreBorrowedWriters(FString& OutResidual)

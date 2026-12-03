@@ -240,6 +240,7 @@ class LinkageSession(object):
         self._awaiting_confirmation = False
         self._entered_at = None
         self._unconfirmed_realtime = None
+        self._pending_end_revision = None
         self._canceled_entry_revision = 0
         # The connection's time-control lease while linkage drives time.
         self._lease = None
@@ -445,38 +446,32 @@ class LinkageSession(object):
         revision = exact_int(mode_revision)
         if revision is None or revision < 1:
             raise LinkageError("INVALID_MESSAGE", "mode revision must be a positive integer")
+        end_capability = getattr(self._session, "supports_linkage_end_ack", None)
+        fenced_end = target == "end" and end_capability and end_capability()
         with self._lock:
-            if self._mode != LINKAGE_MODE:
-                # 结束预览 after 返回实时 has nothing left to restore here, but
-                # Unreal may still hold the original writers: the exit is still
-                # the statement that hands them back, so it is accepted.
-                if target != "end" or not self._entered:
-                    raise LinkageError("LINKAGE_NOT_ACTIVE", "linkage is not active")
-                self._mode_revision = max(revision, self._mode_revision)
-                revision = self._mode_revision
-                self._pending = None
-                self._issued = None
-                self._entered = False
-                self._session.submit_linkage(make_leave_linkage_message(
-                    self._session_id, revision, target, ""))
-                self._session.time_control.note_linkage_exit(revision)
-                self._emit(LinkageEvent(
-                    "mode", mode=REALTIME_MODE, control=CONTROL_MAYA,
-                    mode_revision=revision,
-                    detail=text("preview_ended")))
-                return ()
-            if revision <= self._mode_revision:
+            active = self._mode == LINKAGE_MODE
+            if not active and (target != "end" or not self._entered):
+                raise LinkageError("LINKAGE_NOT_ACTIVE", "linkage is not active")
+            # Ending after a return can still hand Unreal's writers back.
+            if revision <= self._mode_revision and (active or fenced_end):
                 raise LinkageError(
                     "MODE_CONFLICT",
                     "mode revision {0} is not newer than {1}".format(
                         revision, self._mode_revision))
+            revision = max(revision, self._mode_revision)
             self._mode_revision = revision
-            state = self._state
+            state = self._state if active else None
             self._pending = None
             self._issued = None
             self._awaiting_confirmation = False
             self._unconfirmed_realtime = None
+            if fenced_end:
+                self._pending_end_revision = revision
+        if fenced_end:
+            self._session.fence_linkage_end()
         residual = self._restore(state)
+        if fenced_end and not residual:
+            self._session.capture_linkage_end_baseline()
         with self._lock:
             self._state = None
             self._mode = REALTIME_MODE
@@ -486,9 +481,14 @@ class LinkageSession(object):
             self._detail = (
                 text("realtime_restored") if target == "realtime"
                 else text("preview_ended"))
-        self._session.submit_linkage(make_leave_linkage_message(
-            self._session_id, revision, target, "; ".join(residual)))
-        self._session.time_control.note_linkage_exit(revision)
+        if fenced_end and residual:
+            self._session.fail_after_mode_refusal(
+                self._diagnostic("RECOVERY_REFUSED", "; ".join(residual)),
+                make_mode_message(self._session_id, revision, REALTIME_MODE, CONTROL_MAYA, "failed"))
+        else:
+            self._session.submit_linkage(make_leave_linkage_message(
+                self._session_id, revision, target, "; ".join(residual)))
+            self._session.time_control.note_linkage_exit(revision)
         self._release_lease()
         self._emit(LinkageEvent(
             "mode", mode=REALTIME_MODE, control=CONTROL_MAYA,
@@ -621,6 +621,9 @@ class LinkageSession(object):
                 "INVALID_MESSAGE", "mode_state requires an integer mode_revision")
         mode = message.get("mode")
         detail = str(message.get("detail") or "")
+        end_capability = getattr(self._session, "supports_linkage_end_ack", None)
+        leave_target = message.get("leave_target") if end_capability and end_capability() else None
+        end_confirmation = None
         with self._lock:
             if self._session_id is not None \
                     and exact_int(message.get("session_id")) != self._session_id:
@@ -630,6 +633,13 @@ class LinkageSession(object):
                         message.get("session_id"), self._session_id))
             active = self._mode == LINKAGE_MODE
             current = self._mode_revision
+            pending_end = self._pending_end_revision
+            if pending_end is not None and revision >= pending_end:
+                self._pending_end_revision = None
+                if mode == REALTIME_MODE and revision == pending_end:
+                    end_confirmation = "end" if leave_target == "end" else "legacy"
+                else:
+                    end_confirmation = "superseded"
             previous_realtime = self._unconfirmed_realtime
             if mode == LINKAGE_MODE:
                 if active and revision == current:
@@ -668,9 +678,13 @@ class LinkageSession(object):
                 if revision > current:
                     self._mode_revision = revision
                 self._detail = detail or self._detail
-                outcome = "noted"
+                outcome = "left" if revision > current and leave_target == "end" and self._entered else "noted"
+        if end_confirmation is not None:
+            self._session.complete_linkage_end(
+                revision if end_confirmation == "end" else None,
+                republish=end_confirmation == "legacy")
         if outcome == "left":
-            self._follow_remote_exit(revision, current, detail)
+            self._follow_remote_exit(revision, current, detail, leave_target=leave_target)
             return outcome
         if outcome == "superseded":
             previous_revision, previous_detail = previous_realtime
@@ -685,7 +699,7 @@ class LinkageSession(object):
                 mode_revision=self.mode_revision(), detail=self._detail))
         return outcome
 
-    def _follow_remote_exit(self, revision, current, detail, hold_on_failure=False):
+    def _follow_remote_exit(self, revision, current, detail, hold_on_failure=False, leave_target=None):
         """Unreal no longer holds linkage: restore Maya and stay paused.
 
         A newer revision is Unreal's own 返回实时 or 结束预览; the same revision
@@ -703,13 +717,25 @@ class LinkageSession(object):
             self._mode = REALTIME_MODE
             self._control = CONTROL_MAYA
             self._mode_revision = revision
-            if revision <= current:
+            if revision <= current or leave_target == "end":
                 self._entered = False
+        fenced_end = leave_target == "end" and revision > current
+        if fenced_end:
+            self._session.fence_linkage_end()
         residual = self._restore(state)
+        if fenced_end and not residual:
+            self._session.capture_linkage_end_baseline()
         # A replacement entry cannot reuse an unrestored Maya view. Keep
         # sampling paused until the controller refuses it and closes.
         if not residual or not hold_on_failure:
             self._release_lease()
+        if fenced_end:
+            if residual:
+                self._session.fail_after_mode_refusal(
+                    self._diagnostic("RECOVERY_REFUSED", "; ".join(residual)),
+                    make_mode_message(self._session_id, revision, REALTIME_MODE, CONTROL_MAYA, "failed"))
+            else:
+                self._session.complete_linkage_end(revision)
         with self._lock:
             if residual:
                 summary = text("maya_recovery_failed")

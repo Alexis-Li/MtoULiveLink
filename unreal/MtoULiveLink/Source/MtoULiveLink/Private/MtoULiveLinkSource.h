@@ -21,6 +21,7 @@ class AMtoULiveLinkActor;
 class UWorld;
 class FRunnableThread;
 class FSocket;
+struct FReferenceSkeleton;
 struct FMtoUAppliedDisplayGroup;
 
 /**
@@ -127,7 +128,8 @@ struct FMtoUPendingLinkageControl
     {
         Mode,
         LeaveLinkage,
-        RemoveObject
+        RemoveObject,
+        EndAck
     };
 
     uint64 IntakeOrder = 0;
@@ -135,6 +137,7 @@ struct FMtoUPendingLinkageControl
     FMtoUModeMessage Mode;
     FMtoULeaveLinkageMessage LeaveLinkage;
     FMtoURemoveObjectMessage RemoveObject;
+    FMtoULinkageEndAck EndAck;
 };
 
 struct FMtoUPendingPoseGroup
@@ -150,9 +153,14 @@ struct FMtoUMeshPoseBinding
     TWeakObjectPtr<USkeletalMesh> Mesh;
     int32 LOD = INDEX_NONE;
     TArray<FBoneIndexType> MeshBones;
+    TArray<int32> CompositionBones;
+    TArray<FTransform> RefLocals;
     TArray<FName> CurveNames;
-    TArray<int32> SourceCurves;
-    FMtoUTargetPoseBinding Binding;
+    TArray<int32> CompositionCurves;
+
+    EMtoUPoseApplyResult BuildBoneProjection(const FReferenceSkeleton& Skeleton,
+        const TMap<FName, int32>& CompositionBoneByName, TConstArrayView<int32> CompositionParents, FString& OutReason);
+    void ProjectBones(TConstArrayView<FTransform> CompositionLocals, TArray<FTransform>& OutLocals) const;
 };
 
 /** A member of the negotiated set, with its own source and display mappings. */
@@ -170,9 +178,10 @@ struct FMtoUSessionObject
     int32 ExpectedCurveCount = 0;
     int32 NegotiatedRevision = 0;
     FMtoUSourcePoseBinding SourceBinding;
+    FMtoUTargetPoseBinding CompositionBinding;
     TOptional<FMatrix> StructuralRootCorrection;
-    TMap<FName, int32> SourceBoneByTarget;
-    TArray<int32> AcceptedCurveIndices;
+    TMap<FName, int32> CompositionBoneByName;
+    TArray<int32> SourceBoneByComposition;
     TArray<FName> AcceptedCurveNames;
     TArray<FMtoUMeshPoseBinding> MeshBindings;
 };
@@ -230,7 +239,7 @@ public:
     void ResetControlQueuePeaks()
     {
         OutgoingControlPeak.Store(QueuedOutgoingControls.Load());
-        IncomingControlPeak.Store(QueuedLinkageControls.Load());
+        IncomingControlPeak.Store(CacheCommands.GetPendingControlCount());
     }
     const FMtoULinkageSession& GetLinkageSession() const { return LinkageSession; }
     /**
@@ -338,8 +347,7 @@ private:
     // Intake direction (worker produces, game thread consumes). The worker is
     // the only producer, so a check made before the slot is taken can only
     // become more permissive: the consumer never adds.
-    bool CanAdmitLinkageControl() const;
-    void AdmitLinkageControl();
+    bool TryAdmitLinkageControl();
     void ReleaseLinkageControl();
     // The one place a streaming session ends on the Game Thread, whatever
     // ended it: the worker's disconnect, a requested end, a failed restore, the
@@ -374,7 +382,7 @@ private:
     bool IsSessionActiveOnGameThread(uint64 SessionId) const;
     void ApplyCacheTransitionOnGameThread(uint64 SessionId, const FMtoUCacheTransition& Transition,
         bool bLocalSeek = false);
-    void EnqueueReplyPacketOnGameThread(uint64 SessionId, TArray<uint8> Packet, bool bCloseAfter);
+    void EnqueueControlReplyOnGameThread(uint64 SessionId, TArray<uint8> Packet);
     void EnqueueErrorOnGameThread(
         const FString& Code,
         const FString& Message,
@@ -480,7 +488,6 @@ private:
     TAtomic<int32> QueuedLinkagePoses{0};
     // Undelivered linkage control messages in the intake direction; a peer
     // that never lets the game thread drain is refused instead of backlogged.
-    TAtomic<int32> QueuedLinkageControls{0};
     // Undelivered control messages in the reply direction, returned by the
     // worker as it takes each reply: sent, or dropped because its session
     // ended.

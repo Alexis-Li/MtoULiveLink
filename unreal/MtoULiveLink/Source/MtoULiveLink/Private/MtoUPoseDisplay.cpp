@@ -6,11 +6,14 @@
 #include "AnimationRuntime.h"
 #include "Algo/BinarySearch.h"
 #include "Animation/AnimInstance.h"
+#include "Animation/AnimInstanceProxy.h"
 #include "CoreGlobals.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/World.h"
 #include "Misc/ScopeExit.h"
+#include "MtoUCacheMemory.h"
 #include "MtoULiveLinkActor.h"
+#include "MtoULiveLinkSource.h"
 #include "MtoULiveLinkBinding.h"
 #include "MtoUPoseAnimInstance.h"
 #include "Rendering/SkeletalMeshRenderData.h"
@@ -681,6 +684,84 @@ bool FMtoUPoseDisplay::ReadTargets(TArray<FMtoUDisplayTarget>& OutTargets) const
         }
     }
     return true;
+}
+
+int64 FMtoUPoseDisplay::CacheTargetMemoryBytes(int32 Bones, int32 MeshMorphs, int32 AcceptedMorphs,
+    int32 LODs, int32 LinkedGraphs, int32 SavedMorphOverrides, bool bFollower)
+{
+    using namespace MtoUCacheMemory;
+    const int64 BoneIndices = Array<FBoneIndexType>(Bones);
+    const int64 BoneTransforms = Array<FTransform>(Bones);
+    const int64 MorphWeights = Array<float>(MeshMorphs);
+    const int64 MorphNames = Map<FName, float>(AcceptedMorphs);
+    const int64 Overrides = Map<FName, float>(FMath::Max(MeshMorphs, SavedMorphOverrides));
+    const int64 ActiveMorphs = Map<const UMorphTarget*, int32>(MeshMorphs);
+
+    // A compact layout can include sockets, virtual bones, parents or editor
+    // followers in addition to the LOD skin influences. The full reference
+    // skeleton bounds every such layout. Projections persist across LOD changes
+    // and the replaced entry can overlap its replacement while being built.
+    const int64 Projection = BoneIndices + Array<int32>(Bones) + BoneTransforms
+        + Array<FName>(AcceptedMorphs) + Array<int32>(AcceptedMorphs);
+    const int64 Projections = (static_cast<int64>(LODs) + 1) * FMath::Min<int64>(Projection, OverLimit)
+        + 2 * Array<FMtoUMeshPoseBinding>(static_cast<int64>(LODs) + 1) + 2 * Set<int32>(Bones);
+
+    // The original writer snapshot and the last displayed snapshot coexist
+    // with commit/rollback scratch. Each snapshot stores full component and
+    // local transforms and the complete Morph state.
+    const int64 Shown = 2 * BoneTransforms + Overrides + ActiveMorphs + MorphWeights;
+    const int64 Snapshots = 3 * Shown + 2 * Array<TStrongObjectPtr<UAnimInstance>>(LinkedGraphs);
+    // Target selection, the candidate and its predecessor, prepared Morphs,
+    // verification weights and UE's synchronous bone/curve evaluation.
+    const int64 Pose = bFollower ? Array<int32>(Bones) : 3 * BoneIndices + 5 * BoneTransforms;
+    const int64 Commit = Pose + 5 * MorphNames + 2 * Overrides + 2 * ActiveMorphs + 3 * MorphWeights
+        + 2 * BoneIndices + Array<FVector>(Bones);
+    // Outer staging/lease entries, the transient driver and its proxy.
+    constexpr int64 Entry = sizeof(FMtoUDisplayTarget) + sizeof(FMtoUDisplayPose)
+        + sizeof(FDisplayLease) + sizeof(FPreparedDisplay) + sizeof(FMtoUDisplayBonePose)
+        + sizeof(UMtoUPoseAnimInstance) + sizeof(FAnimInstanceProxy)
+        + 8 * sizeof(TWeakObjectPtr<USkeletalMeshComponent>);
+    return FMath::Min<int64>(OverLimit, Projections + Snapshots + Commit + 2 * Entry);
+}
+
+TOptional<int64> FMtoUPoseDisplay::GetCacheMemoryBytes(TConstArrayView<FName> AcceptedMorphs) const
+{
+    TArray<FMtoUDisplayTarget> Targets;
+    if (!ReadTargets(Targets) || Targets.IsEmpty())
+    {
+        return {};
+    }
+    int64 Bytes = 0;
+    for (const FMtoUDisplayTarget& Target : Targets)
+    {
+        if (!IsValid(Target.Component) || !IsValid(Target.Mesh))
+        {
+            return {};
+        }
+        USkeletalMeshComponent& Component = *Target.Component;
+        const USkeletalMesh& Mesh = *Target.Mesh;
+        const FDisplayLease* Lease = State->Leases.Find(Target.Component);
+        const int32 Linked = FMath::Max(AsConst(Component).GetLinkedAnimInstances().Num(),
+            Lease ? Lease->OriginalLinked.Num() : 0);
+        const int32 OverrideCount = FMath::Max(Component.GetMorphTargetCurves().Num(),
+            Lease ? Lease->OriginalPose.Overrides.Num() : 0);
+        int32 Owned = 0;
+        for (const FName Name : AcceptedMorphs)
+        {
+            Owned += Mesh.FindMorphTarget(Name) != nullptr;
+        }
+        const FSkeletalMeshRenderData* RenderData = Mesh.GetResourceForRendering();
+        const int32 LODs = FMath::Max(Mesh.GetLODNum(), RenderData ? RenderData->LODRenderData.Num() : 0);
+        // A Model follower can receive zero overrides for the accepted names
+        // its leader owns, so use its full accepted intersection as well.
+        Bytes += CacheTargetMemoryBytes(Mesh.GetRefSkeleton().GetNum(), Mesh.GetMorphTargets().Num(),
+            Owned, LODs, Linked, OverrideCount, Target.LeaderIndex != INDEX_NONE);
+        if (Bytes > MtoUCacheMemory::Limit)
+        {
+            return MtoUCacheMemory::OverLimit;
+        }
+    }
+    return Bytes;
 }
 
 bool FMtoUPoseDisplay::CollectTargets(TArray<FMtoUDisplayTarget>& OutTargets) const

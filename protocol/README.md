@@ -116,6 +116,7 @@ with only that core can connect and stream.
 | `model` | Model init and the corresponding Model negotiation result |
 | `linkage` | Mode, target, binary kind 3, applied and leave messages |
 | `realtime_metrics` | Realtime performance snapshots |
+| `linkage_end_ack` | Confirms that returning the original animation writers is complete before accepting realtime poses again. Requires `linkage`. |
 
 An omitted capability or `false` means unsupported. Capability values are
 JSON booleans. Hello advertises the local set. The acknowledgement advertises
@@ -612,6 +613,18 @@ refuses an illegal `mode_state` with `INVALID_MESSAGE` and ends the connection.
   that failure when it already refused entry N.
 - Unreal leaves: `mode_state` realtime at a newer revision. Maya restores its
   time, view and gate, stays paused and does not answer with `leave_linkage`.
+- When both peers negotiate `linkage_end_ack` with `linkage`, an explicitly
+  accepted newer exit carries `leave_target` (`realtime` or `end`) on its
+  realtime mode statement. An accepted `end` returns the native writers and
+  fences realtime input until Unreal receives `extension` with capability
+  `linkage_end_ack`, name `end_ack` and positive `session_id` and
+  `mode_revision` in its payload. Acknowledging the matching end discards old
+  poses ahead of the acknowledgement on that connection. Repeats, older
+  revisions and missing acknowledgements do not open the fence. A newer
+  accepted transition invalidates an earlier fence. Disconnect still ends
+  the session. Maya keeps the restored pose as its comparison baseline, so
+  only an actual subsequent change publishes a live pose. An unnegotiated
+  peer and an exit to `realtime` still immediately publish the current pose.
 - A `mode_state` is followed only for the connection that received it and only
   when it names that connection's `session_id`. Once linkage is confirmed, a
   realtime statement at the same or an older revision is stale and ignored; it
@@ -921,7 +934,7 @@ Other Unreal errors use the row below.
 | `cache_cleared` | `upload_id`, `play_id`, `clear_id` | echoes the identities that were dropped |
 | `camera_time` | `session_id`, `set_revision`, `mode_revision`, `space_revision`, `eval_id`, `eval_serial`, `transport_serial`, `frame_serial`, `time{display_frame, source_frame, seconds, tick, display_rate{n,d}, tick_resolution{n,d}, playback_range{start,end}}`, `camera{...}`, `gate{...}`, `cut{stage, name}` | the current linkage target |
 | `applied` | `session_id`, `mode_revision`, `eval_id`, `sample_serial`, `applied`, `applied_display_frame`, `lag_seconds`, `components[{object_id, bones, morphs, parts}]`, `reason` | completion evidence for the whole set |
-| `mode_state` | `session_id`, `mode_revision`, `mode`, `control`, `detail`; `space_mode`, `space_revision` and `anchor{location_cm[3], rotation_deg{roll, pitch, yaw}, scale[3]}` when `mode` is `linkage` | Unreal’s authority statement. A linkage statement repeats the negotiated character space (see [Space](#space)) |
+| `mode_state` | `session_id`, `mode_revision`, `mode`, `control`, `detail`; optional `leave_target` for an accepted negotiated explicit realtime exit; `space_mode`, `space_revision` and `anchor{location_cm[3], rotation_deg{roll, pitch, yaw}, scale[3]}` when `mode` is `linkage` | Unreal’s authority statement. A linkage statement repeats the negotiated character space (see [Space](#space)) |
 | `object_removed` | `session_id`, `object_id`, `set_revision`, `restored`, `detail` | Unreal removed the second object (asked by Maya or by the Unreal user) and confirms the new set revision; `restored: false` names the residual and is followed by `RECOVERY_REFUSED`, which ends the connection |
 
 ## Rejection codes

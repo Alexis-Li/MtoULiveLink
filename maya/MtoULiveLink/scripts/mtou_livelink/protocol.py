@@ -24,6 +24,7 @@ from .config import (
     MODES,
     POSE_MAGIC,
     PROTOCOL_VERSION,
+    REALTIME_MODE,
     SECONDARY_OBJECT_ID,
     WORKFLOW_ANIMATION,
     WORKFLOW_MODEL,
@@ -125,6 +126,7 @@ DEFAULT_CAPABILITIES = {
     "cache": True,
     "model": True,
     "realtime_metrics": True,
+    "linkage_end_ack": True,
 }
 
 
@@ -146,7 +148,7 @@ def negotiated_capabilities(offered, acknowledged):
     for name in sorted(enabled):
         if offered.get(name) is not True:
             raise ValueError("hello_ack enabled an unoffered capability: " + name)
-    return enabled
+    return enabled if "linkage" in enabled else enabled.difference(("linkage_end_ack",))
 
 
 def validate_pose_contract(message):
@@ -376,6 +378,12 @@ def make_leave_linkage_message(session_id, mode_revision, target, detail=""):
         "target": target,
         "detail": str(detail),
     }
+
+
+def make_linkage_end_ack(session_id, mode_revision):
+    return {"type": "extension", "capability": "linkage_end_ack", "name": "end_ack",
+            "payload": {"session_id": _positive_int(session_id, "session id"),
+                        "mode_revision": _positive_int(mode_revision, "mode revision")}}
 
 
 def make_remove_object_message(session_id, object_id, set_revision, detail=""):
@@ -692,6 +700,9 @@ def validate_reply(reply):
     if reply_type == "extension":
         _opaque_identity(reply["capability"], "extension capability")
         _opaque_identity(reply["name"], "extension name")
+        if reply["capability"] == "linkage_end_ack" and reply["name"] == "end_ack":
+            for field in ("session_id", "mode_revision"):
+                _positive_int(reply["payload"].get(field), "end_ack " + field)
         return reply
     if reply_type == "realtime_metrics":
         for name in ("session_id", "set_revision", "editor_fps"):
@@ -775,6 +786,9 @@ def validate_reply(reply):
             raise ValueError(
                 "protocol reply field 'plugin_version' has the wrong JSON type")
     if reply_type == "mode_state":
+        if "leave_target" in reply:
+            if reply["mode"] != REALTIME_MODE or reply["leave_target"] not in ("end", "realtime"):
+                raise ValueError("leave_target must be end or realtime on a realtime mode_state")
         try:
             validate_mode_control(reply["mode"], reply["control"])
         except ValueError as exc:

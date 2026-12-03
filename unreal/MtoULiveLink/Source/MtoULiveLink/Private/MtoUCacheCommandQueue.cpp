@@ -3,67 +3,67 @@
 // Licensed under the GPL with additional terms; see NOTICE.
 #include "MtoUCacheCommandQueue.h"
 
-#include "HAL/PlatformProcess.h"
-
-namespace
+bool FMtoUCacheCommandQueue::HasFrameCapacity(int64 EncodedBytes) const
 {
-// Only parsed cache frames carry a real owned-memory weight; control commands
-// are tiny and must always be able to make progress so a full frame budget can
-// never strand cache_clear, cache_end, or teardown signals. The frame budget is
-// enforced by CanAdmitFrame/HeldCacheFrame (never a blocking producer wait);
-// this entry ceiling is the backstop that only a control-message flood can
-// reach, so the +16 slack is control-headroom, not a producer deadlock point.
-constexpr int32 MaxQueuedCacheEntries =
-    static_cast<int32>(FMtoUProtocol::MaxQueuedCacheFrames) + 16;
-
-int64 ParsedWeightBytes(const FMtoUCacheCommand& Command)
-{
-    if (Command.Kind != FMtoUCacheCommand::EKind::Frame)
-    {
-        return 0;
-    }
-    return FMath::Max<int64>(Command.EncodedBytes, 0);
-}
+    return EncodedBytes >= 0 && PendingFrames < FMtoUProtocol::MaxQueuedCacheFrames
+        && EncodedBytes <= FMtoUProtocol::MaxQueuedCacheBytes - PendingBytes;
 }
 
 bool FMtoUCacheCommandQueue::CanAdmitFrame(int64 EncodedBytes) const
 {
     FScopeLock Lock(&Mutex);
-    return PendingFrames < FMtoUProtocol::MaxQueuedCacheFrames
-        && PendingBytes + FMath::Max<int64>(EncodedBytes, 0)
-            <= FMtoUProtocol::MaxQueuedCacheBytes;
+    return HasFrameCapacity(EncodedBytes);
 }
 
-bool FMtoUCacheCommandQueue::Produce(
-    FMtoUCacheCommand Command, const TFunctionRef<bool()> ShouldAbort)
+bool FMtoUCacheCommandQueue::TryEnqueue(FMtoUCacheCommand Command, int32* OutControlCount)
 {
-    const bool bParsedFrame = Command.Kind == FMtoUCacheCommand::EKind::Frame;
-    const int64 WeightBytes = ParsedWeightBytes(Command);
-    while (true)
+    FScopeLock Lock(&Mutex);
+    if (Command.Kind == FMtoUCacheCommand::EKind::Frame)
     {
-        {
-            FScopeLock Lock(&Mutex);
-            const bool bAdmit = !bParsedFrame
-                || (PendingFrames < FMtoUProtocol::MaxQueuedCacheFrames
-                    && PendingBytes + WeightBytes <= FMtoUProtocol::MaxQueuedCacheBytes);
-            const bool bRoom = Pending.Num() < MaxQueuedCacheEntries;
-            if (bAdmit && bRoom)
-            {
-                if (bParsedFrame)
-                {
-                    ++PendingFrames;
-                    PendingBytes += WeightBytes;
-                }
-                Pending.Add(MoveTemp(Command));
-                return true;
-            }
-        }
-        if (ShouldAbort())
+        if (!HasFrameCapacity(Command.EncodedBytes))
         {
             return false;
         }
-        FPlatformProcess::Sleep(0.001f);
+        ++PendingFrames;
+        PendingBytes += Command.EncodedBytes;
+        if (OutControlCount)
+        {
+            *OutControlCount = 0;
+        }
     }
+    else
+    {
+        if (PendingControls == FMtoUProtocol::MaxControlQueue)
+        {
+            return false;
+        }
+        ++PendingControls;
+        if (OutControlCount)
+        {
+            *OutControlCount = PendingControls;
+        }
+    }
+    Pending.Add(MoveTemp(Command));
+    return true;
+}
+
+int32 FMtoUCacheCommandQueue::TryReserveControl()
+{
+    FScopeLock Lock(&Mutex);
+    return PendingControls < FMtoUProtocol::MaxControlQueue ? ++PendingControls : 0;
+}
+
+void FMtoUCacheCommandQueue::ReleaseControl()
+{
+    FScopeLock Lock(&Mutex);
+    check(PendingControls > 0);
+    --PendingControls;
+}
+
+int32 FMtoUCacheCommandQueue::GetPendingControlCount() const
+{
+    FScopeLock Lock(&Mutex);
+    return PendingControls;
 }
 
 bool FMtoUCacheCommandQueue::TryConsume(FMtoUCacheCommand& OutCommand, uint64 MaxOrder)
@@ -159,14 +159,12 @@ void FMtoUCacheCommandQueue::ReleaseOwnership(const FMtoUCacheCommand& Command)
     if (Command.Kind == FMtoUCacheCommand::EKind::Frame)
     {
         --PendingFrames;
-        PendingBytes -= ParsedWeightBytes(Command);
-        if (PendingFrames < 0)
-        {
-            PendingFrames = 0;
-        }
-        if (PendingBytes < 0)
-        {
-            PendingBytes = 0;
-        }
+        PendingBytes -= Command.EncodedBytes;
+        check(PendingFrames >= 0 && PendingBytes >= 0);
+    }
+    else
+    {
+        check(PendingControls > 0);
+        --PendingControls;
     }
 }

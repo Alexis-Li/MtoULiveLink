@@ -3310,6 +3310,28 @@ class CachedPlaybackTests(unittest.TestCase):
         self.assertIsNone(cached.view.source_frame)
         self.assertEqual(0, cached.view.current)
 
+    def test_negative_pause_and_resume_reach_the_panel_with_the_held_source_frame(self):
+        self.timeline.ranges = (-2, 1)
+        controller = mtou_controller.Controller()
+        cached, stream = self._attached(on_change=controller._on_cached_playback_view)
+        begin = self._capture_to_replay(cached, stream)
+        self.assertEqual((-2, 1), (begin["start_frame"], begin["end_frame"]))
+
+        for reply_type, state, status in (
+                ("cache_paused", mtou_cache.CachedPlayback.PAUSED,
+                 "缓存已暂停于源帧 -1（已应用 2/4 帧）"),
+                ("cache_resumed", mtou_cache.CachedPlayback.REPLAYING,
+                 "缓存播放 2/4 帧")):
+            with self.subTest(reply=reply_type):
+                stream.emit(mtou_protocol.validate_reply({
+                    "type": reply_type, "play_id": cached._active_play_id,
+                    "applied_frames": 2, "source_frame": -1,
+                }))
+                self.timer.fire()
+                panel = controller.snapshot()
+                self.assertEqual((state, -1), (panel["cache"].state, panel["cache"].source_frame))
+                self.assertEqual(status, panel["cache_status"])
+
     def test_outdated_pause_resume_seek_and_round_are_dropped(self):
         cached, stream = self._attached()
         self._capture_to_replay(cached, stream)

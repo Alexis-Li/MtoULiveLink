@@ -10721,6 +10721,168 @@
         "close": true,
         "error_code": "INVALID_MESSAGE"
       }
+    },
+    {
+      "id": "mode-state-realtime-accepted-end",
+      "operation": "mode_state",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "mode_state",
+        "session_id": 4242,
+        "mode_revision": 5,
+        "mode": "realtime",
+        "control": "maya",
+        "detail": "",
+        "leave_target": "end"
+      },
+      "expected": {
+        "accepted": true,
+        "close": false
+      },
+      "linkage": {
+        "session_id": 4242,
+        "mode_revision": 4,
+        "set_revision": 1,
+        "space_revision": 1,
+        "active": true
+      }
+    },
+    {
+      "id": "mode-state-realtime-accepted-return",
+      "operation": "mode_state",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "mode_state",
+        "session_id": 4242,
+        "mode_revision": 5,
+        "mode": "realtime",
+        "control": "maya",
+        "detail": "",
+        "leave_target": "realtime"
+      },
+      "expected": {
+        "accepted": true,
+        "close": false
+      },
+      "linkage": {
+        "session_id": 4242,
+        "mode_revision": 4,
+        "set_revision": 1,
+        "space_revision": 1,
+        "active": true
+      }
+    },
+    {
+      "id": "mode-state-unknown-leave-target",
+      "operation": "mode_state",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "mode_state",
+        "session_id": 4242,
+        "mode_revision": 5,
+        "mode": "realtime",
+        "control": "maya",
+        "detail": "",
+        "leave_target": "pause"
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "error_code": "INVALID_MESSAGE",
+        "keywords": [
+          "leave_target"
+        ]
+      },
+      "linkage": {
+        "session_id": 4242,
+        "mode_revision": 4,
+        "set_revision": 1,
+        "space_revision": 1,
+        "active": true
+      }
+    },
+    {
+      "id": "mode-state-linkage-cannot-name-leave-target",
+      "operation": "mode_state",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "mode_state",
+        "session_id": 4242,
+        "mode_revision": 5,
+        "mode": "linkage",
+        "control": "unreal",
+        "detail": "",
+        "leave_target": "end"
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "error_code": "INVALID_MESSAGE",
+        "keywords": [
+          "leave_target"
+        ]
+      },
+      "linkage": {
+        "session_id": 4242,
+        "mode_revision": 4,
+        "set_revision": 1,
+        "space_revision": 1,
+        "active": true
+      }
+    },
+    {
+      "id": "linkage-end-ack-identities",
+      "operation": "extension",
+      "applies_to": [
+        "maya",
+        "unreal"
+      ],
+      "payload": {
+        "type": "extension",
+        "capability": "linkage_end_ack",
+        "name": "end_ack",
+        "payload": {
+          "session_id": 4242,
+          "mode_revision": 5
+        }
+      },
+      "expected": {
+        "accepted": true,
+        "close": false
+      }
+    },
+    {
+      "id": "linkage-end-ack-invalid-revision",
+      "operation": "extension",
+      "applies_to": [
+        "maya",
+        "unreal"
+      ],
+      "payload": {
+        "type": "extension",
+        "capability": "linkage_end_ack",
+        "name": "end_ack",
+        "payload": {
+          "session_id": 4242,
+          "mode_revision": 0
+        }
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "error_code": "INVALID_MESSAGE",
+        "keywords": [
+          "mode_revision"
+        ]
+      }
     }
   ],
   "limits": {

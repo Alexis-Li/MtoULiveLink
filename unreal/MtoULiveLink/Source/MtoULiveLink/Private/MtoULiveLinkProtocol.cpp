@@ -84,6 +84,11 @@ bool GetStringField(
         && Value->TryGetString(OutValue);
 }
 
+bool MatchesMessageType(const FString& Type, const TCHAR* Name)
+{
+    return FStringView(Type).Equals(FStringView(Name), ESearchCase::CaseSensitive);
+}
+
 bool GetArrayField(
     const TSharedPtr<FJsonObject>& Object,
     const TCHAR* Name,
@@ -440,7 +445,7 @@ bool FMtoUProtocol::ParseInit(
     }
 
     FString Type;
-    if (!GetStringField(Object, TEXT("type"), Type, OutError) || Type != TEXT("init"))
+    if (!GetStringField(Object, TEXT("type"), Type, OutError) || !MatchesMessageType(Type, TEXT("init")))
     {
         OutError = TEXT("Message type must be 'init'.");
         return false;
@@ -710,7 +715,7 @@ bool FMtoUProtocol::ParseHello(
     }
 
     FString Type;
-    if (!GetStringField(Object, TEXT("type"), Type, OutError) || Type != TEXT("hello"))
+    if (!GetStringField(Object, TEXT("type"), Type, OutError) || !MatchesMessageType(Type, TEXT("hello")))
     {
         OutError = TEXT("Message type must be 'hello'.");
         return false;
@@ -838,10 +843,12 @@ bool FMtoUProtocol::ParseHello(
     if (!ReadCapability(TEXT("linkage"), OutMessage.bLinkage)
         || !ReadCapability(TEXT("cache"), OutMessage.bCache)
         || !ReadCapability(TEXT("model"), OutMessage.bModel)
-        || !ReadCapability(TEXT("realtime_metrics"), OutMessage.bRealtimeMetrics))
+        || !ReadCapability(TEXT("realtime_metrics"), OutMessage.bRealtimeMetrics)
+        || !ReadCapability(TEXT("linkage_end_ack"), OutMessage.bLinkageEndAck))
     {
         return false;
     }
+    OutMessage.bLinkageEndAck &= OutMessage.bLinkage;
     return true;
 }
 
@@ -904,7 +911,7 @@ bool ParseRestart(const TArray<uint8>& Payload, const TCHAR* ExpectedType,
     TSharedPtr<FJsonObject> Object;
     if (!ParseObject(Payload, Object, OutError)) { return false; }
     FString Type;
-    if (!GetStringField(Object, TEXT("type"), Type, OutError) || Type != ExpectedType)
+    if (!GetStringField(Object, TEXT("type"), Type, OutError) || !MatchesMessageType(Type, ExpectedType))
     {
         OutError = FString::Printf(TEXT("Message type must be '%s'."), ExpectedType);
         return false;
@@ -1032,7 +1039,7 @@ bool FMtoUProtocol::ParseMode(
         return false;
     }
     FString Type;
-    if (!GetStringField(Object, TEXT("type"), Type, OutError) || Type != TEXT("mode"))
+    if (!GetStringField(Object, TEXT("type"), Type, OutError) || !MatchesMessageType(Type, TEXT("mode")))
     {
         OutError = TEXT("Message type must be 'mode'.");
         return false;
@@ -1117,7 +1124,7 @@ bool FMtoUProtocol::ParseLeaveLinkage(
         return false;
     }
     FString Type;
-    if (!GetStringField(Object, TEXT("type"), Type, OutError) || Type != TEXT("leave_linkage"))
+    if (!GetStringField(Object, TEXT("type"), Type, OutError) || !MatchesMessageType(Type, TEXT("leave_linkage")))
     {
         OutError = TEXT("Message type must be 'leave_linkage'.");
         return false;
@@ -1164,7 +1171,7 @@ bool FMtoUProtocol::ParseRemoveObject(
         return false;
     }
     FString Type;
-    if (!GetStringField(Object, TEXT("type"), Type, OutError) || Type != TEXT("remove_object"))
+    if (!GetStringField(Object, TEXT("type"), Type, OutError) || !MatchesMessageType(Type, TEXT("remove_object")))
     {
         OutError = TEXT("Message type must be 'remove_object'.");
         return false;
@@ -1221,7 +1228,7 @@ bool FMtoUProtocol::PeekType(
             OutError = Reader->GetErrorMessage();
             return false;
         }
-        if (Reader->GetIdentifier() == TEXT("type"))
+        if (MatchesMessageType(Reader->GetIdentifier(), TEXT("type")))
         {
             if (Notation != EJsonNotation::String)
             {
@@ -1263,7 +1270,7 @@ bool FMtoUProtocol::IsDefinedMessageType(const FString& Type)
         TEXT("mode"), TEXT("leave_linkage"), TEXT("remove_object")};
     for (const TCHAR* Name : Defined)
     {
-        if (Type == Name)
+        if (MatchesMessageType(Type, Name))
         {
             return true;
         }
@@ -1271,12 +1278,14 @@ bool FMtoUProtocol::IsDefinedMessageType(const FString& Type)
     return false;
 }
 
-bool FMtoUProtocol::ParseExtension(const TArray<uint8>& Payload, FString& OutCapability, FString& OutError)
+bool FMtoUProtocol::ParseExtension(const TArray<uint8>& Payload, FString& OutCapability, FString& OutError,
+    FMtoULinkageEndAck* OutEndAck)
 {
     TSharedPtr<FJsonObject> Object;
-    FString Name;
+    FString Type, Name;
     TSharedPtr<FJsonObject> Body;
     if (!ParseObject(Payload, Object, OutError)
+        || !GetStringField(Object, TEXT("type"), Type, OutError) || !MatchesMessageType(Type, TEXT("extension"))
         || !GetStringField(Object, TEXT("capability"), OutCapability, OutError)
         || OutCapability.IsEmpty()
         || !GetStringField(Object, TEXT("name"), Name, OutError) || Name.IsEmpty()
@@ -1285,6 +1294,25 @@ bool FMtoUProtocol::ParseExtension(const TArray<uint8>& Payload, FString& OutCap
         OutError = TEXT("Extension requires non-empty capability and name strings and an object payload.");
         return false;
     }
+    if (OutEndAck)
+    {
+        *OutEndAck = {};
+    }
+    if (OutCapability == TEXT("linkage_end_ack") && Name == TEXT("end_ack"))
+    {
+        FMtoULinkageEndAck End;
+        if (!GetIdentityInt(Body, TEXT("session_id"), End.SessionId, OutError)
+            || !GetIdentityInt(Body, TEXT("mode_revision"), End.ModeRevision, OutError)
+            || End.SessionId < 1 || End.ModeRevision < 1)
+        {
+            OutError = TEXT("end_ack requires a positive session_id and mode_revision.");
+            return false;
+        }
+        if (OutEndAck)
+        {
+            *OutEndAck = End;
+        }
+    }
     return true;
 }
 
@@ -1292,8 +1320,9 @@ bool FMtoUProtocol::ParseCapabilityDiagnostic(const TArray<uint8>& Payload,
     FString& OutMessage, FString& OutDetails, FString& OutError)
 {
     TSharedPtr<FJsonObject> Object;
-    FString Code, Kind;
+    FString Type, Code, Kind;
     if (!ParseObject(Payload, Object, OutError)
+        || !GetStringField(Object, TEXT("type"), Type, OutError) || !MatchesMessageType(Type, TEXT("error"))
         || !GetStringField(Object, TEXT("code"), Code, OutError) || Code != TEXT("CAPABILITY_NOT_NEGOTIATED")
         || !GetStringField(Object, TEXT("kind"), Kind, OutError) || Kind != TEXT("failure")
         || !GetStringField(Object, TEXT("message"), OutMessage, OutError)
@@ -1308,28 +1337,65 @@ bool FMtoUProtocol::ParseCapabilityDiagnostic(const TArray<uint8>& Payload,
     return true;
 }
 
+namespace
+{
+bool ValidateCacheBeginShape(const TArray<uint8>& Payload, FString& OutError)
+{
+    TSharedPtr<FJsonObject> Object;
+    FString Type;
+    if (!ParseObject(Payload, Object, OutError)
+        || !GetStringField(Object, TEXT("type"), Type, OutError)
+        || !MatchesMessageType(Type, TEXT("cache_begin")))
+    {
+        return false;
+    }
+
+    TSharedPtr<FJsonValue> Value;
+    int32 UploadId;
+    if (!GetTypedField(Object, TEXT("upload_id"), EJson::Number, Value, OutError)
+        || !GetExactInt(Value, UploadId))
+    {
+        OutError = TEXT("Field 'upload_id' must be an integer JSON number.");
+        return false;
+    }
+
+    // Read the full shape before refusing an unsupported capability. Once
+    // cache is negotiated, ParseCacheBegin owns the recoverable metadata codes.
+    static const TCHAR* const MetadataFields[] = {
+        TEXT("revision"), TEXT("fps"), TEXT("start_frame"), TEXT("end_frame"),
+        TEXT("frame_count"), TEXT("payload_size")};
+    for (const TCHAR* Field : MetadataFields)
+    {
+        if (!GetTypedField(Object, Field, EJson::Number, Value, OutError))
+        {
+            return false;
+        }
+    }
+    return !Object->HasField(TEXT("version"))
+        || GetTypedField(Object, TEXT("version"), EJson::Number, Value, OutError);
+}
+}
+
 bool FMtoUProtocol::ValidateOptionalControlShape(const TArray<uint8>& Payload,
     const FString& Type, FString& OutError)
 {
-    if (Type == TEXT("cache_enter")) { return ParseCacheEnter(Payload, OutError); }
-    if (Type == TEXT("cache_end")) { return ParseCacheEnd(Payload, OutError); }
-    if (Type == TEXT("cache_clear"))
+    if (MatchesMessageType(Type, TEXT("cache_enter"))) { return ParseCacheEnter(Payload, OutError); }
+    if (MatchesMessageType(Type, TEXT("cache_end"))) { return ParseCacheEnd(Payload, OutError); }
+    if (MatchesMessageType(Type, TEXT("cache_clear")))
     {
         int32 ClearId;
         return ParseCacheClear(Payload, ClearId, OutError);
     }
-    if (Type == TEXT("cache_begin"))
+    if (MatchesMessageType(Type, TEXT("cache_begin")))
     {
-        FMtoUCacheBeginMessage Begin;
-        FString Code;
-        return ParseCacheBegin(Payload, Begin, OutError, Code) || Code != TEXT("INVALID_MESSAGE");
+        return ValidateCacheBeginShape(Payload, OutError);
     }
-    if (Type == TEXT("mode"))
+    if (MatchesMessageType(Type, TEXT("mode")))
     {
         FMtoUModeMessage Mode;
         return ParseMode(Payload, Mode, OutError);
     }
-    if (Type == TEXT("leave_linkage"))
+    if (MatchesMessageType(Type, TEXT("leave_linkage")))
     {
         FMtoULeaveLinkageMessage Leave;
         return ParseLeaveLinkage(Payload, Leave, OutError);
@@ -1370,7 +1436,7 @@ bool FMtoUProtocol::ParseCacheBegin(
     }
 
     FString Type;
-    if (!GetStringField(Object, TEXT("type"), Type, OutError) || Type != TEXT("cache_begin"))
+    if (!GetStringField(Object, TEXT("type"), Type, OutError) || !MatchesMessageType(Type, TEXT("cache_begin")))
     {
         return Fail(TEXT("INVALID_MESSAGE"), TEXT("Message type must be 'cache_begin'."));
     }
@@ -1508,7 +1574,7 @@ bool FMtoUProtocol::ParseCacheEnd(const TArray<uint8>& Payload, FString& OutErro
         return false;
     }
     FString Type;
-    if (!GetStringField(Object, TEXT("type"), Type, OutError) || Type != TEXT("cache_end"))
+    if (!GetStringField(Object, TEXT("type"), Type, OutError) || !MatchesMessageType(Type, TEXT("cache_end")))
     {
         OutError = TEXT("Message type must be 'cache_end'.");
         return false;
@@ -1524,7 +1590,7 @@ bool ParseCacheTypeOnly(const TArray<uint8>& Payload, const TCHAR* ExpectedType,
         return false;
     }
     FString Type;
-    if (!GetStringField(Object, TEXT("type"), Type, OutError) || Type != ExpectedType)
+    if (!GetStringField(Object, TEXT("type"), Type, OutError) || !MatchesMessageType(Type, ExpectedType))
     {
         OutError = FString::Printf(TEXT("Message type must be '%s'."), ExpectedType);
         return false;
@@ -1548,7 +1614,7 @@ bool FMtoUProtocol::ParseCacheClear(
         return false;
     }
     FString Type;
-    if (!GetStringField(Object, TEXT("type"), Type, OutError) || Type != TEXT("cache_clear"))
+    if (!GetStringField(Object, TEXT("type"), Type, OutError) || !MatchesMessageType(Type, TEXT("cache_clear")))
     {
         OutError = TEXT("Message type must be 'cache_clear'.");
         return false;
@@ -1667,7 +1733,7 @@ TArray<uint8> FMtoUProtocol::EncodeHelloAck(
     const TArray<FMtoUHelloTarget>& Targets,
     const FMtoUCharacterSpace& CharacterSpace,
     const FString& SourceInstanceId,
-    bool bRealtimeMetrics)
+    bool bRealtimeMetrics, bool bLinkageEndAck)
 {
     const TSharedRef<FJsonObject> Object = MakeShared<FJsonObject>();
     Object->SetStringField(TEXT("type"), TEXT("hello_ack"));
@@ -1689,6 +1755,10 @@ TArray<uint8> FMtoUProtocol::EncodeHelloAck(
     if (bRealtimeMetrics)
     {
         Capabilities->SetBoolField(TEXT("realtime_metrics"), true);
+    }
+    if (bLinkage && bLinkageEndAck)
+    {
+        Capabilities->SetBoolField(TEXT("linkage_end_ack"), true);
     }
     Object->SetObjectField(TEXT("capabilities"), Capabilities);
 
@@ -1752,7 +1822,7 @@ TArray<uint8> FMtoUProtocol::EncodeModeState(
     const FString& Mode,
     const FString& Control,
     const FString& Detail,
-    const FMtoUCharacterSpace& CharacterSpace)
+    const FMtoUCharacterSpace& CharacterSpace, const FString& LeaveTarget)
 {
     const TSharedRef<FJsonObject> Object = MakeShared<FJsonObject>();
     Object->SetStringField(TEXT("type"), TEXT("mode_state"));
@@ -1766,6 +1836,10 @@ TArray<uint8> FMtoUProtocol::EncodeModeState(
         Object->SetStringField(TEXT("space_mode"), CharacterSpaceName(CharacterSpace.Mode));
         Object->SetNumberField(TEXT("space_revision"), CharacterSpace.Revision);
         Object->SetObjectField(TEXT("anchor"), MakeAnchorObject(CharacterSpace.Anchor));
+    }
+    if (!LeaveTarget.IsEmpty())
+    {
+        Object->SetStringField(TEXT("leave_target"), LeaveTarget);
     }
     return EncodeObject(Object);
 }
@@ -1891,29 +1965,29 @@ TArray<uint8> FMtoUProtocol::EncodeCacheProgress(int32 PlayId, int32 AppliedFram
 }
 
 TArray<uint8> FMtoUProtocol::EncodeCachePaused(
-    int32 PlayId, int32 AppliedFrames, int32 SourceFrame)
+    int32 PlayId, int32 AppliedFrames, TOptional<int32> SourceFrame)
 {
     const TSharedRef<FJsonObject> Object = MakeShared<FJsonObject>();
     Object->SetStringField(TEXT("type"), TEXT("cache_paused"));
     Object->SetNumberField(TEXT("play_id"), PlayId);
     Object->SetNumberField(TEXT("applied_frames"), AppliedFrames);
-    if (SourceFrame != INDEX_NONE)
+    if (SourceFrame.IsSet())
     {
-        Object->SetNumberField(TEXT("source_frame"), SourceFrame);
+        Object->SetNumberField(TEXT("source_frame"), SourceFrame.GetValue());
     }
     return EncodeObject(Object);
 }
 
 TArray<uint8> FMtoUProtocol::EncodeCacheResumed(
-    int32 PlayId, int32 AppliedFrames, int32 SourceFrame)
+    int32 PlayId, int32 AppliedFrames, TOptional<int32> SourceFrame)
 {
     const TSharedRef<FJsonObject> Object = MakeShared<FJsonObject>();
     Object->SetStringField(TEXT("type"), TEXT("cache_resumed"));
     Object->SetNumberField(TEXT("play_id"), PlayId);
     Object->SetNumberField(TEXT("applied_frames"), AppliedFrames);
-    if (SourceFrame != INDEX_NONE)
+    if (SourceFrame.IsSet())
     {
-        Object->SetNumberField(TEXT("source_frame"), SourceFrame);
+        Object->SetNumberField(TEXT("source_frame"), SourceFrame.GetValue());
     }
     return EncodeObject(Object);
 }

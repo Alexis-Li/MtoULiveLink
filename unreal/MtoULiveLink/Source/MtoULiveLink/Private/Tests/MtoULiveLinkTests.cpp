@@ -6,6 +6,7 @@
 #include "MtoULiveLinkActor.h"
 #include "MtoULiveLinkBinding.h"
 #include "MtoUCacheCommandQueue.h"
+#include "MtoUCacheMemory.h"
 #include "MtoUConnectionNegotiator.h"
 #include "MtoUCharacterComposition.h"
 #include "Rendering/SkeletalMeshRenderData.h"
@@ -186,7 +187,7 @@ public:
         Frame.EncodedBytes = Frame.PosePayload.Num();
         FString InspectError;
         ensure(MtoUPoseWire::Inspect(Frame.PosePayload, Frame.PosePacket, InspectError));
-        Source.CacheCommands.Produce(MoveTemp(Frame), [] { return false; });
+        Source.CacheCommands.TryEnqueue(MoveTemp(Frame));
         for (const auto Kind : {FMtoUCacheCommand::EKind::End,
                 FMtoUCacheCommand::EKind::Play, FMtoUCacheCommand::EKind::Clear})
         {
@@ -195,7 +196,7 @@ public:
             Command.UploadId = 1;
             Command.PlayId = 1;
             Command.Kind = Kind;
-            Source.CacheCommands.Produce(MoveTemp(Command), [] { return false; });
+            Source.CacheCommands.TryEnqueue(MoveTemp(Command));
         }
         TArray<FMtoUOutgoing> Delayed;
         FMtoUOutgoing Ready;
@@ -239,7 +240,7 @@ public:
     }
     static int32 IncomingQueued(const FMtoULiveLinkSource& Source)
     {
-        return Source.QueuedLinkageControls.Load();
+        return Source.CacheCommands.GetPendingControlCount();
     }
     // A control reply that was queued while its session still lived and that
     // the worker has not taken yet when the session ends.
@@ -256,8 +257,7 @@ public:
     static bool TryAdmitOutgoing(FMtoULiveLinkSource& Source) { return Source.TryAdmitOutgoingControl(); }
     static void AdmitOutgoing(FMtoULiveLinkSource& Source) { Source.AdmitOutgoingControl(); }
     static void ReleaseOutgoing(FMtoULiveLinkSource& Source) { Source.ReleaseOutgoingControl(); }
-    static bool CanAdmitIncoming(const FMtoULiveLinkSource& Source) { return Source.CanAdmitLinkageControl(); }
-    static void AdmitIncoming(FMtoULiveLinkSource& Source) { Source.AdmitLinkageControl(); }
+    static bool TryAdmitIncoming(FMtoULiveLinkSource& Source) { return Source.TryAdmitLinkageControl(); }
     static void ReleaseIncoming(FMtoULiveLinkSource& Source) { Source.ReleaseLinkageControl(); }
 };
 
@@ -1791,9 +1791,11 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
             else if (Operation == TEXT("cache_paused") || Operation == TEXT("cache_resumed"))
             {
                 // A pose-less pause omits the source frame instead of naming one.
-                const int32 SourceFrame = Source->HasField(TEXT("source_frame"))
-                    ? static_cast<int32>(Source->GetNumberField(TEXT("source_frame")))
-                    : INDEX_NONE;
+                TOptional<int32> SourceFrame;
+                if (Source->HasField(TEXT("source_frame")))
+                {
+                    SourceFrame = static_cast<int32>(Source->GetNumberField(TEXT("source_frame")));
+                }
                 const int32 PlayId = static_cast<int32>(Source->GetNumberField(TEXT("play_id")));
                 const int32 AppliedFrames =
                     static_cast<int32>(Source->GetNumberField(TEXT("applied_frames")));
@@ -2657,7 +2659,7 @@ bool FMtoUCacheSegmentTest::RunTest(const FString& Parameters)
     const FMtoUCacheTransition Paused = Pause.Session.PauseLocalPlayback();
     TestEqual(TEXT("pause reports its own outcome"),
         Paused.Kind, FMtoUCacheTransition::EKind::Paused);
-    TestEqual(TEXT("pause holds the applied source frame"), Paused.SourceFrame, 100);
+    TestEqual(TEXT("pause holds the applied source frame"), Paused.SourceFrame.Get(0), 100);
     TestEqual(TEXT("pause reports the segment's applied frames"), Paused.AppliedFrames, 1);
     TestEqual(TEXT("pause holds the pose"), Pause.Session.GetState(), EMtoUCacheState::Paused);
     Pause.Clock += 120.0;
@@ -2668,7 +2670,7 @@ bool FMtoUCacheSegmentTest::RunTest(const FString& Parameters)
     const FMtoUCacheTransition Resumed = Pause.Session.ResumeLocalPlayback();
     TestEqual(TEXT("resume reports its own outcome"),
         Resumed.Kind, FMtoUCacheTransition::EKind::Resumed);
-    TestEqual(TEXT("resume continues at the held source frame"), Resumed.SourceFrame, 100);
+    TestEqual(TEXT("resume continues at the held source frame"), Resumed.SourceFrame.Get(0), 100);
     // The pause shifts the schedule by the 120s wait: the next pose is due
     // one interval after the resume, never immediately as a catch-up.
     const double ResumedBaseline = 130.0;
@@ -2710,7 +2712,7 @@ bool FMtoUCacheSegmentTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("a sampled source frame is accepted"), Seeked.bAccepted);
     TestEqual(TEXT("seek reports its own outcome"),
         Seeked.Kind, FMtoUCacheTransition::EKind::Seeked);
-    TestEqual(TEXT("seek displays the requested source frame"), Seeked.SourceFrame, 102);
+    TestEqual(TEXT("seek displays the requested source frame"), Seeked.SourceFrame.Get(0), 102);
     TestEqual(TEXT("seek holds playback"), Seek.Session.GetState(), EMtoUCacheState::Paused);
     TestEqual(TEXT("seek applies its target immediately"), Seek.Applied.Num(), 1);
     TestEqual(TEXT("seek applied the requested pose"), Seek.Applied[0], 2.0f);
@@ -3069,34 +3071,17 @@ bool FMtoUCacheQueueAdmissionTest::RunTest(const FString& Parameters)
         Command.EncodedBytes = EncodedBytes;
         return Command;
     };
-    const auto Never = []() { return false; };
-    // A produce attempt that cannot admit must be released by its abort
-    // predicate, so test producers use a short time-box instead of blocking.
-    const auto BriefWait = []()
-    {
-        static thread_local double Deadline = 0.0;
-        if (Deadline == 0.0)
-        {
-            Deadline = FPlatformTime::Seconds() + 0.05;
-        }
-        const bool bExpired = FPlatformTime::Seconds() > Deadline;
-        if (bExpired)
-        {
-            Deadline = 0.0;
-        }
-        return bExpired;
-    };
     const int64 PerFrame = FMtoUProtocol::MaxQueuedCacheBytes
         / FMtoUProtocol::MaxQueuedCacheFrames;
 
     // A stalled consumer can never grow queued parsed-frame ownership past
-    // the frozen frame/byte budget: once full, the producer's wait is
-    // released by its abort predicate instead of allocating another frame.
+    // the frozen frame/byte budget: the worker retains one raw frame while
+    // the consumer frees space and can still service replies and teardown.
     FMtoUCacheCommandQueue Queue;
     int32 Admitted = 0;
     for (int32 Index = 0; Index < FMtoUProtocol::MaxQueuedCacheFrames + 32; ++Index)
     {
-        if (Queue.Produce(FrameCommand(Index, 7, PerFrame), BriefWait))
+        if (Queue.TryEnqueue(FrameCommand(Index, 7, PerFrame)))
         {
             ++Admitted;
         }
@@ -3108,10 +3093,8 @@ bool FMtoUCacheQueueAdmissionTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("queued byte ownership stays within budget"),
         Queue.GetPendingBytes() <= FMtoUProtocol::MaxQueuedCacheBytes);
 
-    // A shutdown request aborts a would-be blocking producer immediately, so
-    // teardown cannot be wedged by backpressure.
-    TestFalse(TEXT("abort predicate releases the waiting producer"),
-        Queue.Produce(FrameCommand(999, 7, PerFrame), []() { return true; }));
+    TestFalse(TEXT("a full frame queue refuses another enqueue immediately"),
+        Queue.TryEnqueue(FrameCommand(999, 7, PerFrame)));
 
     // Control commands (a cache_clear carries weight 0) always make progress
     // even while the frame budget is saturated.
@@ -3120,25 +3103,60 @@ bool FMtoUCacheQueueAdmissionTest::RunTest(const FString& Parameters)
         Clear.SessionId = 1;
         Clear.Kind = FMtoUCacheCommand::EKind::Clear;
         TestTrue(TEXT("clear control is admitted despite a full frame budget"),
-            Queue.Produce(Clear, Never));
+            Queue.TryEnqueue(Clear));
     }
     TestTrue(TEXT("the full queue is cancellable wholesale by session"),
         Queue.CancelSession(1) > 0);
     TestEqual(TEXT("cancelling the session frees every queued frame"),
         Queue.GetPendingFrameCount(), 0);
 
+    TestEqual(TEXT("session cancellation returns its control slot"), Queue.GetPendingControlCount(), 0);
+
+    // The byte ceiling also applies when hundreds of record slots are free.
+    for (int32 Index = 0; Index < 2; ++Index)
+    {
+        TestTrue(TEXT("two maximum-width records fit the byte ceiling"),
+            Queue.TryEnqueue(FrameCommand(Index, 8, FMtoUProtocol::MaxMessageBytes)));
+    }
+    TestEqual(TEXT("two maximum-width records use the complete byte ceiling"),
+        Queue.GetPendingBytes(), FMtoUProtocol::MaxQueuedCacheBytes);
+    TestFalse(TEXT("a single further byte is refused with frame slots still free"), Queue.CanAdmitFrame(1));
+    TestEqual(TEXT("cancelling returns the entire byte budget"), Queue.CancelUpload(1, 8), 2);
+    TestEqual(TEXT("no pending bytes remain"), Queue.GetPendingBytes(), int64(0));
+
+    // Cache, hello and linkage all use the same direction's control slots.
+    FMtoUCacheCommand Control;
+    Control.SessionId = 3;
+    TestEqual(TEXT("a linkage command reserves a shared slot"), Queue.TryReserveControl(), 1);
+    for (int32 Index = 1; Index < FMtoUProtocol::MaxControlQueue; ++Index)
+    {
+        TestTrue(TEXT("cache controls fit up to the shared limit"), Queue.TryEnqueue(Control));
+    }
+    TestFalse(TEXT("the seventeenth shared control is refused immediately"), Queue.TryEnqueue(Control));
+    TestEqual(TEXT("linkage also sees the shared limit"), Queue.TryReserveControl(), 0);
+    TestTrue(TEXT("a full control queue does not throttle an available frame"), Queue.TryEnqueue(FrameCommand(0, 3, PerFrame)));
+    FMtoUCacheCommand FirstControl;
+    TestTrue(TEXT("consuming a cache control returns its slot"), Queue.TryConsume(FirstControl));
+    TestTrue(TEXT("cache can fill the returned slot"), Queue.TryEnqueue(Control));
+    TestEqual(TEXT("cancellation releases just this session's cache controls"), Queue.CancelSession(3), 15);
+    TestEqual(TEXT("other-session frame survives cancellation"), Queue.CancelSession(1), 1);
+    TestEqual(TEXT("the linkage slot still belongs to linkage"), Queue.GetPendingControlCount(), 1);
+    Queue.ReleaseControl();
+    TestEqual(TEXT("every shared control slot is reusable"), Queue.GetPendingControlCount(), 0);
+
     // A rejected or superseded upload discards exactly its own queued frames;
     // a newer upload identity is untouched and can still be admitted.
-    Queue.Produce(FrameCommand(0, 5, PerFrame), Never);
-    Queue.Produce(FrameCommand(1, 5, PerFrame), Never);
-    Queue.Produce(FrameCommand(0, 6, PerFrame), Never);
+    Queue.TryEnqueue(FrameCommand(0, 5, PerFrame));
+    Queue.TryEnqueue(FrameCommand(1, 5, PerFrame));
+    Queue.TryEnqueue(FrameCommand(0, 6, PerFrame));
     FMtoUCacheCommand End5;
     End5.SessionId = 1;
     End5.Kind = FMtoUCacheCommand::EKind::End;
     End5.UploadId = 5;
-    Queue.Produce(End5, Never);
+    Queue.TryEnqueue(End5);
     TestEqual(TEXT("cancelling one upload drops only its frame/end commands"),
         Queue.CancelUpload(1, 5), 3);
+    TestEqual(TEXT("cancelling that upload returns its end-control slot"), Queue.GetPendingControlCount(), 0);
     FMtoUCacheCommand Consumed;
     TestTrue(TEXT("the newer upload's frame survives"),
         Queue.TryConsume(Consumed));
@@ -3150,8 +3168,8 @@ bool FMtoUCacheQueueAdmissionTest::RunTest(const FString& Parameters)
     First.IntakeOrder = 1;
     FMtoUCacheCommand Later = FrameCommand(0, 8, PerFrame);
     Later.IntakeOrder = 3;
-    Queue.Produce(First, Never);
-    Queue.Produce(Later, Never);
+    Queue.TryEnqueue(First);
+    Queue.TryEnqueue(Later);
     uint64 Order = 0;
     TestTrue(TEXT("the ordered head is visible"), Queue.PeekOrder(Order));
     TestEqual(TEXT("the first receive order is at the head"), Order, uint64(1));
@@ -3161,6 +3179,54 @@ bool FMtoUCacheQueueAdmissionTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("the later frame is consumable at its own order"), Queue.TryConsume(Consumed, 3));
     TestEqual(TEXT("the later upload survives cancellation"), Consumed.UploadId, 8);
     TestEqual(TEXT("its consumed budget is released"), Queue.GetPendingFrameCount(), 0);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUCacheDisplayMemoryTest,
+    "MtoULiveLink.Cache.DisplayMemoryBudget",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUCacheDisplayMemoryTest::RunTest(const FString&)
+{
+    // Identical near-capacity Maya input, with enough legal destination
+    // displays to exceed the total bound. Exercise counts without reserving
+    // the admitted near-capacity buffer.
+    constexpr int32 Bones = 4096;
+    constexpr int32 Curves = 512;
+    constexpr int32 FrameBytes = 64 + 128 * Bones + 4 * Curves;
+    constexpr int32 Frames = FMtoUProtocol::MaxCachePayloadBytes / FrameBytes;
+    constexpr int64 Payload = static_cast<int64>(Frames) * FrameBytes;
+    const int64 PerDisplay = FMtoUPoseDisplay::CacheTargetMemoryBytes(Bones, Curves, Curves, 4, 0, 0, false);
+    const int64 Composition = MtoUCacheMemory::Array<FMatrix>(Bones)
+        + MtoUCacheMemory::Array<FTransform>(Bones) + MtoUCacheMemory::Array<float>(Curves);
+    const int64 OneDisplay = MtoUCacheMemory::Required(Payload, Bones, Curves, Composition + PerDisplay);
+    const int64 ManyDisplays = MtoUCacheMemory::Required(Payload, Bones, Curves, Composition + 16 * PerDisplay);
+    AddInfo(FString::Printf(TEXT("Same payload %lld; one display bound %lld; sixteen displays bound %lld; limit %lld bytes."),
+        Payload, OneDisplay, ManyDisplays, MtoUCacheMemory::Limit));
+    TestTrue(TEXT("same input fits one display"), OneDisplay <= MtoUCacheMemory::Limit);
+    TestTrue(TEXT("same input exceeds the budget across sixteen displays"), ManyDisplays > MtoUCacheMemory::Limit);
+    TestTrue(TEXT("even one more byte of display scratch crosses the exact total threshold"),
+        MtoUCacheMemory::Required(Payload, Bones, Curves,
+            Composition + PerDisplay + MtoUCacheMemory::Limit - OneDisplay + 1) > MtoUCacheMemory::Limit);
+    TestEqual(TEXT("the exact total threshold is allowed"),
+        MtoUCacheMemory::Required(Payload, Bones, Curves,
+            Composition + PerDisplay + MtoUCacheMemory::Limit - OneDisplay), MtoUCacheMemory::Limit);
+
+    const int64 NoMorphs = FMtoUPoseDisplay::CacheTargetMemoryBytes(Bones, 0, 0, 4, 0, 0, false);
+    const int64 FewerLods = FMtoUPoseDisplay::CacheTargetMemoryBytes(Bones, Curves, Curves, 1, 0, 0, false);
+    TestTrue(TEXT("Morph storage contributes to the bound"), PerDisplay > NoMorphs);
+    TestTrue(TEXT("persistent projection storage accounts for multiple LODs"), PerDisplay > FewerLods);
+
+    FMtoUCacheSession Session;
+    Session.BeginSession({Bones, Curves, 7});
+    FMtoUCacheCommand Begin = MakeCacheBeginCommand(7, Frames, 30.0, 1);
+    Begin.Begin.PayloadSize = Payload;
+    const FMtoUCacheTransition Refused = Session.HandleCommand(Begin, Composition + 16 * PerDisplay);
+    TestFalse(TEXT("oversized display composition is refused at Begin"), Refused.bAccepted);
+    TestEqual(TEXT("display accounting returns the stable cache resource error"), Refused.ErrorCode,
+        FString(TEXT("CACHE_PAYLOAD_TOO_LARGE")));
+    TestFalse(TEXT("the oversized declaration never starts an intake"), Session.GetPoseIntake().IsSet());
+    TestEqual(TEXT("no pose record has been allocated for intake"), Session.GetBufferedFrameCount(), 0);
     return true;
 }
 
@@ -13128,8 +13194,10 @@ bool FMtoUControlBudgetConcurrencyTest::RunTest(const FString& Parameters)
     {
         for (int32 Round = 0; Round < Rounds; ++Round)
         {
-            Access::AdmitIncoming(Source);
-            Access::ReleaseIncoming(Source);
+            if (Access::TryAdmitIncoming(Source))
+            {
+                Access::ReleaseIncoming(Source);
+            }
         }
     });
     Source.GetControlQueuePeaks(OutgoingPeak, IncomingPeak);
@@ -13156,7 +13224,7 @@ bool FMtoUControlBudgetConcurrencyTest::RunTest(const FString& Parameters)
     // worker for the replies.
     FHandOver Intake;
     RunHandOver(Intake,
-        [&]() { Access::AdmitIncoming(Source); return true; },
+        [&]() { return Access::TryAdmitIncoming(Source); },
         [&]() { Access::ReleaseIncoming(Source); });
     TestEqual(TEXT("every intake slot taken was returned"), Intake.Returned.Load(), Intake.Taken.Load());
     TestEqual(TEXT("no intake slot is left"), Access::IncomingQueued(Source), 0);
@@ -15198,7 +15266,7 @@ bool FMtoULinkageCacheEntryGuardTest::RunTest(const FString& Parameters)
         }
         TestTrue(TEXT("the whole batch reaches intake before Update"), PollUntil([&]()
         {
-            return Source->GetQueuedControlMessageCount() == 2 && Source->GetPendingCacheCommandCount() == 1
+            return Source->GetQueuedControlMessageCount() == 3 && Source->GetPendingCacheCommandCount() == 1
                 && Source->GetReceivedTimeControlOrder() == ReceivedBefore + 3;
         }));
         Pump();
@@ -16661,7 +16729,10 @@ public:
         FMtoUPendingHello Hello;
         Hello.SessionId = SessionId;
         Hello.Message.Host = TEXT("late maya");
-        Source.AdmitLinkageControl();
+        if (!Source.TryAdmitLinkageControl())
+        {
+            return;
+        }
         Source.PendingHellos.Enqueue(MoveTemp(Hello));
     }
     static void QueueModeLinkage(FMtoULiveLinkSource& Source, int32 SessionId, int32 ModeRevision)
@@ -16675,7 +16746,10 @@ public:
         Control.Mode.Transition = TEXT("ready");
         Control.IntakeOrder = ++Source.NextTimeControlOrder;
         const uint64 Order = Control.IntakeOrder;
-        Source.AdmitLinkageControl();
+        if (!Source.TryAdmitLinkageControl())
+        {
+            return;
+        }
         Source.PendingLinkageControls.Enqueue(MoveTemp(Control));
         Source.PublishedTimeControlOrder.Store(Order);
     }
@@ -16688,19 +16762,28 @@ public:
         Control.LeaveLinkage.Target = TEXT("end");
         Control.IntakeOrder = ++Source.NextTimeControlOrder;
         const uint64 Order = Control.IntakeOrder;
+        if (!Source.TryAdmitLinkageControl())
+        {
+            return;
+        }
         Source.WorkerLinkageLeavesPending += 1;
-        Source.AdmitLinkageControl();
         Source.PendingLinkageControls.Enqueue(MoveTemp(Control));
         Source.PublishedTimeControlOrder.Store(Order);
     }
     static int32 IncomingQueued(const FMtoULiveLinkSource& Source)
     {
-        return Source.QueuedLinkageControls.Load();
+        return Source.CacheCommands.GetPendingControlCount();
     }
     // A reply the game thread queues for a session, as its own replies are.
     static void QueueReply(FMtoULiveLinkSource& Source, uint64 SessionId, TArray<uint8> Packet)
     {
-        Source.EnqueueReplyPacketOnGameThread(SessionId, MoveTemp(Packet), false);
+        if (Source.IsSessionPublishableOnGameThread(SessionId))
+        {
+            FMtoUOutgoing Reply;
+            Reply.SessionId = SessionId;
+            Reply.Packet = MoveTemp(Packet);
+            Source.OutgoingReplies.Enqueue(MoveTemp(Reply));
+        }
     }
 };
 
@@ -19864,6 +19947,11 @@ bool FMtoURestartSourceInstanceTest::RunTest(const FString& Parameters)
 class FMtoUPanelStateTestAccess
 {
 public:
+    static void SetCacheClock(FMtoULiveLinkSource& Source, FMtoUCacheSession::FNow Clock)
+    {
+        Source.CacheSession.SetClock(MoveTemp(Clock));
+    }
+
     static void ReportLateEnd(FMtoULiveLinkSource& Source, uint64 SessionId)
     {
         Source.RecordSessionEnd({SessionId, TEXT("RECOVERY_REFUSED"), TEXT("late restore"), {},
@@ -20152,10 +20240,16 @@ bool FMtoUPanelEndPreviewTest::RunTest(const FString& Parameters)
     FString Permit;
     if (!Maya.FinishCoordination(*this, 1, Permit)) { return false; }
     Maya.Drop();
+    const bool bWorkerClosed = PollUntil([&F]()
+    {
+        F.Pump();
+        return FMtoURestartTestAccess::WorkerSession(*F.Source) == 0;
+    });
+    const bool bSessionOver = F.WaitSessionOver();
     const FMtoUPanelSessionView Waiting = MtoUGetPanelSessionView();
     TestTrue(TEXT("the reconnect owns the intent while both transports are absent"),
-        FMtoURestartTestAccess::WorkerSession(*F.Source) == 0 && F.WaitSessionOver()
-            && Waiting.Phase == EMtoUSessionPhase::Reconnecting && Waiting.LastEndReason.IsEmpty());
+        bWorkerClosed && bSessionOver && Waiting.Phase == EMtoUSessionPhase::Reconnecting
+            && Waiting.LastEndReason.IsEmpty());
     TestTrue(TEXT("end accepts the waiting reconnect"), MtoURequestEndPreview(Error, Code));
     const FMtoURestartOperation Operation = FMtoURestartTestAccess::Operation(*F.Source);
     TestTrue(TEXT("the permit is revoked with the existing wire code"),
@@ -20275,6 +20369,156 @@ bool FMtoUPanelLinkageTest::RunTest(const FString& Parameters)
         }
         TestTrue(TEXT("Maya receives the end-mode state"), Maya.ReadReply(TEXT("mode_state"), Reply));
     }
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUCacheOptionalControlSocketTest,
+    "MtoULiveLink.Source.CacheOptionalControl",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUCacheOptionalControlSocketTest::RunTest(const FString& Parameters)
+{
+    (void)Parameters;
+    FMtoUSessionEndFixture F;
+    ON_SCOPE_EXIT { F.Close(); };
+    if (!F.Open(*this)) { return false; }
+
+    // These messages are small and go over the fixture's private local socket.
+    const TArray<uint8> Complete = Packet(TEXT(
+        "{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":9,\"fps\":24,"
+        "\"start_frame\":-2,\"end_frame\":1,\"frame_count\":4,\"payload_size\":1280}"));
+    const TArray<uint8> BadRate = Packet(TEXT(
+        "{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":9,\"fps\":0,"
+        "\"start_frame\":-2,\"end_frame\":1,\"frame_count\":4,\"payload_size\":1280}"));
+    const TArray<uint8> MissingRevision = Packet(TEXT(
+        "{\"type\":\"cache_begin\",\"upload_id\":1,\"fps\":24,"
+        "\"start_frame\":-2,\"end_frame\":1,\"frame_count\":4,\"payload_size\":1280}"));
+
+    TSharedPtr<FJsonObject> Reply;
+    const auto ReadError = [&](FMtoUSessionEndMaya& Peer, const TArray<uint8>& Message, const TCHAR* Code)
+    {
+        return Peer.Send(Message) && Peer.ReadReply(TEXT("error"), Reply)
+            && Reply->GetStringField(TEXT("code")).Equals(Code, ESearchCase::CaseSensitive);
+    };
+    {
+        FMtoUSessionEndMaya Core(F);
+        if (!Core.SendGreeting(*this, FString(), false) || !Core.ReceiveGreeting(*this)
+            || !Core.Negotiate(*this)) { return false; }
+        TestTrue(TEXT("an entire optional command is refused without its capability"),
+            ReadError(Core, Complete, TEXT("CAPABILITY_NOT_NEGOTIATED"))
+            && Reply->GetStringField(TEXT("details")) == TEXT("cache")
+            && !Reply->HasField(TEXT("upload_id")));
+        TestTrue(TEXT("the same open connection checks shape before unsupported metadata semantics"),
+            ReadError(Core, BadRate, TEXT("CAPABILITY_NOT_NEGOTIATED"))
+            && F.Source->GetTimeControlView().Authority == EMtoUTimeAuthority::Maya);
+        TestTrue(TEXT("the same core connection rejects a missing revision as structural"),
+            ReadError(Core, MissingRevision, TEXT("INVALID_MESSAGE"))
+            && !Reply->HasField(TEXT("upload_id")));
+        if (!TestTrue(TEXT("the malformed command closes the peer"), Core.PeerClosed() && F.WaitSessionOver()))
+        {
+            return false;
+        }
+    }
+    {
+        // A wrong field type remains structural even when an earlier numeric
+        // value would fail metadata checks in a negotiated cache session.
+        FMtoUSessionEndMaya Core(F);
+        if (!Core.SendGreeting(*this, FString(), false) || !Core.ReceiveGreeting(*this)
+            || !Core.Negotiate(*this)) { return false; }
+        const TArray<uint8> WrongType = Packet(TEXT(
+            "{\"type\":\"cache_begin\",\"upload_id\":0,\"revision\":9,\"fps\":0,"
+            "\"start_frame\":-2,\"end_frame\":1,\"frame_count\":4,\"payload_size\":\"1280\"}"));
+        TestTrue(TEXT("a string payload size is structural despite the nonpositive ID"),
+            ReadError(Core, WrongType, TEXT("INVALID_MESSAGE")));
+        if (!TestTrue(TEXT("a malformed field closes the peer"), Core.PeerClosed() && F.WaitSessionOver()))
+        {
+            return false;
+        }
+    }
+    {
+        FMtoUSessionEndMaya CachePeer(F);
+        if (!CachePeer.Connect(*this, true)) { return false; }
+        TestTrue(TEXT("negotiated cache keeps its legacy metadata error and upload identity"),
+            ReadError(CachePeer, MissingRevision, TEXT("CACHE_METADATA_INVALID"))
+            && Reply->GetNumberField(TEXT("upload_id")) == 1);
+        TestTrue(TEXT("the spelled cache_enter takes cached ownership"),
+            CachePeer.Send(Packet(TEXT("{\"type\":\"cache_enter\"}"))) && PollUntil([&]()
+        {
+            F.Pump();
+            return F.Source->GetTimeControlView().Authority == EMtoUTimeAuthority::Cache;
+        }));
+        TestTrue(TEXT("clearing returns the same connection to realtime"),
+            CachePeer.Send(Packet(TEXT("{\"type\":\"cache_clear\",\"clear_id\":1}")))
+            && CachePeer.ReadReply(TEXT("cache_cleared"), Reply)
+            && F.Source->GetTimeControlView().Authority == EMtoUTimeAuthority::Maya);
+        TestTrue(TEXT("a case variant is an unknown core type"),
+            ReadError(CachePeer, Packet(TEXT("{\"type\":\"CACHE_ENTER\"}")), TEXT("INVALID_MESSAGE")));
+        TestTrue(TEXT("the case variant closes without entering cache"),
+            CachePeer.PeerClosed() && F.WaitSessionOver()
+            && F.Actor->GetCachePlaybackView().State == EMtoUCacheState::Idle);
+    }
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUCacheNegativeFrameSocketTest,
+    "MtoULiveLink.Source.CacheNegativeFrameReplies",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUCacheNegativeFrameSocketTest::RunTest(const FString& Parameters)
+{
+    (void)Parameters;
+    double Clock = 100.0;
+    FMtoUSessionEndFixture F;
+    ON_SCOPE_EXIT { F.Close(); };
+    if (!F.Open(*this)) { return false; }
+    FMtoUPanelStateTestAccess::SetCacheClock(*F.Source, [&Clock]() { return Clock; });
+    FMtoUSessionEndMaya Maya(F);
+    if (!Maya.Connect(*this, true)) { return false; }
+
+    const USkeletalMesh* Mesh = F.Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset();
+    if (!TestNotNull(TEXT("the negotiated skeletal mesh exists"), Mesh)) { return false; }
+    const FRow Row{0, 9, ReferenceWorlds(Mesh->GetRefSkeleton()), {}};
+    TArray<uint8> Frames;
+    for (int32 Frame = -2; Frame <= 1; ++Frame)
+    {
+        Frames.Append(Cache(CurrentSample(*F.Source, Frame, 2.0), Row, 1, Frame + 2));
+    }
+    TArray<uint8> Upload = Packet(FString::Printf(TEXT(
+        "{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":9,\"fps\":2,"
+        "\"start_frame\":-2,\"end_frame\":1,\"frame_count\":4,\"payload_size\":%d}"),
+        Frames.Num() - 4 * 8));
+    Upload.Append(Frames);
+    Upload.Append(Packet(TEXT("{\"type\":\"cache_end\"}")));
+    TSharedPtr<FJsonObject> Reply;
+    if (!TestTrue(TEXT("the four-frame cache upload reaches Ready"),
+            Maya.Send(Upload) && Maya.ReadReply(TEXT("cache_ready"), Reply))) { return false; }
+    if (!TestTrue(TEXT("the panel pauses before any pose is displayed"),
+            MtoUStartSessionCachedPlayback() && MtoUPauseSessionCachedPlayback())) { return false; }
+    TestTrue(TEXT("initial pause leaves the frame field absent"),
+        Maya.ReadReply(TEXT("cache_paused"), Reply) && !Reply->HasField(TEXT("source_frame"))
+        && Reply->GetNumberField(TEXT("applied_frames")) == 0);
+    TestTrue(TEXT("initial resume also leaves the frame field absent"),
+        MtoUResumeSessionCachedPlayback() && Maya.ReadReply(TEXT("cache_resumed"), Reply)
+        && !Reply->HasField(TEXT("source_frame")) && Reply->GetNumberField(TEXT("applied_frames")) == 0);
+    F.Pump();
+    const FMtoUCachePlaybackView First = MtoUGetSessionCachePlaybackView();
+    TestTrue(TEXT("playback first displays -2"), First.bHasAppliedSourceFrame && First.CurrentSourceFrame == -2);
+    Clock += 0.5;
+    F.Pump();
+    const FMtoUCachePlaybackView Held = MtoUGetSessionCachePlaybackView();
+    TestTrue(TEXT("the next displayed pose is frame -1"), Held.bHasAppliedSourceFrame && Held.CurrentSourceFrame == -1);
+    TestTrue(TEXT("pause at -1 preserves the frame and applied count"),
+        MtoUPauseSessionCachedPlayback() && Maya.ReadReply(TEXT("cache_paused"), Reply)
+        && Reply->HasTypedField<EJson::Number>(TEXT("source_frame")) && Reply->GetNumberField(TEXT("source_frame")) == -1
+        && Reply->GetNumberField(TEXT("applied_frames")) == 2);
+    TestTrue(TEXT("resume from -1 reports the same held frame"),
+        MtoUResumeSessionCachedPlayback() && Maya.ReadReply(TEXT("cache_resumed"), Reply)
+        && Reply->HasTypedField<EJson::Number>(TEXT("source_frame")) && Reply->GetNumberField(TEXT("source_frame")) == -1
+        && Reply->GetNumberField(TEXT("applied_frames")) == 2);
+    Clock += 0.5;
+    F.Pump();
+    TestEqual(TEXT("the resumed play advances to frame zero"),
+        MtoUGetSessionCachePlaybackView().CurrentSourceFrame, 0);
     return true;
 }
 
