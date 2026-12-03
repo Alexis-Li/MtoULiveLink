@@ -6,7 +6,8 @@
 #if WITH_DEV_AUTOMATION_TESTS
 #include "MtoUGuiAcceptance.h"
 #include "Widgets/Input/SComboButton.h"
-#include "Widgets/SWindow.h"
+#include "UObject/StrongObjectPtr.h"
+#include "Widgets/SVirtualWindow.h"
 
 namespace MtoUGuiAcceptance
 {
@@ -24,36 +25,52 @@ public:
         return Mode == EMtoUCharacterSpace::LevelWorld ? TEXT("关卡坐标") : TEXT("以 Binding 为原点");
     }
 
+    const FString& GetLastObservation() const { return LastObservation; }
+
     bool Select(AMtoULiveLinkActor& Actor, EMtoUCharacterSpace Mode)
     {
-        Open(Actor);
+        Draw(Actor);
+        const FKeyEvent Enter(EKeys::Enter, FModifierKeysState(), 0u, false, 0u, 0u);
         if (!Combo)
         {
-            Combo = FindTextParent(View.ToSharedRef(), ModeText(Actor.GetDisplayedCharacterSpace()), TEXT("SComboButton"));
-            if (!Combo || !Combo->IsEnabled())
+            const auto Control = FindTextParent(View.ToSharedRef(), ModeText(Actor.GetDisplayedCharacterSpace()), TEXT("SComboButton"));
+            if (!Control || !Control->IsEnabled())
             {
+                LastObservation = TEXT("The editable mode label is not in the Details tree");
                 return false;
             }
-            StaticCastSharedPtr<SComboButton>(Combo)->SetIsOpen(true, false);
+            Combo = StaticCastSharedPtr<SComboButton>(Control);
+            const FReply Reply = Control->OnKeyDown(Control->GetCachedGeometry(), Enter);
+            LastObservation = Reply.IsEventHandled() && Combo->IsOpen()
+                ? TEXT("The mode menu opened") : TEXT("The mode menu button did not open");
+            if (!Combo->IsOpen())
+            {
+                Combo.Reset();
+            }
             return false;
         }
-        const auto Popup = StaticCastSharedPtr<SComboButton>(Combo)->GetMenuWindow();
-        const auto Entry = Popup ? FindTextParent(Popup.ToSharedRef(), ModeText(Mode), TEXT("SMenuEntryButton")) : nullptr;
+        const auto Entry = FindTextParent(Combo.ToSharedRef(), ModeText(Mode), TEXT("SMenuEntryButton"));
         if (!Entry || !Entry->IsEnabled())
         {
+            LastObservation = Combo->IsOpen() ? TEXT("The requested option was not found in the open menu")
+                : TEXT("The menu closed before its option was found");
+            if (!Combo->IsOpen())
+            {
+                Combo.Reset();
+            }
             return false;
         }
-        const FKeyEvent Enter(EKeys::Enter, FModifierKeysState(), 0u, false, 0u, 0u);
-        const FGeometry& Geometry = Entry->GetCachedGeometry();
+        const FGeometry Geometry = Entry->GetCachedGeometry();
         Entry->OnKeyDown(Geometry, Enter);
         Entry->OnKeyUp(Geometry, Enter);
         Close();
+        LastObservation = TEXT("Activated the requested mode option in the Details menu");
         return Actor.GetCharacterSpace() == Mode;
     }
 
     bool FindReadOnlyFollower(AMtoULiveLinkActor& Actor, bool& bReadOnly)
     {
-        Open(Actor);
+        Draw(Actor);
         const FString Label = ModeText(Actor.GetDisplayedCharacterSpace()) + TEXT("（由主角色设置）");
         const auto Follower = FindTextParent(View.ToSharedRef(), Label, TEXT("SComboButton"));
         if (!Follower)
@@ -66,12 +83,19 @@ public:
     }
 
 private:
-    void Open(AMtoULiveLinkActor& Actor)
+    void Draw(AMtoULiveLinkActor& Actor)
     {
-        if (Window.IsValid())
+        const FVector2D Size(620, 1536);
+        if (!Window)
         {
-            return;
+            Open(Actor, Size);
         }
+        FWidgetRenderer Renderer(true, false);
+        Renderer.DrawWindow(Target.Get(), Window->GetHittestGrid(), Window.ToSharedRef(), 1.0f, Size, 1.0f / 30.0f);
+    }
+
+    void Open(AMtoULiveLinkActor& Actor, FVector2D Size)
+    {
         FPropertyEditorModule& PropertyEditor =
             FModuleManager::LoadModuleChecked<FPropertyEditorModule>(TEXT("PropertyEditor"));
         FDetailsViewArgs Args;
@@ -82,35 +106,30 @@ private:
         FMtoULiveLinkActorDetails::bExpandAllGroups = true;
         View->SetObject(&Actor);
         FMtoULiveLinkActorDetails::bExpandAllGroups = false;
-        Window = SNew(SWindow)
-            .Title(FText::FromString(TEXT("MtoU Character Space Acceptance")))
-            .ClientSize(FVector2D(620, 1500))
-            .FocusWhenFirstShown(false)
-            [View.ToSharedRef()];
-        FSlateApplication::Get().AddWindow(Window.ToSharedRef());
+        Window = SNew(SVirtualWindow).Size(Size);
+        Window->SetContent(View.ToSharedRef());
+        FSlateApplication::Get().RegisterVirtualWindow(Window.ToSharedRef());
+        Target.Reset(FWidgetRenderer::CreateTargetFor(Size, TF_Bilinear, true));
     }
 
     static TSharedPtr<SWidget> FindTextParent(const TSharedRef<SWidget>& Root, const FString& Label, FName Type)
     {
-        TArray<TSharedRef<SWidget>> Pending{Root};
+        using FVisit = TPair<TSharedRef<SWidget>, TSharedPtr<SWidget>>;
+        TArray<FVisit> Pending{{Root, nullptr}};
         while (!Pending.IsEmpty())
         {
-            const auto Widget = Pending.Pop();
-            if (Widget->GetType() == TEXT("STextBlock")
+            const auto [Widget, Parent] = Pending.Pop();
+            const TSharedPtr<SWidget> Candidate = Widget->GetType() == Type
+                ? TSharedPtr<SWidget>(Widget) : Parent;
+            if (Candidate && Widget->GetType() == TEXT("STextBlock")
                 && StaticCastSharedRef<STextBlock>(Widget)->GetText().ToString() == Label)
             {
-                for (auto Parent = Widget->GetParentWidget(); Parent; Parent = Parent->GetParentWidget())
-                {
-                    if (Parent->GetType() == Type)
-                    {
-                        return Parent;
-                    }
-                }
+                return Candidate;
             }
             FChildren* Children = Widget->GetChildren();
             for (int32 Index = 0; Children && Index < Children->Num(); ++Index)
             {
-                Pending.Add(Children->GetChildAt(Index));
+                Pending.Add({Children->GetChildAt(Index), Candidate});
             }
         }
         return nullptr;
@@ -120,16 +139,23 @@ private:
     {
         if (Window)
         {
-            Window->RequestDestroyWindow();
+            if (Combo && Combo->IsOpen())
+            {
+                Combo->SetIsOpen(false, false);
+            }
+            FSlateApplication::Get().UnregisterVirtualWindow(Window.ToSharedRef());
             Window.Reset();
         }
         View.Reset();
         Combo.Reset();
+        Target.Reset();
     }
 
-    TSharedPtr<SWindow> Window;
+    FString LastObservation;
+    TSharedPtr<SVirtualWindow> Window;
     TSharedPtr<IDetailsView> View;
-    TSharedPtr<SWidget> Combo;
+    TSharedPtr<SComboButton> Combo;
+    TStrongObjectPtr<UTextureRenderTarget2D> Target;
 };
 }
 #endif

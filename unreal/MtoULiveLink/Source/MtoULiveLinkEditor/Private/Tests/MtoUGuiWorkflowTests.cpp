@@ -554,7 +554,9 @@ private:
                     return Abort(TEXT("Switch requires a live Maya session and its previously generated Preview"));
                 }
             }
-            return SpaceMenu.Select(*Actor, Other);
+            const bool bSelected = SpaceMenu.Select(*Actor, Other);
+            LastPoseObservation = SpaceMenu.GetLastObservation();
+            return bSelected;
         });
         AddSpaceConnectionCheck(TEXT("space switched"), Other, Seek);
         AddPoseCheck(TEXT("real time after changing space"), Seek + 1);
