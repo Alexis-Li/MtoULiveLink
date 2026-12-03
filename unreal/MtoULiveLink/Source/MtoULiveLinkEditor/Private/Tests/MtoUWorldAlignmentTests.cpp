@@ -212,6 +212,23 @@ private:
             Add(FString::Printf(TEXT("Read original Sequencer frame %d"), Samples[Index].SequenceFrame), 30,
                 [this, Index]() { return CaptureReference(Samples[Index]); });
         }
+        Add(TEXT("Confirm that native Sequencer actually changed the displayed pose"), 30, [this]()
+        {
+            for (const FSample& Sample : Samples)
+            {
+                for (FName Bone : Landmarks)
+                {
+                    const FTransform& Start = Samples[0].Native.Bones[Bone];
+                    const FTransform& Pose = Sample.Native.Bones[Bone];
+                    if (FVector::Distance(Start.GetLocation(), Pose.GetLocation()) > 0.1
+                        || Angle(Start.GetRotation(), Pose.GetRotation()) > 0.5)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return Abort(TEXT("The selected fixed frames showed no native character motion"));
+        });
         Add(TEXT("Spawn the transient Binding at a different placement"), 30, [this]() { return SpawnBinding(); });
         Add(TEXT("Open Maya and connect through its real panel"), 30, [this, Maya]()
         {
@@ -219,10 +236,22 @@ private:
         });
         Add(TEXT("Wait for the first applied real-time pose"), 600, [this]()
         {
+            const auto Maya = Driver.GetResult();
+            const TArray<TSharedPtr<FJsonValue>>* Connections = nullptr;
+            if (Maya.IsValid() && Maya->TryGetArrayField(TEXT("connections"), Connections) && !Connections->IsEmpty())
+            {
+                const auto Latest = Connections->Last()->AsObject();
+                FString Code, Message;
+                if (Latest->TryGetStringField(TEXT("code"), Code) && !Code.IsEmpty()
+                    && Code != TEXT("BLENDSHAPE_MISMATCH") && !Latest->GetBoolField(TEXT("open")))
+                {
+                    Latest->TryGetStringField(TEXT("status"), Message);
+                    return Abort(TEXT("Maya's native connection was rejected: ") + Code + TEXT(" / ") + Message);
+                }
+            }
             bool bConnected = false;
-            return Driver.GetResult().IsValid()
-                && Driver.GetResult()->TryGetBoolField(TEXT("connected"), bConnected) && bConnected
-                && MtoUActorIsConnected(*LiveActor) && Applied() > 0;
+            return Maya.IsValid() && Maya->TryGetBoolField(TEXT("connected"), bConnected)
+                && bConnected && MtoUActorIsConnected(*LiveActor) && Applied() > 0;
         });
         for (int32 Index = 0; Index < Samples.Num(); ++Index)
         {
@@ -324,7 +353,7 @@ private:
     void SetSequenceFrame(int32 Frame)
     {
         Player->SetPlaybackPosition(FMovieSceneSequencePlaybackParams(FFrameTime(FFrameNumber(Frame)),
-            EUpdatePositionMethod::Jump));
+            EUpdatePositionMethod::Scrub));
     }
 
     USkeletalMeshComponent* ResolveOriginal() const
@@ -370,9 +399,21 @@ private:
             return false;
         }
         USkeletalMeshComponent* Original = ResolveOriginal();
-        if (!Original || !ReadPose(*Original, Sample.Native))
+        if (!Original)
         {
-            return Abort(TEXT("An original bound skeletal display with all landmarks is required at every fixed frame"));
+            return Abort(TEXT("The original sequence binding did not resolve to one skeletal display"));
+        }
+        // An off-screen actor in an editor world may skip the ordinary skeletal
+        // tick. Finalize the original Sequencer playback pose at zero delta time.
+        // Neither the animation instance's sequence positions nor its tracks change here.
+        Original->HandleExistingParallelEvaluationTask(true, true);
+        Original->TickAnimation(0.0f, false);
+        Original->RefreshBoneTransforms();
+        Original->FinalizeBoneTransform();
+        Original->MarkRenderDynamicDataDirty();
+        if (!ReadPose(*Original, Sample.Native))
+        {
+            return Abort(TEXT("The original display is missing fixed-frame landmarks"));
         }
         const auto Time = Player->GetCurrentTime();
         const double ObservedFrame = FFrameRate::TransformTime(Time.Time, Time.Rate, DisplayRate).AsDecimal();
