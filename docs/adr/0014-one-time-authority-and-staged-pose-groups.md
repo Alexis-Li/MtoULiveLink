@@ -18,9 +18,10 @@ display at all. Pause, cut, camera-content edit and explicit discontinuity cance
 the old target, and a group that answers a superseded target is refused with
 `EVAL_STALE` while the last complete display stays.
 
-Unreal applies a staged, immutable group and reports `applied` only after the
-bone, Morph and part values were read back; several Live Link publications or a
-single game-thread call are not completion evidence. Both hosts therefore display
+Unreal applies a staged, immutable group using the shared display path in
+[ADR 0016](0016-apply-complete-world-matrix-pose-groups.md) and reports `applied`
+after reading back the actual bones and Morph weights of all participating
+components in the same target-world update. Both hosts therefore display
 the time control owner, the target time, the latest complete application time and
 the lag, and a lagging but complete group is shown as lagging rather than as
 synchronisation.

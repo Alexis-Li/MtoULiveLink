@@ -17,6 +17,10 @@ from mtou_livelink import protocol as mtou_protocol  # noqa: E402
 from mtou_livelink import timecontrol as mtou_timecontrol  # noqa: E402
 
 
+from pose_fixture import sample, world_matrix
+from mtou_livelink import pose_wire
+
+
 def camera_time(eval_id="seq@10+0/cam#c1", eval_serial=1, transport_serial=1,
                 frame_serial=1, display_frame=10.0, session_id=5, mode_revision=1,
                 set_revision=1, space_revision=1):
@@ -95,12 +99,11 @@ class FakeHost(object):
             raise self.apply_error
         self.applied.append((time_payload, camera, gate))
         return ({"maya_frame": time_payload["display_frame"], "ue_display_frame":
-                 time_payload["display_frame"]}, {"world_matrix": [1.0]})
+                 time_payload["display_frame"]}, {"world_matrix": [1.0]}, 24.0)
 
     def sample_group(self, object_ids):
         self.sampled += 1
-        return [{"object_id": object_ids[0], "transforms": [[0, 0, 0, 0, 0, 0, 1, 1, 1, 1]],
-                 "curves": [0.25]}]
+        return (pose_wire.PoseObject.from_sample(0, sample(1, (world_matrix(),), (0.25,))),)
 
 
 class FakeSession(object):
@@ -112,6 +115,9 @@ class FakeSession(object):
     def submit_linkage(self, message):
         self.messages.append(message)
         return True
+
+    def submit_linkage_pose(self, packet):
+        self.messages.append(pose_wire.decode_pose_payload(packet[8:]))
 
     def is_ready(self):
         return self.ready
@@ -258,14 +264,14 @@ class LinkageTargetTests(unittest.TestCase):
         self.instance.offer_target(camera_time())
         self.assertEqual(1, self.instance.pump())
         message = self.session.messages[-1]
-        self.assertEqual("group", message["type"])
-        self.assertEqual(5, message["session_id"])
-        self.assertEqual(1, message["set_revision"])
-        self.assertEqual(1, message["mode_revision"])
-        self.assertEqual(1, message["space_revision"])
-        self.assertEqual("seq@10+0/cam#c1", message["eval_id"])
-        self.assertEqual(1, message["sample_serial"])
-        self.assertEqual("character", message["objects"][0]["object_id"])
+        self.assertEqual(pose_wire.LINKAGE, message.kind)
+        self.assertEqual(5, message.session_id)
+        self.assertEqual(1, message.set_revision)
+        self.assertEqual(1, message.metadata["mode_revision"])
+        self.assertEqual(1, message.space_revision)
+        self.assertEqual("seq@10+0/cam#c1", message.metadata["eval_id"])
+        self.assertEqual(1, message.metadata["sample_serial"])
+        self.assertEqual(0, message.objects[0].slot)
         self.assertEqual(1, self.host.sampled)
         self.assertEqual(1, len(self.host.applied))
         self.assertFalse(self.instance.settled())
@@ -275,8 +281,8 @@ class LinkageTargetTests(unittest.TestCase):
         self.instance.pump()
         self.instance.offer_target(camera_time())
         self.instance.pump()
-        serials = [message["sample_serial"] for message in self.session.messages
-                   if message["type"] == "group"]
+        serials = [message.metadata["sample_serial"] for message in self.session.messages
+                   if isinstance(message, pose_wire.PosePacket)]
         self.assertEqual([1, 2], serials)
 
     def test_advancing_desired_never_cancels_the_issued_target(self):
@@ -291,9 +297,9 @@ class LinkageTargetTests(unittest.TestCase):
         self.instance.offer_target(third)
         self.assertEqual(1, self.instance.pump())
         groups = [message for message in self.session.messages
-                  if message["type"] == "group"]
+                  if isinstance(message, pose_wire.PosePacket)]
         self.assertEqual(["seq@10+0/cam#c1", "seq@12+0/cam#c3"],
-                         [message["eval_id"] for message in groups])
+                         [message.metadata["eval_id"] for message in groups])
         # The lagging first result is still applied and acknowledged.
         self.instance.note_applied(applied_message(sample_serial=1))
         self.assertEqual("seq@10+0/cam#c1", self.instance.status().applied_eval_id)
@@ -310,7 +316,7 @@ class LinkageTargetTests(unittest.TestCase):
         self.instance.offer_target(camera_time())
         self.assertEqual(0, self.instance.pump())
         self.assertEqual([], [message for message in self.session.messages
-                              if message["type"] == "group"])
+                              if isinstance(message, pose_wire.PosePacket)])
         self.assertEqual("failed", self.events[-1].kind)
         self.assertEqual("LINKAGE_APPLY_FAILED", self.events[-1].diagnostic["code"])
 
@@ -320,12 +326,12 @@ class LinkageTargetTests(unittest.TestCase):
         instance, _, session, events = build()
         instance.enter(1)
         instance.offer_target(camera_time())
-        with mock.patch.object(mtou_linkage, "MAX_LINKAGE_GROUP_BYTES", 64):
+        with mock.patch.object(pose_wire, "MAX_MESSAGE_BYTES", 64):
             with self.assertRaises(mtou_linkage.LinkageError) as caught:
                 instance.pump()
         self.assertEqual("RESOURCE_LIMIT", caught.exception.code)
         self.assertEqual([], [message for message in session.messages
-                              if message["type"] == "group"])
+                              if isinstance(message, pose_wire.PosePacket)])
         self.assertEqual("RESOURCE_LIMIT", events[-1].diagnostic["code"])
         self.assertFalse(instance.settled())
 
@@ -363,7 +369,7 @@ class LinkageEvidenceTests(unittest.TestCase):
         self.instance.note_applied(applied_message(applied=False, reason="display busy"))
         self.assertEqual(1, self.instance.pump())
         self.assertEqual(2, self.host.sampled)
-        self.assertEqual(2, self.session.messages[-1]["sample_serial"])
+        self.assertEqual(2, self.session.messages[-1].metadata["sample_serial"])
         self.instance.note_applied(applied_message(sample_serial=2))
         self.assertTrue(self.instance.status().converged)
 
@@ -466,7 +472,7 @@ class LinkageEvidenceTests(unittest.TestCase):
                                                display_frame=11.0))
         self.instance.note_applied(applied_message(applied=False, reason="display busy"))
         self.instance.pump()
-        self.assertEqual("seq@11+0/cam#c1", self.session.messages[-1]["eval_id"])
+        self.assertEqual("seq@11+0/cam#c1", self.session.messages[-1].metadata["eval_id"])
         self.assertEqual(0, self.instance.pump())
 
     def test_a_refusal_of_an_older_sample_samples_nothing(self):
@@ -676,15 +682,17 @@ class LinkageLifecycleTests(unittest.TestCase):
 
 class LinkageProtocolTests(unittest.TestCase):
     def test_group_message_meters_the_whole_group(self):
-        message = mtou_protocol.make_group_message(
-            5, 1, 1, 1, "seq@1+0/cam#c", 1, 1,
-            [{"object_id": "character",
-              "transforms": [[0, 0, 0, 0, 0, 0, 1, 1, 1, 1]], "curves": [0.5]}],
-            {"world_matrix": [1.0]}, {"maya_frame": 1.0, "ue_display_frame": 1.0})
-        size = mtou_protocol.group_wire_size(message)
+        row = pose_wire.PoseObject.from_sample(0, sample(1, (world_matrix(),), (0.5,)))
+        metadata = {"mode_revision": 1, "eval_id": "seq@1+0/cam#c", "transport_serial": 1,
+                    "sample_serial": 1, "camera": {"world_matrix": [1.0]},
+                    "time": {"maya_frame": 1.0, "ue_display_frame": 1.0}}
+        packet = pose_wire.encode_pose_packet(pose_wire.LINKAGE, 5, 1, 1, 1.0, 24.0,
+                                              (row,), metadata)
+        size = int.from_bytes(packet[:8], "big")
         self.assertGreater(size, 0)
         self.assertLess(size, mtou_config.MAX_LINKAGE_GROUP_BYTES)
-        self.assertEqual(size, len(mtou_protocol.encode_message(message)) - 8)
+        self.assertEqual(size, len(packet[8:]))
+        self.assertEqual(metadata, pose_wire.decode_pose_payload(packet[8:]).metadata)
 
     def test_mode_and_leave_messages_validate_their_arguments(self):
         with self.assertRaises(ValueError):

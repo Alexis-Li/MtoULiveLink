@@ -6,8 +6,8 @@ default run leaves out. [workflow.md](workflow.md) defines how much
 verification a change needs.
 
 Maya 2024 is the supported Maya host and the development/verification baseline.
-Paths use placeholders: `<Maya2024>` is a Maya 2024 install, `<project>` a UE
-5.7 project loading `unreal/`, `<scratch>` the task scratch directory,
+Paths use placeholders: `<Maya2024>` is a Maya 2024 install, `<project>` a stock
+UE 5.7.4 project loading `unreal/`, `<scratch>` the task scratch directory,
 `<fixtures>` the shared acceptance fixtures and `<evidence>` the run-record
 directory named by a Maya GUI fixture.
 
@@ -245,18 +245,65 @@ evidence directories. Check the held-frame Binding move and the same position,
 rotation and image comparisons in both cases. Save the mixed mesh and map, then
 repeat the comparison from a new editor process with the saved assets.
 
+### Full pose evidence
+
+Set `"pose_evidence": true` in a local ProductionSequence, WorldAlignment or
+GuiRegression fixture. Omit the field or set it to `false` for the normal
+fixture workflow. Use the same Maya scene, preferences, imported assets,
+frame order, placement, part settings and displayed LOD for each build. Use a
+fresh evidence directory for every run. Each paired `maya-*.json` and
+`ue-*.json` records the sampled Maya frame and the displayed components. The
+Maya file keeps the ordered source hierarchy, evaluated world matrices, original
+curve values and the bind input. Current builds save the raw bind matrices and
+the corresponding archived bind-local projection. They save the actual sent
+binary payloads as `.m2up` files alongside the JSON, with separate hashes for
+the full payload and the pose content across repeated frames. The Unreal file
+keeps the full skeleton, both transform spaces, actual Morph weights and the
+bones required at each LOD.
+
+ProductionSequence offers `pose_reference_realtime` and
+`pose_reference_linkage` over `oracle_frames`. Include adjacent repeated
+frames and a return to an earlier frame. The Maya test driver waits for each
+stopped time change to finish evaluating before invoking the ordinary sampler.
+Each real-time sample records the
+completed Maya send, Unreal's matching applied generation across all
+components, and the readback time. A repeated pose identifies the prior sample
+whose display it reuses. Set `pose_realtime_test_delay` in seconds to delay the
+second sample's send when checking the measurement. For an additional LOD
+run, set the zero-based `pose_force_lod`. In the copied sequence, the original
+animation clips may take control of the temporary Binding Actor. The test
+checks that those clips update the displayed bones, reads the first oracle
+frame before Maya connects and reads it again after Preview ends.
+The standalone `pose_reference_cache` scenario
+uses the same production Binding and Maya capture panel on an empty level.
+Specify the inclusive integer `pose_cache_range` and keep the saved Maya
+playback and animation ranges in the input record. The cache export measures
+the payload from completed socket writes and the actual sizes of both Maya
+cache files. It keeps the actual binary payload at the first, middle and last
+source frame and reads the displayed pose after seeking to each one.
+
+Use `python tools/compare_pose_evidence.py <old-evidence> <new-evidence>` on
+the complete pose evidence directories. It checks for missing display samples
+and rejects changes to the source frame, hierarchy, world matrices, bind input
+or curve values before calculating display errors. An archived run provides a
+legacy bind-local projection for comparison. The cache install record confirms
+the range length. The displayed cache samples match the first, middle and last
+input rows in `maya-cache.json` by source frame. The comparison counts raw
+cache matrix matches and legacy transform projection matches separately.
+Keep the unredacted exports and input hashes in local evidence storage.
 
 ### Real-time Preview performance
 
 For the Maya-only synthetic benchmark, run the driver from the checkout against
-each revision's `scripts` directory on Maya 2024 (1,399 bones, 108 curves,
+each revision's `scripts` directory on Maya 2024. Use the extracted package for
+the native sampler (1,399 bones, 108 curves,
 16 warmup and 120 measured samples per case). Read `sample_total` (sampling
 through submission, excluding `maya_time_change` and async socket send) and
 `received_frames` (loopback delivery; stationary delivers the initial pose once):
 
 ```powershell
 & '<Maya2024>/bin/mayapy.exe' 'maya/MtoULiveLink/tests/maya_realtime_benchmark.py' `
-  --scripts '<checkout-to-measure>/maya/MtoULiveLink/scripts' --bones 1399 --curves 108 --samples 120 --warmup 16
+  --scripts '<maya-install>/scripts' --bones 1399 --curves 108 --samples 120 --warmup 16
 ```
 
 **Recorded baselines (#45):**
@@ -310,9 +357,11 @@ passes, and apply the numeric gate (scoped to this C04 reference setup):
 ## Ordinary Editor background updates
 
 `tools/background_updates_acceptance.py` runs a rendered `UnrealEditor.exe`
-and real Maya GUI in a disposable UE 5.7.4 host (LiveLink and
-PythonScriptPlugin enabled, copies of fixture assets, `AdditionalPluginDirectories`
-pointing at `unreal/`, kept separate from production projects).
+and real Maya GUI in a disposable stock UE 5.7.4 host. Enable
+`PythonScriptPlugin` for the launcher and Unreal's `LiveLink` for the preset
+isolation step. Keep copies of fixture assets separate from production projects
+and point `AdditionalPluginDirectories` at `unreal/`. Use the paired Maya
+archive's extracted `scripts` for `maya.scripts`.
 
 Copy [background-updates.json](acceptance-fixtures/background-updates.json) to
 `<fixtures>` and fill paths, assets, `display_bones` (each visible display
@@ -337,17 +386,28 @@ python tools/background_updates_acceptance.py --editor '<UE>/Engine/Binaries/Win
   without injecting input. Real Maya-foreground and Editor-foreground states
   must occur externally with the Editor visible and restored; no Automation or
   `-unattended` flag runs.
+- Maya evaluates the configured frames in order on its main thread, at a
+  target 10 Hz for the controlled input. Each producer file contains the full
+  evaluated-frame trace. Producer Hz counts the recorded evaluations inside
+  the Editor's start and stop timestamps and divides by the full stage time.
 - `summary.json` records thresholds, product SHA, input/settings hashes,
-  frame/pose-change Hz, durations, producer acks, stable-pose errors (cm) and
-  exit codes; per-stage files keep transforms and C++ snapshots (checking
+  frame/pose-change Hz, durations, producer sample counts, stable-pose errors
+  (cm) and exit codes. Per-stage files keep transforms and C++ snapshots (checking
   ordinary-editor flags, preserved `EditorPerformanceSettings`, owned CPU
   registration count, throttle decision and viewport realtime recovery). Exit 0
   and `ok=true` require all checks.
 - The default scenario tests reconnect/recovery across malformed protocol
   frame, participating Actor deletion, world replacement (unsaved blank map),
-  real Maya exit and Live Link preset source removal; `editor_exit` closes the
-  Editor while connected. Inspect visible viewport and minimize/restore
-  behavior separately in the real GUI.
+  and real Maya exit. It also applies an empty Unreal Live Link preset while
+  Maya is connected and checks that the same connection continues displaying
+  both controlled motion and the expected stopped poses. The `editor_exit`
+  scenario closes the Editor while connected. Inspect visible viewport and
+  minimize/restore behavior separately in the real GUI.
+
+Use a separate disposable host with `LiveLink` disabled to verify that MtoU
+starts its listener and streams to a Binding Actor. In the enabled host, use
+Unreal's Live Link panel to check source and preset changes while MtoU remains
+connected, and reconnect Maya after the same operations while disconnected.
 
 ## Maya GUI tests
 
@@ -416,7 +476,9 @@ replacement/failure (no extra connect attempts until explicit Connect).
   new realtime negotiation; `destroy_target` and `close_world` cover subject
   exits during linkage.
 - **Editor exit and relaunch**: keeps the original Maya open across both Editor
-  processes and verifies stop reason and unchanged Maya attempt count:
+  processes and verifies stop reason and unchanged Maya attempt count. Set
+  `maya.scripts` in the fixture to the extracted Maya package's `scripts`
+  directory, which contains `mtou_livelink/_maya_pose*.pyd`.
 
 ```text
 python tools/verify_editor_restart.py --editor <UnrealEditor-Cmd> --project <Project.uproject> --fixture <fixtures>/workflow-reconnect.json --evidence <scratch>/editor-restart --port <dedicated-test-port>
@@ -447,9 +509,9 @@ SHA-256.
 
 ## Maya GUI checks
 
-Both scripts run with host Python against the packaged Maya archive, copying
-`--app-dir-template` into a new `--evidence` directory without touching user
-preferences or scenes.
+Run both launchers with system Python and pass the verified native sampler stage
+as `--maya-native-stage`. Each builds the local Maya archive and starts Maya
+with a copy of `--app-dir-template` in the new `--evidence` directory.
 
 - **Install check** (`maya/MtoULiveLink/tests/maya_gui_install_check.py`):
   tests `install.mel` upgrade from 0.9.0 single-file (`--old-entry` from
@@ -470,7 +532,7 @@ preferences or scenes.
 - **Panel visuals and scene settings**:
 
 ```powershell
-python maya/MtoULiveLink/tests/maya_gui_window_check.py --maya <Maya2024>/bin/maya.exe --app-dir-template <fixtures>/maya-prefs-minimal --evidence <scratch>/maya-panel --step panel_visuals --step scene_settings
+python maya/MtoULiveLink/tests/maya_gui_window_check.py --maya <Maya2024>/bin/maya.exe --maya-native-stage <scratch>/maya-native-stage --app-dir-template <fixtures>/maya-prefs-minimal --evidence <scratch>/maya-panel --step panel_visuals --step scene_settings
 ```
 
 `panel_visuals` captures all five views at default size against a local peer
@@ -490,6 +552,10 @@ update its placeholder template (no machine paths or private assets) under
 `docs/acceptance-fixtures/` in the same change.
 
 ## mayapy and peers
+
+Set `$env:MTOU_MAYA_SCRIPTS` to the extracted Maya package's `scripts` directory
+before running `maya_host_tests.py` or launching an Editor host check that
+starts a `maya_*_peer.py` streaming driver. Both load the packaged native sampler.
 
 `mayapy` has no idle loop: the tool queues main-thread work in batch mode, so a
 host loop (`maya_*_peer.py`) must call `mayaapi.drain_deferred()` on its own

@@ -30,10 +30,8 @@ if str(SCRIPTS) not in sys.path:
 
 from character_space_fixture import level_world, linkage_space
 from mtou_livelink.config import PROTOCOL_VERSION
-from mtou_livelink.protocol import CHARACTER_SPACE_CONTRACT
-
-MAX_MESSAGE_BYTES = 32 * 1024 * 1024
-
+from mtou_livelink.pose_wire import LINKAGE, REALTIME, PosePacket, decode_pose_payload, pose_values
+from mtou_livelink.protocol import CHARACTER_SPACE_CONTRACT, POSE_CONTRACT, read_payload
 
 def encode(message):
     payload = json.dumps(message, ensure_ascii=False, allow_nan=False,
@@ -41,22 +39,11 @@ def encode(message):
     return struct.pack(">Q", len(payload)) + payload
 
 
-def recv_exact(sock, size):
-    chunks = []
-    while size:
-        chunk = sock.recv(size)
-        if not chunk:
-            raise EOFError("peer closed the connection")
-        chunks.append(chunk)
-        size -= len(chunk)
-    return b"".join(chunks)
-
-
 def recv_message(sock):
-    size = struct.unpack(">Q", recv_exact(sock, 8))[0]
-    if size > MAX_MESSAGE_BYTES:
-        raise ValueError("message exceeds the frozen framing ceiling")
-    return json.loads(recv_exact(sock, size).decode("utf-8"))
+    payload = read_payload(sock)
+    if payload.startswith(b"M2UP"):
+        return decode_pose_payload(payload)
+    return json.loads(payload.decode("utf-8"))
 
 
 def percentile(values, fraction):
@@ -122,11 +109,14 @@ class MockUnrealPeer(object):
         if hello.get("space_contract") != CHARACTER_SPACE_CONTRACT:
             self.errors.append("hello lacks the current character space contract")
             return
+        if hello.get("pose_contract") != POSE_CONTRACT:
+            self.errors.append("hello lacks the world-matrix pose contract")
+            return
         if not hello.get("maya_subject_id"):
             self.errors.append("hello has no Maya subject identity")
             return
         self._send(sock, {
-            "type": "hello_ack",
+            "type": "hello_ack", "pose_contract": POSE_CONTRACT,
             "source_instance_id": "mock-linkage-source",
             "version": PROTOCOL_VERSION,
             "session_id": self.session_id,
@@ -254,6 +244,9 @@ class MockUnrealPeer(object):
             self._handle(sock, message)
 
     def _handle(self, sock, message):
+        if isinstance(message, PosePacket):
+            self._handle_pose(sock, message)
+            return
         message_type = message.get("type")
         if message_type == "mode":
             mode = message.get("mode", self.mode)
@@ -280,18 +273,35 @@ class MockUnrealPeer(object):
                 "detail": "Maya restored its own state",
             })
             return
-        if message_type == "frame":
-            # Realtime frames resume after linkage; the peer only counts them.
+        self.errors.append("unexpected control message {0!r}".format(message_type))
+
+    def _handle_pose(self, sock, packet):
+        if packet.kind == REALTIME:
             self.identity["realtime_frames"] = self.identity.get("realtime_frames", 0) + 1
             return
-        if message_type != "group":
-            self.errors.append("unexpected message {0!r}".format(message_type))
+        if packet.kind != LINKAGE:
+            self.errors.append("unexpected pose kind {0!r}".format(packet.kind))
             return
-        for field in ("session_id", "set_revision", "space_revision", "mode_revision"):
-            if message.get(field) != getattr(self, field):
-                self.errors.append(
-                    "group {0} {1!r} does not match {2!r}".format(
-                        field, message.get(field), getattr(self, field)))
+        for field in ("session_id", "set_revision", "space_revision"):
+            if getattr(packet, field) != getattr(self, field):
+                self.errors.append("linkage pose has the wrong " + field)
+        message = packet.metadata
+        if message["mode_revision"] != self.mode_revision:
+            self.errors.append("linkage pose has the wrong mode revision")
+        if len(packet.objects) != 1 or packet.objects[0].slot != 0:
+            self.errors.append("linkage pose does not cover the negotiated object set")
+            return
+        row = packet.objects[0]
+        init = self.identity["init"]
+        if (row.snapshot_revision != init["revision"] or row.bone_count != len(init["bones"])
+                or row.curve_count != len(init["curves"])):
+            self.errors.append("linkage pose dimensions differ from the negotiated snapshot")
+            return
+        try:
+            pose_values(row)
+        except ValueError as error:
+            self.errors.append(str(error))
+            return
         self.groups.append(message)
         received = time.monotonic()
         if self.application_delay:
@@ -311,10 +321,8 @@ class MockUnrealPeer(object):
             "applied_display_frame": message.get("time", {}).get("ue_display_frame"),
             "lag_seconds": (self.pending is not None) * 0.05,
             "components": [{"object_id": self.object_id,
-                            "bones": len(message.get("objects", [{}])[0].get(
-                                "transforms", [])),
-                            "morphs": len(message.get("objects", [{}])[0].get(
-                                "curves", [])),
+                            "bones": row.bone_count,
+                            "morphs": row.curve_count,
                             "parts": 0}],
             "reason": "",
         })

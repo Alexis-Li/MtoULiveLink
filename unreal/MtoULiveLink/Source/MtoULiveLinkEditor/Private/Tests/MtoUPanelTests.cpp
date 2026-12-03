@@ -4,6 +4,7 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
 #include "MtoUDiagnostics.h"
+#include "MtoUEditorPoseTest.h"
 #include "MtoUGuiAcceptance.h"
 #include "MtoULinkage.h"
 #include "MtoULinkageEditor.h"
@@ -15,13 +16,11 @@
 #include "Editor.h"
 #include "Engine/Selection.h"
 #include "Engine/World.h"
-#include "Features/IModularFeatures.h"
 #include "Framework/Docking/LayoutService.h"
 #include "Framework/Docking/TabManager.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformProcess.h"
 #include "IDetailsView.h"
-#include "ILiveLinkClient.h"
 #include "Interfaces/IMainFrameModule.h"
 #include "IPAddress.h"
 #include "LevelSequence.h"
@@ -128,9 +127,7 @@ class FPanelSessionFixture
 public:
     bool Start(FAutomationTestBase& Test)
     {
-        if (!Test.TestNotNull(TEXT("editor is available"), GEditor)
-            || !Test.TestTrue(TEXT("Live Link client is available"),
-                IModularFeatures::Get().IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName)))
+        if (!Test.TestNotNull(TEXT("editor is available"), GEditor))
         {
             return false;
         }
@@ -138,10 +135,8 @@ public:
         if (!Test.TestNotNull(TEXT("socket subsystem"), Sockets)) { return false; }
 
         TestCase = &Test;
-        Client = &IModularFeatures::Get().GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
         Source = MakeShared<FMtoULiveLinkSource>(0);
         PreviousSource = MtoUSetActiveSource(Source);
-        Client->AddSource(Source.ToSharedRef());
 
         // The pairing registry survives source changes and editor world swaps.
         for (const TCHAR* Role : {TEXT("character"), TEXT("secondary")})
@@ -187,7 +182,6 @@ public:
                     }
                 }
             }
-            Client->RemoveSource(Source.ToSharedRef());
             MtoUSetActiveSource(PreviousSource);
         }
         if (World)
@@ -232,29 +226,53 @@ public:
         {
             return false;
         }
-        if (!Send(TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD
+        if (!Send(TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_POSE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD
             ",\"maya_subject_id\":\"panel-automation\",\"plugin_version\":\"panel-automation\",\"host\":\"maya\","
             "\"maya_version\":\"2024\",\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1,\"fps\":24},"
-            "\"capabilities\":{\"linkage\":true,\"cache\":true,\"model\":true}}")))
+            "\"capabilities\":{\"linkage\":true,\"cache\":true,\"model\":true,\"realtime_metrics\":true}}")))
         {
             Test.AddError(TEXT("Greeting could not be sent."));
             return false;
         }
 
-        TArray<FString> Bones;
-        for (int32 Index = 0; Index < Skeleton->GetNum(); ++Index)
+        TArray<uint8> GreetingBytes;
+        if (!Test.TestTrue(TEXT("the listener acknowledges hello before init"), Wait([this, &GreetingBytes]()
         {
-            Bones.Add(FString::Printf(TEXT("[\"%s\",%d,%s]"),
-                *Skeleton->GetBoneName(Index).ToString(), Skeleton->GetParentIndex(Index),
-                *TransformJson(Skeleton->GetRefBonePose()[Index])));
+            uint8 Buffer[4096];
+            int32 Read = 0;
+            if (Peer->Recv(Buffer, UE_ARRAY_COUNT(Buffer), Read) && Read > 0)
+            {
+                GreetingBytes.Append(Buffer, Read);
+            }
+            if (GreetingBytes.Num() < 8)
+            {
+                return false;
+            }
+            uint64 Size = 0;
+            for (int32 Index = 0; Index < 8; ++Index)
+            {
+                Size = (Size << 8) | GreetingBytes[Index];
+            }
+            if (Size > static_cast<uint64>(GreetingBytes.Num() - 8))
+            {
+                return false;
+            }
+            const FUTF8ToTCHAR Json(reinterpret_cast<const ANSICHAR*>(GreetingBytes.GetData() + 8),
+                static_cast<int32>(Size));
+            return FString::ConstructFromPtrSize(Json.Get(), Json.Length()).Contains(TEXT("\"type\":\"hello_ack\""));
+        }, false)))
+        {
+            return false;
         }
+
+        const FString Bones = MtoUEditorPoseTest::BonesJson(*Skeleton);
         auto SendInit = [&](const TCHAR* Id)
         {
             return Send(FString::Printf(
                 TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"%s\","
                     "\"set_revision\":1,\"space_revision\":1,\"set_objects\":%s,\"workflow\":\"animation\","
                     "\"blendshapes_enabled\":true,\"bones\":[%s],\"curves\":[]}"),
-                Id, *Set, *FString::Join(Bones, TEXT(","))));
+                Id, *Set, *Bones));
         };
         return Test.TestTrue(TEXT("init for the complete set is sent"),
                 SendInit(TEXT("character")) && (!bSecondary || SendInit(TEXT("secondary"))))
@@ -295,7 +313,7 @@ public:
         }
     }
 
-    bool Wait(TFunctionRef<bool()> Predicate)
+    bool Wait(TFunctionRef<bool()> Predicate, bool bDrainReplies = true)
     {
         const double Deadline = FPlatformTime::Seconds() + 3.0;
         do
@@ -303,7 +321,8 @@ public:
             // Keep the source on its normal game-thread path. Drain replies so
             // the test peer can upload without filling its receive buffer.
             Source->Update();
-            if (Peer)
+            MtoUEditorPoseTest::Tick(*World);
+            if (Peer && bDrainReplies)
             {
                 uint8 Buffer[4096];
                 int32 Read = 0;
@@ -316,26 +335,37 @@ public:
         return false;
     }
 
-    FString Pose() const
+    bool SendRealtime() const
     {
-        TArray<FString> Transforms;
-        for (const FTransform& Transform : Skeleton->GetRefBonePose())
-        {
-            Transforms.Add(TransformJson(Transform));
-        }
-        return FString::Join(Transforms, TEXT(","));
+        const auto Row = MtoUEditorPoseTest::Row(*Skeleton, 9, FVector(12.0, 0.0, 0.0));
+        return Send(MtoUPoseTestPackets::Realtime(MtoUEditorPoseTest::Sample(*Source), MakeArrayView(&Row, 1)));
+    }
+
+    bool UploadCache() const
+    {
+        const auto FirstRow = MtoUEditorPoseTest::Row(*Skeleton, 9, FVector(-20.0, 0.0, 0.0));
+        const auto SecondRow = MtoUEditorPoseTest::Row(*Skeleton, 9, FVector(-35.0, 0.0, 0.0));
+        const auto First = MtoUEditorPoseTest::Sample(*Source, -2.0, 1.0);
+        const auto Second = MtoUEditorPoseTest::Sample(*Source, -1.0, 1.0);
+        const int32 Size = MtoUPoseTestPackets::CachePayload(First, FirstRow, 1, 0).Num()
+            + MtoUPoseTestPackets::CachePayload(Second, SecondRow, 1, 1).Num();
+        return Send(TEXT("{\"type\":\"cache_enter\"}"))
+            && Send(FString::Printf(TEXT("{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":9,\"fps\":1,"
+                "\"start_frame\":-2,\"end_frame\":-1,\"frame_count\":2,\"payload_size\":%d}"), Size))
+            && Send(MtoUPoseTestPackets::Cache(First, FirstRow, 1, 0))
+            && Send(MtoUPoseTestPackets::Cache(Second, SecondRow, 1, 1))
+            && Send(TEXT("{\"type\":\"cache_end\"}"));
     }
 
     bool Send(const FString& Message) const
     {
         FTCHARToUTF8 Utf8(*Message);
-        const uint64 Length = Utf8.Length();
-        TArray<uint8> Bytes;
-        for (int32 Shift = 56; Shift >= 0; Shift -= 8)
-        {
-            Bytes.Add(static_cast<uint8>(Length >> Shift));
-        }
-        Bytes.Append(reinterpret_cast<const uint8*>(Utf8.Get()), Utf8.Length());
+        return Send(MtoUPoseTestPackets::Frame(
+            MakeArrayView(reinterpret_cast<const uint8*>(Utf8.Get()), Utf8.Length())));
+    }
+
+    bool Send(TConstArrayView<uint8> Bytes) const
+    {
         int32 Offset = 0;
         const double Deadline = FPlatformTime::Seconds() + 2.0;
         while (Offset < Bytes.Num() && FPlatformTime::Seconds() < Deadline)
@@ -357,21 +387,11 @@ public:
     UWorld* World = nullptr;
 
 private:
-    static FString TransformJson(const FTransform& Transform)
-    {
-        const FVector T = Transform.GetTranslation();
-        const FQuat Q = Transform.GetRotation();
-        const FVector S = Transform.GetScale3D();
-        return FString::Printf(TEXT("[%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g]"),
-            T.X, T.Y, T.Z, Q.X, Q.Y, Q.Z, Q.W, S.X, S.Y, S.Z);
-    }
-
     UWorld* PreviousWorld = nullptr;
     TSharedPtr<FMtoULiveLinkSource> PreviousSource;
     TMap<FString, TWeakObjectPtr<AMtoULiveLinkActor>> PreviousPairings;
     TArray<TWeakObjectPtr<AMtoULiveLinkActor>> FixturePairings;
     FAutomationTestBase* TestCase = nullptr;
-    ILiveLinkClient* Client = nullptr;
     ISocketSubsystem* Sockets = nullptr;
     FSocket* Peer = nullptr;
     const FReferenceSkeleton* Skeleton = nullptr;
@@ -387,7 +407,7 @@ bool FMtoUPanelSetupCheck::RunTest(const FString&)
     auto Check = [this, &Input](int32 Index, ESetup Status, const TCHAR* Expected)
     {
         const FMtoUSetupCheckResult Result = MtoUEvaluateSetupChecks(Input);
-        const TCHAR* Ids[] = {TEXT("LiveLinkPlugin"), TEXT("LevelBindingActor"), TEXT("MayaConnection")};
+        const TCHAR* Ids[] = {TEXT("MtoUListener"), TEXT("LevelBindingActor"), TEXT("MayaConnection")};
         if (TestEqual(TEXT("always three setup items"), Result.Items.Num(), 3))
         {
             const FMtoUSetupCheckItem& Item = Result.Items[Index];
@@ -398,11 +418,7 @@ bool FMtoUPanelSetupCheck::RunTest(const FString&)
         }
     };
 
-    Check(0, ESetup::Missing, TEXT("编辑 > 插件"));
-    Input.bLiveLinkPluginEnabled = true;
-    Check(0, ESetup::Missing, TEXT("Live Link 未就绪"));
-    Input.bLiveLinkClientAvailable = true;
-    Check(0, ESetup::Missing, TEXT("MtoU 来源未在监听"));
+    Check(0, ESetup::Missing, TEXT("MtoU 未在监听"));
     Input.Session.bSourceActive = true;
     Input.Session.ListenerState = EMtoUListenerState::Starting;
     Check(0, ESetup::InProgress, TEXT("正在启动"));
@@ -571,12 +587,14 @@ bool FMtoUPanelSessionLifecycle::RunTest(const FString&)
             && FindText(Panel.ToSharedRef(), TEXT("主角色 · 动画预览")).IsValid()
             && FindText(Panel.ToSharedRef(), TEXT("Panel Hero")).IsValid());
 
-    TestTrue(TEXT("realtime frame sent"), Fixture.Send(FString::Printf(
-        TEXT("{\"type\":\"frame\",\"transforms\":[%s],\"curves\":[]}"), *Fixture.Pose())));
-    TestTrue(TEXT("the source measures parsing and retargeting"), Fixture.Wait([]()
+    TestTrue(TEXT("realtime frame sent"), Fixture.SendRealtime());
+    TestTrue(TEXT("the source measures and shows the realtime pose"), Fixture.Wait([&Fixture, Hero]()
     {
         const TOptional<FMtoURealtimeMetrics> Metrics = MtoUGetSessionRealtimeMetrics();
-        return Metrics.IsSet() && Metrics->Parse.Count > 0 && Metrics->Retarget.Count > 0;
+        FVector Root;
+        return Metrics.IsSet() && Metrics->Parse.Count > 0 && Metrics->Retarget.Count > 0
+            && Metrics->Apply.Count > 0 && MtoUEditorPoseTest::DisplayedRoot(*Fixture.Source, *Hero, Root)
+            && FMath::IsNearlyEqual(Root.X, 12.0, 0.01);
     }));
     Refresh();
     TestTrue(TEXT("the connected panel shows measured realtime timings"),
@@ -602,12 +620,7 @@ bool FMtoUPanelSessionLifecycle::RunTest(const FString&)
     };
     if (!Reopen()) { return false; }
     TestTrue(TEXT("paired target survives reopening"), MtoUGetLinkagePairedObject(*Hero) == TEXT("character"));
-    TestTrue(TEXT("cache upload sent"), Fixture.Send(TEXT("{\"type\":\"cache_enter\"}"))
-        && Fixture.Send(TEXT("{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":9,\"fps\":1,"
-            "\"start_frame\":-2,\"end_frame\":-1,\"frame_count\":2,\"payload_size\":8192}"))
-        && Fixture.Send(FString::Printf(TEXT("{\"type\":\"cache_frame\",\"index\":0,\"transforms\":[%s],\"curves\":[]}"), *Fixture.Pose()))
-        && Fixture.Send(FString::Printf(TEXT("{\"type\":\"cache_frame\",\"index\":1,\"transforms\":[%s],\"curves\":[]}"), *Fixture.Pose()))
-        && Fixture.Send(TEXT("{\"type\":\"cache_end\"}")));
+    TestTrue(TEXT("cache upload sent"), Fixture.UploadCache());
     if (!TestTrue(TEXT("session receives the cache"), Fixture.Wait([]()
         {
             return MtoUGetSessionCachePlaybackView().State == EMtoUCacheState::Ready;
@@ -645,13 +658,22 @@ bool FMtoUPanelSessionLifecycle::RunTest(const FString&)
         SeekInput->SetText(FText::FromString(TEXT("-2")));
         Seek->SimulateClick();
         Panel->SlatePrepass(1.0f);
+        TestTrue(TEXT("the target world shows the sought cache pose"), Fixture.Wait([&Fixture, Hero]()
+        {
+            FVector Root;
+            return MtoUEditorPoseTest::DisplayedRoot(*Fixture.Source, *Hero, Root)
+                && FMath::IsNearlyEqual(Root.X, -20.0, 0.01);
+        }));
+        Refresh();
         const FMtoUCachePlaybackView Positioned = MtoUGetSessionCachePlaybackView();
         TestTrue(TEXT("the valid seek holds the requested cached pose"),
             Positioned.State == EMtoUCacheState::Paused && Positioned.bPositionedBySeek
                 && Positioned.bHasAppliedSourceFrame && Positioned.CurrentSourceFrame == -2);
-        TestTrue(TEXT("the successful seek clears the visible refusal"),
-            MtoUGetLastEditorActionDiagnostic().ActiveRecord.IsEmpty()
-                && !FindText(Panel.ToSharedRef(), TEXT("[CACHE_SEEK_INVALID]")).IsValid());
+        TestTrue(TEXT("the successful seek dismisses the editor action refusal"),
+            MtoUGetLastEditorActionDiagnostic().ActiveRecord.IsEmpty());
+        const FString DiagnosticCode = MtoUGetPanelSessionView().LastDiagnostic.Code;
+        TestFalse(FString::Printf(TEXT("the successful seek keeps no visible refusal (current session diagnostic: %s)"),
+            *DiagnosticCode), FindText(Panel.ToSharedRef(), TEXT("[CACHE_SEEK_INVALID]")).IsValid());
         const FString Report = MtoUBuildFullDiagnosticsReport(Fixture.World);
         const int32 RefusalPosition = Report.Find(SeekRefusalRaw, ESearchCase::CaseSensitive);
         TestTrue(TEXT("the report retains the complete original seek refusal once"),
@@ -1151,7 +1173,6 @@ bool FMtoUPanelVisualRender::RunTest(const FString&)
     RenderPanel(*this, FMtoUPanel::CreateWidgetForTesting(Idle), FPaths::Combine(Directory, TEXT("panel-idle-420.png")));
 
     const TSharedRef<FMtoUPanel::FTestState> Active = MakeShared<FMtoUPanel::FTestState>();
-    Active->Inputs.bLiveLinkClientAvailable = Active->Inputs.bLiveLinkPluginEnabled = true;
     auto& Session = Active->Inputs.Session;
     Session.bSourceActive = Session.bConnected = true;
     Active->Cache.bConnected = true;

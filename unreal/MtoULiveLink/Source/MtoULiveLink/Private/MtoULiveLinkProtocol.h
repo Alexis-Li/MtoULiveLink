@@ -4,7 +4,8 @@
 #pragma once
 
 #include "CoreMinimal.h"
-#include "LiveLinkTypes.h"
+#include "Misc/Optional.h"
+#include "MtoUPoseMath.h"
 #include "MtoUCharacterSpace.h"
 #include "MtoUConnectionNegotiator.h"
 #include "MtoULinkageTypes.h"
@@ -21,6 +22,7 @@ struct FMtoUStructuralRootImportEvidence;
 #define MTOU_PROTOCOL_VERSION_FIELD_TEXT(Number) MTOU_PROTOCOL_VERSION_FIELD_TEXT_(Number)
 /** `"version":<current>` as a string literal, for building a JSON message. */
 #define MTOU_PROTOCOL_VERSION_FIELD "\"version\":" MTOU_PROTOCOL_VERSION_FIELD_TEXT(MTOU_PROTOCOL_VERSION)
+#define MTOU_POSE_CONTRACT_FIELD "\"pose_contract\":\"world_matrix_v1\""
 #define MTOU_SPACE_CONTRACT_FIELD "\"space_contract\":\"character_space_v1\""
 
 /** The primary actor's character placement declaration, fixed for one session. */
@@ -42,17 +44,10 @@ enum class ESendErrorKind : uint8
     Scheduling
 };
 
-struct FMtoUTransform
-{
-    FVector Translation = FVector::ZeroVector;
-    FQuat Rotation = FQuat::Identity;
-    FVector Scale = FVector::OneVector;
-};
-
 struct FMtoUInitMessage
 {
     TArray<FMtoUDescriptionBone> Bones;
-    TArray<FTransform> SourceBindLocalPose;
+    TArray<FMtoURawBind> SourceBind;
     TArray<FName> Curves;
     FString Workflow;
     bool bBlendshapesEnabled = false;
@@ -80,6 +75,12 @@ struct FMtoUObjectIds
 };
 
 /** Connection greeting: version, scene units and declared capabilities. */
+struct FMtoULinkageEndAck
+{
+    int32 SessionId = 0;
+    int32 ModeRevision = 0;
+};
+
 struct FMtoUHelloMessage
 {
     int32 Version = 0;
@@ -100,6 +101,7 @@ struct FMtoUHelloMessage
     bool bCache = false;
     bool bModel = false;
     bool bRealtimeMetrics = false;
+    bool bLinkageEndAck = false;
 };
 
 /** Coordination shape only: the Source owns session/phase/token admission. */
@@ -132,25 +134,6 @@ struct FMtoULeaveLinkageMessage
     int32 ModeRevision = 0;
     FString Target;
     FString Detail;
-};
-
-/** One complete pose sample answering one `camera_time` target. */
-struct FMtoUPoseGroupMessage
-{
-    int32 SessionId = 0;
-    int32 SetRevision = 0;
-    int32 ModeRevision = 0;
-    int32 SpaceRevision = 0;
-    FString EvalId;
-    int32 TransportSerial = 0;
-    int32 SampleSerial = 0;
-    TArray<FMtoUPoseGroup> Objects;
-    TSharedPtr<FJsonObject> Camera;
-    TSharedPtr<FJsonObject> Time;
-    // One group answers one target, so the time it reports is the group's
-    // applied time rather than a per-object value.
-    double UeDisplayFrame = 0.0;
-    double MayaFrame = 0.0;
 };
 
 /** Maya removes the second object; SetRevision names the new set. */
@@ -190,23 +173,6 @@ struct FMtoUWorkflows
     }
 };
 
-/** One object of a two-object realtime frame beside the primary. */
-struct FMtoUFrameObject
-{
-    FString ObjectId;
-    TArray<FMtoUTransform> Transforms;
-    TArray<double> Curves;
-};
-
-struct FMtoUFrameMessage
-{
-    TArray<FMtoUTransform> Transforms;
-    TArray<double> Curves;
-    // Every other object of the set at the same Maya time; empty for a
-    // one-object set and for cached frames.
-    TArray<FMtoUFrameObject> Objects;
-};
-
 struct FMtoUCacheBeginMessage
 {
     int32 UploadId = 0;
@@ -230,6 +196,7 @@ class FMtoUFrameDecoder
 public:
     void Append(const uint8* Data, int32 Num);
     EMtoUDecodeResult Pop(TArray<uint8>& OutPayload, FString& OutError);
+    bool HasBufferedBytes() const { return !Buffer.IsEmpty(); }
 
 private:
     TArray<uint8> Buffer;
@@ -332,21 +299,11 @@ public:
         FMtoULeaveLinkageMessage& OutMessage,
         FString& OutError,
         FString* OutErrorCode = nullptr);
-    // EncodedBytes meters the whole group message against the frozen group
-    // budget before the group gains staged ownership on the Game Thread.
-    static bool ParseGroup(
-        const TArray<uint8>& Payload,
-        int64 EncodedBytes,
-        FMtoUPoseGroupMessage& OutMessage,
-        FString& OutError,
-        FString* OutErrorCode = nullptr);
     static bool ParseRemoveObject(
         const TArray<uint8>& Payload,
         FMtoURemoveObjectMessage& OutMessage,
         FString& OutError,
         FString* OutErrorCode = nullptr);
-    static bool ParseFrame(const TArray<uint8>& Payload, FMtoUFrameMessage& OutMessage,
-        FString& OutError, FString* OutErrorCode = nullptr);
     static bool PeekType(const TArray<uint8>& Payload, FString& OutType, FString& OutError);
     /**
      * True for a `type` Maya may send to Unreal. Any other type, a retired one
@@ -354,35 +311,22 @@ public:
      * whatever state the connection is in.
      */
     static bool IsDefinedMessageType(const FString& Type);
+    static bool ParseExtension(const TArray<uint8>& Payload, FString& OutCapability, FString& OutError,
+        FMtoULinkageEndAck* OutEndAck = nullptr);
+    static bool ParseCapabilityDiagnostic(const TArray<uint8>& Payload,
+        FString& OutMessage, FString& OutDetails, FString& OutError);
     /** The diagnostic for a `type` that is not defined. */
+    static bool ValidateOptionalControlShape(const TArray<uint8>& Payload,
+        const FString& Type, FString& OutError);
     static FString UndefinedTypeError(const FString& Type);
     /** The wire spelling of an error kind. */
     static const TCHAR* ErrorKindName(ESendErrorKind Kind);
-    // ExpectedObjects maps every object of the current set beside the primary
-    // to its negotiated transform (X) and curve (Y) counts. A frame of another
-    // set (an object the set no longer holds, or one it lacks) is a droppable
-    // frame, not a structural error.
-    static bool ValidateFrame(
-        const FMtoUFrameMessage& Frame,
-        int32 ExpectedTransformCount,
-        int32 ExpectedCurveCount,
-        FString& OutError,
-        bool& bOutStructuralError,
-        const TMap<FString, FIntPoint>* ExpectedObjects = nullptr);
     static bool ParseCacheEnter(const TArray<uint8>& Payload, FString& OutError);
     static bool ParseCacheBegin(
         const TArray<uint8>& Payload,
         FMtoUCacheBeginMessage& OutMessage,
         FString& OutError,
         FString& OutErrorCode);
-    static bool ParseCacheFrame(
-        const TArray<uint8>& Payload,
-        int32 ExpectedTransformCount,
-        int32 ExpectedCurveCount,
-        int32& OutIndex,
-        FMtoUFrameMessage& OutMessage,
-        FString& OutError,
-        FString* OutErrorCode = nullptr);
     static bool ParseCacheEnd(const TArray<uint8>& Payload, FString& OutError);
     static bool ParseCacheClear(const TArray<uint8>& Payload, int32& OutClearId, FString& OutError);
     static TArray<uint8> EncodeReady(
@@ -409,7 +353,7 @@ public:
         const TArray<FMtoUHelloTarget>& Targets,
         const FMtoUCharacterSpace& CharacterSpace,
         const FString& SourceInstanceId = FString(),
-        bool bRealtimeMetrics = false);
+        bool bRealtimeMetrics = false, bool bLinkageEndAck = false);
     static TArray<uint8> EncodeRealtimeMetrics(
         int32 SessionId, int32 SetRevision, int32 EditorFPS, TOptional<double> ApplyMs);
     /** Unreal removed the second object and confirms the new set revision. */
@@ -429,7 +373,7 @@ public:
         const FString& Mode,
         const FString& Control,
         const FString& Detail,
-        const FMtoUCharacterSpace& CharacterSpace);
+        const FMtoUCharacterSpace& CharacterSpace, const FString& LeaveTarget = FString());
     /** The current linkage target the editor evaluated from its sequence. */
     static TArray<uint8> EncodeCameraTime(
         int32 SessionId,
@@ -453,8 +397,8 @@ public:
     static TArray<uint8> EncodeCacheProgress(int32 PlayId, int32 AppliedFrames);
     // Paused and resumed carry no source frame while the attempt has not
     // applied a pose yet; INDEX_NONE omits the field instead of inventing one.
-    static TArray<uint8> EncodeCachePaused(int32 PlayId, int32 AppliedFrames, int32 SourceFrame);
-    static TArray<uint8> EncodeCacheResumed(int32 PlayId, int32 AppliedFrames, int32 SourceFrame);
+    static TArray<uint8> EncodeCachePaused(int32 PlayId, int32 AppliedFrames, TOptional<int32> SourceFrame);
+    static TArray<uint8> EncodeCacheResumed(int32 PlayId, int32 AppliedFrames, TOptional<int32> SourceFrame);
     static TArray<uint8> EncodeCacheSeeked(int32 PlayId, int32 SourceFrame, int32 AppliedFrames);
     static TArray<uint8> EncodeCacheLooped(int32 PlayId, int32 Round, int32 SourceFrame);
     static TArray<uint8> EncodeCacheLoopChanged(int32 PlayId, bool bLoopEnabled);
@@ -488,30 +432,4 @@ public:
         ESendErrorKind Kind = ESendErrorKind::Failure,
         const FString& EvalId = FString(),
         int32 SampleSerial = INDEX_NONE);
-    static FLiveLinkStaticDataStruct MakeStaticData(
-        const FMtoUInitMessage& Init,
-        const TArray<FName>& AcceptedCurveNames);
-    static FLiveLinkFrameDataStruct MakeFrameData(
-        const FMtoUFrameMessage& Frame,
-        const TArray<int32>& AcceptedCurveIndices);
-    /** Requires both skinning consensus and independent evidence of the imported root. */
-    static TOptional<FMatrix> FindStructuralRootCorrection(
-        const TArray<FTransform>& SourceBindLocalPose,
-        const FTransform& TargetRefRoot,
-        const TArray<int32>& BoneParents,
-        TConstArrayView<FMtoUWeightedBoneReference> WeightedReferences,
-        TFunctionRef<bool(FMtoUStructuralRootImportEvidence&)> ReadImportEvidence);
-
-    // Returns false and publishes nothing when any local transform needed by
-    // retargeting is singular; OutError then names the offending bone.
-    static bool MakeRetargetedFrameData(
-        const FMtoUFrameMessage& Frame,
-        const TArray<int32>& AcceptedCurveIndices,
-        const TArray<FTransform>& SourceBindLocalPose,
-        const TArray<FTransform>& TargetRefLocalPose,
-        const TArray<int32>& BoneParents,
-        FLiveLinkFrameDataStruct& OutFrameData,
-        FString& OutError,
-        EMtoUCharacterSpace Mode,
-        const TOptional<FMatrix>& StructuralRootCorrection = {});
 };

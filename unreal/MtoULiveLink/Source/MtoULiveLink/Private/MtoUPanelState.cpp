@@ -126,7 +126,8 @@ FMtoUPanelSessionView FMtoULiveLinkSource::GetPanelSessionView() const
         View.bConnected = View.bSourceActive && PanelPhase == EMtoUSessionPhase::Connected;
         View.TimeControl.bConnected = View.bConnected;
         View.bEverConnected = bEverConnected;
-        View.LastDiagnostic = LastDiagnostic;
+        View.LastDiagnostic = CacheSeekDiagnostic.SessionId == LatestSessionId && !CacheSeekDiagnostic.IsEmpty()
+            ? CacheSeekDiagnostic : LastDiagnostic;
         View.LastConnectionRefusal = LastConnectionRefusal;
         View.LastEndReason = LastEndReason;
         View.MayaPluginVersion = MayaPluginVersion;
@@ -189,6 +190,7 @@ void FMtoULiveLinkSource::BeginPanelSession(uint64 SessionId, bool bReconnecting
 {
     FScopeLock Lock(&DiagnosticMutex);
     LatestSessionId = SessionId;
+    CacheSeekDiagnostic = {};
     PanelPhase = bReconnecting ? EMtoUSessionPhase::Reconnecting : EMtoUSessionPhase::Validating;
     MayaPluginVersion.Reset();
     ++DiagnosticRevision;
@@ -258,9 +260,35 @@ void FMtoULiveLinkSource::RecordDiagnostic(const FMtoUDiagnosticRecord& Record, 
         return;
     }
     FMtoUDiagnosticRecord& Latest = bRejectedSecondary ? LastConnectionRefusal : LastDiagnostic;
-    if (Record.SessionId >= Latest.SessionId && !SameDiagnostic(Record, Latest))
+    if (Record.SessionId >= Latest.SessionId
+        && (!SameDiagnostic(Record, Latest) || (!bRejectedSecondary && !CacheSeekDiagnostic.IsEmpty())))
     {
         Latest = Record;
+        if (!bRejectedSecondary)
+        {
+            CacheSeekDiagnostic = {};
+        }
+        ++DiagnosticRevision;
+    }
+}
+
+void FMtoULiveLinkSource::RecordCacheSeekDiagnostic(const FMtoUDiagnosticRecord& Record)
+{
+    FScopeLock Lock(&DiagnosticMutex);
+    if (Record.SessionId == LatestSessionId && Record.SessionId != LastEndReasonSessionId
+        && !SameDiagnostic(Record, CacheSeekDiagnostic))
+    {
+        CacheSeekDiagnostic = Record;
+        ++DiagnosticRevision;
+    }
+}
+
+void FMtoULiveLinkSource::ClearCacheSeekDiagnostic(uint64 SessionId)
+{
+    FScopeLock Lock(&DiagnosticMutex);
+    if (CacheSeekDiagnostic.SessionId == SessionId && !CacheSeekDiagnostic.IsEmpty())
+    {
+        CacheSeekDiagnostic = {};
         ++DiagnosticRevision;
     }
 }
@@ -281,6 +309,7 @@ void FMtoULiveLinkSource::RecordSessionEnd(const FMtoUDiagnosticRecord& Record, 
     bLastEndReasonExplicit = bExplicit;
     PanelPhase = Record.Severity == EMtoUDiagnosticSeverity::Error
         ? EMtoUSessionPhase::Error : EMtoUSessionPhase::Ended;
+    CacheSeekDiagnostic = {};
     LastDiagnostic = Record;
     ++DiagnosticRevision;
 }

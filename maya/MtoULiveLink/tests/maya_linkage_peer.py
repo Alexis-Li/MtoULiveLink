@@ -9,23 +9,27 @@ restored. It never opens or saves a production scene.
 
     <mayapy> maya_linkage_peer.py --fixture fixture.json --result result.json
 
+Set MTOU_MAYA_SCRIPTS to the packaged scripts directory when testing a release.
+
 Fixture keys: `port`, optional `object_id` (default `character`), `targets`
-(number of applied groups to wait for), `timeout_seconds`, `fps`, optional
-`delay_seconds` (pause before the first answer), `synthetic_bones`.
+(last planned evaluation serial), `timeout_seconds` (per phase), `fps`,
+optional `delay_seconds` (pause before leaving), `synthetic_bones`.
 Result keys: `ok`, `phase`, `targets`, `groups`, `applied`, `converged`,
-`restore`, `errors`, `group_bytes`, `time_before`, `time_after`, `camera_after`.
+`final_eval_serial`, `final_eval_id`, `restore`, `errors`, `time_before`,
+`time_after`, `camera_after`.
 """
 
 import argparse
 import importlib.util
 import json
+import os
 import sys
 import time
 import traceback
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-SCRIPTS = HERE.parent / "scripts"
+SCRIPTS = Path(os.environ.get("MTOU_MAYA_SCRIPTS", HERE.parent / "scripts")).resolve()
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
@@ -143,6 +147,18 @@ def main():
         session_events = []
         peer = {}
         status = {"targets": 0, "applied": [], "groups": 0, "errors": []}
+        final_eval_serial = max(1, int(fixture.get("targets", 5)))
+        timeout = float(fixture.get("timeout_seconds", 60.0))
+        exit_revision = 2
+
+        def follow_mode_state(link, reply):
+            try:
+                link.note_mode_state(reply)
+                if (reply.get("mode") == mtou_config.REALTIME_MODE
+                        and reply.get("mode_revision") == exit_revision):
+                    status["exit_reply"] = dict(reply)
+            except Exception as exc:
+                status["errors"].append("{0}: {1}".format(type(exc).__name__, exc))
 
         def dispatch(reply):
             # Statements reach it from the session; targets and receipts from
@@ -155,6 +171,8 @@ def main():
                 if reply_type == "camera_time":
                     status["targets"] += 1
                     link.offer_target(reply)
+                    if reply.get("eval_serial") == final_eval_serial:
+                        status["final_eval_id"] = reply["eval_id"]
                 elif reply_type == "applied":
                     link.note_applied(reply)
                     status["applied"].append({
@@ -165,7 +183,10 @@ def main():
                         "reason": reply.get("reason"),
                     })
                 elif reply_type == "mode_state":
-                    link.note_mode_state(reply)
+                    # Like the panel, apply mode statements on Maya's main
+                    # thread. Ending can restore and sample the real scene.
+                    mtou_mayaapi.run_deferred(
+                        lambda: follow_mode_state(link, reply), cmds.evalDeferred)
                 elif reply_type == "error":
                     status["errors"].append(
                         "{0}: {1}".format(reply.get("code"), reply.get("message")))
@@ -176,8 +197,8 @@ def main():
             scene, fps, on_event=session_events.append, object_id=object_id,
             scene_units=(linear_unit, mtou_space.centimeters_per_unit(linear_unit)),
             maya_version=cmds.about(version=True), on_statement=dispatch)
-        deadline = time.time() + float(fixture.get("timeout_seconds", 60.0))
-        while not session.is_ready and time.time() < deadline:
+        connect_deadline = time.monotonic() + timeout
+        while not session.is_ready and time.monotonic() < connect_deadline:
             if any(event.kind == "failed" for event in session_events):
                 break
             mtou_mayaapi.drain_deferred()  # mayapy has no idle loop
@@ -193,7 +214,7 @@ def main():
         result["session_id"] = (session.hello_reply or {}).get("session_id")
         time_before = float(cmds.currentTime(query=True))
         result["time_before"] = time_before
-        host = mtou_link_host.MayaLinkageHost(scene, [object_id], fps)
+        host = mtou_link_host.MayaLinkageHost(scene, [object_id])
 
         class RecordingLinkage(mtou_linkage.LinkageSession):
             def receive(self, reply):
@@ -208,29 +229,32 @@ def main():
         result["phase"] = "linkage"
         write_json(args.result, result)
 
-        delay = float(fixture.get("delay_seconds", 0.0))
-        wanted = int(fixture.get("targets", 5))
-        group_bytes = 0
-        while time.time() < deadline:
-            pumped = link.pump()
-            if pumped:
-                status["groups"] += 1
-                group_bytes = max(group_bytes, session.ordered_pending())
-            if len(status["applied"]) >= wanted and link.settled():
+        linkage_deadline = time.monotonic() + timeout
+        while time.monotonic() < linkage_deadline:
+            status["groups"] += link.pump()
+            view = link.status()
+            # Unreal can coalesce intermediate targets while Maya is busy.
+            if view.converged and view.applied_eval_id == status.get("final_eval_id"):
                 break
             if status["errors"] and not status["applied"]:
                 break
             mtou_mayaapi.drain_deferred()  # mayapy has no idle loop
             time.sleep(0.005)
+        delay = float(fixture.get("delay_seconds", 0.0))
         if delay:
             time.sleep(delay)
-        # One more pump after the wait proves the waiting target is not lost.
-        link.pump()
+            status["groups"] += link.pump()
 
+        view = link.status()
+        final_eval_id = status.get("final_eval_id")
+        converged = view.converged and view.applied_eval_id == final_eval_id
+        if not converged:
+            status["errors"].append("Linkage did not converge on evaluation serial {0}.".format(
+                final_eval_serial))
         result.update(targets=status["targets"], groups=status["groups"],
                       applied=status["applied"], errors=status["errors"],
-                      converged=link.settled(),
-                      linkage_status=link.status().detail,
+                      converged=converged, final_eval_serial=final_eval_serial,
+                      final_eval_id=final_eval_id, linkage_status=view.detail,
                       recovery=list(link.recovery_records()),
                       events=[{"kind": event.kind, "detail": event.detail,
                                "diagnostic": event.diagnostic}
@@ -244,8 +268,24 @@ def main():
         if exit_target not in ("realtime", "end"):
             raise ValueError("fixture exit must be 'realtime' or 'end'")
         result["exit"] = exit_target
-        result["restore"] = list(link.leave(exit_target, 2))
+        result["restore"] = list(link.leave(exit_target, exit_revision))
+        exit_deadline = time.monotonic() + timeout
+        while (time.monotonic() < exit_deadline and not status["errors"]
+               and "exit_reply" not in status):
+            mtou_mayaapi.drain_deferred()
+            time.sleep(0.005)
+        exit_reply = status.get("exit_reply")
+        result["exit_reply"] = exit_reply
+        if exit_reply is None:
+            result["errors"].append("Unreal did not confirm exit revision {0}.".format(exit_revision))
+        elif (exit_reply.get("session_id") != result["session_id"]
+              or (session.supports_linkage_end_ack()
+                  and exit_reply.get("leave_target") != exit_target)):
+            result["errors"].append("Unreal confirmed a different linkage exit.")
+        # Allow Unreal to consume the acknowledgment while this peer is still
+        # connected; the Unreal side observes that its realtime gate opens.
         time.sleep(0.2)
+        mtou_mayaapi.drain_deferred()
         result["time_after"] = float(cmds.currentTime(query=True))
         result["camera_after"] = bool(cmds.objExists(mtou_config.LINK_CAMERA_NAME))
         result["ok"] = (not result["errors"] and result["groups"] > 0

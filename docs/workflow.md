@@ -236,7 +236,12 @@ python tools/issue_report.py check "$scratch/issue-65-status.md" --json
 - Long root and outfit names no longer widen the Maya panel; the full name is in the tooltip. (#71)
 ```
 
-- **Packaging and tagging**: `python tools/package.py --apply` writes
+- **Packaging and tagging**: from a Visual Studio 2022 x64 Native Tools Command
+  Prompt, run `python tools/build_maya_sampler.py --maya "<Maya2024>" --stage "<scratch>"`
+  with the Maya 2024 SDK and its Python 3.10 and Qt development files. Commit
+  the sampler source and build script before preparing a release so the build
+  can verify both inputs against the source commit. Then
+  `python tools/package.py --maya-native-stage "<scratch>" --apply` writes
   `MtoULiveLink-<version>.zip` (Maya) and
   `MtoULiveLink-<version>-UE<engine>.zip` (Unreal) to `releases/`; verify an
   installation from those archives before publishing. Release tags use

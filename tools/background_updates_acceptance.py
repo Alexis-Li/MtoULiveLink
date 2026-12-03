@@ -11,6 +11,7 @@ from collections import Counter
 import ctypes
 from ctypes import wintypes
 import hashlib
+from itertools import groupby
 import json
 import math
 import os
@@ -187,7 +188,10 @@ def editor_main():
         unreal.SystemLibrary.execute_console_command(
             unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world(),
             'MtoU.BackgroundSnapshot "%s"' % path.as_posix())
-        return read_json(path)
+        value = read_json(path)
+        if not value:
+            raise RuntimeError("MtoU.BackgroundSnapshot did not return editor state. Use the matching test build.")
+        return value
 
     def publish():
         write_json(out / "editor-state.json", {key: value for key, value in state.items() if key != "samples"})
@@ -210,8 +214,11 @@ def editor_main():
                     state["stage"] = command["name"]
                     state["samples"] = []
                     state["before"] = snapshot(command["name"] + "-before")
+                    state["started_seconds"] = time.perf_counter()
                 elif action == "end":
+                    stopped = time.perf_counter()
                     result = {"stage": state["stage"], "before": state["before"],
+                              "started_seconds": state["started_seconds"], "stopped_seconds": stopped,
                               "after": snapshot(state["stage"] + "-after"), "samples": state["samples"]}
                     write_json(out / (state["stage"] + ".json"), result)
                     state["samples"] = []
@@ -232,9 +239,8 @@ def editor_main():
                         raise RuntimeError("World replacement failed because new_blank_map(False) did not install a different editor World. "
                                            "actor reference retained. Inspect the editor log before retrying in the disposable host.")
                     actor = None
-                elif action == "remove_source":
-                    # An empty preset's public Apply operation removes the
-                    # isolated editor's sources through the regular client.
+                elif action == "clear_live_link_preset":
+                    # This applies to the engine client. MtoU owns its connection.
                     preset = unreal.LiveLinkPreset()
                     if not preset.apply_to_client():
                         raise RuntimeError("Empty Live Link preset failed to apply")
@@ -297,6 +303,23 @@ def required_display_meshes(fixture):
     # Every configured part is enabled by editor_main. Count repeated meshes.
     return Counter(mesh.split(".")[0] for mesh in
                    [fixture["primary_mesh"]] + [part["mesh"] for part in fixture.get("parts", [])])
+
+
+def ready_connection(result):
+    history = result.get("connections", [])
+    state = history[-1] if history else {}
+    if not (state.get("ready") and state.get("open") and state.get("session_id")):
+        raise RuntimeError("Maya did not report an open ready connection")
+    # The Maya driver also records stage and diagnostic changes on the same connection.
+    transitions = sum(1 for _ in groupby(
+        history, lambda row: (row.get("session_id"), row.get("open"), row.get("ready"), row.get("reconnecting"))))
+    return {"session_id": state["session_id"], "transitions": transitions,
+            "attempts": len(result.get("connection_attempts", []))}
+
+
+def check_preset_connection(before, after):
+    if before != after:
+        raise RuntimeError("MtoU connection changed while applying the engine Live Link preset")
 
 
 def check_displays(shown, required_meshes):
@@ -418,6 +441,35 @@ def prepare_motion(box, frames):
     return prepared
 
 
+def summarize_producer(motion, frames, data):
+    if motion.get("stage") != data["stage"]:
+        raise RuntimeError("Maya producer trace belongs to a different stage")
+    # In Windows Python 3.10+ both hosts' perf_counter use the same clock.
+    started, stopped = motion.get("started_seconds"), motion.get("stopped_seconds")
+    editor_start, editor_stop = data["started_seconds"], data["stopped_seconds"]
+    if (not all(type(value) in (int, float) and math.isfinite(value)
+                for value in (started, stopped, editor_start, editor_stop))
+            or not started <= editor_start < editor_stop <= stopped):
+        raise RuntimeError("Maya producer trace does not cover the complete Editor stage")
+    first, end = frames
+    previous = started
+    count = 0
+    for index, sample in enumerate(motion.get("samples", [])):
+        expected_frame = first + index % (end - first)
+        if sample.get("frame") != expected_frame:
+            raise RuntimeError("Maya producer frame sequence differs at sample %s: expected %s, got %r" %
+                               (index, expected_frame, sample.get("frame")))
+        seconds = sample.get("seconds")
+        if type(seconds) not in (int, float) or not previous < seconds <= stopped:
+            raise RuntimeError("Maya producer sample times must be monotonic and within the trace")
+        previous = seconds
+        if editor_start <= seconds < editor_stop:
+            count += 1
+    if count == 0:
+        raise RuntimeError("No Maya producer samples in the measured Editor stage")
+    return {"producer_samples": count, "producer_hz": count / (editor_stop - editor_start)}
+
+
 def check_connected_cadence(value, reference, baseline, limits):
     if value["frame_hz"] < max(limits["connected_min_hz"], reference["frame_hz"] * limits["reference_ratio_min"]):
         raise RuntimeError("Background frame cadence failed the declared same-run reference limits")
@@ -447,7 +499,7 @@ def run(args):
     config = {"fixture": str(Path(args.fixture).resolve()), "evidence": str(out)}
     write_json(out / "run.json", config)
     env = dict(os.environ, MTOU_BACKGROUND_EDITOR="1", MTOU_BACKGROUND_RUN=str(out / "run.json"))
-    command = [args.editor, args.project, "/Engine/Maps/Entry", "-nop4", "-nosplash", "-nocef",
+    command = [args.editor, args.project, "/Engine/Maps/Entry", "-nop4", "-nosplash",
                "-MtoULiveLinkPort=%s" % args.port,
                "-ini:EditorSettings:[/Script/UnrealEd.EditorPerformanceSettings]:bThrottleCPUWhenNotForeground=True",
                "-ExecutePythonScript=" + str(Path(__file__).resolve()), "-abslog=" + str(out / "editor.log")]
@@ -507,7 +559,7 @@ def run(args):
                 raise RuntimeError("Maya driver failed " + str(result.get("errors")))
             for row in result["dialogs"]:
                 allowed = ["BLENDSHAPE_MISMATCH"]
-                if row["stage"] in ("destroy_actor", "close_world", "remove_source", "fatal_protocol", "editor_exit"):
+                if row["stage"] in ("destroy_actor", "close_world", "fatal_protocol", "editor_exit"):
                     allowed.append("INVALID_MESSAGE" if row["stage"] == "fatal_protocol" else "STREAM_INTERRUPTED")
                 code = (row.get("diagnostic") or {}).get("code")
                 if code not in allowed:
@@ -535,34 +587,30 @@ def run(args):
                 except RuntimeError:
                     return False
             wait_for(ready, name + " host state", 30)
-            editor_box.send("begin", name=name)
-            started = time.monotonic()
-            acknowledgements = []
-            next_pose = 0
-            while time.monotonic() - started < args.seconds:
-                if foreground_pid() != foreground:
-                    raise RuntimeError(name + " lost required foreground PID")
-                if win32().IsIconic(window) or not win32().IsWindowVisible(window):
-                    raise RuntimeError(name + " Editor stopped being visible and restored")
-                if produce:
-                    # Consecutive frames remain distinct within the fixture's
-                    # keyed motion. Count actual acknowledgements, not requests.
-                    frame = fixture["motion_frames"][0] + next_pose % (fixture["motion_frames"][1] - fixture["motion_frames"][0])
-                    response = maya_box.send("time", frame=frame)
-                    evaluated = response["time_evaluated"]
-                    if evaluated["frame"] != frame:
-                        raise RuntimeError("Maya did not evaluate the requested producer frame")
-                    acknowledgements.append(dict(evaluated, acknowledged_seconds=time.perf_counter()))
-                    next_pose += 1
-                else:
+            if produce:
+                maya_box.send("motion_start", name=name, frames=fixture["motion_frames"],
+                              timeout_seconds=args.seconds + 15)
+            try:
+                editor_box.send("begin", name=name)
+                started = time.monotonic()
+                while time.monotonic() - started < args.seconds:
+                    if foreground_pid() != foreground:
+                        raise RuntimeError(name + " lost required foreground PID")
+                    if win32().IsIconic(window) or not win32().IsWindowVisible(window):
+                        raise RuntimeError(name + " Editor stopped being visible and restored")
                     time.sleep(0.02)
-            editor_box.send("end")
+                editor_box.send("end")
+            finally:
+                if produce:
+                    motion = maya_box.send("motion_stop")["motion"]
+                    write_json(out / (name + "-producer.json"), motion)
             data = read_json(out / (name + ".json"))
+            if data["stopped_seconds"] - data["started_seconds"] < args.seconds:
+                raise RuntimeError(name + " did not capture the full Editor measurement window")
             value = summarize(data, foreground, required_meshes if connected else None)
             value["editor_restored"] = not bool(win32().IsIconic(window))
-            value["producer_hz"] = ((len(acknowledgements) - 1) / (acknowledgements[-1]["seconds"] - acknowledgements[0]["seconds"])
-                                    if len(acknowledgements) > 1 else 0)
-            write_json(out / (name + "-producer.json"), acknowledgements)
+            value.update(summarize_producer(motion, fixture["motion_frames"], data)
+                         if produce else {"producer_samples": 0, "producer_hz": 0})
             summary["stages"][name] = value
             write_json(out / "summary.json", summary)
             if value["foreground_fraction"] != 1 or not value["all_preferences_true"]:
@@ -622,7 +670,7 @@ def run(args):
             maya_box.send("stage", name="editor_exit")
             editor_box.send("quit")
         else:
-            for action in ("disconnect", "fatal_protocol", "destroy_actor", "close_world", "peer_exit", "remove_source"):
+            for action in ("disconnect", "fatal_protocol", "destroy_actor", "close_world", "peer_exit"):
                 maya_box.send("stage", name=action)
                 if action == "peer_exit":
                     maya_box.send("quit", allow_exit=True)
@@ -643,14 +691,21 @@ def run(args):
                 recovered = stage(action + "_recovered", False, maya.pid)
                 if recovered["frame_hz"] > max(limits["baseline_max_hz"], baseline["frame_hz"] * limits["recovery_ratio_max"]):
                     raise RuntimeError(action + " failed background cadence recovery")
-                if action == "remove_source":
-                    break
                 if action in ("destroy_actor", "close_world"):
                     editor_box.send("place")
                 maya_box.send("connect")
                 wait_for(lambda: read_json(maya_box.result).get("connected"), "reconnect after " + action)
                 reconnected = stage(action + "_reconnected", True, maya.pid, True)
                 check_connected_cadence(reconnected, reference, baseline, limits)
+            maya_box.send("stage", name="clear_live_link_preset")
+            before_preset = ready_connection(dialogs(maya_box))
+            editor_box.send("clear_live_link_preset")
+            cleared = stage("clear_live_link_preset_connected", True, maya.pid, True)
+            check_connected_cadence(cleared, reference, baseline, limits)
+            oracle("clear_live_link_preset_connected")
+            after_preset = ready_connection(dialogs(maya_box))
+            summary["live_link_preset_connection"] = {"before": before_preset, "after": after_preset}
+            check_preset_connection(before_preset, after_preset)
             editor_box.send("quit")
         summary["editor_exit_code"] = editor.wait(timeout=90)
         if summary["editor_exit_code"] != 0:

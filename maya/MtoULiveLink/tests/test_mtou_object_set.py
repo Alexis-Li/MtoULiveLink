@@ -20,6 +20,8 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 from character_space_fixture import level_world
+from pose_fixture import sample, world_matrix
+from mtou_livelink import pose_wire, timeline
 from mtou_livelink import config as mtou_config
 from mtou_livelink import controller as mtou_controller
 from mtou_livelink import link_host as mtou_link_host
@@ -32,8 +34,8 @@ from mtou_livelink import timecontrol as mtou_timecontrol
 
 CHARACTER = mtou_config.CHARACTER_OBJECT_ID
 SECONDARY = mtou_config.SECONDARY_OBJECT_ID
-IDENTITY = [0, 0, 0, 0, 0, 0, 1, 1, 1, 1]
-BIND = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0)
+IDENTITY = {"world": world_matrix()}
+BIND = (world_matrix(), None)
 
 
 def snapshot(revision, root, bones, curves, outfit="Clothes01"):
@@ -54,16 +56,12 @@ class FakeScene(object):
     def snapshot(self):
         return self._snapshot
 
-    def sample(self, previous=None, timings=None):
+    def sample_world(self, previous=None, timings=None):
         self.samples += 1
-        transforms = tuple(
-            (self.value, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0)
-            for unused in self._snapshot.bones)
-        curves = tuple(self.value for unused in self._snapshot.curve_names)
-        if (previous is not None and previous.revision == self.revision
-                and previous.transforms == transforms and previous.curves == curves):
-            return previous
-        return mtou_scene.CharacterFrame(self.revision, transforms, curves)
+        matrices = (world_matrix(self.value),) * len(self._snapshot.bones)
+        curves = (self.value,) * len(self._snapshot.curve_names)
+        frame = sample(self.revision, matrices, curves)
+        return previous if previous == frame else frame
 
     def close(self):
         self.closed = True
@@ -92,7 +90,7 @@ def ready(object_id, revision=1, set_revision=1, session_id=4242, **extra):
 
 
 GREETING = {
-    "type": "hello_ack", "source_instance_id": "ue-source", "version": mtou_config.PROTOCOL_VERSION, "session_id": 4242,
+    "type": "hello_ack", "pose_contract": "world_matrix_v1", "source_instance_id": "ue-source", "version": mtou_config.PROTOCOL_VERSION, "session_id": 4242,
     "capabilities": dict(mtou_protocol.DEFAULT_CAPABILITIES),
     "targets": [
         {"object_id": CHARACTER, "kind": "binding_actor",
@@ -175,24 +173,20 @@ class ProtocolShapeTests(unittest.TestCase):
                 [["root", -1, IDENTITY]], [], 1, mtou_config.WORKFLOW_MODEL,
                 object_id=CHARACTER, set_objects=[CHARACTER, SECONDARY])
 
-    def test_two_object_frame_carries_the_second_object_beside_the_primary(self):
-        message = mtou_protocol.make_frame_message(
-            [IDENTITY], [0.5],
-            [{"object_id": SECONDARY, "transforms": [IDENTITY], "curves": [0.25]}])
-        self.assertEqual([IDENTITY], message["transforms"])
-        self.assertEqual(SECONDARY, message["objects"][0]["object_id"])
-        with self.assertRaisesRegex(ValueError, "beside the primary"):
-            mtou_protocol.make_frame_message(
-                [IDENTITY], [0.5],
-                [{"object_id": CHARACTER, "transforms": [IDENTITY], "curves": [0.5]}])
-        # A one-object set keeps the v9 frame shape.
-        self.assertNotIn("objects", mtou_protocol.make_frame_message([IDENTITY], [0.5]))
+    def test_realtime_frame_declares_one_or_two_complete_rows(self):
+        primary = pose_wire.PoseObject.from_sample(0, sample(1, (world_matrix(),), (0.5,)))
+        secondary = pose_wire.PoseObject.from_sample(1, sample(2, (world_matrix(),), (0.25,)))
+        for objects in ((primary,), (primary, secondary)):
+            packet = pose_wire.encode_pose_packet(pose_wire.REALTIME, 1, 1, 1, 0, 24, objects)
+            self.assertEqual(objects, pose_wire.decode_pose_payload(packet[8:]).objects)
 
-    def test_group_refuses_a_duplicated_object(self):
-        row = {"object_id": CHARACTER, "transforms": [IDENTITY], "curves": [0.0]}
-        with self.assertRaisesRegex(ValueError, "duplicate"):
-            mtou_protocol.make_group_message(
-                1, 1, 1, 1, "eval", 1, 1, [row, dict(row)], {}, {})
+    def test_linkage_group_refuses_a_duplicated_slot(self):
+        row = pose_wire.PoseObject.from_sample(0, sample(1, (world_matrix(),), (0.5,)))
+        with self.assertRaisesRegex(ValueError, "identity"):
+            pose_wire.encode_pose_packet(
+                pose_wire.LINKAGE, 1, 1, 1, 0, 24, (row, row),
+                {"mode_revision": 1, "eval_id": "eval", "sample_serial": 1, "transport_serial": 1,
+                 "camera": {}, "time": {"maya_frame": 0, "ue_display_frame": 0}})
 
     def test_only_the_second_object_can_be_removed_inside_a_connection(self):
         message = mtou_protocol.make_remove_object_message(4242, SECONDARY, 2, "done")
@@ -315,11 +309,14 @@ class FakeWorker(object):
                 None)
 
     def submit(self, message):
-        self.frames.append(message)
+        self.frames.append(pose_wire.decode_pose_payload(message[8:]))
         return True
 
     def submit_control(self, message, *, discard_latest=False):
         self.controls.append(message)
+
+    session_id = 4242
+    space_revision = 1
 
     def hello_reply(self):
         return dict(GREETING)
@@ -342,6 +339,7 @@ class StreamingSetTests(unittest.TestCase):
         self.fake_om = _FakeOpenMaya()
         self.workers = []
         stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(timeline.MayaTimeline, "sample_time", return_value=(1.0, 24.0)))
         stack.enter_context(mock.patch.object(mtou_session, "om", self.fake_om))
         stack.enter_context(mock.patch.object(mtou_session, "cmds", mock.MagicMock()))
         stack.enter_context(mock.patch.object(
@@ -382,13 +380,9 @@ class StreamingSetTests(unittest.TestCase):
         session._sample_and_submit(force=True)
         self.assertEqual("ready", events[0].kind)
         frame = worker.frames[-1]
-        self.assertEqual(1.0, frame["transforms"][0][0])
-        self.assertEqual([0.0 + 1.0], frame["curves"])
-        row = frame["objects"][0]
-        self.assertEqual(SECONDARY, row["object_id"])
-        # Each object streams its own values: no name crosses objects.
-        self.assertEqual(2.0, row["transforms"][1][0])
-        self.assertEqual([2.0], row["curves"])
+        self.assertEqual([0, 1], [row.slot for row in frame.objects])
+        self.assertEqual(((world_matrix(1.0),) * 2, (1.0,)), pose_wire.pose_values(frame.objects[0]))
+        self.assertEqual(((world_matrix(2.0),) * 2, (2.0,)), pose_wire.pose_values(frame.objects[1]))
         self.assertEqual(1, self.primary.samples)
         self.assertEqual(1, self.secondary.samples)
 
@@ -412,8 +406,8 @@ class StreamingSetTests(unittest.TestCase):
         self.secondary.value = 3.0
         tick()
         self.assertEqual(2, len(worker.frames))
-        self.assertEqual(worker.frames[0]["transforms"], worker.frames[1]["transforms"])
-        self.assertEqual([3.0], worker.frames[1]["objects"][0]["curves"])
+        self.assertEqual(worker.frames[0].objects[0], worker.frames[1].objects[0])
+        self.assertEqual((3.0,), pose_wire.pose_values(worker.frames[1].objects[1])[1])
 
     def test_removal_closes_the_old_set_until_unreal_confirms(self):
         session, worker, unused = self.start()
@@ -439,8 +433,23 @@ class StreamingSetTests(unittest.TestCase):
         self.assertEqual(2, session.set_revision)
         self.assertEqual((CHARACTER,), session.set_objects)
         # The primary continues at once, in the one-object frame shape.
-        self.assertNotIn("objects", worker.frames[-1])
+        self.assertEqual([0], [row.slot for row in worker.frames[-1].objects])
         self.assertEqual(frames + 1, len(worker.frames))
+
+    def test_a_removal_requested_while_sampling_discards_the_old_set(self):
+        session, worker, unused = self.start()
+
+        def sample_then_remove(previous=None, timings=None):
+            session.request_secondary_removal(4242)
+            return sample(1, (world_matrix(), world_matrix()), (1.0,))
+
+        with mock.patch.object(self.secondary, "sample_world", side_effect=sample_then_remove):
+            session._sample_and_submit(force=True)
+        self.assertTrue(session.removal_pending)
+        self.assertEqual([], worker.frames)
+        session.adopt_removal({"type": "object_removed", "session_id": 4242,
+                               "object_id": SECONDARY, "set_revision": 2})
+        self.assertEqual([0], [row.slot for row in worker.frames[-1].objects])
 
     def test_an_unreal_started_removal_is_adopted_too(self):
         session, worker, unused = self.start()
@@ -473,14 +482,14 @@ class SetHost(object):
 
     def apply_target(self, time_payload, camera, gate):
         return ({"maya_frame": 1.0, "ue_display_frame": time_payload["display_frame"]},
-                {"camera": "readback"})
+                {"camera": "readback"}, 24.0)
 
     def sample_group(self, object_ids):
         self.sampled.append(list(object_ids))
         if self.on_sample is not None:
             self.on_sample()
-        return [{"object_id": object_id, "transforms": [IDENTITY], "curves": []}
-                for object_id in object_ids]
+        return [pose_wire.PoseObject.from_sample(slot, sample(1, (world_matrix(),)))
+                for slot, unused in enumerate(object_ids)]
 
 
 class SetLinkageSession(object):
@@ -490,6 +499,9 @@ class SetLinkageSession(object):
 
     def submit_linkage(self, message):
         self.messages.append(message)
+
+    def submit_linkage_pose(self, packet):
+        self.messages.append(pose_wire.decode_pose_payload(packet[8:]))
 
 
 def camera_time(eval_id="seq@1/cam#a", eval_serial=1, set_revision=1, mode_revision=1):
@@ -517,7 +529,7 @@ class LinkageSetTests(unittest.TestCase):
         return linkage, host, stream
 
     def groups(self, stream):
-        return [message for message in stream.messages if message["type"] == "group"]
+        return [message for message in stream.messages if isinstance(message, pose_wire.PosePacket)]
 
     def test_one_group_answers_a_target_for_the_whole_set(self):
         linkage, host, stream = self.build()
@@ -525,9 +537,8 @@ class LinkageSetTests(unittest.TestCase):
         self.assertEqual(1, linkage.pump())
         self.assertEqual([[CHARACTER, SECONDARY]], host.sampled)
         group = self.groups(stream)[-1]
-        self.assertEqual([CHARACTER, SECONDARY],
-                         [row["object_id"] for row in group["objects"]])
-        self.assertEqual(1, group["set_revision"])
+        self.assertEqual([0, 1], [row.slot for row in group.objects])
+        self.assertEqual(1, group.set_revision)
 
     def test_no_group_is_sent_while_the_second_object_is_removed(self):
         linkage, host, stream = self.build()
@@ -542,8 +553,8 @@ class LinkageSetTests(unittest.TestCase):
         linkage.offer_target(camera_time(eval_serial=2, set_revision=2))
         self.assertEqual(1, linkage.pump())
         group = self.groups(stream)[-1]
-        self.assertEqual(2, group["set_revision"])
-        self.assertEqual([CHARACTER], [row["object_id"] for row in group["objects"]])
+        self.assertEqual(2, group.set_revision)
+        self.assertEqual([0], [row.slot for row in group.objects])
 
     def test_a_set_change_while_sampling_answers_the_target_with_the_new_set(self):
         linkage, host, stream = self.build()
@@ -554,8 +565,7 @@ class LinkageSetTests(unittest.TestCase):
         self.assertEqual([], self.groups(stream))
         host.on_sample = None
         self.assertEqual(1, linkage.pump())
-        self.assertEqual([CHARACTER], [row["object_id"]
-                                       for row in self.groups(stream)[-1]["objects"]])
+        self.assertEqual([0], [row.slot for row in self.groups(stream)[-1].objects])
 
     def test_adopting_the_new_set_releases_the_answer_of_the_old_set(self):
         linkage, host, stream = self.build()
@@ -585,19 +595,19 @@ class HostSamplingTests(unittest.TestCase):
         primary = primary_scene()
         secondary = secondary_scene()
         host = mtou_link_host.MayaLinkageHost(
-            primary, [CHARACTER, SECONDARY], 24.0,
+            primary, [CHARACTER, SECONDARY],
             scenes={CHARACTER: primary, SECONDARY: secondary})
         rows = host.sample_group([CHARACTER, SECONDARY])
-        self.assertEqual([CHARACTER, SECONDARY], [row["object_id"] for row in rows])
-        self.assertEqual(1.0, rows[0]["transforms"][0][0])
-        self.assertEqual(2.0, rows[1]["transforms"][0][0])
+        self.assertEqual([0, 1], [row.slot for row in rows])
+        self.assertEqual(1.0, pose_wire.pose_values(rows[0])[0][0][12])
+        self.assertEqual(2.0, pose_wire.pose_values(rows[1])[0][0][12])
         with self.assertRaisesRegex(ValueError, "prop"):
             host.sample_group(["prop"])
 
     def test_the_primary_scene_is_the_default(self):
         primary = primary_scene()
-        host = mtou_link_host.MayaLinkageHost(primary, [CHARACTER], 24.0)
-        self.assertEqual(CHARACTER, host.sample_group([CHARACTER])[0]["object_id"])
+        host = mtou_link_host.MayaLinkageHost(primary, [CHARACTER])
+        self.assertEqual(0, host.sample_group([CHARACTER])[0].slot)
 
 
 class PanelSession(object):

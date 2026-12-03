@@ -10,6 +10,9 @@ object beside the main character, without creating animation or preview assets.
 You can also import an Unreal camera package and optional scene geometry into
 Maya offline.
 
+This guide covers [unreleased changes](CHANGELOG.md#unreleased). For a published
+release, follow the guide for its tag.
+
 ## Compatibility
 
 - Windows 64-bit
@@ -22,15 +25,14 @@ Install the Maya and Unreal components from the same release.
 
 ## Installation
 
-Download both archives of one release from the repository's Releases page:
-`MtoULiveLink-<version>.zip` (Maya) and `MtoULiveLink-<version>-UE5.7.zip`
-(Unreal source plugin). Component paths below are relative to this
-repository's root and match the archives' contents.
+Download both archives of one release from the repository's Releases page.
+Install the Maya archive `MtoULiveLink-<version>.zip` and the Unreal source
+plugin archive `MtoULiveLink-<version>-UE5.7.zip` separately.
 
 **Maya**
 
-1. Put the Maya component folder (`maya/MtoULiveLink/`, or the extracted
-   `MtoULiveLink-<version>.zip`) in a location you will keep.
+1. Extract the complete Maya archive to a folder you will keep. It includes
+   the prebuilt sampler for Maya 2024 on 64-bit Windows, ready to use in Maya.
 2. Open Maya and drag the folder's `install.mel` into a viewport.
 3. Confirm the prompt. An **MtoU** button appears on the shelf (an existing one
    is kept); click it to open the tool.
@@ -43,35 +45,46 @@ installation copies the tool to `modules/MtoULiveLink`, and the original folder
 can then be deleted. When it finds an earlier version that
 `install.mel` did not install, such as `MtoULiveLink.py` in a Maya scripts
 directory, the installation lists it and deletes it after you confirm;
-cancelling changes nothing. If the current Maya session has already opened an
-earlier version, restart Maya when prompted.
+cancelling changes nothing. If the current Maya session has already opened a
+different version, restart Maya when prompted. If the installer reports a copy
+in use, close all Maya sessions using it, then reopen Maya and drag in the
+new `install.mel` before opening MtoU.
+
+When working from source, install the Maya archive built with the
+[sampler build and packaging instructions](maya/MtoULiveLink/native/README.md).
 
 **Unreal**
 
 1. Copy `unreal/MtoULiveLink/` (or the `MtoULiveLink` folder of the Unreal
    archive) to `<Project>/Plugins/MtoULiveLink/`.
 2. Compile the Unreal project.
-3. Enable **Live Link** and **MtoU_LiveLink**, then restart Unreal Editor.
+3. Enable **MtoU_LiveLink**, then restart Unreal Editor. MtoU runs independently
+   of Unreal's **Live Link** plugin.
 
 **Upgrade, rollback and removal**
 
-Maya and Unreal components upgrade and roll back as a pair. Protocol v12
-development snapshots also require the same build of both components: the same
-protocol number alone does not make these unreleased snapshots compatible.
-Missing required identity fields stop negotiation and require updating both hosts.
-End the current session first, then:
+Maya and Unreal components upgrade and roll back as a pair. Use both components
+from the same release or development build, including when moving between
+unreleased protocol v12 builds. End the current session first.
 
-- Upgrade: drag the new Maya component's `install.mel` into Maya, replace the
-  Unreal plugin, and reconnect. In the new Maya panel, set the character and
+- **Upgrade.** Close Unreal Editor, replace the plugin, rebuild the project and
+  reopen the editor. Drag the new Maya component's `install.mel` into Maya and
+  follow the installer prompts before reconnecting. In the new Maya panel, set the character and
   any second object in **连接** the first time you open each scene. An earlier
   **Follow Scene** transmission limit becomes **60** fps.
-- Roll back: drag the previous Maya component's `install.mel` into Maya. If
+- **Recapture old temporary caches.** On Maya's **预览** page, choose **缓存播放**
+  and click **捕获并上传** for the range you want to review.
+- **Update external Animation Blueprints.** If a Blueprint or other tool reads
+  the old Live Link subjects `MtoU_Character` or `MtoU_Secondary`, switch that
+  subscription to another animation input before upgrading. MtoU previews on
+  its Binding Actors directly.
+- **Roll back.** Drag the previous Maya component's `install.mel` into Maya. If
   the previous release has no `install.mel`, first delete the files listed
   under removal, then install it as its instructions describe. Restore the
   previous Unreal plugin build and reconnect.
-- Remove the Maya component: delete `MtoULiveLink.mod` and any
+- **Remove the Maya component.** Close Maya, delete `MtoULiveLink.mod` and any
   `MtoULiveLink` folder from the `modules` folder of the user Maya directory,
-  delete the MtoU shelf button, then restart Maya.
+  then open Maya and delete the MtoU shelf button.
 
 ## Prepare your character
 
@@ -119,7 +132,7 @@ on the Binding. All enabled parts pose and display under one connection:
   several parts receives the same value on each of them.
 - Adding, removing, enabling, disabling, or replacing a part ends the old
   session and automatically negotiates a new one for the same character and
-  targets. A generated garment preview survives. Run **Refresh Preview** after
+  targets. A generated garment preview survives. Click **刷新预览** (Refresh Preview) after
   changing the Primary Driver, the Preview Static Mesh, the **Driver Garment Slot Override**, or
   relevant imported data.
 - Renaming a part or reordering the list needs no reconnect.
@@ -127,7 +140,7 @@ on the Binding. All enabled parts pose and display under one connection:
 ## First connection
 
 1. In Unreal, open **Tools > MtoU Live Link**. **首次设置检查** (First setup
-   check) shows the Live Link listener, Binding Actors in the level, the Maya
+   check) shows the MtoU listener, Binding Actors in the level, the Maya
    connection, and what to do for each outstanding step.
 2. Create an **MtoU_LiveLink Binding** asset, assign its **Primary Driver
    Skeletal Mesh**, add any **Additional Parts**, and drag the asset from the
@@ -144,6 +157,8 @@ on the Binding. All enabled parts pose and display under one connection:
    path to read it in full.
 4. Switch the workflow to **动画** and click **连接** in the header. Pose, scrub,
    or play in Maya to preview the result in Unreal.
+5. When you finish posing, click **断开** in the Maya header. Unreal restores
+   the character's previous animation driver and update settings.
 
 In the primary Binding Actor’s **预览控制 > 角色坐标**, **关卡坐标** is the default.
 The character follows its placement in Maya, including animation on parent
@@ -201,8 +216,7 @@ identical samples while the character is still. Under **性能**, Maya shows
 sampling and measured **UE 应用** time beside the scene's time budget per frame.
 It also shows the actual send rate, the number of pending frames replaced by
 newer ones, and Unreal's editor frame rate. A dash means a reading is
-unavailable, for example when a compatible older Unreal component supplies
-no metrics.
+unavailable, for example before Unreal has displayed its first pose.
 **完整诊断** shows the host, loaded plugin and protocol versions for each side.
 A version or host reading the peer does not supply also appears as a dash.
 
@@ -239,17 +253,17 @@ diagnostics without a Maya confirmation dialog. Old-session preparation has a
 edits do not extend them. A failure or timeout stops the operation without retries.
 
 The targets must remain the same instances. Setting another Maya character,
-deleting or unloading its root, opening or creating a scene, closing the panel,
-replacing/removing the Unreal Source, changing or closing the level, deleting or
-replacing a participating Actor, changing its Binding instance, or changing
+deleting or unloading its root, opening or creating a scene, closing the Maya
+panel, changing or closing the Unreal level, deleting or replacing a
+participating Actor, changing its Binding instance, or changing
 pairing stops the connection. Recreating an object with the same name does not
 resume it. Manual disconnect, transport loss, refused negotiation and resource
 restoration failure also stop it; later edits do not connect a stopped tool.
-Inspect the reason on the surviving Maya panel, Unreal Source or Actor Details,
+Inspect the reason in the Maya panel, the MtoU Live Link panel or Actor Details,
 correct the input and click **连接** explicitly. An Unreal restart requires
 that explicit connection too.
 
-Model still needs **Refresh Preview** after a Primary Driver, Preview Static Mesh,
+In Model preview, click **刷新预览** (Refresh Preview) after a Primary Driver, Preview Static Mesh,
 **Driver Garment Slot Override** or relevant imported-data change. Automatic
 negotiation stops if Preview is not ready; it never refreshes it for you. An
 explicit refresh also ends streaming and requires **连接** afterwards.
@@ -267,7 +281,8 @@ To capture part of an animation, choose **缓存播放** on the same page. Under
 for the cache to show 缓存已就绪. **取消捕获** is available while capture is in
 progress. The range includes both endpoints and the scene frame rate is fixed
 when capture starts. Capture leaves Maya's playback range as it was. Single
-frames and negative start frames are supported.
+frames and negative start frames are supported. If the scene frame rate changes
+during capture, start the capture again at the desired rate.
 
 In **常用操作** on Unreal's **MtoU Live Link** panel, check the source range, rate,
 current applied source frame, and cache state. **播放** starts from the first frame, and
@@ -290,10 +305,10 @@ remains, choose **缓存播放** and click **上传保留缓存**. The cache sta
 and failure. A run completed after a seek or a loop round is reported as a
 playback segment.
 
-A capture is limited to 20,000 frames or 1 GiB; use a shorter range if you reach
-that limit. Invalid ranges fail before sampling. Sampling or upload failures
-return to real-time preview and show the reason. A playback failure retains
-the complete UE cache for another attempt.
+A capture has a 20,000-frame limit and a 1 GiB upload limit. Choose a shorter
+range if you exceed a limit. Invalid ranges fail before sampling. Sampling or
+upload failures return to real-time preview and show the reason. A playback
+failure retains the complete UE cache for another attempt.
 
 ## Import cameras from Unreal
 
@@ -415,7 +430,7 @@ what to restore by hand.
 ## Garment model preview
 
 1. On the Unreal Binding, assign the garment **Preview Static Mesh**.
-2. Click **刷新预览** on the Binding Actor and wait for the Preview status to
+2. Click **刷新预览** (Refresh Preview) on the Binding Actor and wait for the Preview status to
    show ready, warning, or failed. A failure names the cause in Chinese while
    connection remains a separate status. Expand **高级设置与诊断** to inspect and
    copy the original error; the rest of the Driver character remains visible.

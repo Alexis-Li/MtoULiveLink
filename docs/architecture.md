@@ -7,11 +7,11 @@
 ## 两端边界
 
 ```text
-Maya 场景与面板 → 角色快照、求值姿势 → Streaming session
-                                      ↕ 线上协议
-UE Live Link Source → 连接协商 → Binding / Actor → 角色预览
-                                      ↕
-                            Editor 预览生成与 Sequencer 联动
+Maya 场景与面板 → 角色快照、整组姿势 → Streaming session
+                                          ↕ 线上协议
+MtoU 监听与会话 → 连接协商 → Binding / Actor → 当前关卡整组显示
+                               ↕
+                     Editor 预览生成与 Sequencer 联动
 ```
 
 Maya 与 Unreal 分别安装，通过线上协议和离线相机包协作，各自读取共同契约定义的数据。
@@ -26,10 +26,10 @@ Maya 与 Unreal 分别安装，通过线上协议和离线相机包协作，各�
 | --- | --- |
 | `MtoULiveLink.py` | 用户及工具架启动入口，唤起唯一主窗 |
 | `mtou_livelink/controller.py` | 无窗口的 Maya 操作入口。协调场景、连接、缓存、联动、离线相机导入和资源释放，向面板提供状态快照 |
-| `mtou_livelink/scene.py`、`space.py` | Character scene 与角色快照。绑定和求值矩阵共用厘米和轴向转换，缓存与联动从相同场景入口采样 |
-| `mtou_livelink/session.py` | 一条实际连接的 Streaming session、采样和资源；会话拥有实时去重和采样统计，发送线程处理协议、核对并保存本次连接的角色坐标声明、独立检查截止时间并记录实际发送 |
-| `mtou_livelink/protocol.py` | Maya 端消息构造与验证；契约正文在 protocol/ |
-| `mtou_livelink/cache.py` | Cached Playback |
+| `mtou_livelink/scene.py`、`../native/maya_pose.cpp` | Character scene、角色快照和原生采样。Maya 主线程读取求值后的世界矩阵、曲线及可见性；输入变化时更新对象和属性引用。实时、缓存及联动共用此入口 |
+| `mtou_livelink/session.py` | Streaming session、实时内容去重和采样统计。发送线程只处理已采样数据、会话协议和截止时间，记录实际发送 |
+| `mtou_livelink/protocol.py`、`pose_wire.py` | 控制消息与整组姿势的构造和验证；契约正文在 protocol/ |
+| `mtou_livelink/cache.py` | 本地临时缓存的捕获、完整性、时间恢复和上传 |
 | `mtou_livelink/linkage.py`、`timecontrol.py`、`link_host.py`、`link_camera.py` | 联动会话、时间控制与临时联动相机的宿主管理 |
 | `mtou_livelink/camera.py`、`shot_package.py` | 无宿主依赖的相机数学、相机包校验、关键帧计划及画框偏差计算 |
 | `mtou_livelink/camera_import.py` | Maya 相机包事务、相机和附带场景的持久节点、导入摘要读回、场景显隐和移除 |
@@ -47,15 +47,15 @@ Maya 与 Unreal 分别安装，通过线上协议和离线相机包协作，各�
 
 | 模块 / 文件 | 职责与排查方向 |
 | --- | --- |
-| `MtoULiveLink` / `MtoULiveLinkSource.*` | Live Link Source、连接与收流；拥有终止原因、双端协调、一次性重连许可、新连接主体准入、主目标角色坐标快照及实时预览性能统计 |
-| `MtoULiveLink` / `MtoUPanelState.*` | Runtime 的公开面板快照与会话级缓存、结束预览接口。监听、连接阶段、诊断修订号和上次结束原因由 Source 提供 |
-| `MtoULiveLink` / `MtoUPreviewRemapAsset.*` | 实时预览的骨骼求值与完成回报；Source 聚合同一姿势的显示组件完成事件 |
-| `MtoULiveLink` / `MtoUConnectionNegotiator.*` | Character snapshot 与目标的连接协商 |
-| `MtoULiveLink` / `MtoULiveLinkProtocol.*` | UE 端线上消息与验证、骨骼姿势换算和关卡坐标的根骨骼校核 |
+| `MtoULiveLink` / `MtoULiveLinkModule.cpp`、`MtoULiveLinkSource.*` | Runtime 模块持有本机监听。网络线程收发、验包并限制排队的数据量，主线程独立于关卡处理控制消息。会话协调双方身份、对象集合、时间权与一次性重连许可，记录终止原因 |
+| `MtoULiveLink` / `MtoUPanelState.*` | Runtime 的公开面板快照与会话级缓存、结束预览接口 |
+| `MtoULiveLink` / `MtoULiveLinkProtocol.*`、`MtoUPoseWire.*` | UE 端控制消息和二进制姿势组验证 |
+| `MtoULiveLink` / `MtoUConnectionNegotiator.*`、`MtoUPoseMath.*` | 从角色快照和实际网格建立绑定及骨骼映射，在 UE 换算姿势、校核关卡坐标结构根 |
+| `MtoULiveLink` / `MtoUPoseDisplay.*`、`MtoUPoseAnimInstance.*` | 目标 Editor World 内准备、提交、读回或恢复整组姿势，按实际网格和 LOD 驱动骨骼与 Morph |
 | `MtoULiveLinkEditor` / `MtoUStructuralRootImport.*` | 按网格的导入记录只读核对原始 FBX，提供绑定根、默认根和动作起始根姿势 |
 | `MtoULiveLink` / `MtoULiveLinkBinding.cpp`、`MtoULiveLinkActor.cpp` | Binding 资产配置，以及关卡 Actor 的角色坐标选项、摆放根、整组显示节点和恢复生命周期 |
 | `MtoULiveLink` / `MtoUCharacterComposition.cpp` | Primary Driver 与 Additional Parts 的角色组成，提供各实际网格与各 LOD 的根骨骼校核证据 |
-| `MtoULiveLink` / `MtoUCacheSession.*`、`MtoULinkageSession.*` | 缓存播放与联动会话状态 |
+| `MtoULiveLink` / `MtoUCacheSession.*`、`MtoULinkageSession.*` | 缓存会话持有已验证记录和本地播放时钟；联动会话调度镜头时间目标与对应回传。两者均以组件实际显示为完成依据 |
 | `MtoULiveLinkEditor` / `MtoULiveLinkPreview.cpp`、`MtoUDriverGarmentSurface.*` | 编辑器预览生成及 Driver garment surface 解析 |
 | `MtoULiveLinkEditor` / `MtoULinkageEditor.*` | 编辑器联动边界和临时联动相机按主 Actor 实际摆放的换算 |
 | `MtoULiveLinkEditor` / `MtoUShotPackage.*` | 离线相机包的结构、指纹、序列化、校验和文件写入 |
@@ -69,7 +69,9 @@ Maya 与 Unreal 分别安装，通过线上协议和离线相机包协作，各�
 
 修改状态前核对调用者、线程边界和资源所有者；不要在面板或下游显示处复制会话
 状态或绕过统一终止路径。Actor/Binding 分类输入变化与主体更换并请求终止；
-缓存与联动各自恢复资源，Source 在两端准备完成后才授权新连接。UE 独立面板和
+缓存与联动各自恢复资源，当前会话在两端准备完成后才授权新连接。主线程在
+目标关卡每个引擎帧最多尝试一次整组显示。结束接管时，显示层归还组件原先的
+动画驱动和更新设置，联动按其资源所有权归还时间与轨道。UE 独立面板和
 Actor Details 共用 Actor 状态显示与诊断格式。面板只观察会话并向 Runtime 请求操作，
 关闭时由编辑器管理窗口布局，Runtime 继续持有连接、缓存与配对。Editor 保存最近一次
 界面操作拒绝，完整诊断从 Runtime 快照和这条界面结果取原文。Public 头文件仅承载有意提供的接口。
@@ -82,6 +84,7 @@ Actor Details 共用 Actor 状态显示与诊断格式。面板只观察会话�
 - Preview Morph transfer：[ADR 0010](adr/0010-project-driver-morphs-during-preview-refresh.md)。
 - 缓存完整上传后播放：[ADR 0013](adr/0013-upload-the-cache-before-local-replay.md)。
 - 单一时间权威与整组姿势：[ADR 0014](adr/0014-one-time-authority-and-staged-pose-groups.md)。
+- 世界矩阵传输与整组显示：[ADR 0016](adr/0016-apply-complete-world-matrix-pose-groups.md)。
 
 默认检查见 [AGENTS](../AGENTS.md)，真实宿主与生产夹具验收见
 [testing](testing.md)，完整文档与 ADR 索引见 [docs/README](README.md)。

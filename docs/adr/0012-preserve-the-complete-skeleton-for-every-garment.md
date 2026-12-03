@@ -16,16 +16,17 @@ even if a free suffixed target could absorb one. A rename candidate cannot take
 a target owned by an exact-name source, and equal claims reject the connection
 with the target, its parent, and the competing Maya paths.
 
-The wire snapshot and cached frames remain complete so required-bone projection
-does not change the captured character or introduce a separate cache layout.
-Unreal freezes a source-index projection, target reference pose and target
-hierarchy for the session. Both live and cached frames use that projection
-before component-space bind/current conversion and publication to one subject.
-Each part evaluates that subject against its own mesh. The Generated Preview
+The wire snapshot and cached frames remain complete. Unreal freezes a
+source-index projection, target reference pose and target hierarchy for the
+session. [ADR 0016](0016-apply-complete-world-matrix-pose-groups.md) carries
+that projection into world-matrix conversion and direct evaluation against each
+display mesh and its current LOD. The Generated Preview
 retains the Primary reference skeleton and uses only Primary garment data; the
 original Driver can therefore continue following that Generated Preview.
 Composition edits and reimports terminate the session before mappings or cached
-frames can be reused. Changing the Maya Clothes selection still disconnects.
+frames can be reused. A change to the visible Maya outfit set ends the current
+session and follows the reconnection rules in
+[ADR 0002](0002-end-streaming-when-preview-inputs-change.md).
 
 Complete skeletons can include auxiliary joints with tiny non-zero scales
 (such as pupil joints at `1e-12`). These nodes remain in the hierarchy. Pose

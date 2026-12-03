@@ -235,6 +235,7 @@ class Controller:
         busy = self._session is not None or self._restart is not None
         realtime = self._mode == REALTIME_MODE
         view = self._cached_view
+        clearing_cache = bool(view and view.state == CachedPlayback.CLEARING)
         can_capture = bool(view and view.can_capture)
         can_upload = bool(view and view.can_upload)
         can_cancel = bool(view and view.can_cancel)
@@ -252,13 +253,15 @@ class Controller:
             "blendshapes": (not animation, text("animation_always_passes_blendshapes")),
             "cap": (realtime and not can_cancel, text("cap_requires_realtime")),
             "realtime": (realtime or can_leave, text("realtime_unavailable")),
-            "cached": (animation and ready and not (can_cancel or active or two_objects), cached_reason),
+            "cached": (animation and ready and not (can_cancel or active or two_objects or clearing_cache),
+                       cached_reason),
             "range": (animation and not can_cancel, text("range_unavailable")),
             "capture": (not realtime and can_capture, text("capture_requires_cached")),
             "upload": (not realtime and can_upload, text("upload_requires_retention")),
             "cancel": (not realtime and can_cancel, text("cancel_requires_capture")),
             "enter_linkage": (ready and not cached_owner and not active,
-                              _enter_linkage_reason(ready, cached_owner, active, self._mode)),
+                              _enter_linkage_reason(ready, cached_owner, active,
+                                                    REALTIME_MODE if clearing_cache else self._mode)),
             "leave_linkage": (active, text("leave_requires_linkage")),
             "end_linkage": (active or held, text("end_requires_linkage")),
             "disconnecting": (busy, ""),
@@ -742,7 +745,7 @@ class Controller:
         else:
             if self._cached_playback is not None and self._mode == CACHED_MODE:
                 self._cached_playback.leave()
-                self._operation_succeeded("realtime_mode")
+                return
             if self._session_ready():
                 self._set_connected(True, text("connected_realtime"))
             else:
@@ -756,10 +759,9 @@ class Controller:
         self._cache_attempt = self._diagnostics.stamp
         try:
             cached = self._ensure_cached_playback()
-            fps = validate_frame_rate(self._refresh_fps())
             self._cache_status = text("cache_preparing")
             self._publish()
-            cached.capture(fps, self._confirm_large_cache,
+            cached.capture(self._confirm_large_cache,
                            capture_range=self._selected_capture_range())
         except CachedPlaybackError as error:
             diagnostic = make_diagnostic(
@@ -806,6 +808,7 @@ class Controller:
             CachedPlayback.PAUSED: text("cache_paused"),
             CachedPlayback.COMPLETED: text("cache_completed"),
             CachedPlayback.STOPPED: text("cache_stopped"),
+            CachedPlayback.CLEARING: text("cache_clear_unconfirmed"),
         }.get(state, "")
         if state == CachedPlayback.REPLAYING and not view.current:
             status = text("cache_local_playback")
@@ -834,6 +837,9 @@ class Controller:
                 self._set_connected(self._session_ready(), self._cache_status)
         elif state == CachedPlayback.READY and (previous is None or previous.state != state):
             self._operation_succeeded("cache", stamp=self._cache_attempt)
+        elif state == CachedPlayback.REALTIME and previous is not None and previous.state == CachedPlayback.CLEARING:
+            self._operation_succeeded("realtime_mode")
+            self._set_connected(True, text("connected_realtime"))
         self._publish()
 
     def _selected_display(self):
@@ -1241,6 +1247,9 @@ class Controller:
             # A lease was taken or released, or Unreal confirmed a cache clear.
             self._publish()
             return
+        if event.kind == "pose_rejected":
+            self._show_runtime_error(event.diagnostic, session, "preview", self._diagnostics.stamp)
+            return
         if event.kind == "ready":
             self._clear_restart()
             # Cached Playback keeps the single-character contract; a two-object
@@ -1376,9 +1385,9 @@ class Controller:
             session.fence_for_disconnect(diagnostic)
             recovery = self._restart_recovery_failure or self._release_restart_resources(session)
         else:
+            session.fence_for_disconnect(diagnostic)
             self._discard_cached_playback()
             self._shutdown_linkage()
-            session.fence_for_disconnect(diagnostic)
             recovery = None
         self._clear_restart()
         if recovery:
@@ -1683,7 +1692,7 @@ class Controller:
         from .link_host import MayaLinkageHost
 
         scenes = getattr(self._session, "object_scenes", None)
-        return MayaLinkageHost(scene, object_ids, frame_rate,
+        return MayaLinkageHost(scene, object_ids,
                                scenes=scenes() if callable(scenes) else None)
 
     def _start_linkage_pump(self):

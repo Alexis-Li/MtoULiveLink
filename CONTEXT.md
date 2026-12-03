@@ -1,7 +1,8 @@
 # MtoU Live Link
 
-MtoU Live Link connects one evaluated Maya character to one Unreal target for
-editor-time Animation preview or Model preview.
+MtoU Live Link connects an evaluated Maya character and its Unreal Binding Actor
+for editor-time Animation or Model preview. Animation can also display an
+independent second object.
 
 ## Language
 
@@ -17,7 +18,7 @@ _Avoid_: Role, Maya selection, character cache
 
 **Character snapshot**:
 A stable description of one character scene revision, including its outfit
-mesh identities and current paths, ordered skeleton, bind-local pose, and
+mesh identities and current paths, ordered skeleton, bind-pose inputs, and
 streamable curve names from those meshes. The skeleton
 contains every joint below the selected root and the intermediate transform
 nodes needed to preserve their real DAG parentage; branches without joints are
@@ -29,12 +30,21 @@ create a new input revision.
 _Avoid_: Scene state, init payload, role data
 
 **Streaming session**:
-One connection attempt that negotiates a character snapshot with an Unreal
+One connection attempt that negotiates each character snapshot with its Unreal
 target and, if usable, streams evaluated poses until disconnect or failure.
 _Avoid_: Worker, socket connection, sender thread
 
+**MtoU listener**:
+The Unreal plugin's local service that accepts Maya connections. It lives from
+module startup to shutdown and can accept a new Streaming session after a
+level closes or a connection ends.
+_Avoid_: Live Link source, panel, Streaming session
+
 **Cached Playback**:
-The Animation preview workflow that captures the Playback Range into a temporary cache, transfers the complete cache to Unreal, and controls Unreal's local replay until the cache is cleared and Real-time Preview resumes.
+The Animation preview time-control state in which Maya captures an inclusive
+integer range into a temporary cache and transfers it in full to Unreal.
+Unreal drives local playback at the captured scene rate until the cache is
+cleared and Real-time Preview resumes.
 _Avoid_: Cache replay, offline playback, sender-paced replay
 
 **Character space**:
@@ -88,9 +98,8 @@ _Avoid_: Source mesh, final mesh, binding mesh
 
 **Character composition**:
 The one character a Binding describes: its Primary Driver together with the
-enabled Additional Parts. The composition owns which meshes pose and display
-together under one streaming session and one Live Link subject; it never
-introduces a second character, a second subject, or per-part connections.
+enabled Additional Parts. Its meshes pose and display together under one
+Streaming session, with one pose per character in the Pose group.
 _Avoid_: Multi-character setup, mesh list, attachment list
 
 **Additional Part**:
@@ -280,15 +289,17 @@ to report the largest framing difference in output pixels.
 _Avoid_: Locator, tracking marker, anchor
 
 **Pose group**:
-The complete pose answer to one camera/time target: every object of the current
-set with its full bone and Morph values plus the actual camera and time Maya
-read back. A partial group is never sent.
+One evaluated Maya sample with the actual source frame and scene rate, and
+the complete ordered world matrices and BlendShape values of each participating
+object. Real-time Preview carries the current set. Cached Playback records the
+primary character. Preview linkage carries the current set and the camera
+and target identity in the same group.
 _Avoid_: Frame bundle, batch, multi-frame
 
 **Applied evidence**:
-The report that the target's actual components finished displaying a group,
-read back on the Unreal game thread. Publishing several Live Link frames or
-calling the game thread once is not evidence.
+Confirmation from the displayed bones and Morph weights of every participating
+component in one update of the target Unreal world. This records a complete
+Pose group on the game thread and advances playback or linkage when active.
 _Avoid_: Acknowledgement, receipt, publish confirmation
 
 **Convergence**:

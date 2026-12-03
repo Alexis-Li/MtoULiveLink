@@ -39,7 +39,7 @@
   "maya": {
     "exe": "<Maya2024>/bin/maya.exe",
     "driver": "<checkout>/maya/MtoULiveLink/tests/maya_gui_linkage_driver.py",
-    "scripts": "<checkout>/maya/MtoULiveLink/scripts",
+    "scripts": "<maya-install>/scripts",
     "app_dir_template": "<fixtures>/maya-prefs-minimal",
     "allow_scene_load_warnings": true,
     "scene": "<MayaScene.ma>",

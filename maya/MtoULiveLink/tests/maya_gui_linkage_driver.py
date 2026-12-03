@@ -40,6 +40,8 @@ Commands (``{"id": n, "action": ...}``): ``enter``, ``connect``, ``disconnect``,
 ``leave`` (with ``target`` ``realtime``/``end``), ``workflow`` (``target``
 ``animation``/``model``), ``mode`` (``target`` ``realtime``/``cached``),
 ``capture`` (``range`` ``[start, end]``), ``time`` (``frame``), ``snapshot``,
+``motion_start`` (``name``, half-open ``frames`` range and ``timeout_seconds``),
+``motion_stop`` (returns the complete evaluated frame trace in ``motion``),
 ``fatal_protocol`` (send a malformed frame over this test session),
 ``panel_shot`` (with ``name``, reads the visible 诊断详情 text into
 ``panel_diagnostics`` under the shot name), ``stage`` (with ``name``: every dialog is
@@ -75,14 +77,17 @@ and the seconds since the driver started; a later command never replaces it.
 ``plugins`` lists the plug-ins loaded at the latest ``stage`` or ``snapshot``.
 """
 
+import hashlib
 import json
 import math
 import os
+import struct
 import sys
 import threading
 import time
 import traceback
 from pathlib import Path
+from unittest.mock import patch
 
 import maya.api.OpenMaya as om
 import maya.cmds as cmds
@@ -109,6 +114,288 @@ RESULT = {"phase": "starting", "ok": True, "ack": -1, "dialogs": [], "errors": [
 STARTED = time.time()
 ATTEMPTS = []
 ATTEMPT_LOCK = threading.Lock()
+POSE_LOCK = threading.Lock()
+POSE_WIRE = {}
+POSE_READY = {}
+POSE_DELIVERY = {"sent": 0}
+POSE_SEND_DELAY = 0.0
+
+
+def pose_content_sha256(identity, rows):
+    """Identify the deduplicated pose independently of its clock and envelope."""
+    digest = hashlib.sha256(struct.pack("<III", *identity))
+    for row in rows:
+        digest.update(struct.pack("<IIII", row.slot, row.snapshot_revision,
+                                  row.bone_count, row.curve_count))
+        digest.update(row.matrix_bytes)
+        digest.update(row.curve_bytes)
+    return digest.hexdigest()
+
+
+def install_pose_wire_recorder():
+    """Observe payloads after successful writes by the ordinary sender."""
+    from mtou_livelink import pose_wire
+    from mtou_livelink.session import SenderWorker
+
+    send_packet = SenderWorker._send_packet
+    read_reply = SenderWorker._read_handshake_reply
+
+    def record_reply(worker, socket, expected):
+        reply = read_reply(worker, socket, expected)
+        if expected == "ready" and reply is not None:
+            POSE_READY[reply["object_id"]] = reply
+        return reply
+
+    SenderWorker._read_handshake_reply = record_reply
+
+    def record(worker, socket, packet, deadline, *args, **kwargs):
+        global POSE_DELIVERY, POSE_SEND_DELAY
+        payload = packet[8:]
+        binary = payload[:4] == b"M2UP"
+        kind = payload[5] if binary else None
+        if kind == pose_wire.REALTIME:
+            with POSE_LOCK:
+                delay, POSE_SEND_DELAY = POSE_SEND_DELAY, 0.0
+            if delay:
+                started = time.monotonic()
+                time.sleep(delay)
+                deadline += time.monotonic() - started
+        sent = send_packet(worker, socket, packet, deadline, *args, **kwargs)
+        if not sent:
+            return sent
+        if int.from_bytes(packet[:8], "big") != len(payload):
+            raise RuntimeError("the sent payload has an inconsistent TCP length")
+        with POSE_LOCK:
+            if kind == pose_wire.REALTIME:
+                pose = pose_wire.decode_pose_payload(payload)
+                digest = pose_content_sha256(pose[1:4], pose.objects)
+                POSE_WIRE["frame"] = payload
+                POSE_DELIVERY = {"sent": POSE_DELIVERY["sent"] + 1, "sha256": digest,
+                                 "payload_sha256": hashlib.sha256(payload).hexdigest(),
+                                 "frame": pose.maya_frame, "seconds": time.perf_counter()}
+            elif kind == pose_wire.LINKAGE:
+                POSE_WIRE["group"] = payload
+            elif kind == pose_wire.CACHE:
+                cache = POSE_WIRE["cache"]
+                index = len(cache["payload_sizes"])
+                if struct.unpack_from("<II", payload, 40) != (cache["begin"]["upload_id"], index):
+                    raise RuntimeError("the sent cache pose disagrees with its declaration or index")
+                cache["payload_sizes"].append(len(payload))
+                last = cache["begin"]["frame_count"] - 1
+                if index in (0, last // 2, last):
+                    cache["samples"][str(index)] = payload
+            elif not binary:
+                message = json.loads(payload)
+                name = message["type"]
+                if name == "hello":
+                    POSE_WIRE.clear()
+                    POSE_DELIVERY = {"sent": 0}
+                    POSE_SEND_DELAY = 0.0
+                elif name in ("init", "model_init"):
+                    POSE_WIRE["init_" + message.get("object_id", "character")] = message
+                elif name == "cache_begin":
+                    POSE_WIRE["cache"] = {"begin": message, "payload_sizes": [], "samples": {}, "end": False}
+                elif name == "cache_end":
+                    POSE_WIRE["cache"]["end"] = True
+        return sent
+
+    SenderWorker._send_packet = record
+
+
+def install_end_reply_delay(seconds):
+    """Delay the UI's real end statement while the sender and timers run."""
+    from mtou_livelink.controller import Controller
+
+    original = Controller._on_remote_mode_state
+
+    def route(controller, reply, received_session=None):
+        if reply.get("leave_target") != "end":
+            return original(controller, reply, received_session)
+        RESULT["end_reply_delay"] = {"revision": reply["mode_revision"], "started": time.perf_counter()}
+        def release():
+            RESULT["end_reply_delay"]["released"] = time.perf_counter()
+            original(controller, reply, received_session)
+        QtCore.QTimer.singleShot(round(seconds * 1000), release)
+
+    Controller._on_remote_mode_state = route
+
+
+def same_frame_morph_edit():
+    """Key an already test-owned expression without changing the Maya time."""
+    name = RESULT["keyed_morphs"][0]
+    plugs = morph_plugs(name)
+    now = cmds.currentTime(query=True)
+    before = cmds.getAttr(plugs[0], time=now)
+    value = 0.01 if before > 0.5 else 0.99
+    for plug in plugs:
+        cmds.setKeyframe(plug, time=now, value=value)
+    cmds.currentTime(now, update=True)
+    RESULT["end_pose_edit"] = {"curve": name, "time": now, "value": value, "before": before}
+
+
+def request_realtime_pose(command):
+    """Sample one fully evaluated stop and identify its expected pose bytes."""
+    global POSE_SEND_DELAY
+    from mtou_livelink.pose_wire import PoseObject
+
+    started = time.perf_counter()
+    session = CONTROLLER._session
+    with patch.object(session, "_sample_and_submit", lambda *args, **kwargs: None):
+        cmds.currentTime(float(command["frame"]), update=True)
+    with POSE_LOCK:
+        before = POSE_DELIVERY
+        POSE_SEND_DELAY = command.get("send_delay", 0.0)
+    session._sample_and_submit(immediate=True)
+    rows = tuple(PoseObject.from_sample(slot, sample) for slot, sample in enumerate(session._last_frames)
+                 if sample is not None)
+    if not rows:
+        raise RuntimeError("the realtime request did not sample a pose")
+    digest = pose_content_sha256(session.pose_identity, rows)
+    reuse = digest == before.get("sha256")
+    if reuse:
+        with POSE_LOCK:
+            POSE_SEND_DELAY = 0.0
+    RESULT["realtime_pose"] = {"label": command["name"], "frame": cmds.currentTime(query=True),
+                               "sha256": digest, "sent_before": before["sent"],
+                               "reuse": reuse, "seconds": started}
+
+
+def save_binary_pose(label, payload):
+    from mtou_livelink.pose_wire import decode_pose_payload, pose_values
+
+    packet = decode_pose_payload(payload)
+    filename = "maya-" + label + ".m2up"
+    target = Path(FIXTURE["result"]).parent / filename
+    with target.open("xb") as handle:
+        handle.write(payload)
+    objects = []
+    for row in packet.objects:
+        matrices, curves = pose_values(row)
+        objects.append({"slot": row.slot, "snapshot_revision": row.snapshot_revision,
+                        "world_matrices": matrices, "curves": curves})
+    return {"file": filename, "kind": packet.kind, "session_id": packet.session_id,
+            "set_revision": packet.set_revision, "space_revision": packet.space_revision,
+            "maya_frame": packet.maya_frame, "scene_fps": packet.scene_fps,
+            "content_sha256": pose_content_sha256(packet[1:4], packet.objects),
+            "payload_sha256": hashlib.sha256(payload).hexdigest(), "payload_bytes": len(payload),
+            "metadata": packet.metadata, "objects": objects}
+
+
+def legacy_transform(matrix):
+    """Project raw Maya data through the archived preview's ten-value conversion."""
+    transform = om.MTransformationMatrix(matrix)
+    tx, ty, tz = transform.translation(om.MSpace.kTransform)
+    qx, qy, qz, qw = transform.rotation(asQuaternion=True)
+    sx, sy, sz = transform.scale(om.MSpace.kTransform)
+    length = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    return [tx, tz, ty, -qx / length, -qz / length, -qy / length, qw / length, sx, sz, sy]
+
+
+def legacy_bind_projection(inputs, bones):
+    resolved_world = []
+    transforms = []
+    for index, (world, capture_parent) in enumerate(inputs):
+        parent = bones[index]["parent"]
+        matrix = om.MMatrix(world)
+        parent_bind = None if parent < 0 else resolved_world[parent]
+        if capture_parent is None:
+            local = matrix if parent_bind is None else matrix * parent_bind.inverse()
+        else:
+            local = matrix if parent_bind is None else matrix * om.MMatrix(capture_parent).inverse()
+            matrix = local if parent_bind is None else local * parent_bind
+        resolved_world.append(matrix)
+        transforms.append(legacy_transform(local))
+    return transforms
+
+
+def write_pose_evidence(label):
+    from mtou_livelink.pose_wire import PoseObject, pose_values
+    from mtou_livelink.space import frames_per_second
+
+    unit = cmds.currentUnit(query=True, time=True)
+    with POSE_LOCK:
+        wire, delivery = POSE_WIRE.copy(), POSE_DELIVERY
+    record = {"frame": cmds.currentTime(query=True), "fps": frames_per_second(unit),
+              "time_unit": unit, "scene": cmds.file(query=True, sceneName=True),
+              "playback_range": [cmds.playbackOptions(query=True, minTime=True),
+                                 cmds.playbackOptions(query=True, maxTime=True)],
+              "animation_range": [cmds.playbackOptions(query=True, animationStartTime=True),
+                                  cmds.playbackOptions(query=True, animationEndTime=True)],
+              "maya_version": cmds.about(installedVersion=True), "objects": {},
+              "diagnostic": CONTROLLER.snapshot().get("diagnostic"),
+              "wire": {name: save_binary_pose(label + "-" + name, value) if isinstance(value, bytes) else value
+                       for name, value in wire.items() if name != "cache"}}
+    request = RESULT.get("realtime_pose", {})
+    if request.get("label") == label:
+        record["realtime_pose"] = request
+        record["realtime_delivery"] = delivery
+        sent = record["wire"]["frame"]
+        if (sent["payload_sha256"] != delivery["payload_sha256"]
+                or sent["content_sha256"] != request["sha256"]
+                or delivery["sent"] != request["sent_before"] + (not request["reuse"])):
+            raise RuntimeError("the requested pose did not match the payload that was sent")
+    for slot, (name, scene) in enumerate((("character", CONTROLLER._scene),
+                                         ("secondary", CONTROLLER._secondary_scene))):
+        if scene is None:
+            continue
+        sample = scene.sample_world()
+        snapshot = scene.snapshot()
+        subject = scene._subject
+        matrices, curves = pose_values(PoseObject.from_sample(slot, sample))
+        # Keep the double input for comparison with the archived Maya path.
+        plugs = om.MSelectionList()
+        for curve in subject["curves"]:
+            plugs.add(curve["plugs"][0])
+        raw_curves = [plugs.getPlug(i).asDouble() for i in range(plugs.length())]
+        record["objects"][name] = {
+            "root": snapshot.root, "revision": snapshot.revision, "mesh_paths": snapshot.mesh_paths,
+            "bones": [[bone["path"], bone["name"], bone["parent"]] for bone in subject["bones"]],
+            "world_matrices": matrices, "bind_world_inputs": snapshot.bind_world_inputs,
+            "legacy_bind_local": legacy_bind_projection(snapshot.bind_world_inputs, subject["bones"]),
+            "curve_names": snapshot.curve_names, "curves": raw_curves, "sampled_curves_f32": curves,
+        }
+    write_evidence_file(label, record)
+
+
+def write_evidence_file(label, record):
+    target = Path(FIXTURE["result"]).parent / ("maya-" + label + ".json")
+    with target.open("x", encoding="utf-8") as handle:
+        json.dump(record, handle, allow_nan=False, separators=(",", ":"))
+
+
+def write_cache_evidence(label):
+    cache = CONTROLLER._cached_playback._cache
+    with POSE_LOCK:
+        captured = POSE_WIRE["cache"]
+        wire = dict(captured, payload_sizes=list(captured["payload_sizes"]), samples=dict(captured["samples"]))
+    if not cache.completed or not wire["end"] or len(wire["payload_sizes"]) != cache.frame_count:
+        raise RuntimeError("cache capture or transmitted range is incomplete")
+    files = {}
+    for name, filename in (("metadata", cache.metadata_path), ("frames", cache.frames_path)):
+        path = Path(filename)
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        files[name] = {"bytes": path.stat().st_size, "sha256": digest.hexdigest()}
+    if sum(wire["payload_sizes"]) != wire["begin"]["payload_size"]:
+        raise RuntimeError("actual cache payload bytes disagree with the upload declaration")
+    bones = CONTROLLER._scene.snapshot().bones
+    for index, payload in wire["samples"].items():
+        sample = save_binary_pose(label + "-" + index, payload)
+        row, = sample["objects"]
+        matrices = list(map(om.MMatrix, row["world_matrices"]))
+        inverses = {}
+        projection = []
+        for matrix, (_, parent) in zip(matrices, bones):
+            if parent >= 0:
+                if parent not in inverses:
+                    inverses[parent] = matrices[parent].inverse()
+                matrix = matrix * inverses[parent]
+            projection.append(legacy_transform(matrix))
+        sample["legacy_local"] = projection
+        wire["samples"][index] = sample
+    write_evidence_file(label, {"cache": cache.metadata, "files": files, "wire": wire})
 
 
 def install_session_census():
@@ -453,9 +740,33 @@ def snapshot():
         if namespace:
             morphs.update(animated_morphs(namespace, now))
         objects[object_id] = {"joints": joints, "morphs": morphs}
+        if FIXTURE.get("pose_evidence") and RESULT.get("stage") == "pose_reference_linkage":
+            scene = CONTROLLER._scene if object_id == "character" else CONTROLLER._secondary_scene
+            objects[object_id]["morph_agreement"] = linkage_morph_snapshot(object_id, scene, now)
     status = CONTROLLER.linkage_status()
     return {"time": now, "camera": record, "joints": objects["character"]["joints"],
             "morphs": objects["character"]["morphs"], "objects": objects, "status": status}
+
+
+def linkage_morph_snapshot(object_id, scene, now):
+    """Read raw Maya weights at this exact time for all negotiated curve names."""
+    init = POSE_WIRE["init_" + object_id]
+    if isinstance(init, bytes):
+        init = json.loads(init)
+    ready = POSE_READY[object_id]
+    manifest = init["curves"]
+    if (init["workflow"] != "animation" or ready["revision"] != init["revision"]
+            or tuple(manifest) != tuple(scene.snapshot().curve_names)):
+        raise RuntimeError(f"The configured Maya curves differ from the negotiated {object_id} manifest")
+    missing = set(ready.get("missing_in_unreal", ready.get("missing_curves", ())))
+    accepted = [name for name in manifest if name not in missing]
+    if len(accepted) != ready["accepted_morph_count"] or missing.difference(manifest):
+        raise RuntimeError(f"Unreal Ready reported inconsistent Morph coverage for {object_id}")
+    plugs = {curve["name"]: curve["plugs"][0] for curve in scene._subject["curves"]}
+    weights = {name: cmds.getAttr(plugs[name], time=now) for name in accepted}
+    if any(not math.isfinite(weight) for weight in weights.values()):
+        raise RuntimeError(f"Maya returned a nonfinite Morph weight for {object_id}")
+    return {"manifest": manifest, "accepted": accepted, "weights": weights}
 
 
 def world_snapshot():
@@ -476,7 +787,7 @@ def world_snapshot():
 
     captured = CONTROLLER._scene.snapshot()
     return {"time": cmds.currentTime(query=True), "unit": cmds.currentUnit(query=True, linear=True),
-            "root": root, "wire_bind_root": captured.bind_local_transforms[0], "joints": joints}
+            "root": root, "wire_bind_root": captured.bind_world_inputs[0][0], "joints": joints}
 
 
 def animated_morphs(namespace, now):
@@ -508,6 +819,10 @@ CALLBACKS = None
 DIALOG_OBSERVER = None
 LAST_ID = [-1]
 TIMER = [None]
+MOTION_TIMER = [None]
+# Pace the controlled input at a target 10 Hz. The evidence measures the
+# actual rate and slow evaluations never skip frames or trigger catch-up bursts.
+MOTION_INTERVAL_MS = 100
 
 
 def record_plugins():
@@ -680,6 +995,51 @@ def probe_realtime_performance(command):
     }
 
 
+def start_motion(command):
+    if MOTION_TIMER[0] is not None:
+        raise RuntimeError("Maya producer motion is already running")
+    timer = QtCore.QTimer()
+    timer.setTimerType(QtCore.Qt.PreciseTimer)
+    timer.setSingleShot(True)
+    started = time.perf_counter()
+    deadline = started + command["timeout_seconds"]
+    RESULT["motion"] = {"stage": command["name"], "frames": command["frames"],
+                        "started_seconds": started, "samples": []}
+    timer.timeout.connect(lambda: step_motion(deadline))
+    MOTION_TIMER[0] = timer
+    timer.start(MOTION_INTERVAL_MS)
+
+
+def step_motion(deadline):
+    try:
+        started = time.perf_counter()
+        if started >= deadline:
+            raise RuntimeError("Maya producer motion timed out waiting for motion_stop")
+        motion = RESULT["motion"]
+        samples = motion["samples"]
+        first, end = motion["frames"]
+        frame = first + len(samples) % (end - first)
+        cmds.currentTime(frame, update=True)
+        actual = cmds.currentTime(query=True)
+        evaluated = time.perf_counter()
+        samples.append({"frame": actual, "seconds": evaluated})
+        # Return to Qt after each synchronous evaluation so Maya and the
+        # product can service their usual callbacks, timers and display work.
+        interval = max(1, math.ceil(MOTION_INTERVAL_MS - (evaluated - started) * 1000))
+        MOTION_TIMER[0].start(interval)
+    except Exception:
+        stop_motion()
+        fail(traceback.format_exc()[-1500:])
+
+
+def stop_motion():
+    if MOTION_TIMER[0] is None:
+        return
+    MOTION_TIMER[0].stop()
+    MOTION_TIMER[0] = None
+    RESULT["motion"]["stopped_seconds"] = time.perf_counter()
+
+
 def run_command(command):
     action = command.get("action")
     if action == "enter":
@@ -696,6 +1056,10 @@ def run_command(command):
         # Names the scenario the following dialogs belong to.
         RESULT["stage"] = command.get("name") or "startup"
         record_plugins()
+    elif action == "motion_start":
+        start_motion(command)
+    elif action == "motion_stop":
+        stop_motion()
     elif action == "realtime_performance":
         probe_realtime_performance(command)
     elif action == "snapshot":
@@ -703,6 +1067,14 @@ def run_command(command):
         record_plugins()
     elif action == "world_snapshot":
         RESULT["world_snapshot"] = world_snapshot()
+    elif action == "pose_evidence":
+        write_pose_evidence(command["name"])
+    elif action == "pose_realtime":
+        request_realtime_pose(command)
+    elif action == "end_pose_edit":
+        same_frame_morph_edit()
+    elif action == "cache_evidence":
+        write_cache_evidence(command["name"])
     elif action == "sample_plugins":
         maya_prefs_template.record_plugin_sample(
             RESULT, command.get("name") or "sample", RESULT.get("stage", "startup"),
@@ -741,7 +1113,7 @@ def run_command(command):
         # A real malformed packet on the existing session exercises the fatal
         # protocol end path. The product's serializer and sender stay in use.
         CONTROLLER._session._worker.submit_control(
-            {"type": "frame", "transforms": None, "curves": []})
+            {"type": "invalid_pose_probe"})
     elif action == "workflow":
         gui.page(PANEL, gui.CONNECTION)
         target = command["target"]
@@ -837,18 +1209,16 @@ def drop_secondary_once():
     connection; every later group is complete again.
     """
     from mtou_livelink import linkage
-    original = linkage.make_group_message
+    original = linkage.encode_pose_packet
 
-    def incomplete(*args, **kwargs):
-        linkage.make_group_message = original
-        message = original(*args, **kwargs)
-        message["objects"] = [row for row in message["objects"]
-                              if row.get("object_id") != "secondary"]
-        RESULT["dropped_group"] = {"eval_id": message.get("eval_id"),
-                                   "objects": [row.get("object_id") for row in message["objects"]]}
-        return message
+    def incomplete(kind, session_id, set_revision, space_revision, maya_frame, scene_fps,
+                   objects, metadata):
+        linkage.encode_pose_packet = original
+        RESULT["dropped_group"] = {"eval_id": metadata["eval_id"], "objects": ["character"]}
+        return original(kind, session_id, set_revision, space_revision, maya_frame, scene_fps,
+                        objects[:1], metadata)
 
-    linkage.make_group_message = incomplete
+    linkage.encode_pose_packet = incomplete
 
 
 PANEL_CONTROLS = (("enter", "enterLinkageButton"), ("leave_realtime", "leaveLinkageButton"),
@@ -862,38 +1232,57 @@ def control_states():
             for name, control in PANEL_CONTROLS}
 
 
+def poll_command():
+    try:
+        command = json.loads(Path(FIXTURE["command"]).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    if command.get("id", -1) <= LAST_ID[0]:
+        return False
+    LAST_ID[0] = command["id"]
+    run_command(command)
+    RESULT["ack"] = command["id"]
+    return True
+
+
 def tick():
     try:
+        if MOTION_TIMER[0] is not None:
+            # Dialog and connection observers stay subscribed. Pause the test
+            # census and its result writes while the local timer drives motion.
+            if poll_command():
+                write_result()
+            return
         status = CONTROLLER.linkage_status()
         RESULT["status"] = status
         RESULT["objects"] = CONTROLLER.objects_state()
         # Unreal's last applied evidence, one component row per object.
         applied = getattr(CONTROLLER._linkage, "_applied", None)
         RESULT["applied"] = dict(applied) if applied else None
+        ui_state = CONTROLLER.snapshot()
         RESULT["connected"] = CONTROLLER._session is not None and CONTROLLER._session_ready()
+        if FIXTURE.get("pose_evidence") is True:
+            # The sender can be ready before the panel reports its negotiation
+            # warning. Keep that dialog with the startup that produced it.
+            RESULT["connected"] = (RESULT["connected"] and ui_state["connection"] == "connected"
+                                   and not PANEL._message_boxes)
         # 连接 does nothing while an ending session is still being torn down.
         RESULT["session_open"] = CONTROLLER._session is not None
         record_connection()
         if FIXTURE.get("legacy_display"):
             RESULT["capture"] = capture_record()
         RESULT["maya_time"] = cmds.currentTime(query=True)
+        if FIXTURE.get("pose_evidence") is True:
+            RESULT["pose_delivery"] = POSE_DELIVERY
         RESULT["link_camera_exists"] = bool(cmds.objExists("MtoU_LinkCamera"))
         RESULT["panel_camera"] = (camera_record() or {}).get("camera")
         view = CONTROLLER._cached_view
-        ui_state = CONTROLLER.snapshot()
         RESULT["panel"] = {
             "workflow": CONTROLLER.settings.workflow, "mode": ui_state["mode"],
             "cached_state": getattr(view, "state", None) if view else None,
             "status": panel_status(),
             "controls": control_states()}
-        try:
-            command = json.loads(Path(FIXTURE["command"]).read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            command = {}
-        if command.get("id", -1) > LAST_ID[0]:
-            LAST_ID[0] = command["id"]
-            run_command(command)
-            RESULT["ack"] = command["id"]
+        poll_command()
         write_result()
     except Exception:
         RESULT["errors"].append(traceback.format_exc()[-1500:])
@@ -902,6 +1291,7 @@ def tick():
 
 def quit_maya():
     TIMER[0].stop()
+    stop_motion()
     RESULT["phase"] = "quitting"
     try:
         if gui.windows(gui.MAIN):
@@ -925,6 +1315,10 @@ def start():
         open_scene()
         CALLBACKS = gui.CallbackCensus.install()
         install_session_census()
+        if FIXTURE.get("pose_evidence") is True:
+            install_pose_wire_recorder()
+        if FIXTURE.get("pose_end_reply_delay"):
+            install_end_reply_delay(FIXTURE["pose_end_reply_delay"])
         launch_panel()
         if FIXTURE.get("legacy_display"):
             prepare_root_only()

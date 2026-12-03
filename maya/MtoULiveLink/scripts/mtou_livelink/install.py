@@ -16,10 +16,13 @@ folder and registered there by a relative path.
 import ast
 import hashlib
 import importlib
+import json
 import os
 import re
 import shutil
+import struct
 import sys
+import tempfile
 
 MODULE_NAME = "MtoULiveLink"
 ENTRY_FILE = "MtoULiveLink.py"
@@ -30,6 +33,12 @@ LEGAL_FILES = ("LICENSE", "NOTICE")
 SHELF_COMMAND = "import MtoULiveLink\nMtoULiveLink.run()"
 SHELF_LABEL = "MtoU"
 TITLE = "MtoU_LiveLink"
+SAMPLER_MODULE = PACKAGE_DIR + "._maya_pose"
+SAMPLER_TARGET = "cp310-win_amd64"
+SAMPLER_FILE = "_maya_pose." + SAMPLER_TARGET + ".pyd"
+SAMPLER_BUILD_FILE = "_maya_pose.build.json"
+SAMPLER_ABI = 1
+MAYA_YEAR = 2024
 
 _VERSION_RE = re.compile(r'^__version__\s*=\s*["\']([^"\']+)["\']', re.MULTILINE)
 _OPENS_TOOL_RE = re.compile(r"MtoULiveLink\.(run|main)\s*\(")
@@ -37,6 +46,16 @@ _OPENS_TOOL_RE = re.compile(r"MtoULiveLink\.(run|main)\s*\(")
 
 class InstallError(Exception):
     """The component cannot be installed; nothing was written."""
+
+
+class NativeInUseError(InstallError):
+    def __init__(self, native_file):
+        self.native_file = native_file
+        super().__init__(
+            "旧安装的采样组件正在使用。请关闭所有使用这份安装的 Maya，再启动一个 Maya，"
+            "打开 MtoU 前拖入 install.mel 完成升级。\n"
+            "The installed sampler is in use. Close all Maya sessions using this installation, "
+            "then start Maya and drag in install.mel before opening MtoU.")
 
 
 class InstallPlan(object):
@@ -183,14 +202,15 @@ def missing_runtime_files(scripts):
 
 
 def content_digest(scripts):
-    """SHA-256 of the entry file and package sources under `scripts`."""
+    """SHA-256 of the entry, package sources and installed sampler."""
     digest = hashlib.sha256()
     files = [ENTRY_FILE]
     package = os.path.join(scripts, PACKAGE_DIR)
     for folder, dirs, names in os.walk(package):
         dirs[:] = sorted(name for name in dirs if name != "__pycache__")
         files.extend(os.path.relpath(os.path.join(folder, name), scripts)
-                     for name in names if name.endswith(".py"))
+                     for name in names
+                     if name.endswith(".py") or name in (SAMPLER_FILE, SAMPLER_BUILD_FILE))
     for relative in sorted(path.replace(os.sep, "/") for path in files):
         path = os.path.join(scripts, relative)
         if not os.path.isfile(path):
@@ -201,9 +221,62 @@ def content_digest(scripts):
     return digest.hexdigest()
 
 
-def component_version(root):
-    """Return the version of a complete extracted component or raise InstallError."""
-    scripts = os.path.join(root, "scripts")
+def _bad_sampler(file_name, reason):
+    return InstallError(
+        "Maya 采样组件缺失或损坏：{0}。请重新完整解压 Maya 组件。\n"
+        "Missing or damaged Maya sampler: {0} ({1}). Extract the whole Maya component "
+        "again.".format(file_name, reason))
+
+
+def read_sampler_bundle(folder, version):
+    """Read the metadata and image, returning the exact bytes verified."""
+    try:
+        with open(os.path.join(folder, SAMPLER_BUILD_FILE), "rb") as handle:
+            receipt = handle.read()
+        build = json.loads(receipt)
+    except (OSError, ValueError) as error:
+        raise _bad_sampler(SAMPLER_BUILD_FILE, "build record unreadable") from error
+
+    def valid_hex(key, length):
+        value = build.get(key)
+        return isinstance(value, str) and re.fullmatch("[0-9a-f]{%d}" % length, value)
+
+    if (not isinstance(build, dict) or build.get("component_version") != version
+            or build.get("sampler_abi") != SAMPLER_ABI or build.get("target") != SAMPLER_TARGET
+            or type(build.get("maya_api")) is not int or build["maya_api"] // 10000 != MAYA_YEAR
+            or type(build.get("compiler")) is not int or build["compiler"] < 193000000
+            or "source_revision" not in build
+            or (build["source_revision"] is not None and not valid_hex("source_revision", 40))
+            or not valid_hex("build_inputs_sha256", 64)
+            or not valid_hex("binary_sha256", 64)):
+        raise _bad_sampler(SAMPLER_BUILD_FILE, "Maya 2024 Win64 build record or version mismatch")
+    try:
+        with open(os.path.join(folder, SAMPLER_FILE), "rb") as handle:
+            image = handle.read()
+    except OSError as error:
+        raise _bad_sampler(SAMPLER_FILE, "native file unreadable") from error
+    if hashlib.sha256(image).hexdigest() != build["binary_sha256"]:
+        raise _bad_sampler(SAMPLER_FILE, "SHA-256 mismatch")
+    if not _is_maya_sampler_image(image):
+        raise _bad_sampler(SAMPLER_FILE, "expected a Win64 Maya 2024 Python 3.10 sampler")
+    return build, image, receipt
+
+
+def _is_maya_sampler_image(image):
+    if len(image) < 64 or image[:2] != b"MZ":
+        return False
+    offset, = struct.unpack_from("<I", image, 60)
+    if offset < 64 or offset + 26 > len(image) or image[offset:offset + 4] != b"PE\0\0":
+        return False
+    machine, = struct.unpack_from("<H", image, offset + 4)
+    flags, magic = struct.unpack_from("<HH", image, offset + 22)
+    return (machine == 0x8664 and flags & 0x2000 and magic == 0x20b
+            and b"python310.dll\0" in image and b"OpenMaya.dll\0" in image
+            and b"PyInit__maya_pose\0" in image)
+
+
+def read_component_version(scripts):
+    """Read the version and verify the complete Python import tree."""
     missing = [os.path.join(scripts, ENTRY_FILE)]
     if os.path.isfile(missing[0]):
         missing = missing_runtime_files(scripts)
@@ -215,13 +288,21 @@ def component_version(root):
             "安装包不完整或已损坏：{0}。请重新完整解压 Maya 组件后再拖入 install.mel。\n"
             "Incomplete or damaged package: {0}. Extract the whole Maya component "
             "again, then drag install.mel in.".format(
-                os.path.relpath(missing[0], root).replace(os.sep, "/")))
+                os.path.relpath(missing[0], os.path.dirname(scripts)).replace(os.sep, "/")))
     with open(config, encoding="utf-8") as handle:
         match = _VERSION_RE.search(handle.read())
     if not match:
         raise InstallError("无法读取 MtoU_LiveLink 版本号。\n"
                            "The MtoU_LiveLink version cannot be read.")
     return match.group(1)
+
+
+def component_version(root):
+    """Return the version of a complete extracted component or raise InstallError."""
+    scripts = os.path.join(root, "scripts")
+    version = read_component_version(scripts)
+    read_sampler_bundle(os.path.join(scripts, PACKAGE_DIR), version)
+    return version
 
 
 def declared_module(mod_text):
@@ -300,37 +381,144 @@ def plan_install(root, modules_dir, script_dirs, module_dirs):
                 "安装源位于将被删除的旧版安装 {0} 中。请把 Maya 组件解压到其他文件夹后再拖入 "
                 "install.mel。\nExtract the Maya component outside the earlier installation "
                 "{0}, then drag install.mel in.".format(path))
+    _preflight_native_removal(plan)
     return plan
 
 
-def _remove(path):
-    if os.path.isdir(path) and not os.path.islink(path):
-        shutil.rmtree(path)
-    else:
-        os.remove(path)
+def _native_is_loaded(path):
+    if os.name != "nt":
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel.CreateFileW
+    create_file.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                            wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    create_file.restype = wintypes.HANDLE
+    close_handle = kernel.CloseHandle
+    close_handle.argtypes = (wintypes.HANDLE,)
+    close_handle.restype = wintypes.BOOL
+    # Windows denies write access to a loaded image, including in other processes.
+    # GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_EXISTING
+    handle = create_file(os.path.realpath(path), 0x40000000, 7, None, 3, 0, None)
+    if handle != ctypes.c_void_p(-1).value:
+        close_handle(handle)
+        return False
+    error = ctypes.get_last_error()
+    if error in (32, 33, 1224):  # Sharing violation, lock violation, mapped file.
+        return True
+    # A file can disappear if someone removes an installation concurrently.
+    if error in (2, 3):
+        return False
+    raise ctypes.WinError(error)
+
+
+def _locked_sampler(folder):
+    for candidate in (os.path.join(folder, SAMPLER_FILE),
+                      os.path.join(folder, "scripts", PACKAGE_DIR, SAMPLER_FILE)):
+        if os.path.isfile(candidate) and _native_is_loaded(candidate):
+            return candidate
+    return None
+
+
+def _preflight_native_removal(plan):
+    copy_target = os.path.join(os.path.dirname(plan.mod_path), MODULE_NAME)
+    loaded_module_file = getattr(sys.modules.get(SAMPLER_MODULE), "__file__", None)
+
+    def loaded_in(folder):
+        if loaded_module_file and _inside(loaded_module_file, folder):
+            return loaded_module_file
+        return _locked_sampler(folder)
+
+    replace_copy = bool(plan.copy_dir)
+    if plan.remove_copy or replace_copy:
+        loaded_copy = loaded_in(copy_target)
+        if loaded_copy:
+            if (plan.remove_copy or not _is_managed_copy(copy_target)
+                    or content_digest(plan.scripts_dir) !=
+                    content_digest(os.path.join(plan.root, "scripts"))):
+                raise NativeInUseError(loaded_copy)
+            replace_copy = False
+
+    for folder in plan.conflicts:
+        loaded_file = loaded_in(folder)
+        if loaded_file:
+            raise NativeInUseError(loaded_file)
+    return replace_copy
 
 
 def apply_install(plan):
-    """Delete the conflicts, write the copy and `.mod`; return the deleted paths."""
-    for path in plan.conflicts:
-        _remove(path)
-    if plan.remove_copy:
-        shutil.rmtree(os.path.join(os.path.dirname(plan.mod_path), MODULE_NAME))
-    if plan.copy_dir:
-        if os.path.isdir(plan.copy_dir):
-            shutil.rmtree(plan.copy_dir)
-        shutil.copytree(os.path.join(plan.root, "scripts"), plan.scripts_dir,
-                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        for name in LEGAL_FILES:
-            source = os.path.join(plan.root, name)
-            if os.path.isfile(source):
-                shutil.copy2(source, os.path.join(plan.copy_dir, name))
-        with open(os.path.join(plan.copy_dir, COPY_MARKER), "w", encoding="utf-8") as handle:
-            handle.write(plan.root + "\n")
-    os.makedirs(os.path.dirname(plan.mod_path), exist_ok=True)
-    with open(plan.mod_path, "w", encoding="ascii", newline="\n") as handle:
-        handle.write(plan.mod_text)
+    """Check and stage the new install before removing old entries."""
+    if component_version(plan.root) != plan.version:
+        raise InstallError("安装包在安装期间发生变化。\nThe package changed during installation.")
+    replace_copy = _preflight_native_removal(plan)
+    modules_dir = os.path.dirname(plan.mod_path)
+    os.makedirs(modules_dir, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".mtou-install-", dir=modules_dir) as temporary:
+        staged_copy = os.path.join(temporary, MODULE_NAME)
+        if replace_copy:
+            staged_scripts = os.path.join(staged_copy, "scripts")
+            shutil.copytree(os.path.join(plan.root, "scripts"), staged_scripts,
+                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            expected = content_digest(os.path.join(plan.root, "scripts"))
+            if content_digest(staged_scripts) != expected:
+                raise InstallError("安装副本校验失败。\n"
+                                   "Installed sampler copy failed verification.")
+            read_sampler_bundle(os.path.join(staged_scripts, PACKAGE_DIR), plan.version)
+            for name in LEGAL_FILES:
+                source = os.path.join(plan.root, name)
+                if os.path.isfile(source):
+                    shutil.copy2(source, os.path.join(staged_copy, name))
+            with open(os.path.join(staged_copy, COPY_MARKER), "w", encoding="utf-8") as handle:
+                handle.write(plan.root + "\n")
+
+        staged_mod = os.path.join(temporary, MOD_FILE)
+        with open(staged_mod, "w", encoding="ascii", newline="\n") as handle:
+            handle.write(plan.mod_text)
+
+        retired = list(plan.conflicts)
+        if plan.remove_copy or replace_copy:
+            retired.append(os.path.join(modules_dir, MODULE_NAME))
+        _commit_install(plan, staged_copy if replace_copy else None, staged_mod, retired)
     return list(plan.conflicts)
+
+
+def _commit_install(plan, staged_copy, staged_mod, retired):
+    # Move whole entries before registering the new module. This preserves every
+    # old file if Windows blocks a move or the final .mod replacement fails.
+    moved = []
+    new_copy = False
+    try:
+        for path in sorted(_unique(retired), key=lambda path: len(_norm(path))):
+            if not os.path.lexists(path) or any(_inside(path, old) for old, _ in moved):
+                continue
+            backup_dir = tempfile.mkdtemp(prefix=".mtou-previous-", dir=os.path.dirname(path))
+            backup = os.path.join(backup_dir, os.path.basename(path))
+            try:
+                os.replace(path, backup)
+            except OSError:
+                os.rmdir(backup_dir)
+                raise
+            moved.append((path, backup))
+            # Catch a Maya process that loaded the image between the first check
+            # and the move, while the original name is no longer openable.
+            locked = _locked_sampler(backup)
+            if locked:
+                raise NativeInUseError(os.path.join(path, os.path.relpath(locked, backup)))
+        if staged_copy:
+            os.replace(staged_copy, plan.copy_dir)
+            new_copy = True
+        os.replace(staged_mod, plan.mod_path)
+    except (InstallError, OSError):
+        if new_copy:
+            os.replace(plan.copy_dir, staged_copy)
+        for path, backup in reversed(moved):
+            os.replace(backup, path)
+            os.rmdir(os.path.dirname(backup))
+        raise
+    for _, backup in moved:
+        shutil.rmtree(os.path.dirname(backup), ignore_errors=True)
 
 
 def opens_tool(command):
@@ -363,7 +551,7 @@ def stale_loaded_file(scripts_dir, modules=None):
     """
     modules = sys.modules if modules is None else modules
     loaded = [(name, getattr(modules.get(name), "__file__", None))
-              for name in (MODULE_NAME, PACKAGE_DIR)]
+              for name in (MODULE_NAME, PACKAGE_DIR, SAMPLER_MODULE)]
     loaded = [(name, path) for name, path in loaded if path]
     if not loaded:
         return None
@@ -437,6 +625,11 @@ def _message(plan, restart_file, shelf, removed):
     return "\n".join(lines)
 
 
+def _supports_current_host(cmds):
+    return (os.name == "nt" and struct.calcsize("P") == 8 and sys.version_info[:2] == (3, 10)
+            and cmds.about(apiVersion=True) // 10000 == MAYA_YEAR)
+
+
 def install_from_maya(root, delete_conflicts=False):
     """Install from a Maya session; called by install.mel. Returns the result.
 
@@ -455,10 +648,20 @@ def install_from_maya(root, delete_conflicts=False):
         else:
             print(message)
 
+    def blocked(error):
+        tell(str(error))
+        return {"installed": False, "error": str(error),
+                "restart_required": error.native_file}
+
     try:
+        if not _supports_current_host(cmds):
+            raise InstallError("需要 Windows 64 位版 Maya 2024。\n"
+                               "Maya 2024 for Windows (64-bit) is required.")
         app_dir, script_dirs, module_dirs = _maya_locations(cmds)
         plan = plan_install(root, os.path.join(app_dir, "modules"), script_dirs, module_dirs)
-    except InstallError as error:
+    except NativeInUseError as error:
+        return blocked(error)
+    except (InstallError, OSError) as error:
         tell(str(error))
         return {"installed": False, "error": str(error)}
 
@@ -480,7 +683,9 @@ def install_from_maya(root, delete_conflicts=False):
 
     try:
         removed = apply_install(plan)
-    except OSError as error:
+    except NativeInUseError as error:
+        return blocked(error)
+    except (InstallError, OSError) as error:
         message = "安装失败：{0}\nInstallation failed: {0}".format(error)
         tell(message)
         return {"installed": False, "error": message}

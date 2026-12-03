@@ -4,7 +4,7 @@
 """Maya timeline, playback range and playback cap helpers."""
 
 from .config import DEFAULT_PLAYBACK_CAP, PLAYBACK_CAP_CHOICES, PLAYBACK_CAP_OPTION_VAR
-from .mayaapi import cmds
+from .mayaapi import cmds, om, oma
 from .scene import require_maya
 
 
@@ -42,6 +42,16 @@ class MayaTimeline:
     def current_frame(self):
         require_maya()
         return cmds.currentTime(query=True)
+
+    def scene_rate(self):
+        require_maya()
+        return om.MTime(1.0, om.MTime.kSeconds).asUnits(om.MTime.uiUnit())
+
+    def sample_time(self):
+        require_maya()
+        unit = om.MTime.uiUnit()
+        return (oma.MAnimControl.currentTime().asUnits(unit),
+                om.MTime(1.0, om.MTime.kSeconds).asUnits(unit))
 
     def playback_range(self):
         require_maya()

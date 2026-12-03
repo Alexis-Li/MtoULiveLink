@@ -6,12 +6,15 @@ Automation test. Uses a disposable skinned scene, the real controller, capture,
 upload, cache files and transport, records every cached-playback outcome Unreal
 sent, and leaves through the real cached/realtime boundary. No production scene
 or preferences are saved.
+Set MTOU_MAYA_SCRIPTS to the packaged scripts directory when testing a release.
 """
 import argparse
 import hashlib
 import importlib.util
 import json
+import os
 import socket
+import sys
 import time
 import traceback
 from pathlib import Path
@@ -22,10 +25,7 @@ FIRST_FRAME = 1
 LAST_FRAME = 24
 VALUE_PER_FRAME = 10
 
-import pathlib
-import sys
-
-SCRIPTS = pathlib.Path(__file__).resolve().parents[1] / "scripts"
+SCRIPTS = Path(os.environ.get("MTOU_MAYA_SCRIPTS", Path(__file__).resolve().parents[1] / "scripts")).resolve()
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
@@ -53,7 +53,7 @@ def main():
     try:
         import maya.cmds as cmds
         fixture = json.loads(Path(args.fixture).read_text(encoding="utf-8-sig"))
-        script = Path(__file__).resolve().parents[1] / "scripts" / "MtoULiveLink.py"
+        script = SCRIPTS / "MtoULiveLink.py"
         spec = importlib.util.spec_from_file_location("MtoUInteractiveHost", str(script))
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
@@ -92,19 +92,11 @@ def main():
         # Every user-visible status the cached workflow publishes, so the
         # Unreal side can verify Maya's own wording per interactive state.
         presentation = []
-        set_text = controller._set_text
-        set_connected = controller._set_connected
 
-        def record_set_text(control, text):
-            presentation.append(text)
-            return set_text(control, text)
+        def record_presentation(snapshot):
+            presentation.extend((snapshot["status"], snapshot["cache_status"]))
 
-        def record_set_connected(connected, status):
-            presentation.append(status)
-            return set_connected(connected, status)
-
-        controller._set_text = record_set_text
-        controller._set_connected = record_set_connected
+        controller.subscribe(record_presentation)
 
         def pump_until(predicate, label, timeout=120):
             deadline = time.time() + timeout

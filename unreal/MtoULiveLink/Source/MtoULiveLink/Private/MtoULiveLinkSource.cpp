@@ -3,14 +3,13 @@
 // Licensed under the GPL with additional terms; see NOTICE.
 #include "MtoULiveLinkSource.h"
 
+#include "MtoUCacheMemory.h"
+
 #include "MtoULiveLinkActor.h"
 #include "MtoUCharacterComposition.h"
 #include "MtoULiveLinkBinding.h"
 #include "MtoUConnectionNegotiator.h"
-#include "MtoUPreviewRemapAsset.h"
 
-#include "Animation/AnimCurveTypes.h"
-#include "Animation/AttributesRuntime.h"
 #include "Animation/MorphTarget.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "CoreGlobals.h"
@@ -18,26 +17,79 @@
 #include "Engine/World.h"
 #include "HAL/PlatformProcess.h"
 #include "HAL/RunnableThread.h"
-#include "ILiveLinkClient.h"
 #include "IPAddress.h"
 #include "Misc/ScopeLock.h"
 #include "ReferenceSkeleton.h"
-#include "Roles/LiveLinkAnimationRole.h"
-#include "LiveLinkInstance.h"
-#include "LiveLinkSourceSettings.h"
 #include "SocketSubsystem.h"
 #include "Sockets.h"
 #include "UObject/UObjectIterator.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogMtoULiveLinkSource, Log, All);
 
+EMtoUPoseApplyResult FMtoUMeshPoseBinding::BuildBoneProjection(const FReferenceSkeleton& Skeleton,
+    const TMap<FName, int32>& CompositionBoneByName, TConstArrayView<int32> CompositionParents, FString& OutReason)
+{
+    CompositionBones.Reset(MeshBones.Num());
+    RefLocals.Reset(MeshBones.Num());
+    TMap<int32, int32> MeshToComposition;
+    MeshToComposition.Reserve(MeshBones.Num());
+    for (const FBoneIndexType MeshBone : MeshBones)
+    {
+        const int32 ParentBone = Skeleton.GetParentIndex(MeshBone);
+        const int32* ParentProjection = MeshToComposition.Find(ParentBone);
+        if (ParentBone != INDEX_NONE && !ParentProjection)
+        {
+            OutReason = TEXT("The display's required bones are missing a parent.");
+            return EMtoUPoseApplyResult::Retry;
+        }
+
+        const FName BoneName = Skeleton.GetBoneName(MeshBone);
+        const int32* CompositionBone = CompositionBoneByName.Find(BoneName);
+        const FTransform& RefLocal = Skeleton.GetRefBonePose()[MeshBone];
+        if (CompositionBone)
+        {
+            if ((ParentProjection && *ParentProjection == INDEX_NONE)
+                || CompositionParents[*CompositionBone] != (ParentProjection ? *ParentProjection : INDEX_NONE))
+            {
+                OutReason = FString::Printf(
+                    TEXT("Display bone '%s' has a different direct parent in the negotiated composition."),
+                    *BoneName.ToString());
+                return EMtoUPoseApplyResult::Rejected;
+            }
+        }
+        else
+        {
+            const FVector Scale = RefLocal.GetScale3D();
+            if (!RefLocal.IsValid() || Scale.X == 0.0 || Scale.Y == 0.0 || Scale.Z == 0.0)
+            {
+                OutReason = FString::Printf(
+                    TEXT("Display bone '%s' has an invalid reference transform or a zero scale axis."),
+                    *BoneName.ToString());
+                return EMtoUPoseApplyResult::Rejected;
+            }
+        }
+
+        const int32 ProjectionBone = CompositionBone ? *CompositionBone : INDEX_NONE;
+        MeshToComposition.Add(MeshBone, ProjectionBone);
+        CompositionBones.Add(ProjectionBone);
+        RefLocals.Add(RefLocal);
+    }
+    return EMtoUPoseApplyResult::Applied;
+}
+
+void FMtoUMeshPoseBinding::ProjectBones(TConstArrayView<FTransform> CompositionLocals,
+    TArray<FTransform>& OutLocals) const
+{
+    OutLocals.Reset(CompositionBones.Num());
+    for (int32 Index = 0; Index < CompositionBones.Num(); ++Index)
+    {
+        const int32 Bone = CompositionBones[Index];
+        OutLocals.Add(Bone == INDEX_NONE ? RefLocals[Index] : CompositionLocals[Bone]);
+    }
+}
+
 namespace
 {
-// Live Link frame metadata key carrying one linkage publication's generation.
-const FName MtoULinkageGenerationKey(TEXT("MtoU.LinkageGeneration"));
-
-// Generations are game-thread-only and do not repeat across reconnects or sources.
-uint64 GNextRealtimeGeneration = 0;
 constexpr double RealtimeRateWindowSeconds = 1.0;
 constexpr double StructuralRootEvidenceBudgetSeconds = 1.5;
 
@@ -81,7 +133,7 @@ void LogVersionRefusal(int32 MayaProtocolVersion, const FString& MayaPluginVersi
 
 namespace
 {
-constexpr int32 ReceiveBufferSize = 64 * 1024;
+constexpr int32 ReceiveBufferSize = MtoUCacheMemory::ReceiveChunkBytes;
 constexpr int32 IdleWaitMilliseconds = 5;
 constexpr int32 BindRetryMilliseconds = 100;
 
@@ -146,16 +198,6 @@ TAtomic<bool> GDeferStreamingSessionEndCleanup{false};
 // Test-only record of the actors that ask for a session end (see header).
 TFunction<void(const AMtoULiveLinkActor&)> GStreamingSessionEndProbe;
 #endif
-}
-
-FName MtoUSubjectNameForObject(const FString& ObjectId)
-{
-    // The primary keeps the subject every v9 and v10 display evaluates; the
-    // second object of a set publishes under its own name, so no display of
-    // one object can read the other's values.
-    return ObjectId == FMtoUObjectIds::Secondary
-        ? FName(TEXT("MtoU_Secondary"))
-        : FName(TEXT("MtoU_Character"));
 }
 
 TSharedPtr<FMtoULiveLinkSource> MtoUSetActiveSource(TSharedPtr<FMtoULiveLinkSource> Source)
@@ -235,22 +277,15 @@ FMtoULiveLinkSource::FMtoULiveLinkSource(uint16 InPort)
     : ConfiguredPort(InPort)
     , Status(TEXT("Starting listener..."))
 {
-    CacheSession.SetPublish([this](const FMtoUFrameMessage& Frame) -> bool
+    CacheSession.SetPublish([this](TConstArrayView<uint8> Payload)
     {
-        return PublishFrameOnGameThread(Frame);
+        return ApplyCachePoseOnGameThread(Payload);
     });
+    PoseDisplay.SetWorldTick([this] { TickDisplayOnGameThread(); });
     CacheSession.SetProgressSink(
         [this](int32 PlayId, int32 AppliedFrames)
     {
-        const uint64 SessionId = GameThreadSession;
-        if (SessionId == 0 || !IsSessionPublishableOnGameThread(SessionId))
-        {
-            return;
-        }
-        FMtoUOutgoing Reply;
-        Reply.SessionId = SessionId;
-        Reply.Packet = FMtoUProtocol::EncodeCacheProgress(PlayId, AppliedFrames);
-        OutgoingReplies.Enqueue(MoveTemp(Reply));
+        EnqueueControlReplyOnGameThread(GameThreadSession, FMtoUProtocol::EncodeCacheProgress(PlayId, AppliedFrames));
     });
     // The linkage session answers through the same ordered reply queue the
     // cache outcomes use, so one connection never interleaves two writers.
@@ -278,6 +313,11 @@ FMtoULiveLinkSource::FMtoULiveLinkSource(uint16 InPort)
         OutError = TEXT("Cached Playback holds the connection; return to realtime in Maya and wait for the cache to clear.");
         return false;
     };
+    LinkageSession.ReturnPreviewDisplay = [this]
+    {
+        ClearRealtimeApplications();
+        PoseDisplay.ReturnWriters();
+    };
     StartListener();
 }
 
@@ -293,6 +333,16 @@ bool FMtoULiveLinkSource::RequestLinkageEnter(int32 ModeRevision, FString& OutEr
     // Revalidate mode and revision AFTER queued peer controls, before starting
     // BeginTakeover. Draining from its guard would reenter an in-progress mode.
     LeavesTakenBeforeUpdate += DrainTimeControlsOnGameThread();
+    if (LinkageSession.GetSessionId() == 0)
+    {
+        return LinkageSession.RequestEnter(ModeRevision, OutError, OutCode);
+    }
+    if (!NegotiatedHello.bLinkage)
+    {
+        OutCode = TEXT("CAPABILITY_NOT_NEGOTIATED");
+        OutError = TEXT("This Maya connection does not support Preview Linkage.");
+        return false;
+    }
     {
         FScopeLock Lock(&RestartMutex);
         if (Restart.IsActive() || (Restart.Phase == FMtoURestartOperation::EPhase::Stopped
@@ -303,7 +353,12 @@ bool FMtoULiveLinkSource::RequestLinkageEnter(int32 ModeRevision, FString& OutEr
             return false;
         }
     }
-    return LinkageSession.RequestEnter(ModeRevision, OutError, OutCode);
+    if (!LinkageSession.RequestEnter(ModeRevision, OutError, OutCode))
+    {
+        return false;
+    }
+    ClearRealtimeApplications();
+    return true;
 }
 
 bool FMtoULiveLinkSource::RequestLinkageLeave(
@@ -349,7 +404,7 @@ TOptional<FMtoURealtimeMetrics> MtoUGetRealtimeMetrics(const AMtoULiveLinkActor&
 TOptional<FMtoURealtimeMetrics> FMtoULiveLinkSource::GetRealtimeMetrics(const AMtoULiveLinkActor& Actor) const
 {
     check(IsInGameThread());
-    if (!Actor.IsInLiveLinkSet()
+    if (!Actor.IsPoseDisplayActive()
         || !ParticipatingActors.ContainsByPredicate([&Actor](const TWeakObjectPtr<AMtoULiveLinkActor>& Participant)
             { return Participant.Get() == &Actor; }))
     {
@@ -363,7 +418,7 @@ TOptional<FMtoURealtimeMetrics> FMtoULiveLinkSource::GetSessionRealtimeMetrics()
     const FMtoUTimeControlView Time = GetTimeControlView();
     if (!Time.bConnected || Time.bTransitioning || Time.Authority != EMtoUTimeAuthority::Maya
         || !ParticipatingActors.ContainsByPredicate([](const TWeakObjectPtr<AMtoULiveLinkActor>& Participant)
-            { const AMtoULiveLinkActor* Actor = Participant.Get(); return Actor && Actor->IsInLiveLinkSet(); }))
+            { const AMtoULiveLinkActor* Actor = Participant.Get(); return Actor && Actor->IsPoseDisplayActive(); }))
     {
         return {};
     }
@@ -383,10 +438,17 @@ TOptional<FMtoURealtimeMetrics> FMtoULiveLinkSource::GetSessionRealtimeMetrics()
         RecentApplications.Num(), RecentEditorFrames.Num()};
 }
 
-void FMtoULiveLinkSource::ClearRealtimeApplications()
+void FMtoULiveLinkSource::ClearRealtimeApplications(TOptional<uint64> KeepFromOrder)
 {
-    FirstRealtimeGeneration = 0;
-    DisplayApplications.Reset();
+    PoseDisplay.ClearRealtime();
+    {
+        FScopeLock Lock(&PendingMutex);
+        if (PendingFrame.IsSet() && PendingFrame->SessionId == GameThreadSession
+            && (!KeepFromOrder.IsSet() || PendingFrame->PrecedingControlOrder < *KeepFromOrder))
+        {
+            PendingFrame.Reset();
+        }
+    }
     RecentApplications.Reset();
     ClearRealtimePeerMetrics();
 }
@@ -438,59 +500,6 @@ void FMtoULiveLinkSource::UpdateRealtimePeerMetrics(double Now)
     }
 }
 
-void FMtoULiveLinkSource::NoteRealtimeDisplayApplication(
-    USkeletalMeshComponent& Display, uint64 Generation, double StartedSeconds)
-{
-    check(IsInGameThread());
-    if (FirstRealtimeGeneration == 0 || Generation < FirstRealtimeGeneration
-        || Generation <= LastAppliedGeneration
-        || !ParticipatingActors.Contains(Cast<AMtoULiveLinkActor>(Display.GetOwner())))
-    {
-        return;
-    }
-
-    FDisplayApplication& Application = DisplayApplications.FindOrAdd(&Display);
-    if (Application.Generation >= Generation)
-    {
-        return;
-    }
-    Application = {Generation, StartedSeconds};
-
-    // The set counts once, when every animation display actually shows this
-    // generation. A newer evaluation can supersede any held, incomplete set.
-    double FirstStart = StartedSeconds;
-    const auto HasApplied = [&](USkeletalMeshComponent* Candidate)
-    {
-        const FDisplayApplication* Applied = Candidate ? DisplayApplications.Find(Candidate) : nullptr;
-        if (!Applied || !Candidate->IsRegistered() || Applied->Generation != Generation)
-        {
-            return false;
-        }
-        FirstStart = FMath::Min(FirstStart, Applied->StartedSeconds);
-        return true;
-    };
-    for (const FMtoUSessionObject& Object : SessionObjects)
-    {
-        const AMtoULiveLinkActor* Actor = Object.Actor.Get();
-        if (!Actor || !HasApplied(Actor->GetSkeletalMeshComponent()))
-        {
-            return;
-        }
-        for (const TObjectPtr<UMtoUCharacterPartComponent>& Part : Actor->GetCharacterPartComponents())
-        {
-            if (!HasApplied(Part.Get()))
-            {
-                return;
-            }
-        }
-    }
-    const double Now = FPlatformTime::Seconds();
-    LastAppliedGeneration = Generation;
-    RealtimeApplyTiming.Add(Now - FirstStart);
-    bHaveRealtimeApplySample = true;
-    RecentApplications.Add(Now);
-}
-
 FMtoULiveLinkSource::~FMtoULiveLinkSource()
 {
     StopListener();
@@ -527,6 +536,7 @@ bool FMtoULiveLinkSource::StartActorCachedPlayback(const AMtoULiveLinkActor& Act
     {
         return false;
     }
+    PendingCacheSeek.Reset();
     const FMtoUCacheTransition Transition = CacheSession.StartLocalPlayback();
     ApplyCacheTransitionOnGameThread(GameThreadSession, Transition);
     return Transition.bAccepted;
@@ -538,6 +548,7 @@ bool FMtoULiveLinkSource::StopActorCachedPlayback(const AMtoULiveLinkActor& Acto
     {
         return false;
     }
+    PendingCacheSeek.Reset();
     const FMtoUCacheTransition Transition = CacheSession.StopLocalPlayback();
     ApplyCacheTransitionOnGameThread(GameThreadSession, Transition);
     return Transition.bAccepted;
@@ -582,27 +593,16 @@ bool FMtoULiveLinkSource::SeekActorCachedPlayback(const AMtoULiveLinkActor& Acto
     }
     // A refused seek carries its reason in the session's error details, so the
     // actor row can prompt with the requested frame and the sampled range.
+    const FMtoUCachePlaybackView Cache = CacheSession.GetView();
+    if (SourceFrame >= Cache.StartFrame && SourceFrame <= Cache.EndFrame)
+    {
+        PendingCacheSeek = SourceFrame;
+        return true;
+    }
     const FMtoUCacheTransition Transition = CacheSession.SeekLocalPlayback(SourceFrame);
-    if (Transition.bAccepted)
-    {
-        // A corrected seek resolves the prior seek warning for this session.
-        {
-            FScopeLock Lock(&DiagnosticMutex);
-            if (LastDiagnostic.SessionId == GameThreadSession && LastDiagnostic.Source == TEXT("Cache")
-                && (LastDiagnostic.Code == TEXT("CACHE_SEEK_INVALID") || LastDiagnostic.Code == TEXT("CACHE_SEEK_FAILED")))
-            {
-                LastDiagnostic = {};
-                ++DiagnosticRevision;
-            }
-        }
-        ApplyCacheTransitionOnGameThread(GameThreadSession, Transition);
-    }
-    else if (!Transition.ErrorCode.IsEmpty())
-    {
-        RecordDiagnostic({GameThreadSession, Transition.ErrorCode, Transition.Details, {},
-            EMtoUDiagnosticSeverity::Warning, TEXT("Cache")});
-    }
-    return Transition.bAccepted;
+    RecordCacheSeekDiagnostic({GameThreadSession, Transition.ErrorCode, Transition.Details, {},
+        EMtoUDiagnosticSeverity::Warning, TEXT("Cache")});
+    return false;
 }
 
 bool FMtoULiveLinkSource::SetActorCachedLoop(const AMtoULiveLinkActor& Actor, bool bEnabled)
@@ -617,25 +617,6 @@ bool FMtoULiveLinkSource::SetActorCachedLoop(const AMtoULiveLinkActor& Actor, bo
         ApplyCacheTransitionOnGameThread(GameThreadSession, Transition);
     }
     return Transition.bAccepted;
-}
-
-void FMtoULiveLinkSource::ReceiveClient(ILiveLinkClient* InClient, FGuid InSourceGuid)
-{
-    check(IsInGameThread());
-    Client = InClient;
-    SourceGuid = InSourceGuid;
-    for (FMtoUSessionObject& Object : SessionObjects)
-    {
-        Object.SubjectKey = FLiveLinkSubjectKey(SourceGuid, MtoUSubjectNameForObject(Object.ObjectId));
-    }
-}
-
-void FMtoULiveLinkSource::InitializeSettings(ULiveLinkSourceSettings* Settings)
-{
-    if (Settings)
-    {
-        Settings->Mode = ELiveLinkSourceMode::Latest;
-    }
 }
 
 void FMtoULiveLinkSource::Update()
@@ -689,32 +670,6 @@ void FMtoULiveLinkSource::Update()
     }
     ReflectRestartOnGameThread();
     LeavesTaken += DrainTimeControlsOnGameThread();
-    TickCacheOnGameThread();
-
-    // A display of the set evaluates only its subject: a Sequencer restoring
-    // what a muted track saved before the takeover (an earlier anim instance
-    // with its evaluation stopped) would otherwise freeze it on an old frame.
-    // Only while the takeover holds the writers: once they are handed back,
-    // the restored animation owns the display again.
-    if (LinkageSession.GetView().bTakeoverHeld)
-    {
-        for (const TWeakObjectPtr<AMtoULiveLinkActor>& Actor : ParticipatingActors)
-        {
-            if (AMtoULiveLinkActor* Participant = Actor.Get())
-            {
-                if (const int32 Restored = Participant->RestoreLiveLinkEvaluation())
-                {
-                    UE_LOG(LogMtoULiveLinkSource, Log,
-                        TEXT("%s: %d display(s) evaluate the Live Link subject again."),
-                        *Participant->GetName(), Restored);
-                }
-            }
-        }
-    }
-
-    // Linkage intake and pump: the control messages and the staged pose groups
-    // follow the greeting, and the camera/time pump asks the editor for the
-    // current target on its bounded cadence.
     {
         // A confirmed removal of the second object runs before any group of
         // the old set is staged, so none of them is published any more.
@@ -725,17 +680,16 @@ void FMtoULiveLinkSource::Update()
             RemoveSecondaryObjectOnGameThread(RemovedObjectId, RemovalSetRevision);
         }
     }
-    IntakeLinkageGroupsOnGameThread();
-    // The editor is asked for the current target before published work is
-    // resolved, at once while a group waits for its commit: a pause, jump,
-    // cut or edit that happened since the group was published cancels it
-    // before any display commits it or any evidence confirms it.
-    LinkageSession.Tick(FPlatformTime::Seconds(), PendingApplication.IsSet());
-    CommitLinkageGroupOnGameThread();
-    HoldLinkageDisplaysOnGameThread(
-        LinkageSession.GetView().Mode == TEXT("linkage")
-        || PendingApplication.IsSet()
-        || !RestoreGeneration.IsEmpty());
+    LinkageSession.Tick(FPlatformTime::Seconds(), HeldLinkagePose.IsSet());
+    if (SessionObjects.IsEmpty())
+    {
+        FMtoUPendingPoseGroup Abandoned;
+        while (PendingPoseGroups.Dequeue(Abandoned))
+        {
+            QueuedLinkagePoses.DecrementExchange();
+            ReleaseLinkageControl();
+        }
+    }
     // The worker reads this mirror to refuse cache work and live frames that
     // contradict the current time authority.
     bWorkerLinkageActive.Store(LinkageSession.GetView().Mode == TEXT("linkage"));
@@ -768,44 +722,25 @@ void FMtoULiveLinkSource::Update()
     }
     TrimRealtimeRateWindow(RecentEditorFrames, Now);
     TrimRealtimeRateWindow(RecentApplications, Now);
-    if (FirstRealtimeGeneration != 0 && (!CacheSession.AcceptsLiveFrames() || bWorkerLinkageActive.Load()))
+    const FMtoULinkageView Linkage = LinkageSession.GetView();
+    const bool bCurrentlyRealtime = IsSessionPublishableOnGameThread(GameThreadSession)
+        && CacheSession.AcceptsLiveFrames() && Linkage.Mode == TEXT("realtime") && !Linkage.bTransitioning;
+    if (bRealtimeDisplayAllowed != bCurrentlyRealtime)
     {
-        ClearRealtimeApplications();
-    }
-    if (CacheSession.AcceptsLiveFrames())
-    {
-        PublishLatestFrameOnGameThread();
-    }
-    else
-    {
-        FScopeLock Lock(&PendingMutex);
-        if (PendingFrame.IsSet() && PendingFrame->SessionId == GameThreadSession)
+        bRealtimeDisplayAllowed = bCurrentlyRealtime;
+        if (!bCurrentlyRealtime)
         {
-            PendingFrame.Reset();
+            if (CacheSession.AcceptsLiveFrames())
+            {
+                ClearRealtimeApplications();
+            }
+            else
+            {
+                ClearRealtimeApplications(DrainedTimeControlOrder + 1);
+            }
         }
     }
     UpdateRealtimePeerMetrics(Now);
-}
-
-bool FMtoULiveLinkSource::IsSourceStillValid() const
-{
-    return bSourceValid.Load();
-}
-
-bool FMtoULiveLinkSource::RequestSourceShutdown()
-{
-    StopListener();
-    return true;
-}
-
-FText FMtoULiveLinkSource::GetSourceType() const
-{
-    return FText::FromString(TEXT("MtoU_LiveLink"));
-}
-
-FText FMtoULiveLinkSource::GetSourceMachineName() const
-{
-    return FText::FromString(TEXT("127.0.0.1"));
 }
 
 FText FMtoULiveLinkSource::GetSourceStatus() const
@@ -836,17 +771,29 @@ bool FMtoULiveLinkSource::StartListener()
         SetStatus(Error);
         return false;
     }
+    ControlTicker = FTSTicker::GetCoreTicker().AddTicker(
+        FTickerDelegate::CreateLambda([this](float)
+        {
+            Update();
+            return true;
+        }));
     return true;
 }
 
 void FMtoULiveLinkSource::Stop()
 {
-    StopRestart(TEXT("SUBJECT_CHANGED"), TEXT("The Live Link Source stopped."));
+    StopRestart(TEXT("SUBJECT_CHANGED"), TEXT("The MtoU listener stopped."));
     bStopRequested.Store(true);
 }
 
 void FMtoULiveLinkSource::StopListener()
 {
+    check(IsInGameThread());
+    if (ControlTicker.IsValid())
+    {
+        FTSTicker::RemoveTicker(ControlTicker);
+        ControlTicker.Reset();
+    }
     Stop();
     if (Thread)
     {
@@ -871,7 +818,8 @@ void FMtoULiveLinkSource::StopListener()
         }
         EndedSession = 0;
         CacheSession.EndSession();
-        HoldLinkageDisplaysOnGameThread(false);
+        PendingCacheSeek.Reset();
+        HeldLinkagePose.Reset();
         ReflectRestartOnGameThread();
     }
 }
@@ -1115,14 +1063,17 @@ void FMtoULiveLinkSource::EndStreamingSessionOnGameThread(uint64 SessionId, bool
     TArray<TWeakObjectPtr<AMtoULiveLinkActor>> Released;
     if (bNegotiated)
     {
-        HoldLinkageDisplaysOnGameThread(false);
-        RestoreGeneration.Reset();
-        PendingApplication.Reset();
+        PoseDisplay.End();
+        bRealtimeDisplayAllowed = false;
+        PendingCacheSeek.Reset();
+        HeldLinkagePose.Reset();
+        RejectedCacheUploadId = 0;
+        NegotiatedHello = {};
         for (FMtoUSessionObject& Object : SessionObjects)
         {
             Released.AddUnique(Object.Actor);
             ReleaseSessionObjectOnGameThread(
-                Object, EMtoUConnectionState::Disconnected, !bListenerStopped, EndReason);
+                Object, EMtoUConnectionState::Disconnected, EndReason);
         }
         // An actor whose object was refused or is not negotiated yet took part
         // too: it leaves the connection the same way.
@@ -1133,7 +1084,6 @@ void FMtoULiveLinkSource::EndStreamingSessionOnGameThread(uint64 SessionId, bool
                 if (!Released.Contains(Participant))
                 {
                     Released.Add(Participant);
-                    Actor->ReleaseLiveLinkSubject();
                     Actor->ReapplyDisplayTarget();
                     const FString Detail = EndReason.RawDetails.IsEmpty() ? EndReason.RawMessage : EndReason.RawDetails;
                     Actor->SetConnectionState(EMtoUConnectionState::Disconnected, Detail, EndReason.Code);
@@ -1142,7 +1092,6 @@ void FMtoULiveLinkSource::EndStreamingSessionOnGameThread(uint64 SessionId, bool
             }
         }
         ClearRealtimeApplications();
-        LastAppliedGeneration = 0;
         RealtimeRetargetTiming = {};
         RealtimeApplyTiming = {};
         RecentEditorFrames.Reset();
@@ -1201,7 +1150,7 @@ int32 FMtoULiveLinkSource::GetQueuedCacheFrameCount() const
 #if WITH_DEV_AUTOMATION_TESTS
 int32 FMtoULiveLinkSource::GetQueuedControlMessageCount() const
 {
-    return QueuedLinkageControls.Load();
+    return CacheCommands.GetPendingControlCount();
 }
 
 int32 FMtoULiveLinkSource::GetPendingLeaveCount() const
@@ -1279,6 +1228,8 @@ uint32 FMtoULiveLinkSource::Run()
         return 0;
     }
     FSocket* ClientSocket = nullptr;
+    FSocket* RefusedSocket = nullptr;
+    double RefusedSocketDeadline = 0.0;
 
     TSharedRef<FInternetAddr> BoundAddress = SocketSubsystem->CreateInternetAddr();
     ListenSocket->GetAddress(*BoundAddress);
@@ -1298,22 +1249,22 @@ uint32 FMtoULiveLinkSource::Run()
     int32 WorkerInitsExpected = 0;
     int32 WorkerInitsReceived = 0;
     bool bReady = false;
-    int32 WorkerExpectedBoneCount = 0;
-    int32 WorkerExpectedCurveCount = 0;
-    // The negotiated counts of every object of the set beside the primary;
-    // a frame of another set is dropped against them.
-    TMap<FString, FIntPoint> WorkerObjectCounts;
+    TArray<FMtoUPoseRowIdentity, TInlineAllocator<2>> WorkerRows;
+    int32 WorkerSetRevision = 0;
+    int32 WorkerSpaceRevision = 0;
+    FMtoUHelloMessage WorkerHello;
     FMtoUFrameDecoder Decoder;
     // Upload identity observed at intake; frame/end commands are stamped with
     // it so a rejected, superseded, or cleared upload can be cancelled as a
     // unit and can never affect a newer attempt.
     int32 WorkerCacheUploadId = 0;
+    int32 WorkerLastSeenCacheUploadId = 0;
     bool bWorkerCacheUploadRejected = false;
     int32 WorkerLastSeenClearId = 0;
     // One raw (never parsed) cache_frame held while the Game Thread drains
     // the bounded intake queue; the sender experiences TCP backpressure
     // until then, so queued parsed ownership stays inside the budget.
-    TOptional<TArray<uint8>> HeldCacheFrame;
+    TOptional<FMtoUPendingPoseGroup> HeldCacheFrame;
 
     auto SendStoppedRestart = [&]()
     {
@@ -1386,6 +1337,7 @@ uint32 FMtoULiveLinkSource::Run()
     {
         HeldCacheFrame.Reset();
         WorkerCacheUploadId = 0;
+        WorkerLastSeenCacheUploadId = 0;
         bWorkerCacheUploadRejected = false;
         WorkerLastSeenClearId = 0;
         // Undelivered linkage intake belongs to the dead session, but the
@@ -1438,9 +1390,11 @@ uint32 FMtoULiveLinkSource::Run()
         WorkerInitsExpected = 0;
         WorkerInitsReceived = 0;
         bReady = false;
-        WorkerExpectedBoneCount = 0;
-        WorkerExpectedCurveCount = 0;
-        WorkerObjectCounts.Reset();
+        WorkerRows.Reset();
+        WorkerSetRevision = 0;
+        WorkerSpaceRevision = 0;
+        WorkerHello = {};
+
         Decoder = FMtoUFrameDecoder();
         if (!bStopRequested.Load())
         {
@@ -1473,119 +1427,81 @@ uint32 FMtoULiveLinkSource::Run()
         }
     };
 
-    // Bounded linkage intake: the frozen control queue is enforced before a
-    // message gains a queue slot, so a peer that never lets the game thread
-    // drain is refused instead of backlogged (CanAdmitLinkageControl).
-
-    // Bounded admission enqueue: the producer never blocks the loop for
-    // control messages, and a pre-admitted frame is always accepted. Only a
-    // shutdown request can abort intake, which keeps disconnect, clear,
-    // Editor shutdown, and worker teardown deadlock-free.
     auto EnqueueCacheCommand = [&](FMtoUCacheCommand Command) -> bool
     {
         Command.SessionId = ActiveSession;
-        if (Command.Kind == FMtoUCacheCommand::EKind::Frame
-            || Command.Kind == FMtoUCacheCommand::EKind::End)
+        if (Command.Kind == FMtoUCacheCommand::EKind::End)
         {
             Command.UploadId = WorkerCacheUploadId;
         }
+        const uint64 Order = ++NextTimeControlOrder;
+        Command.IntakeOrder = Order;
+        int32 ControlCount = 0;
+        bool bEnqueued;
         {
             FScopeLock Lock(&PendingMutex);
             if (CurrentWorkerSession != ActiveSession)
             {
-                return true;
+                return false;
+            }
+            bEnqueued = CacheCommands.TryEnqueue(MoveTemp(Command), &ControlCount);
+            if (bEnqueued)
+            {
+                PublishedTimeControlOrder.Store(Order);
             }
         }
-        const uint64 Order = ++NextTimeControlOrder;
-        Command.IntakeOrder = Order;
-        const bool bEnqueued = CacheCommands.Produce(
-            MoveTemp(Command),
-            [this, ActiveSession]()
-            {
-                // Frames never reach this wait (CanAdmitFrame pre-gates them
-                // through the non-blocking HeldCacheFrame path), so only a
-                // control-message flood can block here; shutdown or a session
-                // swap releases it so teardown and disconnect stay responsive.
-                if (bStopRequested.Load())
-                {
-                    return true;
-                }
-                {
-                    FScopeLock Lock(&RestartMutex);
-                    ExpireRestartLocked();
-                    if (Restart.Phase == FMtoURestartOperation::EPhase::Stopped
-                        && Restart.ActiveSession == ActiveSession) { return true; }
-                }
-                FScopeLock Lock(&PendingMutex);
-                return CurrentWorkerSession != ActiveSession;
-            });
         if (!bEnqueued)
+        {
+            // The only producer pre-admits frames before transferring them.
+            // Closing on control overflow releases both hosts' cache authority
+            // even when the refused control was enter, end, or clear.
+            SendErrorAndDisconnect(TEXT("RESOURCE_LIMIT"), TEXT("The incoming cache control queue is full."));
+            return false;
+        }
+        if (ControlCount > 0)
+        {
+            NoteQueuePeak(IncomingControlPeak, ControlCount);
+        }
+        return true;
+    };
+
+    auto RefuseCapability = [&](const FString& Capability)
+    {
+        RecordDiagnostic({ActiveSession, TEXT("CAPABILITY_NOT_NEGOTIATED"),
+            TEXT("Capability not negotiated"), Capability, EMtoUDiagnosticSeverity::Warning, TEXT("Connection")});
+        if (!SendWorkerPacket(*ClientSocket, FMtoUProtocol::EncodeError(
+                TEXT("CAPABILITY_NOT_NEGOTIATED"), TEXT("Capability not negotiated"), Capability)))
         {
             MarkDisconnected();
         }
-        else
-        {
-            PublishedTimeControlOrder.Store(Order);
-        }
-        return bEnqueued;
     };
-
-    // Parse-and-intake one cache_frame payload. Returns false when decoding
-    // must stop: a disconnect, or a backpressure hold that keeps the raw
-    // payload (never its parsed form) until the Game Thread drains.
-    auto HandleCacheFrame = [&](TArray<uint8>&& Payload) -> bool
+    const auto Allows = [&](const FString& Capability)
     {
-        if (bWorkerCacheUploadRejected)
+        if (Capability == TEXT("cache")) { return WorkerHello.bCache; }
+        if (Capability == TEXT("linkage")) { return WorkerHello.bLinkage; }
+        if (Capability == TEXT("model")) { return WorkerHello.bModel; }
+        if (Capability == TEXT("realtime_metrics")) { return WorkerHello.bRealtimeMetrics; }
+        if (Capability == TEXT("linkage_end_ack")) { return WorkerHello.bLinkageEndAck; }
+        return true; // Unknown extensions are skipped.
+    };
+    auto HandleCacheFrame = [&](FMtoUPendingPoseGroup&& Pose)
+    {
+        if (bWorkerCacheUploadRejected && Pose.Packet.UploadId == WorkerCacheUploadId)
         {
             return true;
         }
-        if (!CacheCommands.CanAdmitFrame(Payload.Num()))
+        if (!CacheCommands.CanAdmitFrame(Pose.Payload.Num()))
         {
-            HeldCacheFrame = MoveTemp(Payload);
+            HeldCacheFrame = MoveTemp(Pose);
             return false;
         }
         FMtoUCacheCommand Command;
         Command.Kind = FMtoUCacheCommand::EKind::Frame;
-        Command.EncodedBytes = Payload.Num();
-        FString CacheError;
-        FString ErrorCode = TEXT("INVALID_MESSAGE");
-        const bool bShapeValid = FMtoUProtocol::ParseCacheFrame(
-            Payload,
-            WorkerExpectedBoneCount,
-            WorkerExpectedCurveCount,
-            Command.Index,
-            Command.Frame,
-            CacheError,
-            &ErrorCode);
-        // A negative index follows the production cache-session rejection
-        // path: the stable code is echoed by the session itself while it
-        // atomically discards the partial upload, and the negotiated
-        // connection stays open.
-        if (!bShapeValid && ErrorCode == TEXT("CACHE_FRAME_INDEX_INVALID"))
-        {
-            bWorkerCacheUploadRejected = true;
-            CacheCommands.CancelUpload(ActiveSession, WorkerCacheUploadId);
-            return EnqueueCacheCommand(MoveTemp(Command));
-        }
-        if (!bShapeValid && ErrorCode == TEXT("CACHE_FRAME_CONTENTS_INVALID"))
-        {
-            // The cardinality check ran before parsed-frame allocation. Carry
-            // one tiny control rejection to the Game Thread, then poison this
-            // intake identity so pipelined frame/end data is dropped raw.
-            bWorkerCacheUploadRejected = true;
-            CacheCommands.CancelUpload(ActiveSession, WorkerCacheUploadId);
-            Command.Kind = FMtoUCacheCommand::EKind::Reject;
-            Command.UploadId = WorkerCacheUploadId;
-            Command.ErrorCode = ErrorCode;
-            Command.ErrorDetails = FString::Printf(
-                TEXT("Cached frame %d: %s"), Command.Index, *CacheError);
-            return EnqueueCacheCommand(MoveTemp(Command));
-        }
-        if (!bShapeValid)
-        {
-            SendErrorAndDisconnect(TEXT("INVALID_MESSAGE"), CacheError);
-            return false;
-        }
+        Command.EncodedBytes = Pose.Payload.Num();
+        Command.UploadId = Pose.Packet.UploadId;
+        Command.Index = Pose.Packet.CacheIndex <= MAX_int32 ? static_cast<int32>(Pose.Packet.CacheIndex) : INDEX_NONE;
+        Command.PosePacket = MoveTemp(Pose.Packet);
+        Command.PosePayload = MoveTemp(Pose.Payload);
         return EnqueueCacheCommand(MoveTemp(Command));
     };
 
@@ -1655,14 +1571,33 @@ uint32 FMtoULiveLinkSource::Run()
         // socket again. Replies, termination, and shutdown keep being served
         // on every pass while a frame is held.
         if (HeldCacheFrame.IsSet()
-            && CacheCommands.CanAdmitFrame(HeldCacheFrame.GetValue().Num()))
+            && CacheCommands.CanAdmitFrame(HeldCacheFrame->Payload.Num()))
         {
-            TArray<uint8> Retry = MoveTemp(HeldCacheFrame.GetValue());
+            FMtoUPendingPoseGroup Retry = MoveTemp(HeldCacheFrame.GetValue());
             HeldCacheFrame.Reset();
             bDidWork = true;
             HandleCacheFrame(MoveTemp(Retry));
         }
 
+        if (RefusedSocket)
+        {
+            // The peer may have immediately sent hello. Keep the read side
+            // alive briefly so closing an unread Windows socket cannot
+            // replace the already sent refusal with a reset.
+            if (FPlatformTime::Seconds() >= RefusedSocketDeadline)
+            {
+                CloseSocket(*SocketSubsystem, RefusedSocket);
+            }
+            else if (RefusedSocket->Wait(ESocketWaitConditions::WaitForRead, FTimespan::Zero()))
+            {
+                uint8 Discard[ReceiveBufferSize];
+                int32 Read = 0;
+                if (!RefusedSocket->Recv(Discard, UE_ARRAY_COUNT(Discard), Read) || Read <= 0)
+                {
+                    CloseSocket(*SocketSubsystem, RefusedSocket);
+                }
+            }
+        }
         bool bPendingConnection = false;
         if (ListenSocket->HasPendingConnection(bPendingConnection) && bPendingConnection)
         {
@@ -1685,8 +1620,17 @@ uint32 FMtoULiveLinkSource::Run()
                         TEXT("MtoU_LiveLink already has a Maya client."), {},
                         EMtoUDiagnosticSeverity::Warning, TEXT("Connection")};
                     RecordDiagnostic(Refusal, true);
-                    SendWorkerPacket(*Accepted, FMtoUProtocol::EncodeError(Refusal.Code, Refusal.RawMessage));
-                    CloseSocket(*SocketSubsystem, Accepted);
+                    if (SendWorkerPacket(*Accepted, FMtoUProtocol::EncodeError(Refusal.Code, Refusal.RawMessage))
+                        && Accepted->Shutdown(ESocketShutdownMode::Write))
+                    {
+                        CloseSocket(*SocketSubsystem, RefusedSocket);
+                        RefusedSocket = Accepted;
+                        RefusedSocketDeadline = FPlatformTime::Seconds() + 0.25;
+                    }
+                    else
+                    {
+                        CloseSocket(*SocketSubsystem, Accepted);
+                    }
                 }
                 else
                 {
@@ -1698,7 +1642,7 @@ uint32 FMtoULiveLinkSource::Run()
                     WorkerInitsExpected = 0;
                     WorkerInitsReceived = 0;
                     bReady = false;
-                    WorkerObjectCounts.Reset();
+                    WorkerRows.Reset();
                     Decoder = FMtoUFrameDecoder();
                     {
                         FScopeLock RestartLock(&RestartMutex);
@@ -1758,17 +1702,9 @@ uint32 FMtoULiveLinkSource::Run()
                 }
                 if (Reply.bReady)
                 {
-                    if (Reply.ReadyObjectId.IsEmpty()
-                        || Reply.ReadyObjectId == FMtoUObjectIds::Character)
-                    {
-                        WorkerExpectedBoneCount = Reply.ExpectedBoneCount;
-                        WorkerExpectedCurveCount = Reply.ExpectedCurveCount;
-                    }
-                    else
-                    {
-                        WorkerObjectCounts.Add(Reply.ReadyObjectId,
-                            FIntPoint(Reply.ExpectedBoneCount, Reply.ExpectedCurveCount));
-                    }
+                    WorkerRows.Add(Reply.ReadyRow);
+                    WorkerSetRevision = Reply.SetRevision;
+                    WorkerSpaceRevision = Reply.SpaceRevision;
                     // Frames stream only once every object of the set is ready.
                     if (Reply.bSetComplete)
                     {
@@ -1793,7 +1729,8 @@ uint32 FMtoULiveLinkSource::Run()
                 {
                     // Maya hears the new set with this packet; its later
                     // frames carry the primary only.
-                    WorkerObjectCounts.Remove(Reply.RemovedObjectId);
+                    WorkerRows.SetNum(1);
+                    WorkerSetRevision = Reply.SetRevision;
                 }
             }
             if (ClientSocket && bReady && bRealtimeMetricsOffered)
@@ -1825,38 +1762,47 @@ uint32 FMtoULiveLinkSource::Run()
         // parsed ownership on Unreal's side. Reply delivery, termination
         // requests, and shutdown checks above still run every pass, so no
         // disconnect, clear, Editor shutdown, or teardown can wedge here.
-        if (ClientSocket && !HeldCacheFrame.IsSet())
+        if (!HeldCacheFrame.IsSet())
         {
-            uint8 ReceiveBuffer[ReceiveBufferSize];
-            int32 Read = 0;
-            if (!ClientSocket->Recv(ReceiveBuffer, ReceiveBufferSize, Read))
+            if (ClientSocket)
             {
-                const ESocketErrors SocketError = SocketSubsystem->GetLastErrorCode();
-                if (SocketError != SE_NO_ERROR && SocketError != SE_EWOULDBLOCK)
-                {
-                    TransportDetails = FString::Printf(TEXT("Socket receive failed: %s"),
-                        SocketSubsystem->GetSocketError(SocketError));
-                }
-                bDidWork = true;
-                MarkDisconnected();
-            }
-            else
-            {
-                if (Read > 0)
-                {
-                    bDidWork = true;
-                    Decoder.Append(ReceiveBuffer, Read);
-                }
-                // Drain complete messages whenever any exist, not only when
-                // fresh bytes arrive: messages already buffered behind a
-                // released backpressure hold must keep flowing immediately.
-                while (ClientSocket)
+                // Drain complete buffered messages before another socket read.
+                // Releasing a held frame might free only one slot per pass; taking
+                // another 64 KiB first would let unread bytes grow on every pass.
+                bool bReadSocket = false;
+                while (ClientSocket && !HeldCacheFrame.IsSet())
                 {
                     TArray<uint8> Payload;
                     FString Error;
                     const EMtoUDecodeResult Result = Decoder.Pop(Payload, Error);
                     if (Result == EMtoUDecodeResult::NeedMore)
                     {
+                        if (bReadSocket || !ClientSocket->Wait(ESocketWaitConditions::WaitForRead, FTimespan::Zero()))
+                        {
+                            break;
+                        }
+                        bReadSocket = true;
+                        uint8 ReceiveBuffer[ReceiveBufferSize];
+                        int32 Read = 0;
+                        const bool bReceived = ClientSocket->Recv(ReceiveBuffer, ReceiveBufferSize, Read);
+                        if (bReceived && Read > 0)
+                        {
+                            bDidWork = true;
+                            Decoder.Append(ReceiveBuffer, Read);
+                            continue;
+                        }
+                        if (bReceived || SocketSubsystem->GetLastErrorCode() != SE_EWOULDBLOCK)
+                        {
+                            bDidWork = true;
+                            if (Decoder.HasBufferedBytes())
+                            {
+                                SendErrorAndDisconnect(TEXT("INVALID_MESSAGE"), TEXT("The peer ended a partial framed message."));
+                            }
+                            else
+                            {
+                                MarkDisconnected();
+                            }
+                        }
                         break;
                     }
                     if (Result == EMtoUDecodeResult::Error)
@@ -1866,6 +1812,95 @@ uint32 FMtoULiveLinkSource::Run()
                     }
 
                     const double ParseStart = FPlatformTime::Seconds();
+                    if (MtoUPoseWire::HasMagic(Payload))
+                    {
+                        FMtoUPendingPoseGroup Pose;
+                        if (!MtoUPoseWire::Inspect(Payload, Pose.Packet, Error))
+                        {
+                            SendErrorAndDisconnect(TEXT("INVALID_MESSAGE"), Error);
+                            break;
+                        }
+                        if (!bHelloReplySent)
+                        {
+                            SendErrorAndDisconnect(TEXT("INVALID_MESSAGE"), TEXT("A greeting must precede pose data."));
+                            break;
+                        }
+                        if ((Pose.Packet.Kind == EMtoUPoseKind::Cache && !WorkerHello.bCache)
+                            || (Pose.Packet.Kind == EMtoUPoseKind::Linkage && !WorkerHello.bLinkage))
+                        {
+                            RefuseCapability(Pose.Packet.Kind == EMtoUPoseKind::Cache ? TEXT("cache") : TEXT("linkage"));
+                            continue;
+                        }
+                        if (!bReady)
+                        {
+                            SendErrorAndDisconnect(TEXT("INVALID_MESSAGE"), TEXT("A pose arrived before the complete set was Ready."));
+                            break;
+                        }
+                        if (IsRestartBlocked(ActiveSession))
+                        {
+                            continue;
+                        }
+                        Pose.SessionId = ActiveSession;
+                        Pose.Payload = MoveTemp(Payload);
+                        if (Pose.Packet.Kind == EMtoUPoseKind::Cache)
+                        {
+                            if (!HandleCacheFrame(MoveTemp(Pose))) { break; }
+                        }
+                        else if (Pose.Packet.Kind == EMtoUPoseKind::Linkage)
+                        {
+                            if (QueuedLinkagePoses.Load() >= FMtoUProtocol::MaxPendingCameraTargets
+                                || !TryAdmitLinkageControl())
+                            {
+                                const FString Message = TEXT("The linkage pose queue is full.");
+                                RecordDiagnostic({ActiveSession, TEXT("RESOURCE_LIMIT"), Message, {},
+                                    EMtoUDiagnosticSeverity::Warning, TEXT("Linkage")});
+                                if (!SendWorkerPacket(*ClientSocket, FMtoUProtocol::EncodeError(
+                                        TEXT("RESOURCE_LIMIT"), Message, {}, INDEX_NONE, INDEX_NONE,
+                                        ESendErrorKind::Failure, Pose.Packet.Linkage.EvalId, Pose.Packet.Linkage.SampleSerial)))
+                                {
+                                    MarkDisconnected();
+                                }
+                                continue;
+                            }
+                            QueuedLinkagePoses.IncrementExchange();
+                            PendingPoseGroups.Enqueue(MoveTemp(Pose));
+                        }
+                        else
+                        {
+                            FMtoUPoseIntake Intake;
+                            Intake.SessionId = static_cast<int32>(ActiveSession);
+                            Intake.SetRevision = WorkerSetRevision;
+                            Intake.SpaceRevision = WorkerSpaceRevision;
+                            Intake.Objects = WorkerRows;
+                            FMtoUPoseRejection Rejection;
+                            if (!MtoUPoseWire::ValidateIdentity(Pose.Packet, Intake, Rejection))
+                            {
+                                if (Rejection.bClose)
+                                {
+                                    SendErrorAndDisconnect(Rejection.Code, Rejection.Detail);
+                                    break;
+                                }
+                                continue;
+                            }
+                            if (bWorkerLinkageActive.Load())
+                            {
+                                if (!bWorkerLinkageAwaitingPeer.Load() && WorkerLinkageLeavesPending.Load() == 0)
+                                {
+                                    SendLinkageError(TEXT("MODE_CONFLICT"),
+                                        TEXT("Unreal owns the sequence time while linkage is active."));
+                                }
+                                continue;
+                            }
+                            FScopeLock Lock(&PendingMutex);
+                            if (CurrentWorkerSession == ActiveSession)
+                            {
+                                RealtimeParseTiming.Add(FPlatformTime::Seconds() - ParseStart);
+                                Pose.PrecedingControlOrder = NextTimeControlOrder;
+                                PendingFrame = MoveTemp(Pose);
+                            }
+                        }
+                        continue;
+                    }
                     FString MessageType;
                     {
                         FString TypeError;
@@ -1876,18 +1911,76 @@ uint32 FMtoULiveLinkSource::Run()
                         }
                     }
 
-                    // Version pairing precedes connection and time-authority
-                    // gates. Keep the parsed frame for realtime below; other
-                    // parse errors still follow those gates' existing rules.
-                    FMtoUFrameMessage Frame;
-                    FString FrameErrorCode;
-                    const bool bFrameParsed = MessageType == TEXT("frame")
-                        && FMtoUProtocol::ParseFrame(Payload, Frame, Error, &FrameErrorCode);
-                    if (MessageType == TEXT("frame") && !bFrameParsed
-                        && FrameErrorCode == TEXT("PROTOCOL_VERSION_MISMATCH"))
+                    if (!FMtoUProtocol::IsDefinedMessageType(MessageType))
                     {
-                        SendErrorAndDisconnect(FrameErrorCode, Error);
+                        SendErrorAndDisconnect(TEXT("INVALID_MESSAGE"), FMtoUProtocol::UndefinedTypeError(MessageType));
                         break;
+                    }
+                    if (MessageType == TEXT("error"))
+                    {
+                        FString Message, Details;
+                        if (!bHelloReplySent || !FMtoUProtocol::ParseCapabilityDiagnostic(Payload, Message, Details, Error))
+                        {
+                            SendErrorAndDisconnect(TEXT("INVALID_MESSAGE"), TEXT("Unexpected error from Maya."));
+                            break;
+                        }
+                        RecordDiagnostic({ActiveSession, TEXT("CAPABILITY_NOT_NEGOTIATED"), Message,
+                            Details, EMtoUDiagnosticSeverity::Warning, TEXT("Connection")});
+                        continue;
+                    }
+                    if (MessageType == TEXT("extension"))
+                    {
+                        FString Capability;
+                        FMtoULinkageEndAck EndAck;
+                        if (!bHelloReplySent || !FMtoUProtocol::ParseExtension(Payload, Capability, Error, &EndAck))
+                        {
+                            SendErrorAndDisconnect(TEXT("INVALID_MESSAGE"),
+                                Error.IsEmpty() ? TEXT("Extension arrived before hello_ack.") : Error);
+                            break;
+                        }
+                        if (!Allows(Capability))
+                        {
+                            RefuseCapability(Capability);
+                        }
+                        else if (EndAck.SessionId > 0)
+                        {
+                            if (!bReady || EndAck.SessionId != static_cast<int32>(ActiveSession))
+                            {
+                                SendLinkageError(TEXT("INVALID_MESSAGE"), TEXT("end_ack names no current linkage session."));
+                            }
+                            else if (!TryAdmitLinkageControl())
+                            {
+                                SendLinkageError(TEXT("RESOURCE_LIMIT"), TEXT("The linkage control queue is full."));
+                                break;
+                            }
+                            else
+                            {
+                                const uint64 Order = ++NextTimeControlOrder;
+                                FMtoUPendingLinkageControl Control;
+                                Control.Kind = FMtoUPendingLinkageControl::EKind::EndAck;
+                                Control.IntakeOrder = Order;
+                                Control.EndAck = EndAck;
+                                PendingLinkageControls.Enqueue(MoveTemp(Control));
+                                PublishedTimeControlOrder.Store(Order);
+                            }
+                        }
+                        continue;
+                    }
+                    if (bHelloReplySent)
+                    {
+                        const FString Capability = MessageType.StartsWith(TEXT("cache_")) ? TEXT("cache")
+                            : (MessageType == TEXT("mode") || MessageType == TEXT("leave_linkage")) ? TEXT("linkage")
+                            : FString();
+                        if (!Capability.IsEmpty() && !Allows(Capability))
+                        {
+                            if (!FMtoUProtocol::ValidateOptionalControlShape(Payload, MessageType, Error))
+                            {
+                                SendErrorAndDisconnect(TEXT("INVALID_MESSAGE"), Error);
+                                break;
+                            }
+                            RefuseCapability(Capability);
+                            continue;
+                        }
                     }
 
                     if (MessageType == TEXT("restart_request") || MessageType == TEXT("restart_prepared")
@@ -1958,31 +2051,33 @@ uint32 FMtoULiveLinkSource::Run()
                             FString HelloErrorCode;
                             if (!FMtoUProtocol::ParseHello(Payload, Hello, HelloError, &HelloErrorCode))
                             {
+                                NotePanelMayaVersion(ActiveSession, Hello.PluginVersion);
                                 if (HelloErrorCode == TEXT("PROTOCOL_VERSION_MISMATCH"))
                                 {
-                                    NotePanelMayaVersion(ActiveSession, Hello.PluginVersion);
                                     LogVersionRefusal(Hello.Version, Hello.PluginVersion);
                                 }
                                 SendErrorAndDisconnect(HelloErrorCode, HelloError);
                                 break;
                             }
-                            if (!CanAdmitLinkageControl())
+                            if (bHelloReceived)
+                            {
+                                SendErrorAndDisconnect(TEXT("INVALID_MESSAGE"), TEXT("Only one hello is permitted per connection."));
+                                break;
+                            }
+                            if (!TryAdmitLinkageControl())
                             {
                                 SendLinkageError(
                                     TEXT("RESOURCE_LIMIT"),
                                     TEXT("The linkage control queue is full."));
                                 break;
                             }
-                            if (!bHelloReceived)
-                            {
-                                bRealtimeMetricsOffered = Hello.bRealtimeMetrics;
-                                NotePanelMayaVersion(ActiveSession, Hello.PluginVersion);
-                            }
+                            WorkerHello = Hello;
+                            bRealtimeMetricsOffered = WorkerHello.bRealtimeMetrics;
+                            NotePanelMayaVersion(ActiveSession, Hello.PluginVersion);
                             bHelloReceived = true;
                             FMtoUPendingHello Pending;
                             Pending.SessionId = ActiveSession;
                             Pending.Message = MoveTemp(Hello);
-                            AdmitLinkageControl();
                             PendingHellos.Enqueue(MoveTemp(Pending));
                             continue;
                         }
@@ -1998,10 +2093,15 @@ uint32 FMtoULiveLinkSource::Run()
                             SendErrorAndDisconnect(ErrorCode, Error);
                             break;
                         }
-                        if (!bHelloReceived)
+                        if (!bHelloReplySent)
                         {
-                            SendErrorAndDisconnect(TEXT("INVALID_MESSAGE"), TEXT("A hello with maya_subject_id must precede init; update both components together."));
+                            SendErrorAndDisconnect(TEXT("INVALID_MESSAGE"), TEXT("A hello_ack must precede init; update both components together."));
                             break;
+                        }
+                        if (Init.Workflow == FMtoUWorkflows::Model && !WorkerHello.bModel)
+                        {
+                            RefuseCapability(TEXT("model"));
+                            continue;
                         }
                         // The first init declares the set; one init follows
                         // per object before any other message.
@@ -2023,47 +2123,9 @@ uint32 FMtoULiveLinkSource::Run()
                         break;
                     }
 
-                    // A type the protocol does not define, a retired one
-                    // included, is refused whatever state the connection is
-                    // in; the mode and set checks below see only defined
-                    // types, so none of them can answer it with a code that
-                    // keeps the connection.
-                    if (!FMtoUProtocol::IsDefinedMessageType(MessageType))
+                    if (WorkerRows.Num() > 1 && MessageType.StartsWith(TEXT("cache_")))
                     {
-                        SendErrorAndDisconnect(
-                            TEXT("INVALID_MESSAGE"),
-                            FMtoUProtocol::UndefinedTypeError(MessageType));
-                        break;
-                    }
-
-                    // Exactly one host owns time in each mode: while linkage
-                    // is active, cache work and live frames contradict the
-                    // authority statement and are refused with their code.
-                    if (bWorkerLinkageActive.Load()
-                        && (bWorkerLinkageAwaitingPeer.Load() || WorkerLinkageLeavesPending.Load() > 0)
-                        && MessageType == TEXT("frame"))
-                    {
-                        // Maya has not seen the transition Unreal started yet,
-                        // or Maya left linkage and the game thread has not
-                        // applied the exit yet; frames in flight are dropped,
-                        // not refused. Maya's sampling timer sends the next.
-                        continue;
-                    }
-                    if (bWorkerLinkageActive.Load()
-                        && (MessageType == TEXT("frame")
-                            || MessageType.StartsWith(TEXT("cache_"))))
-                    {
-                        SendLinkageError(
-                            TEXT("MODE_CONFLICT"),
-                            TEXT("Unreal owns the sequence time while linkage is active."));
-                        continue;
-                    }
-                    // Cached Playback keeps the single-character contract: a
-                    // two-object set is refused before any cache state exists.
-                    if (!WorkerObjectCounts.IsEmpty() && MessageType.StartsWith(TEXT("cache_")))
-                    {
-                        SendLinkageError(
-                            TEXT("OBJECT_SET_UNSUPPORTED"),
+                        SendLinkageError(TEXT("OBJECT_SET_UNSUPPORTED"),
                             TEXT("Cached Playback supports one character; remove the second object first."));
                         continue;
                     }
@@ -2075,13 +2137,6 @@ uint32 FMtoULiveLinkSource::Run()
                         // Linkage control work happens on the game thread
                         // because it mutates the takeover and the published
                         // pose; the worker only parses and stages it.
-                        if (!CanAdmitLinkageControl())
-                        {
-                            SendLinkageError(
-                                TEXT("RESOURCE_LIMIT"),
-                                TEXT("The linkage control queue is full."));
-                            break;
-                        }
                         FMtoUPendingLinkageControl Control;
                         FString LinkageError;
                         FString LinkageErrorCode = TEXT("INVALID_MESSAGE");
@@ -2115,6 +2170,13 @@ uint32 FMtoULiveLinkSource::Run()
                             SendLinkageError(LinkageErrorCode, LinkageError);
                             continue;
                         }
+                        if (!TryAdmitLinkageControl())
+                        {
+                            SendLinkageError(
+                                TEXT("RESOURCE_LIMIT"),
+                                TEXT("The linkage control queue is full."));
+                            break;
+                        }
                         if (Control.Kind == FMtoUPendingLinkageControl::EKind::LeaveLinkage)
                         {
                             // Counted before it is visible to the game thread,
@@ -2123,53 +2185,8 @@ uint32 FMtoULiveLinkSource::Run()
                         }
                         const uint64 Order = ++NextTimeControlOrder;
                         Control.IntakeOrder = Order;
-                        AdmitLinkageControl();
                         PendingLinkageControls.Enqueue(MoveTemp(Control));
                         PublishedTimeControlOrder.Store(Order);
-                        continue;
-                    }
-                    if (MessageType == TEXT("group"))
-                    {
-                        // The group budget meters the whole message, so the
-                        // encoded size is checked before any staging.
-                        if (!CanAdmitLinkageControl())
-                        {
-                            SendLinkageError(
-                                TEXT("RESOURCE_LIMIT"),
-                                TEXT("The linkage control queue is full."));
-                            break;
-                        }
-                        FMtoUPendingPoseGroup Pending;
-                        Pending.SessionId = ActiveSession;
-                        FString GroupError;
-                        FString GroupErrorCode = TEXT("INVALID_MESSAGE");
-                        if (!FMtoUProtocol::ParseGroup(
-                                Payload, Payload.Num(), Pending.Message, GroupError, &GroupErrorCode))
-                        {
-                            // An oversized group is refused with the frozen
-                            // code and keeps the last complete display; a
-                            // malformed one is structurally invalid.
-                            if (GroupErrorCode == TEXT("RESOURCE_LIMIT"))
-                            {
-                                SendLinkageError(TEXT("RESOURCE_LIMIT"), GroupError);
-                                continue;
-                            }
-                            SendErrorAndDisconnect(GroupErrorCode, GroupError);
-                            break;
-                        }
-                        AdmitLinkageControl();
-                        PendingPoseGroups.Enqueue(MoveTemp(Pending));
-                        continue;
-                    }
-                    if (MessageType == TEXT("cache_frame"))
-                    {
-                        // Admission happens before parsing: a held frame
-                        // never gains parsed-queue ownership beyond the
-                        // frozen budget.
-                        if (!HandleCacheFrame(MoveTemp(Payload)))
-                        {
-                            break;
-                        }
                         continue;
                     }
                     if (MessageType == TEXT("cache_enter")
@@ -2192,15 +2209,16 @@ uint32 FMtoULiveLinkSource::Run()
                             // reject without closing so Maya can recapture.
                             if (!bShapeValid && ErrorCode != TEXT("INVALID_MESSAGE"))
                             {
-                                // A structurally valid begin always switches
-                                // intake identity. If later metadata fails,
-                                // poison that identity so already-pipelined
-                                // frame/end messages cannot inherit the prior
-                                // upload or gain parsed queue ownership.
-                                WorkerCacheUploadId = Command.Begin.UploadId;
-                                bWorkerCacheUploadRejected = true;
-                                CacheCommands.CancelUpload(
-                                    ActiveSession, WorkerCacheUploadId);
+                                // Only a new attempt can replace the intake
+                                // identity. Its pipelined frames/end belong to
+                                // the rejected attempt, not the ready cache.
+                                if (Command.Begin.UploadId > WorkerLastSeenCacheUploadId
+                                    && Command.Begin.UploadId > WorkerCacheUploadId)
+                                {
+                                    WorkerCacheUploadId = Command.Begin.UploadId;
+                                    WorkerLastSeenCacheUploadId = WorkerCacheUploadId;
+                                    bWorkerCacheUploadRejected = true;
+                                }
                                 bDidWork = true;
                                 RecordDiagnostic({ActiveSession, ErrorCode, CacheError, {},
                                     EMtoUDiagnosticSeverity::Error, TEXT("Cache")});
@@ -2211,12 +2229,20 @@ uint32 FMtoULiveLinkSource::Run()
                                         Command.Begin.UploadId));
                                 continue;
                             }
-                            if (bShapeValid)
+                            if (bShapeValid && Command.Begin.UploadId > WorkerLastSeenCacheUploadId)
                             {
                                 // Later frame/end commands carry this upload
                                 // identity for wholesale cancellation.
                                 WorkerCacheUploadId = Command.Begin.UploadId;
+                                WorkerLastSeenCacheUploadId = WorkerCacheUploadId;
                                 bWorkerCacheUploadRejected = false;
+                            }
+                            else if (bShapeValid)
+                            {
+                                Command.ErrorCode = TEXT("CACHE_METADATA_INVALID");
+                                Command.ErrorDetails = FString::Printf(TEXT("upload_id %d must increase within"
+                                    " the streaming session (last seen %d)."), Command.Begin.UploadId,
+                                    WorkerLastSeenCacheUploadId);
                             }
                         }
                         else
@@ -2234,15 +2260,15 @@ uint32 FMtoULiveLinkSource::Run()
                     }
                     if (MessageType == TEXT("cache_end"))
                     {
-                        if (bWorkerCacheUploadRejected)
-                        {
-                            continue;
-                        }
                         FString CacheError;
                         if (!FMtoUProtocol::ParseCacheEnd(Payload, CacheError))
                         {
                             SendErrorAndDisconnect(TEXT("INVALID_MESSAGE"), CacheError);
                             break;
+                        }
+                        if (bWorkerCacheUploadRejected)
+                        {
+                            continue;
                         }
                         FMtoUCacheCommand Command;
                         Command.Kind = FMtoUCacheCommand::EKind::End;
@@ -2269,45 +2295,9 @@ uint32 FMtoULiveLinkSource::Run()
                         continue;
                     }
 
-                    bool bStructuralError = true;
-                    if (!bFrameParsed)
-                    {
-                        if (MessageType != TEXT("frame"))
-                        {
-                            // Other defined types that cannot arrive here
-                            // retain the parser's structural error response.
-                            FMtoUProtocol::ParseFrame(Payload, Frame, Error, &FrameErrorCode);
-                        }
-                        SendErrorAndDisconnect(FrameErrorCode, Error);
-                        break;
-                    }
-                    if (!FMtoUProtocol::ValidateFrame(
-                            Frame,
-                            WorkerExpectedBoneCount,
-                            WorkerExpectedCurveCount,
-                            Error,
-                            bStructuralError,
-                            &WorkerObjectCounts))
-                    {
-                        if (bStructuralError)
-                        {
-                            SendErrorAndDisconnect(TEXT("INVALID_MESSAGE"), Error);
-                            break;
-                        }
-                        UE_LOG(LogMtoULiveLinkSource, Warning, TEXT("Dropped frame: %s"), *Error);
-                        RecordDiagnostic({ActiveSession, TEXT("FRAME_DROPPED"), TEXT("A live frame was dropped."), Error,
-                            EMtoUDiagnosticSeverity::Warning, TEXT("Connection")});
-                        SetStatus(FString::Printf(TEXT("Dropped frame: %s"), *Error));
-                        continue;
-                    }
-
-                    const double ParseSeconds = FPlatformTime::Seconds() - ParseStart;
-                    {
-                        FScopeLock Lock(&PendingMutex);
-                        RealtimeParseTiming.Add(ParseSeconds);
-                        PendingFrame = FMtoUPendingFrame{ActiveSession, MoveTemp(Frame)};
-                    }
-                    SetStatus(TEXT("Connected to Maya"));
+                    SendErrorAndDisconnect(TEXT("INVALID_MESSAGE"),
+                        FString::Printf(TEXT("Message type '%s' is not allowed in this phase."), *MessageType));
+                    break;
                 }
             }
         }
@@ -2320,6 +2310,7 @@ uint32 FMtoULiveLinkSource::Run()
 
     SendStoppedRestart();
     MarkDisconnected();
+    CloseSocket(*SocketSubsystem, RefusedSocket);
     CloseSocket(*SocketSubsystem, ListenSocket);
     return 0;
 }
@@ -2354,12 +2345,9 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
         // names the same set, in its order.
         if (!SessionObjects.IsEmpty())
         {
-            NotePanelObjectsChanged(SessionId);
+            EnqueueErrorOnGameThread(TEXT("INVALID_MESSAGE"), TEXT("The primary object was initialized more than once."));
+            return false;
         }
-        SessionObjects.Reset();
-        ParticipatingActors.Reset();
-        PendingApplication.Reset();
-        RestoreGeneration.Reset();
         SetObjects = Message.SetObjects;
         StructuralRootEvidenceDeadline = FPlatformTime::Seconds() + StructuralRootEvidenceBudgetSeconds;
     }
@@ -2610,12 +2598,6 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
         return false;
     }
 
-    if (!Client || !SourceGuid.IsValid())
-    {
-        EnqueueErrorOnGameThread(
-            TEXT("INTERNAL_ERROR"), TEXT("The Unreal Live Link client is unavailable."));
-        return false;
-    }
     if (!IsCurrentSession(SessionId) || IsRestartBlocked(SessionId) || !ValidateSubjectsOnGameThread())
     {
         return false;
@@ -2624,7 +2606,6 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
     FMtoUSessionObject Object;
     Object.ObjectId = Message.ObjectId;
     Object.Workflow = Message.Workflow;
-    Object.SubjectKey = FLiveLinkSubjectKey(SourceGuid, MtoUSubjectNameForObject(Message.ObjectId));
     Object.Actor = Actor;
     Object.bPairedAtNegotiation = Pairing != nullptr;
     Object.ExpectedBoneCount = Message.Bones.Num();
@@ -2641,58 +2622,70 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
     {
         LinkageSession.NegotiateObject(Message.ObjectId);
     }
-    Object.SourceBoneIndices.Init(INDEX_NONE, Required.GetNum());
+    TArray<int32> Parents;
+    Parents.Reserve(Message.Bones.Num());
+    for (const FMtoUDescriptionBone& Bone : Message.Bones)
+    {
+        Parents.Add(Bone.ParentIndex);
+    }
+    FMtoUPoseMathFailure Failure;
+    if (!Object.SourceBinding.Build(Message.SourceBind, Parents, Failure))
+    {
+        const FString Details = FString::Printf(TEXT("Bone %d: %s"), Failure.BoneIndex, *Failure.Detail);
+        Actor->SetConnectionState(EMtoUConnectionState::Error, Details, TEXT("BIND_POSE_INVALID"));
+        EnqueueErrorOnGameThread(TEXT("BIND_POSE_INVALID"), TEXT("The Maya bind pose is invalid."), Details);
+        return false;
+    }
+    Object.SourceBoneByComposition.Init(INDEX_NONE, Required.GetNum());
     for (int32 MayaIndex = 0; MayaIndex < Outcome.TargetBoneIndices.Num(); ++MayaIndex)
     {
         const int32 TargetIndex = Outcome.TargetBoneIndices[MayaIndex];
-        if (TargetIndex != INDEX_NONE) { Object.SourceBoneIndices[TargetIndex] = MayaIndex; }
+        if (TargetIndex != INDEX_NONE)
+        {
+            Object.SourceBoneByComposition[TargetIndex] = MayaIndex;
+        }
     }
-    Object.SourceBindLocalPose.Reset(Required.GetNum());
-    Object.TargetRefLocalPose = Required.GetRefBonePose();
-    Object.BoneParents.Reset(Required.GetNum());
+    TArray<int32> RequiredParents;
+    RequiredParents.Reserve(Required.GetNum());
     for (int32 Index = 0; Index < Required.GetNum(); ++Index)
     {
-        Object.SourceBindLocalPose.Add(Message.SourceBindLocalPose[Object.SourceBoneIndices[Index]]);
-        Object.BoneParents.Add(Required.GetParentIndex(Index));
+        Object.CompositionBoneByName.Add(Required.GetBoneName(Index), Index);
+        RequiredParents.Add(Required.GetParentIndex(Index));
+    }
+    // Bone-only comparison still receives the complete manifest.
+    const bool bBoneOnlySession = bModelWorkflow && !Message.bBlendshapesEnabled;
+    const TConstArrayView<int32> AcceptedCurveIndices = bBoneOnlySession
+        ? TConstArrayView<int32>() : TConstArrayView<int32>(Outcome.AcceptedCurveIndices);
+    // Freeze one target reference for the character. All display meshes reuse
+    // the same evaluated local transform for every bone in this composition.
+    if (!Object.CompositionBinding.Build(Object.SourceBinding, Required.GetRefBonePose(), RequiredParents,
+            Object.SourceBoneByComposition, AcceptedCurveIndices, Object.ExpectedCurveCount, Failure))
+    {
+        const FString Details = FString::Printf(TEXT("Bone %d: %s"), Failure.BoneIndex, *Failure.Detail);
+        Actor->SetConnectionState(EMtoUConnectionState::Error, Details, TEXT("BIND_POSE_INVALID"));
+        EnqueueErrorOnGameThread(TEXT("BIND_POSE_INVALID"), TEXT("The Unreal reference pose is invalid."), Details);
+        return false;
     }
     if (CharacterSpace.Mode == EMtoUCharacterSpace::LevelWorld)
     {
         TArray<FMtoUWeightedBoneReference> Evidence;
         if (Composition.CollectStructuralRootEvidence(bModelWorkflow ? Mesh : nullptr, Evidence))
         {
-            Object.StructuralRootCorrection = FMtoUProtocol::FindStructuralRootCorrection(
-                Object.SourceBindLocalPose, Object.TargetRefLocalPose[0], Object.BoneParents, Evidence,
+            for (FMtoUWeightedBoneReference& Bone : Evidence)
+            {
+                Bone.BoneIndex = Object.SourceBoneByComposition[Bone.BoneIndex];
+            }
+            Object.StructuralRootCorrection = MtoUFindPoseStructuralRootCorrection(
+                Object.SourceBinding, Required.GetRefBonePose()[0], Evidence,
                 [this, &Composition](FMtoUStructuralRootImportEvidence& Import)
                 {
                     return Composition.ReadStructuralRootImportEvidence(StructuralRootEvidenceDeadline, Import);
                 });
         }
     }
-    // A bone-only session streams no Morph values at all. StaticData, the
-    // ready reply, and the per-frame accepted indices must all agree on the
-    // empty accepted set even though Maya still sends the full curve manifest.
-    const bool bBoneOnlySession = bModelWorkflow && !Message.bBlendshapesEnabled;
-    Object.AcceptedCurveIndices = bBoneOnlySession
-        ? TArray<int32>()
-        : Outcome.AcceptedCurveIndices;
     Object.AcceptedCurveNames = bBoneOnlySession
         ? TArray<FName>()
         : Outcome.AcceptedCurveNames;
-    Message.Bones = Target.Bones;
-    Object.ExpectedPrimaryMesh = Mesh;
-    for (int32 PartIndex = 1; PartIndex < Composition.Parts.Num(); ++PartIndex)
-    {
-        const FMtoUCharacterPartResolution& Part = Composition.Parts[PartIndex];
-        if (Part.bEnabled && Part.Mesh)
-        {
-            Object.ExpectedDisplayParts.Add({Part.PartId, Part.Mesh, Part.Name});
-        }
-    }
-    Object.TargetBoneNames.Reserve(Target.Bones.Num());
-    for (const FMtoUDescriptionBone& Bone : Target.Bones)
-    {
-        Object.TargetBoneNames.Add(Bone.Name);
-    }
     Object.NegotiatedState = bBoneOnlySession
         ? EMtoUConnectionState::ConnectedBoneOnly
         : bPartialMorphCoverage
@@ -2732,13 +2725,6 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
             Warning.RawDetails += FString::Join(Outcome.BoneNameMappings, TEXT("\n"));
         }
     }
-    Client->PushSubjectStaticData_AnyThread(
-        Object.SubjectKey,
-        ULiveLinkAnimationRole::StaticClass(),
-        FMtoUProtocol::MakeStaticData(
-            Message,
-            bBoneOnlySession ? TArray<FName>() : Outcome.AcceptedCurveNames));
-
     FMtoUOutgoing Reply;
     Reply.SessionId = SessionId;
     Reply.Packet = FMtoUProtocol::EncodeReady(
@@ -2754,10 +2740,12 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
         NegotiatedSetRevision,
         CharacterSpace.Revision,
         Pinned->InstanceId);
-    Reply.ExpectedBoneCount = Object.ExpectedBoneCount;
-    Reply.ExpectedCurveCount = Object.ExpectedCurveCount;
+    Reply.ReadyRow = {static_cast<uint32>(SessionObjects.Num()),
+        static_cast<uint32>(Object.NegotiatedRevision), static_cast<uint32>(Object.ExpectedBoneCount),
+        static_cast<uint32>(Object.ExpectedCurveCount)};
+    Reply.SetRevision = NegotiatedSetRevision;
+    Reply.SpaceRevision = CharacterSpace.Revision;
     Reply.bReady = true;
-    Reply.ReadyObjectId = Message.ObjectId;
     SessionObjects.Add(MoveTemp(Object));
     NotePanelObjectsChanged(SessionId);
     Reply.bSetComplete = SessionObjects.Num() == SetObjects.Num();
@@ -2794,8 +2782,6 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
         for (const FMtoUSessionObject& Negotiated : SessionObjects)
         {
             AMtoULiveLinkActor* TargetActor = Negotiated.Actor.Get();
-            TargetActor->SetDisplayCharacterSpace(CharacterSpace.Mode);
-            TargetActor->SetLiveLinkSubject(Negotiated.SubjectKey.SubjectName);
             if (Negotiated.Workflow == FMtoUWorkflows::Model)
             {
                 TargetActor->ShowGeneratedPreview(Negotiated.NegotiatedState == EMtoUConnectionState::ConnectedBoneOnly);
@@ -2804,6 +2790,18 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
             {
                 TargetActor->ShowDriverMesh();
             }
+        }
+        const TArray<FMtoUDisplayObject> Displays = GetDisplayObjects();
+        if (!Actor->GetWorld() || !PoseDisplay.Begin(
+                *Actor->GetWorld(), SessionId, ++DisplayEpoch, CharacterSpace.Mode, Displays))
+        {
+            EnqueueErrorOnGameThread(TEXT("TARGET_UNKNOWN"), TEXT("The complete display set could not be prepared."));
+            return false;
+        }
+        bRealtimeDisplayAllowed = true;
+        for (const FMtoUSessionObject& Negotiated : SessionObjects)
+        {
+            AMtoULiveLinkActor* TargetActor = Negotiated.Actor.Get();
             const FMtoUDiagnosticRecord& ObjectWarning = Negotiated.NegotiationWarning;
             if (bAutomaticNegotiation)
             {
@@ -2843,6 +2841,7 @@ void FMtoULiveLinkSource::DrainLinkageHellosOnGameThread()
             {
                 // Duplicate greetings cannot renegotiate a capability.
                 Hello.Message.bRealtimeMetrics = RealtimeMetricsSession == Hello.SessionId;
+                Hello.Message.bLinkageEndAck = NegotiatedHello.bLinkageEndAck;
                 LinkageSession.NoteHello(Hello.Message, SourceInstanceId);
             }
             else
@@ -2943,6 +2942,7 @@ void FMtoULiveLinkSource::DrainLinkageHellosOnGameThread()
         }
 
         GreetedSession = Hello.SessionId;
+        NegotiatedHello = Hello.Message;
         RealtimeMetricsSession = Hello.Message.bRealtimeMetrics ? Hello.SessionId : 0;
         if (LinkageSession.GetSessionId() != static_cast<int32>(Hello.SessionId))
         { LinkageSession.BeginSession(static_cast<int32>(Hello.SessionId)); }
@@ -2990,6 +2990,7 @@ int32 FMtoULiveLinkSource::DrainTimeControlsOnGameThread()
             }
         }
     }
+    DrainedTimeControlOrder = ThroughOrder;
     return LeavesDrained;
 }
 
@@ -3008,6 +3009,9 @@ void FMtoULiveLinkSource::HandleLinkageControlOnGameThread(const FMtoUPendingLin
         break;
     case FMtoUPendingLinkageControl::EKind::RemoveObject:
         SessionId = Control.RemoveObject.SessionId;
+        break;
+    case FMtoUPendingLinkageControl::EKind::EndAck:
+        SessionId = Control.EndAck.SessionId;
         break;
     }
     if (SessionId == INDEX_NONE || SessionId < 1
@@ -3030,101 +3034,427 @@ void FMtoULiveLinkSource::HandleLinkageControlOnGameThread(const FMtoUPendingLin
     case FMtoUPendingLinkageControl::EKind::RemoveObject:
         LinkageSession.NoteRemoveObject(Control.RemoveObject);
         break;
+    case FMtoUPendingLinkageControl::EKind::EndAck:
+        if (LinkageSession.NoteEndAck(Control.EndAck))
+        {
+            // A valid frame after the ACK may already be in the latest slot.
+            // Keep it and purge only frames that preceded the ACK on the wire.
+            ClearRealtimeApplications(Control.IntakeOrder);
+        }
+        break;
     }
 }
 
-void FMtoULiveLinkSource::IntakeLinkageGroupsOnGameThread()
+TArray<FMtoUDisplayObject> FMtoULiveLinkSource::GetDisplayObjects() const
 {
-    check(IsInGameThread());
-    const double NowSeconds = FPlatformTime::Seconds();
-    FMtoUPendingPoseGroup Pending;
-    while (PendingPoseGroups.Dequeue(Pending))
+    TArray<FMtoUDisplayObject> Objects;
+    Objects.Reserve(SessionObjects.Num());
+    for (const FMtoUSessionObject& Object : SessionObjects)
     {
-        ReleaseLinkageControl();
-        if (Pending.SessionId == 0 || !IsSessionActiveOnGameThread(Pending.SessionId))
-        {
-            continue;
-        }
-        if (LinkageSession.GetSessionId() != static_cast<int32>(Pending.SessionId))
-        {
-            LinkageSession.BeginSession(static_cast<int32>(Pending.SessionId));
-        }
-        LinkageSession.StagePoseGroup(Pending.Message, NowSeconds);
+        Objects.Add({Object.Actor, {Object.ObjectId, Object.NegotiatedRevision}});
     }
+    return Objects;
+}
+
+FMtoUDisplayGroup FMtoULiveLinkSource::MakeDisplayGroup(const FMtoUPosePacket& Packet)
+{
+    FMtoUDisplayGroup Group;
+    Group.Session = GameThreadSession;
+    Group.Epoch = DisplayEpoch;
+    Group.Generation = ++DisplayGeneration;
+    Group.SampleTime = Packet.MayaFrame;
+    Group.SceneFps = Packet.SceneFps;
+    for (const FMtoUSessionObject& Object : SessionObjects)
+    {
+        Group.Rows.Add({Object.ObjectId, Object.NegotiatedRevision});
+    }
+    return Group;
+}
+
+#if WITH_DEV_AUTOMATION_TESTS
+const FMtoUAppliedDisplayGroup* FMtoULiveLinkSource::GetLastDisplayedSampleForTest(const FString& ObjectId) const
+{
+    const FMtoUAppliedDisplayGroup* Applied = PoseDisplay.GetLastApplied();
+    return Applied && Applied->Group.Rows.ContainsByPredicate([&ObjectId](const FMtoUDisplayRow& Row)
+        { return Row.ObjectId == ObjectId; }) ? Applied : nullptr;
+}
+#endif
+
+void FMtoULiveLinkSource::RejectPoseOnGameThread(const FMtoUPosePacket& Packet,
+    const FMtoUPoseRejection& Rejection)
+{
+    if (!Rejection.Code)
+    {
+        return;
+    }
+    if (Rejection.bClose)
+    {
+        EnqueueErrorOnGameThread(Rejection.Code, Rejection.Detail);
+        return;
+    }
+    if (Packet.Kind == EMtoUPoseKind::Linkage)
+    {
+        LinkageSession.RejectPose(Rejection);
+        return;
+    }
+    if (Packet.Kind == EMtoUPoseKind::Cache)
+    {
+        if (Rejection.bDiscardUpload && CacheSession.GetActiveUploadId() == Rejection.UploadId)
+        {
+            RejectedCacheUploadId = Rejection.UploadId;
+            CacheCommands.CancelUpload(GameThreadSession, Rejection.UploadId);
+            FMtoUCacheCommand Rejected;
+            Rejected.Kind = FMtoUCacheCommand::EKind::Reject;
+            Rejected.UploadId = Rejection.UploadId;
+            Rejected.ErrorCode = Rejection.Code;
+            Rejected.ErrorDetails = Rejection.Detail;
+            ApplyCacheTransitionOnGameThread(GameThreadSession, CacheSession.HandleCommand(Rejected));
+        }
+        else
+        {
+            EnqueueControlReplyOnGameThread(GameThreadSession, FMtoUProtocol::EncodeError(
+                Rejection.Code, Rejection.Detail, Rejection.Detail, Rejection.UploadId));
+        }
+        return;
+    }
+    RecordDiagnostic({GameThreadSession, TEXT("FRAME_DROPPED"), TEXT("A live frame was dropped."),
+        Rejection.Detail, EMtoUDiagnosticSeverity::Warning, TEXT("Connection")});
+}
+
+bool FMtoULiveLinkSource::AdmitPoseOnGameThread(const FMtoUPosePacket& Packet)
+{
+    TArray<FMtoUPoseRowIdentity, TInlineAllocator<2>> Rows;
+    for (const FMtoUSessionObject& Object : SessionObjects)
+    {
+        Rows.Add({static_cast<uint32>(Rows.Num()), static_cast<uint32>(Object.NegotiatedRevision),
+            static_cast<uint32>(Object.ExpectedBoneCount), static_cast<uint32>(Object.ExpectedCurveCount)});
+    }
+    const FMtoULinkageView Linkage = LinkageSession.GetView();
+    const TOptional<FMtoUPoseCacheIntake> Cache = CacheSession.GetPoseIntake();
+    FMtoUPoseIntake Intake;
+    Intake.SessionId = static_cast<int32>(GameThreadSession);
+    Intake.SetRevision = NegotiatedSetRevision;
+    Intake.SpaceRevision = LinkageSession.GetCharacterSpace().Revision;
+    Intake.Objects = Rows;
+    Intake.bCacheNegotiated = NegotiatedHello.bCache;
+    Intake.bLinkageNegotiated = NegotiatedHello.bLinkage;
+    Intake.bLinkageActive = Linkage.Mode == TEXT("linkage");
+    Intake.bModeTransitioning = Linkage.bTransitioning;
+    Intake.ModeRevision = LinkageSession.GetModeRevision();
+    Intake.IssuedEvalId = LinkageSession.GetIssuedEvalId();
+    Intake.Cache = Cache.IsSet() ? &Cache.GetValue() : nullptr;
+    Intake.RejectedCacheUploadId = RejectedCacheUploadId;
+    FMtoUPoseRejection Rejection;
+    if (!MtoUPoseWire::ValidateIdentity(Packet, Intake, Rejection))
+    {
+        RejectPoseOnGameThread(Packet, Rejection);
+        return false;
+    }
+    return true;
+}
+
+bool FMtoULiveLinkSource::DecodePoseOnGameThread(TConstArrayView<uint8> Payload, const FMtoUPosePacket& Packet,
+    FMtoUDecodedPose& OutPose)
+{
+    FMtoUPoseRejection Rejection;
+    if (!MtoUPoseWire::Decode(Payload, Packet, OutPose, Rejection))
+    {
+        RejectPoseOnGameThread(Packet, Rejection);
+        return false;
+    }
+    return true;
+}
+
+EMtoUPoseApplyResult FMtoULiveLinkSource::PrepareDisplayPoses(const FMtoUPosePacket& Packet,
+    const FMtoUDecodedPose& Decoded, TConstArrayView<FMtoUDisplayTarget> Targets,
+    TArray<FMtoUDisplayPose>& OutPoses, TArray<FMtoUAppliedComponent>* OutEvidence, FString& OutReason)
+{
+    if (!IsSessionPublishableOnGameThread(static_cast<uint64>(Packet.SessionId))
+        || Packet.SetRevision != NegotiatedSetRevision)
+    {
+        return EMtoUPoseApplyResult::Stale;
+    }
+    const double Started = FPlatformTime::Seconds();
+    TArray<FMtoUTargetPose, TInlineAllocator<2>> CompositionPoses;
+    CompositionPoses.SetNum(SessionObjects.Num());
+    for (int32 Index = 0; Index < SessionObjects.Num(); ++Index)
+    {
+        const FMtoUSessionObject& Object = SessionObjects[Index];
+        const FMtoUDecodedPoseRow& Row = Decoded.Rows[Index];
+        FMtoUEvaluatedSourcePose Source;
+        FMtoUPoseMathFailure Failure;
+        if (!Object.SourceBinding.Evaluate(Row.Worlds, Source, Failure)
+            || !Object.CompositionBinding.Evaluate(Source, Row.Curves, LinkageSession.GetCharacterSpace().Mode,
+                Object.StructuralRootCorrection, CompositionPoses[Index], Failure))
+        {
+            const FMtoUPoseRejection Rejection = MtoUPoseWire::RejectPoseMath(Packet, Index, Failure);
+            OutReason = Rejection.Detail;
+            if (Packet.Kind != EMtoUPoseKind::Cache)
+            {
+                RejectPoseOnGameThread(Packet, Rejection);
+            }
+            return EMtoUPoseApplyResult::Stale;
+        }
+    }
+
+    TArray<TSet<int32>, TInlineAllocator<2>> UsedBones;
+    TArray<TSet<FName>, TInlineAllocator<2>> UsedCurves;
+    if (OutEvidence)
+    {
+        OutEvidence->SetNum(SessionObjects.Num());
+        UsedBones.SetNum(SessionObjects.Num());
+        UsedCurves.SetNum(SessionObjects.Num());
+        for (int32 Index = 0; Index < SessionObjects.Num(); ++Index)
+        {
+            (*OutEvidence)[Index].ObjectId = SessionObjects[Index].ObjectId;
+        }
+    }
+
+    OutPoses.Reserve(Targets.Num());
+    for (const FMtoUDisplayTarget& Target : Targets)
+    {
+        FMtoUSessionObject& Object = SessionObjects[Target.ObjectIndex];
+        const FMtoUTargetPose& CompositionPose = CompositionPoses[Target.ObjectIndex];
+        FMtoUDisplayPose& Display = OutPoses.AddDefaulted_GetRef();
+        FMtoUMeshPoseBinding* Binding = Object.MeshBindings.FindByPredicate([&Target](const FMtoUMeshPoseBinding& Entry)
+            { return Entry.Mesh.Get() == Target.Mesh && Entry.LOD == Target.LOD && Entry.MeshBones == Target.MeshBones; });
+        if (!Binding)
+        {
+            FMtoUMeshPoseBinding Entry;
+            Entry.Mesh = Target.Mesh;
+            Entry.LOD = Target.LOD;
+            Entry.MeshBones = Target.MeshBones;
+            for (int32 Index = 0; Index < Object.AcceptedCurveNames.Num(); ++Index)
+            {
+                const FName Name = Object.AcceptedCurveNames[Index];
+                if (Target.Mesh->FindMorphTarget(Name))
+                {
+                    Entry.CurveNames.Add(Name);
+                    Entry.CompositionCurves.Add(Index);
+                }
+            }
+            const EMtoUPoseApplyResult Projection = Entry.BuildBoneProjection(Target.Mesh->GetRefSkeleton(),
+                Object.CompositionBoneByName, Object.CompositionBinding.GetParents(), OutReason);
+            if (Projection != EMtoUPoseApplyResult::Applied)
+            {
+                return Projection;
+            }
+            // A component can rebuild its required-bone selection at the same
+            // LOD. Retain one mapping per actual mesh and LOD.
+            Object.MeshBindings.RemoveAll([&Target](const FMtoUMeshPoseBinding& Previous)
+                { return Previous.Mesh.Get() == Target.Mesh && Previous.LOD == Target.LOD; });
+            Binding = &Object.MeshBindings.Add_GetRef(MoveTemp(Entry));
+        }
+        if (Target.LeaderIndex == INDEX_NONE)
+        {
+            Binding->ProjectBones(CompositionPose.Locals, Display.Locals);
+        }
+        for (int32 Index = 0; Index < Binding->CurveNames.Num(); ++Index)
+        {
+            Display.Morphs.Add(Binding->CurveNames[Index], CompositionPose.Curves[Binding->CompositionCurves[Index]]);
+        }
+        if (OutEvidence)
+        {
+            FMtoUAppliedComponent& Evidence = (*OutEvidence)[Target.ObjectIndex];
+            ++Evidence.PartCount;
+            for (const int32 CompositionBone : Binding->CompositionBones)
+            {
+                if (CompositionBone != INDEX_NONE)
+                {
+                    UsedBones[Target.ObjectIndex].Add(Object.SourceBoneByComposition[CompositionBone]);
+                }
+            }
+            for (const auto& Morph : Display.Morphs)
+            {
+                UsedCurves[Target.ObjectIndex].Add(Morph.Key);
+            }
+            Evidence.BoneCount = UsedBones[Target.ObjectIndex].Num();
+            Evidence.MorphCount = UsedCurves[Target.ObjectIndex].Num();
+        }
+    }
+    if (Packet.Kind == EMtoUPoseKind::Realtime)
+    {
+        RealtimeRetargetTiming.Add(FPlatformTime::Seconds() - Started);
+    }
+    return EMtoUPoseApplyResult::Applied;
+}
+
+void FMtoULiveLinkSource::QueueLatestRealtimeOnGameThread()
+{
+    TOptional<FMtoUPendingFrame> Pending;
+    {
+        FScopeLock Lock(&PendingMutex);
+        if (PendingFrame.IsSet() && PendingFrame->PrecedingControlOrder > DrainedTimeControlOrder)
+        {
+            return;
+        }
+        Pending = MoveTemp(PendingFrame);
+        PendingFrame.Reset();
+    }
+    if (!Pending.IsSet() || Pending->SessionId != GameThreadSession
+        || !AdmitPoseOnGameThread(Pending->Packet))
+    {
+        return;
+    }
+    FMtoUDecodedPose Decoded;
+    if (!DecodePoseOnGameThread(Pending->Payload, Pending->Packet, Decoded))
+    {
+        return;
+    }
+    if (LinkageSession.IsAwaitingEndAck())
+    {
+        return;
+    }
+    FMtoUDisplayGroup Group = MakeDisplayGroup(Pending->Packet);
+    const TSharedRef<double> ApplyStarted = MakeShared<double>(0.0);
+    PoseDisplay.QueueRealtime(MoveTemp(Group),
+        [this, Packet = MoveTemp(Pending->Packet), Pose = MoveTemp(Decoded), ApplyStarted](
+            TConstArrayView<FMtoUDisplayTarget> Targets, TArray<FMtoUDisplayPose>& OutPoses, FString& OutReason)
+        {
+            *ApplyStarted = FPlatformTime::Seconds();
+            return PrepareDisplayPoses(Packet, Pose, Targets, OutPoses, nullptr, OutReason);
+        },
+        [this, ApplyStarted](const FMtoUDisplayGroup& Applied, EMtoUPoseApplyResult Result, const FString& Reason)
+        {
+            if (Result == EMtoUPoseApplyResult::Applied)
+            {
+                const double Now = FPlatformTime::Seconds();
+                RealtimeApplyTiming.Add(Now - *ApplyStarted);
+                bHaveRealtimeApplySample = true;
+                RecentApplications.Add(Now);
+            }
+            else if (Result == EMtoUPoseApplyResult::Rejected)
+            {
+                RecordDiagnostic({Applied.Session, TEXT("FRAME_DROPPED"), TEXT("A live frame was dropped."),
+                    Reason, EMtoUDiagnosticSeverity::Warning, TEXT("Connection")});
+            }
+        });
+}
+
+bool FMtoULiveLinkSource::ApplyCachePoseOnGameThread(TConstArrayView<uint8> Payload)
+{
+    FMtoUPosePacket Packet;
+    FMtoUDecodedPose Decoded;
+    FString Reason;
+    FMtoUPoseRejection Rejection;
+    if (!MtoUPoseWire::Inspect(Payload, Packet, Reason) || !MtoUPoseWire::Decode(Payload, Packet, Decoded, Rejection))
+    {
+        return false;
+    }
+    return PoseDisplay.TryApply(MakeDisplayGroup(Packet),
+        [this, &Packet, &Decoded](TConstArrayView<FMtoUDisplayTarget> Targets,
+            TArray<FMtoUDisplayPose>& OutPoses, FString& OutReason)
+        {
+            return PrepareDisplayPoses(Packet, Decoded, Targets, OutPoses, nullptr, OutReason);
+        }, Reason) == EMtoUPoseApplyResult::Applied;
 }
 
 void FMtoULiveLinkSource::CommitLinkageGroupOnGameThread()
 {
-    check(IsInGameThread());
-    // The published group answers first: its evidence follows only once the
-    // displays really hold it, and no newer group is published meanwhile, so
-    // a display can never mix two generations.
-    if (PendingApplication.IsSet())
+    LinkageSession.NotePoseQueueDepth(QueuedLinkagePoses.Load() + (HeldLinkagePose.IsSet() ? 1 : 0));
+    FMtoUPendingPoseGroup Pending;
+    while (!HeldLinkagePose.IsSet() && PendingPoseGroups.Dequeue(Pending))
     {
-        const FMtoULinkageView View = LinkageSession.GetView();
-        if (View.Mode != TEXT("linkage")
-            || View.Identity.ModeRevision != PendingApplication->ModeRevision
-            || !LinkageSession.IsIssued(
-                PendingApplication->EvalId, PendingApplication->IssueSerial))
+        QueuedLinkagePoses.DecrementExchange();
+        ReleaseLinkageControl();
+        if (Pending.SessionId == GameThreadSession && AdmitPoseOnGameThread(Pending.Packet))
         {
-            // The mode moved on or the target was cancelled: the group is never
-            // confirmed and the display returns to the last complete one.
-            PendingApplication.Reset();
-            RollBackPendingApplicationOnGameThread();
-        }
-        else
-        {
-            bool bApplied = false;
-            TArray<FMtoUAppliedComponent> Components;
-            FString Reason;
-            if (!ResolvePendingApplicationOnGameThread(
-                    PendingApplication.GetValue(), bApplied, Components, Reason))
-            {
-                return;
-            }
-            // The barrier decided: this is the only place the record is
-            // released, so the evidence below always names the group it was.
-            const FMtoUPendingApplication Done = MoveTemp(PendingApplication.GetValue());
-            PendingApplication.Reset();
-            if (!bApplied)
-            {
-                RollBackPendingApplicationOnGameThread();
-            }
-            LinkageSession.NoteGroupApplied(
-                Done.EvalId,
-                Done.SampleSerial,
-                bApplied,
-                Done.DisplayFrame,
-                Components,
-                Reason,
-                FPlatformTime::Seconds());
-            return;
+            HeldLinkagePose = MoveTemp(Pending);
         }
     }
-    if (!FinishDisplayRestoreOnGameThread())
+    if (!HeldLinkagePose.IsSet())
     {
         return;
     }
-
-    // One staged group is published per Update() so a burst of answers can
-    // never starve the editor tick.
-    FMtoUPoseGroupMessage Group;
-    if (!LinkageSession.TakeNextStagedGroup(Group))
+    FMtoUPendingPoseGroup& Pose = HeldLinkagePose.GetValue();
+    const FMtoUPosePacket& Packet = Pose.Packet;
+    if (!AdmitPoseOnGameThread(Packet))
     {
+        HeldLinkagePose.Reset();
         return;
     }
-    TArray<FMtoUAppliedComponent> Components;
+    FMtoUDecodedPose Decoded;
+    if (!DecodePoseOnGameThread(Pose.Payload, Packet, Decoded))
+    {
+        HeldLinkagePose.Reset();
+        return;
+    }
     FString Reason;
-    if (!ApplyPoseGroupOnGameThread(Group, Components, Reason))
+    TArray<FMtoUAppliedComponent> Evidence;
+    const EMtoUPoseApplyResult Result = PoseDisplay.TryApply(MakeDisplayGroup(Packet),
+        [this, &Packet, &Decoded, &Evidence](TConstArrayView<FMtoUDisplayTarget> Targets,
+            TArray<FMtoUDisplayPose>& OutPoses, FString& OutReason)
+        {
+#if WITH_DEV_AUTOMATION_TESTS
+            if (GLinkageApplyProbe)
+            {
+                const FString Sample = FString::FromInt(Packet.Linkage.SampleSerial);
+                for (const FMtoUSessionObject& Object : SessionObjects)
+                {
+                    if (!GLinkageApplyProbe(EMtoULinkageApplyStage::Preparing, Object.ObjectId, Sample))
+                    {
+                        return EMtoUPoseApplyResult::Retry;
+                    }
+                }
+            }
+#endif
+            const EMtoUPoseApplyResult Preparation = PrepareDisplayPoses(Packet, Decoded, Targets, OutPoses, &Evidence, OutReason);
+#if WITH_DEV_AUTOMATION_TESTS
+            if (GLinkageApplyProbe && Preparation == EMtoUPoseApplyResult::Applied)
+            {
+                GLinkageApplyProbe(EMtoULinkageApplyStage::Staged, {}, FString::FromInt(Packet.Linkage.SampleSerial));
+                if (Targets.ContainsByPredicate([](const FMtoUDisplayTarget& Target)
+                        { return !IsValid(Target.Component) || !Target.Component->IsRegistered(); }))
+                {
+                    OutReason = TEXT("A prepared display left the editor world before submission.");
+                    return EMtoUPoseApplyResult::Rejected;
+                }
+            }
+#endif
+            return Preparation;
+        }, Reason);
+    if (Result == EMtoUPoseApplyResult::Applied || Result == EMtoUPoseApplyResult::Rejected)
     {
-        LinkageSession.NoteGroupApplied(
-            Group.EvalId,
-            Group.SampleSerial,
-            false,
-            Group.UeDisplayFrame,
-            Components,
-            Reason,
-            FPlatformTime::Seconds());
+        const bool bApplied = Result == EMtoUPoseApplyResult::Applied;
+        if (!bApplied) { Evidence.Reset(); }
+        LinkageSession.NoteGroupApplied(Packet.Linkage.EvalId, Packet.Linkage.SampleSerial, bApplied,
+            Packet.Linkage.UeDisplayFrame, Evidence, Reason, FPlatformTime::Seconds());
+    }
+    if (Result != EMtoUPoseApplyResult::Retry)
+    {
+        HeldLinkagePose.Reset();
+    }
+}
+
+void FMtoULiveLinkSource::TickDisplayOnGameThread()
+{
+    if (!IsSessionPublishableOnGameThread(GameThreadSession))
+    {
+        PoseDisplay.ClearRealtime();
+        return;
+    }
+    const FMtoULinkageView Linkage = LinkageSession.GetView();
+    if (Linkage.Mode != TEXT("realtime") || Linkage.bTransitioning)
+    {
+        PoseDisplay.ClearRealtime();
+        LinkageSession.Tick(FPlatformTime::Seconds(), HeldLinkagePose.IsSet() || !PendingPoseGroups.IsEmpty());
+        CommitLinkageGroupOnGameThread();
+        return;
+    }
+    CommitLinkageGroupOnGameThread(); // Answer any late linkage packets even after returning to realtime.
+    if (CacheSession.AcceptsLiveFrames() && bRealtimeDisplayAllowed)
+    {
+        QueueLatestRealtimeOnGameThread();
+    }
+    else if (PendingCacheSeek.IsSet())
+    {
+        const int32 Frame = PendingCacheSeek.GetValue();
+        PendingCacheSeek.Reset();
+        ApplyCacheTransitionOnGameThread(GameThreadSession, CacheSession.SeekLocalPlayback(Frame), true);
+    }
+    else
+    {
+        TickCacheOnGameThread();
     }
 }
 
@@ -3142,15 +3472,6 @@ void FMtoULiveLinkSource::RemoveSecondaryObjectOnGameThread(
     }
     else
     {
-        // 1. The old set's published group is never confirmed: every object
-        //    returns to its last complete group.
-        if (PendingApplication.IsSet())
-        {
-            PendingApplication.Reset();
-            RollBackPendingApplicationOnGameThread();
-        }
-        // 2. The object's own writers come back while the primary's stay
-        //    muted, so the primary's takeover is never interrupted.
         const FMtoULinkageHooks& Hooks = LinkageSession.GetHooks();
         if (LinkageSession.GetView().bTakeoverHeld && Hooks.RestoreObject)
         {
@@ -3161,35 +3482,21 @@ void FMtoULiveLinkSource::RemoveSecondaryObjectOnGameThread(
                 Residual = RestoreError.IsEmpty() ? RestoreCode : RestoreError;
             }
         }
-        // 3. The object leaves the stream: its subject goes away and its
-        //    displays show their own Binding state again.
         FMtoUSessionObject Removed = MoveTemp(SessionObjects[Index]);
         SessionObjects.RemoveAt(Index);
-        NotePanelObjectsChanged(GameThreadSession);
         SetObjects.Remove(ObjectId);
         ProtectedSubjects.RemoveAll([&ObjectId](const FProtectedSubject& Subject)
             { return Subject.ObjectId == ObjectId; });
         ParticipatingActors.Remove(Removed.Actor);
-        if (AMtoULiveLinkActor* RemovedActor = Removed.Actor.Get())
+        if (!PoseDisplay.SetEpoch(++DisplayEpoch, GetDisplayObjects()))
         {
-            for (int32 HeldIndex = HeldDisplays.Num() - 1; HeldIndex >= 0; --HeldIndex)
-            {
-                USkeletalMeshComponent* Display = HeldDisplays[HeldIndex].Get();
-                if (!Display || Display->GetOwner() == RemovedActor)
-                {
-                    if (Display)
-                    {
-                        Display->SetComponentTickEnabled(true);
-                    }
-                    HeldDisplays.RemoveAt(HeldIndex);
-                }
-            }
+            Residual = TEXT("The remaining display set could not be retained.");
+            PoseDisplay.End();
         }
         ReleaseSessionObjectOnGameThread(Removed, EMtoUConnectionState::RemovedFromSet);
+        NotePanelObjectsChanged(GameThreadSession);
     }
     NegotiatedSetRevision = SetRevision;
-    // 4. The new set is confirmed; the worker stops expecting the object's
-    //    frame rows once Maya can see this packet.
     LinkageSession.CompleteObjectRemoval(ObjectId, SetRevision, Residual);
     FMtoUOutgoing Reply;
     Reply.SessionId = GameThreadSession;
@@ -3197,9 +3504,14 @@ void FMtoULiveLinkSource::RemoveSecondaryObjectOnGameThread(
         static_cast<int32>(GameThreadSession), ObjectId, SetRevision, Residual.IsEmpty(),
         Residual.IsEmpty() ? FString(TEXT("the removed target was restored")) : Residual);
     Reply.RemovedObjectId = ObjectId;
+    Reply.SetRevision = SetRevision;
     Reply.bControl = true;
     AdmitOutgoingControl();
     OutgoingReplies.Enqueue(MoveTemp(Reply));
+    if (Residual.IsEmpty() && HeldLinkagePose.IsSet() && !AdmitPoseOnGameThread(HeldLinkagePose->Packet))
+    {
+        HeldLinkagePose.Reset();
+    }
     if (!Residual.IsEmpty())
     {
         // A removal that cannot restore its object ends the whole set rather
@@ -3272,834 +3584,14 @@ void FMtoULiveLinkSource::NotePairingChangedOnGameThread()
 }
 
 void FMtoULiveLinkSource::ReleaseSessionObjectOnGameThread(
-    FMtoUSessionObject& Object, EMtoUConnectionState ActorState, bool bRemoveSubject,
-    const FMtoUDiagnosticRecord& EndReason)
+    FMtoUSessionObject& Object, EMtoUConnectionState ActorState, const FMtoUDiagnosticRecord& EndReason)
 {
-    check(IsInGameThread());
-    if (bRemoveSubject && Client && SourceGuid.IsValid())
-    {
-        Client->RemoveSubject_AnyThread(Object.SubjectKey);
-    }
     if (AMtoULiveLinkActor* Actor = Object.Actor.Get())
     {
-        Actor->ReleaseLiveLinkSubject();
         Actor->ReapplyDisplayTarget();
         const FString Detail = EndReason.RawDetails.IsEmpty() ? EndReason.RawMessage : EndReason.RawDetails;
         Actor->SetConnectionState(ActorState, Detail, EndReason.Code);
         Actor->NoteSessionEnded();
-    }
-}
-
-bool FMtoULiveLinkSource::MakeObjectFrameOnGameThread(
-    const FMtoUSessionObject& Object,
-    const TArray<FMtoUTransform>& Transforms,
-    const TArray<double>& Curves,
-    FLiveLinkFrameDataStruct& OutFrame,
-    FString& OutError) const
-{
-    FMtoUFrameMessage RequiredFrame;
-    RequiredFrame.Curves = Curves;
-    RequiredFrame.Transforms.Reserve(Object.SourceBoneIndices.Num());
-    for (const int32 SourceIndex : Object.SourceBoneIndices)
-    {
-        if (!Transforms.IsValidIndex(SourceIndex))
-        {
-            OutError = FString::Printf(
-                TEXT("object '%s' carries no transform for source bone %d"), *Object.ObjectId, SourceIndex);
-            return false;
-        }
-        RequiredFrame.Transforms.Add(Transforms[SourceIndex]);
-    }
-    return FMtoUProtocol::MakeRetargetedFrameData(
-        RequiredFrame,
-        Object.AcceptedCurveIndices,
-        Object.SourceBindLocalPose,
-        Object.TargetRefLocalPose,
-        Object.BoneParents,
-        OutFrame,
-        OutError,
-        LinkageSession.GetCharacterSpace().Mode,
-        Object.StructuralRootCorrection);
-}
-
-bool FMtoULiveLinkSource::ApplyPoseGroupOnGameThread(
-    const FMtoUPoseGroupMessage& Group,
-    TArray<FMtoUAppliedComponent>& OutComponents,
-    FString& OutReason)
-{
-    check(IsInGameThread());
-    OutComponents.Reset();
-    OutReason.Reset();
-    if (SessionObjects.IsEmpty() || SessionObjects.Num() != SetObjects.Num())
-    {
-        OutReason = TEXT("The session has no negotiated object set to apply a group to.");
-        return false;
-    }
-    // The group must answer for exactly the negotiated set, each object once.
-    TArray<const FMtoUPoseGroup*> Rows;
-    Rows.Init(nullptr, SessionObjects.Num());
-    for (const FMtoUPoseGroup& Row : Group.Objects)
-    {
-        const int32 Index = SessionObjects.IndexOfByPredicate(
-            [&Row](const FMtoUSessionObject& Object) { return Object.ObjectId == Row.ObjectId; });
-        if (Index == INDEX_NONE)
-        {
-            OutReason = FString::Printf(
-                TEXT("The group names object '%s' instead of the negotiated set."), *Row.ObjectId);
-            return false;
-        }
-        if (Rows[Index])
-        {
-            OutReason = FString::Printf(TEXT("The group names object '%s' twice."), *Row.ObjectId);
-            return false;
-        }
-        Rows[Index] = &Row;
-    }
-    for (int32 Index = 0; Index < SessionObjects.Num(); ++Index)
-    {
-        const FMtoUSessionObject& Object = SessionObjects[Index];
-        const FMtoUPoseGroup* Row = Rows[Index];
-        if (!Row)
-        {
-            OutReason = FString::Printf(
-                TEXT("The group lacks object '%s' of the negotiated set."), *Object.ObjectId);
-            return false;
-        }
-        if (Row->Transforms.Num() != Object.ExpectedBoneCount
-            || Row->Curves.Num() != Object.ExpectedCurveCount)
-        {
-            OutReason = FString::Printf(
-                TEXT("Object '%s': the group carries %d bones and %d curves; the session negotiated %d and %d."),
-                *Object.ObjectId,
-                Row->Transforms.Num(),
-                Row->Curves.Num(),
-                Object.ExpectedBoneCount,
-                Object.ExpectedCurveCount);
-            return false;
-        }
-    }
-    if (!Client || !SourceGuid.IsValid()
-        || GameThreadSession == 0 || !IsSessionPublishableOnGameThread(GameThreadSession))
-    {
-        OutReason = TEXT("The group could not be published through the Live Link subjects.");
-        return false;
-    }
-
-    // Every display every object consists of must be able to show the group
-    // before it is published; otherwise nothing is published and the last
-    // complete display stays.
-    TArray<FMtoULinkageDisplay> Displays;
-    if (!CollectLinkageDisplaysOnGameThread(Displays, OutReason))
-    {
-        return false;
-    }
-
-    // Every object is retargeted before any subject receives the group, so a
-    // pose one object cannot take publishes nothing at all.
-    FMtoUPendingApplication Pending;
-    Pending.EvalId = Group.EvalId;
-    Pending.SampleSerial = Group.SampleSerial;
-    Pending.DisplayFrame = Group.UeDisplayFrame;
-    Pending.ModeRevision = Group.ModeRevision;
-    Pending.SetRevision = Group.SetRevision;
-    Pending.IssueSerial = LinkageSession.GetIssueSerial();
-    Pending.Generation = FString::Printf(
-        TEXT("%d:%s#%d"), ++LinkageGeneration, *Group.EvalId, Group.SampleSerial);
-    Pending.Objects.SetNum(SessionObjects.Num());
-    TArray<FLiveLinkFrameDataStruct> Frames;
-    Frames.SetNum(SessionObjects.Num());
-    for (int32 Index = 0; Index < SessionObjects.Num(); ++Index)
-    {
-        const FMtoUPoseGroup& Row = *Rows[Index];
-        TArray<FMtoUTransform> Transforms;
-        Transforms.Reserve(Row.Transforms.Num());
-        for (const FTransform& Transform : Row.Transforms)
-        {
-            Transforms.Add({
-                Transform.GetTranslation(), Transform.GetRotation(), Transform.GetScale3D()});
-        }
-        FString RetargetError;
-        if (!MakeObjectFrameOnGameThread(
-                SessionObjects[Index], Transforms, Row.Curves, Frames[Index], RetargetError))
-        {
-            // Fail closed exactly like a live frame: a pose transform that
-            // cannot be inverted is a content fault the user must fix.
-            EnqueueErrorOnGameThread(
-                TEXT("BIND_POSE_INVALID"),
-                TEXT("A pose transform cannot be inverted; streaming stopped."),
-                RetargetError);
-            OutReason = TEXT("The group could not be published through the Live Link subjects.");
-            return false;
-        }
-        // The generation travels with each object's frame into its subject,
-        // so the completion barrier can tell this publication from the last.
-        if (FLiveLinkBaseFrameData* Base = Frames[Index].GetBaseData())
-        {
-            Base->MetaData.StringMetaData.Add(MtoULinkageGenerationKey, Pending.Generation);
-        }
-        if (const FLiveLinkAnimationFrameData* Animation =
-                Frames[Index].Cast<FLiveLinkAnimationFrameData>())
-        {
-            Pending.Objects[Index].ExpectedTransforms = Animation->Transforms;
-            Pending.Objects[Index].ExpectedCurves = Animation->PropertyValues;
-        }
-        Pending.Objects[Index].Frame.InitializeWith(Frames[Index]);
-    }
-    // The displays are held before any subject can hold the group, so none
-    // shows it before the whole group is verified.
-    HoldLinkageDisplaysOnGameThread(true);
-    for (int32 Index = 0; Index < SessionObjects.Num(); ++Index)
-    {
-        Client->PushSubjectFrameData_AnyThread(SessionObjects[Index].SubjectKey, MoveTemp(Frames[Index]));
-    }
-    Pending.PublishedSeconds = FPlatformTime::Seconds();
-    PendingApplication = MoveTemp(Pending);
-    return true;
-}
-
-namespace
-{
-// A display holds a published value when it matches within these tolerances:
-// centimetres for translation, quaternion components for rotation.
-constexpr double MtoUAppliedTransformTolerance = 1.0e-2;
-constexpr double MtoUAppliedMorphTolerance = 1.0e-3;
-
-float DisplayedMorphWeight(const USkeletalMeshComponent& Display, const UMorphTarget& Morph)
-{
-    if (const int32* WeightIndex = Display.ActiveMorphTargets.Find(&Morph))
-    {
-        return Display.MorphTargetWeights.IsValidIndex(*WeightIndex)
-            ? Display.MorphTargetWeights[*WeightIndex]
-            : 0.0f;
-    }
-    return 0.0f;
-}
-
-#if WITH_EDITOR
-// What one display shows before a commit: its pose buffers and Morph weights.
-struct FMtoUShownDisplay
-{
-    TWeakObjectPtr<USkeletalMeshComponent> Display;
-    TArray<FTransform> ComponentSpace;
-    TArray<FTransform> BoneSpace;
-    FMorphTargetWeightMap ActiveMorphTargets;
-    TArray<float> MorphTargetWeights;
-};
-
-FMtoUShownDisplay RecordShownDisplay(USkeletalMeshComponent& Display)
-{
-    FMtoUShownDisplay Shown;
-    Shown.Display = &Display;
-    Shown.ComponentSpace = Display.GetComponentSpaceTransforms();
-    Shown.BoneSpace = Display.GetBoneSpaceTransforms();
-    Shown.ActiveMorphTargets = Display.ActiveMorphTargets;
-    Shown.MorphTargetWeights = Display.MorphTargetWeights;
-    return Shown;
-}
-
-// Puts a surviving display back on what it showed, in the calling game-thread
-// step, so the frame renders it instead of the commit that failed.
-void RestoreShownDisplay(const FMtoUShownDisplay& Shown)
-{
-    USkeletalMeshComponent* Display = Shown.Display.Get();
-    if (!Display || !Display->IsRegistered() || Shown.ComponentSpace.IsEmpty()
-        || Display->GetEditableComponentSpaceTransforms().Num() != Shown.ComponentSpace.Num()
-        || Display->GetBoneSpaceTransforms().Num() != Shown.BoneSpace.Num())
-    {
-        return;
-    }
-    Display->GetEditableComponentSpaceTransforms() = Shown.ComponentSpace;
-PRAGMA_DISABLE_DEPRECATION_WARNINGS
-    Display->BoneSpaceTransforms = Shown.BoneSpace;
-PRAGMA_ENABLE_DEPRECATION_WARNINGS
-    Display->ActiveMorphTargets = Shown.ActiveMorphTargets;
-    Display->MorphTargetWeights = Shown.MorphTargetWeights;
-    Display->ApplyEditedComponentSpaceTransforms();
-}
-#endif
-}
-
-FString FMtoULiveLinkSource::SubjectGenerationOnGameThread(int32 ObjectIndex) const
-{
-    check(IsInGameThread());
-    FLiveLinkSubjectFrameData SubjectFrame;
-    if (Client && SourceGuid.IsValid() && SessionObjects.IsValidIndex(ObjectIndex)
-        && Client->EvaluateFrameFromSource_AnyThread(
-            SessionObjects[ObjectIndex].SubjectKey, ULiveLinkAnimationRole::StaticClass(), SubjectFrame)
-        && SubjectFrame.FrameData.GetBaseData())
-    {
-        return SubjectFrame.FrameData.GetBaseData()->MetaData.StringMetaData
-            .FindRef(MtoULinkageGenerationKey);
-    }
-    return FString();
-}
-
-bool FMtoULiveLinkSource::ResolvePendingApplicationOnGameThread(
-    const FMtoUPendingApplication& Pending,
-    bool& bOutApplied,
-    TArray<FMtoUAppliedComponent>& OutComponents,
-    FString& OutReason)
-{
-    check(IsInGameThread());
-    bOutApplied = false;
-    OutComponents.Reset();
-    OutReason.Reset();
-    const bool bTimedOut = FPlatformTime::Seconds() - Pending.PublishedSeconds
-        > FMtoUProtocol::LinkageConvergenceSeconds;
-    if (!Client || !SourceGuid.IsValid())
-    {
-        OutReason = TEXT("The Unreal Live Link client is unavailable.");
-        return true;
-    }
-    if (Pending.Objects.Num() != SessionObjects.Num())
-    {
-        OutReason = FString::Printf(
-            TEXT("Group %s belongs to another object set."), *Pending.Generation);
-        return true;
-    }
-
-    // 1. The Live Link client applies a pushed frame on its own tick, so every
-    //    object's subject must hold this generation before any display can
-    //    show it. The displays are held meanwhile, so none consumes it alone.
-    for (int32 Index = 0; Index < SessionObjects.Num(); ++Index)
-    {
-        FString Seen = SubjectGenerationOnGameThread(Index);
-#if WITH_DEV_AUTOMATION_TESTS
-        if (GLinkageApplyProbe && !GLinkageApplyProbe(
-                EMtoULinkageApplyStage::Published, SessionObjects[Index].ObjectId, Pending.Generation))
-        {
-            Seen = TEXT("a held earlier group");
-        }
-#endif
-        if (Seen != Pending.Generation)
-        {
-            if (!bTimedOut)
-            {
-                return false;
-            }
-            OutReason = SessionObjects.Num() == 1
-                ? FString::Printf(
-                    TEXT("The Live Link subject never received group %s; it still holds %s."),
-                    *Pending.Generation,
-                    Seen.IsEmpty() ? TEXT("no linkage group") : *Seen)
-                : FString::Printf(
-                    TEXT("The Live Link subject of object '%s' never received group %s; it still holds %s."),
-                    *SessionObjects[Index].ObjectId,
-                    *Pending.Generation,
-                    Seen.IsEmpty() ? TEXT("no linkage group") : *Seen);
-            return true;
-        }
-    }
-
-    // 2. Every display of every object is still there and still evaluates
-    //    its object's subject.
-    TArray<FMtoULinkageDisplay> Displays;
-    FString Mismatch;
-    if (!CollectLinkageDisplaysOnGameThread(Displays, Mismatch))
-    {
-        OutReason = FString::Printf(
-            TEXT("Group %s was not displayed: %s"), *Pending.Generation, *Mismatch);
-        return true;
-    }
-
-    // 3. The whole group is verified before anything is shown: each display
-    //    evaluates its subject into a scratch pose, and only when every one of
-    //    them, of every object, holds exactly the group's bones and Morph
-    //    values does any of them commit. A failure here leaves every display
-    //    on the previous group.
-    if (!StageDisplaysOnGameThread(Pending, Displays, OutComponents, Mismatch))
-    {
-        OutReason = FString::Printf(
-            TEXT("Group %s was not displayed completely: %s"), *Pending.Generation, *Mismatch);
-        return true;
-    }
-#if WITH_DEV_AUTOMATION_TESTS
-    if (GLinkageApplyProbe)
-    {
-        GLinkageApplyProbe(EMtoULinkageApplyStage::Staged, FString(), Pending.Generation);
-    }
-#endif
-
-    // 4. One commit for the whole set in this game-thread step, before the
-    //    frame renders, together with the Model follower's Morph overrides.
-    //    What every display showed is kept, so a commit that fails never
-    //    reaches a rendered frame.
-#if WITH_EDITOR
-    TArray<FMtoUShownDisplay> Shown;
-    Shown.Reserve(Displays.Num());
-    for (const FMtoULinkageDisplay& Entry : Displays)
-    {
-        Shown.Add(RecordShownDisplay(*Entry.Display));
-    }
-#endif
-    for (const FMtoULinkageDisplay& Entry : Displays)
-    {
-        Entry.Display->TickAnimation(0.0f, false);
-        Entry.Display->RefreshBoneTransforms();
-    }
-    for (int32 Index = 0; Index < SessionObjects.Num(); ++Index)
-    {
-        if (AMtoULiveLinkActor* Actor = SessionObjects[Index].Actor.Get())
-        {
-            Actor->ApplyModelMorphCurves(
-                SessionObjects[Index].AcceptedCurveNames, Pending.Objects[Index].ExpectedCurves);
-        }
-    }
-    if (!VerifyDisplaysOnGameThread(Pending, Displays, OutComponents, Mismatch))
-    {
-        // The commit disagrees with the verified evaluation or a display left
-        // the world: every surviving display shows again what it showed, and
-        // the Model follower the last complete Morphs, before this frame
-        // renders. The caller's rollback then gives the subjects the last
-        // complete frame, and the held displays follow only once they hold it.
-#if WITH_EDITOR
-        for (const FMtoUShownDisplay& Entry : Shown)
-        {
-            RestoreShownDisplay(Entry);
-        }
-#endif
-        for (const FMtoUSessionObject& Object : SessionObjects)
-        {
-            AMtoULiveLinkActor* Actor = Object.Actor.Get();
-            if (Actor && !Object.LastCompleteCurves.IsEmpty())
-            {
-                Actor->ApplyModelMorphCurves(Object.AcceptedCurveNames, Object.LastCompleteCurves);
-            }
-        }
-        OutReason = FString::Printf(
-            TEXT("Group %s was not displayed completely: %s"), *Pending.Generation, *Mismatch);
-        return true;
-    }
-    for (int32 Index = 0; Index < SessionObjects.Num(); ++Index)
-    {
-        SessionObjects[Index].LastCompleteFrame.InitializeWith(Pending.Objects[Index].Frame);
-        SessionObjects[Index].LastCompleteCurves = Pending.Objects[Index].ExpectedCurves;
-    }
-    bOutApplied = true;
-    return true;
-}
-
-bool FMtoULiveLinkSource::CollectLinkageDisplaysOnGameThread(
-    TArray<FMtoULinkageDisplay>& OutDisplays,
-    FString& OutReason) const
-{
-    check(IsInGameThread());
-    OutDisplays.Reset();
-    OutReason.Reset();
-    const bool bSingle = SessionObjects.Num() == 1;
-    for (int32 ObjectIndex = 0; ObjectIndex < SessionObjects.Num(); ++ObjectIndex)
-    {
-        const FMtoUSessionObject& Object = SessionObjects[ObjectIndex];
-        // A one-object set keeps the labels it always reported; a set names
-        // the object a missing display belongs to.
-        const FString Prefix = bSingle
-            ? FString()
-            : FString::Printf(TEXT("object '%s' "), *Object.ObjectId);
-        const auto Ready = [&](USkeletalMeshComponent* Display, const USkeletalMesh* Expected,
-            const FString& Label) -> bool
-        {
-            if (!Display || !Expected || Display->GetSkeletalMeshAsset() != Expected)
-            {
-                OutReason = FString::Printf(TEXT("%s does not display its Skeletal Mesh"), *Label);
-                return false;
-            }
-            if (!Display->IsRegistered())
-            {
-                OutReason = FString::Printf(TEXT("%s is not registered"), *Label);
-                return false;
-            }
-            if (!Cast<ULiveLinkInstance>(Display->GetAnimInstance()))
-            {
-                OutReason = FString::Printf(
-                    TEXT("%s does not evaluate the Live Link subject"), *Label);
-                return false;
-            }
-            OutDisplays.Add({ObjectIndex, Display});
-            return true;
-        };
-        AMtoULiveLinkActor* Actor = Object.Actor.Get();
-        if (!Actor)
-        {
-            OutReason = bSingle
-                ? FString(TEXT("no participating actor owns this session"))
-                : FString::Printf(TEXT("the target of object '%s' is gone"), *Object.ObjectId);
-            return false;
-        }
-        if (!Ready(Actor->GetSkeletalMeshComponent(), Object.ExpectedPrimaryMesh.Get(),
-                Prefix + TEXT("the primary display")))
-        {
-            return false;
-        }
-        // Every enabled Additional Part of the negotiated character must be
-        // on screen; a part whose display went away is a missing part, even
-        // when the primary mesh covers all of its bones.
-        for (const FMtoUExpectedDisplayPart& Part : Object.ExpectedDisplayParts)
-        {
-            UMtoUCharacterPartComponent* Display = nullptr;
-            for (const TObjectPtr<UMtoUCharacterPartComponent>& Candidate :
-                Actor->GetCharacterPartComponents())
-            {
-                if (Candidate && Candidate->PartId == Part.PartId)
-                {
-                    Display = Candidate.Get();
-                    break;
-                }
-            }
-            if (!Ready(Display, Part.Mesh.Get(),
-                    FString::Printf(TEXT("%spart '%s'"), *Prefix, *Part.Name)))
-            {
-                return false;
-            }
-        }
-    }
-    if (SessionObjects.IsEmpty())
-    {
-        OutReason = TEXT("no participating actor owns this session");
-        return false;
-    }
-    return true;
-}
-
-bool FMtoULiveLinkSource::MatchDisplayPose(
-    const FMtoUSessionObject& Object,
-    const FMtoUPendingObjectApplication& Pending,
-    const USkeletalMeshComponent& Display,
-    const TArray<FTransform>& Local,
-    TFunctionRef<float(const UMorphTarget&, FName)> MorphWeight,
-    FMtoUAppliedComponent& InOutComponent,
-    TSet<int32>& InOutDisplayedBones,
-    FString& OutMismatch) const
-{
-    const USkeletalMesh* Mesh = Display.GetSkeletalMeshAsset();
-    if (!Mesh)
-    {
-        OutMismatch = FString::Printf(TEXT("display '%s' has no mesh"), *Display.GetName());
-        return false;
-    }
-    const FReferenceSkeleton& Skeleton = Mesh->GetRefSkeleton();
-    if (Local.Num() != Skeleton.GetNum())
-    {
-        OutMismatch = FString::Printf(
-            TEXT("display '%s' holds no evaluated pose"), *Display.GetName());
-        return false;
-    }
-    // Each object is compared only with its own bones and Morph Targets, so a
-    // name the other object shares can never satisfy this one.
-    for (int32 TargetIndex = 0; TargetIndex < Object.TargetBoneNames.Num(); ++TargetIndex)
-    {
-        const int32 MeshIndex = Skeleton.FindBoneIndex(Object.TargetBoneNames[TargetIndex]);
-        if (MeshIndex == INDEX_NONE || !Pending.ExpectedTransforms.IsValidIndex(TargetIndex))
-        {
-            continue;
-        }
-        if (!Local[MeshIndex].Equals(
-                Pending.ExpectedTransforms[TargetIndex], MtoUAppliedTransformTolerance))
-        {
-            const FTransform& Expected = Pending.ExpectedTransforms[TargetIndex];
-            OutMismatch = FString::Printf(
-                TEXT("object '%s' display '%s' shows another pose at bone '%s' "
-                     "(shown %s, expected %s)"),
-                *Object.ObjectId, *Display.GetName(), *Object.TargetBoneNames[TargetIndex].ToString(),
-                *Local[MeshIndex].ToString(), *Expected.ToString());
-            return false;
-        }
-        ++InOutComponent.BoneCount;
-        InOutDisplayedBones.Add(TargetIndex);
-    }
-    for (int32 CurveIndex = 0; CurveIndex < Object.AcceptedCurveNames.Num(); ++CurveIndex)
-    {
-        const UMorphTarget* Morph = Mesh->FindMorphTarget(Object.AcceptedCurveNames[CurveIndex]);
-        if (!Morph || !Pending.ExpectedCurves.IsValidIndex(CurveIndex))
-        {
-            continue;
-        }
-        const float Expected = Pending.ExpectedCurves[CurveIndex];
-        const float Actual = MorphWeight(*Morph, Object.AcceptedCurveNames[CurveIndex]);
-        if (!FMath::IsNearlyEqual(Actual, Expected, MtoUAppliedMorphTolerance))
-        {
-            OutMismatch = FString::Printf(
-                TEXT("display '%s' shows Morph '%s' at %.4f instead of %.4f"),
-                *Display.GetName(), *Object.AcceptedCurveNames[CurveIndex].ToString(),
-                Actual, Expected);
-            return false;
-        }
-        ++InOutComponent.MorphCount;
-    }
-    if (Display.IsA<UMtoUCharacterPartComponent>())
-    {
-        ++InOutComponent.PartCount;
-    }
-    return true;
-}
-
-bool FMtoULiveLinkSource::CoversNegotiatedSkeleton(
-    const FMtoUSessionObject& Object, const TSet<int32>& DisplayedBones, FString& OutMismatch) const
-{
-    for (int32 TargetIndex = 0; TargetIndex < Object.TargetBoneNames.Num(); ++TargetIndex)
-    {
-        if (!DisplayedBones.Contains(TargetIndex))
-        {
-            OutMismatch = SessionObjects.Num() == 1
-                ? FString::Printf(TEXT("bone '%s' is held by no display component"),
-                    *Object.TargetBoneNames[TargetIndex].ToString())
-                : FString::Printf(TEXT("bone '%s' of object '%s' is held by no display component"),
-                    *Object.TargetBoneNames[TargetIndex].ToString(), *Object.ObjectId);
-            return false;
-        }
-    }
-    return true;
-}
-
-bool FMtoULiveLinkSource::StageDisplaysOnGameThread(
-    const FMtoUPendingApplication& Pending,
-    const TArray<FMtoULinkageDisplay>& Displays,
-    TArray<FMtoUAppliedComponent>& OutComponents,
-    FString& OutMismatch)
-{
-    check(IsInGameThread());
-    OutComponents.Reset();
-    OutMismatch.Reset();
-#if WITH_EDITOR
-    TArray<TSet<int32>> DisplayedBones;
-    DisplayedBones.SetNum(SessionObjects.Num());
-    OutComponents.SetNum(SessionObjects.Num());
-    for (int32 Index = 0; Index < SessionObjects.Num(); ++Index)
-    {
-        OutComponents[Index].ObjectId = SessionObjects[Index].ObjectId;
-    }
-    for (const FMtoULinkageDisplay& Entry : Displays)
-    {
-        USkeletalMeshComponent* Display = Entry.Display;
-        // The display's anim instance reads its object's subject; the
-        // evaluation goes into scratch buffers, so the pose the display shows
-        // stays as it is.
-        Display->TickAnimation(0.0f, false);
-        TArray<FTransform> Space;
-        Space.SetNum(Display->GetComponentSpaceTransforms().Num());
-        TArray<FTransform> Local;
-        FVector RootTranslation = FVector::ZeroVector;
-        FBlendedHeapCurve Curves;
-        UE::Anim::FMeshAttributeContainer Attributes;
-        if (Space.Num() > 0)
-        {
-            Display->PerformAnimationEvaluation(
-                Display->GetSkeletalMeshAsset(), Display->GetAnimInstance(),
-                Space, Local, RootTranslation, Curves, Attributes);
-        }
-        if (!MatchDisplayPose(
-                SessionObjects[Entry.ObjectIndex], Pending.Objects[Entry.ObjectIndex],
-                *Display, Local,
-                [&Curves](const UMorphTarget&, FName Name) { return Curves.Get(Name); },
-                OutComponents[Entry.ObjectIndex], DisplayedBones[Entry.ObjectIndex], OutMismatch))
-        {
-            OutComponents.Reset();
-            return false;
-        }
-    }
-    for (int32 Index = 0; Index < SessionObjects.Num(); ++Index)
-    {
-        if (!CoversNegotiatedSkeleton(SessionObjects[Index], DisplayedBones[Index], OutMismatch))
-        {
-            OutComponents.Reset();
-            return false;
-        }
-    }
-    return true;
-#else
-    (void)Pending;
-    (void)Displays;
-    OutMismatch = TEXT("linkage display verification needs the Unreal Editor");
-    return false;
-#endif
-}
-
-bool FMtoULiveLinkSource::VerifyDisplaysOnGameThread(
-    const FMtoUPendingApplication& Pending,
-    const TArray<FMtoULinkageDisplay>& Displays,
-    TArray<FMtoUAppliedComponent>& OutComponents,
-    FString& OutMismatch) const
-{
-    check(IsInGameThread());
-    OutComponents.Reset();
-    OutMismatch.Reset();
-    TArray<TSet<int32>> DisplayedBones;
-    DisplayedBones.SetNum(SessionObjects.Num());
-    OutComponents.SetNum(SessionObjects.Num());
-    for (int32 Index = 0; Index < SessionObjects.Num(); ++Index)
-    {
-        OutComponents[Index].ObjectId = SessionObjects[Index].ObjectId;
-    }
-    for (const FMtoULinkageDisplay& Entry : Displays)
-    {
-        USkeletalMeshComponent* Display = Entry.Display;
-        // A display that left the world after staging shows nothing, whatever
-        // pose it still holds.
-        if (!Display->IsRegistered())
-        {
-            OutMismatch = FString::Printf(TEXT("object '%s' display %s is no longer registered"),
-                *SessionObjects[Entry.ObjectIndex].ObjectId, *Display->GetName());
-            OutComponents.Reset();
-            return false;
-        }
-        if (!MatchDisplayPose(
-                SessionObjects[Entry.ObjectIndex], Pending.Objects[Entry.ObjectIndex],
-                *Display, Display->GetBoneSpaceTransforms(),
-                [Display](const UMorphTarget& Morph, FName)
-                {
-                    return DisplayedMorphWeight(*Display, Morph);
-                },
-                OutComponents[Entry.ObjectIndex], DisplayedBones[Entry.ObjectIndex], OutMismatch))
-        {
-            OutComponents.Reset();
-            return false;
-        }
-    }
-    // The whole negotiated skeleton of every object must be on screen.
-    for (int32 Index = 0; Index < SessionObjects.Num(); ++Index)
-    {
-        if (!CoversNegotiatedSkeleton(SessionObjects[Index], DisplayedBones[Index], OutMismatch))
-        {
-            OutComponents.Reset();
-            return false;
-        }
-    }
-    return true;
-}
-
-void FMtoULiveLinkSource::RollBackPendingApplicationOnGameThread()
-{
-    check(IsInGameThread());
-    if (!Client || !SourceGuid.IsValid())
-    {
-        return;
-    }
-    // A fresh copy of every object's last complete frame, with a current time
-    // and one restore generation, so each subject's latest frame is the
-    // complete one again and the displays are evaluated once every subject
-    // holds exactly this copy.
-    const FString Generation = FString::Printf(TEXT("restore:%d"), ++LinkageGeneration);
-    bool bPushed = false;
-    for (FMtoUSessionObject& Object : SessionObjects)
-    {
-        if (!Object.LastCompleteFrame.IsValid())
-        {
-            continue;
-        }
-        FLiveLinkFrameDataStruct Restore;
-        Restore.InitializeWith(Object.LastCompleteFrame);
-        if (FLiveLinkBaseFrameData* Base = Restore.GetBaseData())
-        {
-            Base->WorldTime = FLiveLinkWorldTime();
-            Base->MetaData.StringMetaData.Add(MtoULinkageGenerationKey, FString::Printf(
-                TEXT("%s|%s"),
-                *Base->MetaData.StringMetaData.FindRef(MtoULinkageGenerationKey),
-                *Generation));
-        }
-        Client->PushSubjectFrameData_AnyThread(Object.SubjectKey, MoveTemp(Restore));
-        bPushed = true;
-    }
-    if (bPushed)
-    {
-        RestoreGeneration = Generation;
-        RestoreSeconds = FPlatformTime::Seconds();
-    }
-}
-
-bool FMtoULiveLinkSource::FinishDisplayRestoreOnGameThread()
-{
-    check(IsInGameThread());
-    if (RestoreGeneration.IsEmpty())
-    {
-        return true;
-    }
-    for (int32 Index = 0; Index < SessionObjects.Num(); ++Index)
-    {
-        if (!SessionObjects[Index].LastCompleteFrame.IsValid())
-        {
-            continue;
-        }
-        if (!SubjectGenerationOnGameThread(Index).EndsWith(TEXT("|") + RestoreGeneration))
-        {
-            if (FPlatformTime::Seconds() - RestoreSeconds <= FMtoUProtocol::LinkageConvergenceSeconds)
-            {
-                return false;
-            }
-            // A subject never took the restored frame: evaluating now would
-            // show whatever it holds, so the displays keep what they show.
-            RestoreGeneration.Reset();
-            return true;
-        }
-    }
-    RestoreGeneration.Reset();
-    // Every display, also one re-initialized meanwhile, shows the last
-    // complete group again, and the Model follower's overrides follow it.
-    for (const FMtoUSessionObject& Object : SessionObjects)
-    {
-        AMtoULiveLinkActor* Actor = Object.Actor.Get();
-        if (!Actor)
-        {
-            continue;
-        }
-        TArray<USkeletalMeshComponent*> Displays;
-        Displays.Add(Actor->GetSkeletalMeshComponent());
-        for (const TObjectPtr<UMtoUCharacterPartComponent>& Part :
-            Actor->GetCharacterPartComponents())
-        {
-            Displays.Add(Part.Get());
-        }
-        for (USkeletalMeshComponent* Display : Displays)
-        {
-            if (Display && Display->IsRegistered() && Display->GetSkeletalMeshAsset()
-                && Cast<ULiveLinkInstance>(Display->GetAnimInstance()))
-            {
-                Display->TickAnimation(0.0f, false);
-                Display->RefreshBoneTransforms();
-            }
-        }
-        if (!Object.LastCompleteCurves.IsEmpty())
-        {
-            Actor->ApplyModelMorphCurves(Object.AcceptedCurveNames, Object.LastCompleteCurves);
-        }
-    }
-    return true;
-}
-
-void FMtoULiveLinkSource::HoldLinkageDisplaysOnGameThread(bool bHold)
-{
-    check(IsInGameThread());
-    if (!bHold)
-    {
-        for (const TWeakObjectPtr<USkeletalMeshComponent>& Held : HeldDisplays)
-        {
-            if (USkeletalMeshComponent* Display = Held.Get())
-            {
-                Display->SetComponentTickEnabled(true);
-            }
-        }
-        HeldDisplays.Reset();
-        return;
-    }
-    // Only the tick is held, never a saved property, so nothing of the hold
-    // reaches the level; a display registered again is held again here.
-    const auto Hold = [this](USkeletalMeshComponent* Display)
-    {
-        if (Display && Display->IsComponentTickEnabled())
-        {
-            Display->SetComponentTickEnabled(false);
-            HeldDisplays.AddUnique(Display);
-        }
-    };
-    for (const TWeakObjectPtr<AMtoULiveLinkActor>& WeakActor : ParticipatingActors)
-    {
-        if (AMtoULiveLinkActor* Actor = WeakActor.Get())
-        {
-            Hold(Actor->GetSkeletalMeshComponent());
-            for (const TObjectPtr<UMtoUCharacterPartComponent>& Part :
-                Actor->GetCharacterPartComponents())
-            {
-                Hold(Part.Get());
-            }
-        }
     }
 }
 
@@ -4127,19 +3619,20 @@ void FMtoULiveLinkSource::ReleaseOutgoingControl()
     QueuedOutgoingControls.DecrementExchange();
 }
 
-bool FMtoULiveLinkSource::CanAdmitLinkageControl() const
+bool FMtoULiveLinkSource::TryAdmitLinkageControl()
 {
-    return QueuedLinkageControls.Load() < FMtoUProtocol::MaxControlQueue;
-}
-
-void FMtoULiveLinkSource::AdmitLinkageControl()
-{
-    NoteQueuePeak(IncomingControlPeak, QueuedLinkageControls.IncrementExchange() + 1);
+    const int32 Count = CacheCommands.TryReserveControl();
+    if (Count == 0)
+    {
+        return false;
+    }
+    NoteQueuePeak(IncomingControlPeak, Count);
+    return true;
 }
 
 void FMtoULiveLinkSource::ReleaseLinkageControl()
 {
-    QueuedLinkageControls.DecrementExchange();
+    CacheCommands.ReleaseControl();
 }
 
 void FMtoULiveLinkSource::SendLinkageControlPacketOnGameThread(TArray<uint8> Packet, bool bControl)
@@ -4162,7 +3655,7 @@ void FMtoULiveLinkSource::SendLinkageControlPacketOnGameThread(TArray<uint8> Pac
     {
         return;
     }
-    if (RealtimeMetricsSession == static_cast<uint64>(SessionId))
+    if (GameThreadSession == static_cast<uint64>(SessionId))
     {
         const int32 ModeRevision = LinkageSession.GetModeRevision();
         if (ModeRevision != RealtimeMetricsModeRevision)
@@ -4171,28 +3664,14 @@ void FMtoULiveLinkSource::SendLinkageControlPacketOnGameThread(TArray<uint8> Pac
             ClearRealtimeApplications();
         }
     }
-    if (bControl && !TryAdmitOutgoingControl())
+    if (bControl)
     {
-        // Overflow is an error, never an unbounded backlog.
-        SetStatus(TEXT("Linkage control queue overflow."));
-        const FMtoUDiagnosticRecord Reason{static_cast<uint64>(SessionId), TEXT("RESOURCE_LIMIT"),
-            TEXT("The linkage control queue overflowed."),
-            FString::Printf(TEXT("%d undelivered control messages"), FMtoUProtocol::MaxControlQueue),
-            EMtoUDiagnosticSeverity::Error, TEXT("Linkage")};
-        RecordSessionEnd(Reason);
-        FMtoUOutgoing Reply;
-        Reply.SessionId = SessionId;
-        Reply.Packet = FMtoUProtocol::EncodeError(Reason.Code, Reason.RawMessage, Reason.RawDetails);
-        Reply.bCloseAfter = true;
-        Reply.bControl = true;
-        AdmitOutgoingControl();
-        OutgoingReplies.Enqueue(MoveTemp(Reply));
+        EnqueueControlReplyOnGameThread(SessionId, MoveTemp(Packet));
         return;
     }
     FMtoUOutgoing Reply;
     Reply.SessionId = SessionId;
     Reply.Packet = MoveTemp(Packet);
-    Reply.bControl = bControl;
     OutgoingReplies.Enqueue(MoveTemp(Reply));
 }
 
@@ -4238,32 +3717,80 @@ void FMtoULiveLinkSource::HandleCacheCommandOnGameThread(const FMtoUCacheCommand
     // This also covers editor takeovers not yet mirrored to the worker.
     if (LinkageSession.GetView().Mode == TEXT("linkage"))
     {
-        EnqueueReplyPacketOnGameThread(Command.SessionId,
+        EnqueueControlReplyOnGameThread(Command.SessionId,
             FMtoUProtocol::EncodeError(TEXT("MODE_CONFLICT"),
-                TEXT("Unreal owns the sequence time while linkage is active.")), false);
+                TEXT("Unreal owns the sequence time while linkage is active.")));
         return;
     }
-    if ((Command.Kind == FMtoUCacheCommand::EKind::Frame
-         || Command.Kind == FMtoUCacheCommand::EKind::End)
+    if (Command.Kind == FMtoUCacheCommand::EKind::End
         && Command.UploadId != CacheSession.GetActiveUploadId())
     {
-        // Rejected, superseded, or cleared upload: discard every pending
-        // command of that identity at once. They can never produce a
-        // flood of stale errors or touch a newer upload attempt.
-        CacheCommands.CancelUpload(Command.SessionId, Command.UploadId);
+        return;
+    }
+    if (Command.Kind == FMtoUCacheCommand::EKind::Frame)
+    {
+        const FMtoUPosePacket& Packet = Command.PosePacket;
+        FMtoUDecodedPose Decoded;
+        if (!AdmitPoseOnGameThread(Packet) || !DecodePoseOnGameThread(Command.PosePayload, Packet, Decoded))
+        {
+            return;
+        }
+        FMtoUPoseMathFailure Failure;
+        FMtoUEvaluatedSourcePose Checked;
+        if (!SessionObjects[0].SourceBinding.Evaluate(Decoded.Rows[0].Worlds, Checked, Failure))
+        {
+            RejectPoseOnGameThread(Packet, MtoUPoseWire::RejectPoseMath(Packet, 0, Failure));
+            return;
+        }
+    }
+    if (SessionObjects.Num() != 1)
+    {
+        EnqueueControlReplyOnGameThread(Command.SessionId, FMtoUProtocol::EncodeError(
+            TEXT("OBJECT_SET_UNSUPPORTED"), TEXT("Cached Playback supports one character.")));
         return;
     }
     const bool bWasRealtime = CacheSession.AcceptsLiveFrames();
-    const FMtoUCacheTransition Transition = CacheSession.HandleCommand(Command);
+    const int32 PreviousUploadId = CacheSession.GetActiveUploadId();
+    TOptional<int64> PlaybackBytes = int64{0};
+    if (Command.Kind == FMtoUCacheCommand::EKind::Begin && Command.ErrorCode.IsEmpty())
+    {
+        const FMtoUSessionObject& Object = SessionObjects[0];
+        PlaybackBytes = PoseDisplay.GetCacheMemoryBytes(Object.AcceptedCurveNames);
+        if (PlaybackBytes.IsSet())
+        {
+            const int32 Bones = Object.CompositionBoneByName.Num();
+            PlaybackBytes = PlaybackBytes.GetValue() + MtoUCacheMemory::Array<FTransform>(Bones)
+                + MtoUCacheMemory::Array<FMatrix>(Bones)
+                + MtoUCacheMemory::Array<float>(Object.AcceptedCurveNames.Num());
+        }
+    }
+    const FMtoUCacheTransition Transition = CacheSession.HandleCommand(Command, PlaybackBytes);
+    const int32 ActiveUploadId = CacheSession.GetActiveUploadId();
+    if (Transition.Kind == FMtoUCacheTransition::EKind::Cleared || ActiveUploadId != PreviousUploadId)
+    {
+        PendingCacheSeek.Reset();
+        ClearCacheSeekDiagnostic(Command.SessionId);
+    }
+    if (Transition.Kind == FMtoUCacheTransition::EKind::Rejected && Transition.UploadId > 0
+        && ActiveUploadId != Transition.UploadId)
+    {
+        RejectedCacheUploadId = Transition.UploadId;
+        CacheCommands.CancelUpload(Command.SessionId, Transition.UploadId);
+    }
     if (bWasRealtime && !CacheSession.AcceptsLiveFrames())
     {
-        ClearRealtimeApplications();
+        LinkageSession.CancelEndAck();
+        ClearRealtimeApplications(Command.IntakeOrder + 1);
+    }
+    if (Transition.Kind == FMtoUCacheTransition::EKind::Cleared)
+    {
+        ClearRealtimeApplications(Command.IntakeOrder);
     }
     ApplyCacheTransitionOnGameThread(Command.SessionId, Transition);
 }
 
 void FMtoULiveLinkSource::ApplyCacheTransitionOnGameThread(
-    uint64 SessionId, const FMtoUCacheTransition& Transition)
+    uint64 SessionId, const FMtoUCacheTransition& Transition, bool bLocalSeek)
 {
     check(IsInGameThread());
     if (!IsSessionPublishableOnGameThread(SessionId))
@@ -4305,14 +3832,15 @@ void FMtoULiveLinkSource::ApplyCacheTransitionOnGameThread(
                 Transition.PlayId, Transition.AppliedFrames, Transition.SourceFrame);
             break;
         case EKind::Seeked:
+            ClearCacheSeekDiagnostic(SessionId);
             SetStatus(TEXT("Cached playback positioned; pose held"));
             Packet = FMtoUProtocol::EncodeCacheSeeked(
-                Transition.PlayId, Transition.SourceFrame, Transition.AppliedFrames);
+                Transition.PlayId, Transition.SourceFrame.GetValue(), Transition.AppliedFrames);
             break;
         case EKind::Looped:
             SetStatus(TEXT("Cached playback looped to the first frame"));
             Packet = FMtoUProtocol::EncodeCacheLooped(
-                Transition.PlayId, Transition.LoopRound, Transition.SourceFrame);
+                Transition.PlayId, Transition.LoopRound, Transition.SourceFrame.GetValue());
             break;
         case EKind::LoopChanged:
             SetStatus(Transition.bLoopEnabled
@@ -4329,7 +3857,6 @@ void FMtoULiveLinkSource::ApplyCacheTransitionOnGameThread(
             }
             break;
         case EKind::Cleared:
-            ClearRealtimeApplications();
             SetStatus(TEXT("Connected to Maya"));
             Packet = FMtoUProtocol::EncodeCacheCleared(
                 Transition.UploadId, Transition.PlayId, Transition.ClearId);
@@ -4357,145 +3884,64 @@ void FMtoULiveLinkSource::ApplyCacheTransitionOnGameThread(
                 Transition.Details, Transition.UploadId, Transition.PlayId);
             break;
         case EKind::Rejected:
+        {
             UE_LOG(LogMtoULiveLinkSource, Warning,
                 TEXT("Rejected cache command: %s"), *Transition.Details);
-            RecordDiagnostic({SessionId, Transition.ErrorCode, Transition.Details, {},
-                EMtoUDiagnosticSeverity::Error, TEXT("Cache")});
+            const FMtoUDiagnosticRecord Diagnostic{SessionId, Transition.ErrorCode, Transition.Details, {},
+                EMtoUDiagnosticSeverity::Error, TEXT("Cache")};
+            if (bLocalSeek)
+            {
+                RecordCacheSeekDiagnostic(Diagnostic);
+            }
+            else
+            {
+                RecordDiagnostic(Diagnostic);
+            }
             Packet = FMtoUProtocol::EncodeError(
                 Transition.ErrorCode, Transition.Details, Transition.Details,
                 Transition.UploadId, Transition.PlayId);
             break;
+        }
         case EKind::None:
             break;
     }
     if (!Packet.IsEmpty())
     {
-        EnqueueReplyPacketOnGameThread(SessionId, MoveTemp(Packet), false);
+        EnqueueControlReplyOnGameThread(SessionId, MoveTemp(Packet));
     }
 }
 
-void FMtoULiveLinkSource::EnqueueReplyPacketOnGameThread(uint64 SessionId, TArray<uint8> Packet, bool bCloseAfter)
+void FMtoULiveLinkSource::EnqueueControlReplyOnGameThread(uint64 SessionId, TArray<uint8> Packet)
 {
     check(IsInGameThread());
-    if (!IsSessionPublishableOnGameThread(SessionId))
+    if (!IsSessionActiveOnGameThread(SessionId))
     {
+        return;
+    }
+    if (!TryAdmitOutgoingControl())
+    {
+        // Overflow is an error, never an unbounded backlog.
+        SetStatus(TEXT("Outgoing control queue overflow."));
+        const FMtoUDiagnosticRecord Reason{static_cast<uint64>(SessionId), TEXT("RESOURCE_LIMIT"),
+            TEXT("The outgoing control queue overflowed."),
+            FString::Printf(TEXT("%d undelivered control messages"), FMtoUProtocol::MaxControlQueue),
+            EMtoUDiagnosticSeverity::Error, TEXT("Connection")};
+        RecordSessionEnd(Reason);
+        EndedSession = SessionId;
+        FMtoUOutgoing Reply;
+        Reply.SessionId = SessionId;
+        Reply.Packet = FMtoUProtocol::EncodeError(Reason.Code, Reason.RawMessage, Reason.RawDetails);
+        Reply.bCloseAfter = true;
+        Reply.bControl = true;
+        AdmitOutgoingControl();
+        OutgoingReplies.Enqueue(MoveTemp(Reply));
         return;
     }
     FMtoUOutgoing Reply;
     Reply.SessionId = SessionId;
     Reply.Packet = MoveTemp(Packet);
-    Reply.bCloseAfter = bCloseAfter;
+    Reply.bControl = true;
     OutgoingReplies.Enqueue(MoveTemp(Reply));
-}
-
-void FMtoULiveLinkSource::PublishLatestFrameOnGameThread()
-{
-    check(IsInGameThread());
-    TOptional<FMtoUPendingFrame> Frame;
-    {
-        FScopeLock Lock(&PendingMutex);
-        if (PendingFrame.IsSet())
-        {
-            Frame = MoveTemp(PendingFrame);
-            PendingFrame.Reset();
-        }
-    }
-    if (!Frame.IsSet()
-        || Frame->SessionId != GameThreadSession
-        || !IsSessionPublishableOnGameThread(Frame->SessionId)
-        || !Client
-        || !SourceGuid.IsValid())
-    {
-        return;
-    }
-    PublishFrameOnGameThread(Frame->Message, !bWorkerLinkageActive.Load());
-}
-
-bool FMtoULiveLinkSource::PublishFrameOnGameThread(const FMtoUFrameMessage& Frame, bool bMeasureRealtime)
-{
-    check(IsInGameThread());
-    if (!Client || !SourceGuid.IsValid())
-    {
-        return false;
-    }
-    if (GameThreadSession == 0 || !IsSessionPublishableOnGameThread(GameThreadSession)
-        || SessionObjects.IsEmpty())
-    {
-        return false;
-    }
-    const double RetargetStart = bMeasureRealtime ? FPlatformTime::Seconds() : 0.0;
-    // Every object of the set is retargeted first and only then pushed, so a
-    // frame one object cannot take changes no display: Unreal never shows the
-    // two objects at two Maya times.
-    TArray<FLiveLinkFrameDataStruct> Frames;
-    Frames.SetNum(SessionObjects.Num());
-    for (int32 Index = 0; Index < SessionObjects.Num(); ++Index)
-    {
-        const FMtoUSessionObject& Object = SessionObjects[Index];
-        const TArray<FMtoUTransform>* Transforms = &Frame.Transforms;
-        const TArray<double>* Curves = &Frame.Curves;
-        if (Index > 0)
-        {
-            const FMtoUFrameObject* Row = Frame.Objects.FindByPredicate(
-                [&Object](const FMtoUFrameObject& Candidate)
-                {
-                    return Candidate.ObjectId == Object.ObjectId;
-                });
-            if (!Row)
-            {
-                // A frame of another set (before Maya adopted a removal)
-                // changes nothing.
-                return false;
-            }
-            Transforms = &Row->Transforms;
-            Curves = &Row->Curves;
-        }
-        FString RetargetError;
-        if (!MakeObjectFrameOnGameThread(Object, *Transforms, *Curves, Frames[Index], RetargetError))
-        {
-            // Fail closed: publishing a partially wrong pose is worse than
-            // refusing the frame, and silently dropping the pose instead would
-            // hide a deterministic content fault that the user must fix, so the
-            // session stops with an actionable diagnostic.
-            EnqueueErrorOnGameThread(
-                TEXT("BIND_POSE_INVALID"),
-                TEXT("A pose transform cannot be inverted; streaming stopped."),
-                RetargetError);
-            return false;
-        }
-    }
-    FString RealtimeStamp;
-    if (bMeasureRealtime)
-    {
-        RealtimeRetargetTiming.Add(FPlatformTime::Seconds() - RetargetStart);
-        const uint64 Generation = ++GNextRealtimeGeneration;
-        if (FirstRealtimeGeneration == 0)
-        {
-            FirstRealtimeGeneration = Generation;
-        }
-        RealtimeStamp = LexToString(Generation);
-    }
-    for (int32 Index = 0; Index < SessionObjects.Num(); ++Index)
-    {
-        FMtoUSessionObject& Object = SessionObjects[Index];
-        // A live frame is complete as soon as it is shown; it is what a
-        // linkage group that fails returns to.
-        Object.LastCompleteFrame.InitializeWith(Frames[Index]);
-        if (FLiveLinkAnimationFrameData* Animation = Frames[Index].Cast<FLiveLinkAnimationFrameData>())
-        {
-            Object.LastCompleteCurves = Animation->PropertyValues;
-            if (AMtoULiveLinkActor* Actor = Object.Actor.Get())
-            {
-                Actor->ApplyModelMorphCurves(Object.AcceptedCurveNames, Animation->PropertyValues);
-            }
-            if (bMeasureRealtime)
-            {
-                Animation->MetaData.StringMetaData.Add(UMtoUPreviewRemapAsset::RealtimeFrameKey, RealtimeStamp);
-            }
-        }
-        Client->PushSubjectFrameData_AnyThread(Object.SubjectKey, MoveTemp(Frames[Index]));
-    }
-    return true;
 }
 
 void FMtoULiveLinkSource::EnqueueErrorOnGameThread(
@@ -4518,6 +3964,7 @@ void FMtoULiveLinkSource::EnqueueErrorOnGameThread(
             bRestartStatusDirty = true;
         }
     }
+    EndedSession = GameThreadSession;
     SetStatus(Code + TEXT(": ") + Message);
     FMtoUOutgoing Reply;
     Reply.SessionId = GameThreadSession;

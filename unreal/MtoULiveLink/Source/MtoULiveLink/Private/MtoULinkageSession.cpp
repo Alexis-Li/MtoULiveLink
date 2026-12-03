@@ -271,6 +271,8 @@ void FMtoULinkageSession::BeginSession(int32 InSessionId)
     Mode = TEXT("realtime");
     Control = TEXT("maya");
     ModeRevision = 0;
+    EndAckRevision = 0;
+    bLinkageEndAck = false;
     RejectedMayaEntryRevision = 0;
     bTransitioning = false;
     bWritersBorrowed = false;
@@ -280,7 +282,6 @@ void FMtoULinkageSession::BeginSession(int32 InSessionId)
     TransportSerial = 0;
     FrameSerial = 0;
     LastPumpSeconds = 0.0;
-    Staged.Reset();
     LastAppliedEvalId.Reset();
     LastAppliedSampleSerial = 0;
     bLastApplied = false;
@@ -305,6 +306,7 @@ void FMtoULinkageSession::BeginSession(int32 InSessionId)
 
 void FMtoULinkageSession::EndSession()
 {
+    CancelEndAck();
     // The takeover is keyed on what is actually borrowed, not on the mode: a
     // disconnect while the writers are muted must hand them back even when the
     // session already returned to realtime. A restore that failed earlier
@@ -331,7 +333,6 @@ void FMtoULinkageSession::EndSession()
     bWritersBorrowed = false;
     Issued.Reset();
     Desired.Reset();
-    Staged.Reset();
     bConverged = false;
     SetObjectIds.Reset();
     PendingRemovalObjectId.Reset();
@@ -390,13 +391,14 @@ void FMtoULinkageSession::NoteHello(const FMtoUHelloMessage& Hello, const FStrin
             Target.Generation = Pairing->Generation;
         }
     }
+    bLinkageEndAck = Hello.bLinkage && Hello.bLinkageEndAck;
     SendControl(FMtoUProtocol::EncodeHelloAck(
         SessionId,
-        true,
-        true,
-        true,
+        Hello.bLinkage,
+        Hello.bCache,
+        Hello.bModel,
         Targets,
-        CharacterSpace, SourceInstanceId, Hello.bRealtimeMetrics));
+        CharacterSpace, SourceInstanceId, Hello.bRealtimeMetrics, bLinkageEndAck));
     Detail = FString::Printf(TEXT("Greeted %s (Maya %s)."), *Hello.Host, *Hello.MayaVersion);
     PublishView();
 }
@@ -458,7 +460,6 @@ void FMtoULinkageSession::NoteRemoveObject(const FMtoURemoveObjectMessage& Messa
     // set N is published or confirmed any more.
     Issued.Reset();
     Desired.Reset();
-    Staged.Reset();
     bConverged = false;
     Detail = FString::Printf(TEXT("Removing object '%s' from the set."), *Message.ObjectId);
     PublishView();
@@ -521,7 +522,6 @@ void FMtoULinkageSession::CompleteObjectRemoval(
     SetRevision = NewSetRevision;
     Issued.Reset();
     Desired.Reset();
-    Staged.Reset();
     bConverged = false;
     // The display holds the old set's last group; the current target is
     // issued again so the next complete application belongs to the new set.
@@ -685,7 +685,6 @@ void FMtoULinkageSession::NoteMode(const FMtoUModeMessage& Message, double NowSe
     Control = TEXT("maya");
     Issued.Reset();
     Desired.Reset();
-    Staged.Reset();
     bTransitioning = false;
     bConverged = false;
     Detail = Message.Detail.IsEmpty()
@@ -708,27 +707,40 @@ void FMtoULinkageSession::NoteLeaveLinkage(
             FString::Printf(TEXT("message session %d, current session %d"), Message.SessionId, SessionId));
         return;
     }
+    if (SessionEndRequestedFor != 0)
+    {
+        // A queued repeat cannot overwrite the failed restoration while the
+        // source is still draining this session's controls.
+        return;
+    }
     if (Mode != TEXT("linkage"))
     {
         // Linkage already left (Unreal's own 返回实时 or 结束预览, or a refused
         // transition): the exit is idempotent. 结束预览 hands back any writer
         // still borrowed; both targets adopt Maya's newer revision and confirm
         // the current mode instead of failing an exit that already happened.
-        FString Residual;
-        if (Message.Target == TEXT("end"))
+        const bool bNewExit = Message.ModeRevision > ModeRevision;
+        bool bRestored = true;
+        if (bNewExit || !bLinkageEndAck)
         {
-            RestoreBorrowedWriters(Residual);
+            FenceExplicitExit(Message.Target, Message.ModeRevision);
+            if (Message.Target == TEXT("end"))
+            {
+                bRestored = EndPreview();
+            }
         }
         ModeRevision = FMath::Max(ModeRevision, Message.ModeRevision);
-        Error = Residual.IsEmpty() ? FString() : Residual;
-        ErrorCode = Residual.IsEmpty() ? FString() : TEXT("RECOVERY_REFUSED");
-        Detail = !Residual.IsEmpty()
-            ? Residual
-            : Message.Target == TEXT("end")
+        if (bRestored)
+        {
+            Error.Reset();
+            ErrorCode.Reset();
+            Detail = Message.Target == TEXT("end")
                 ? TEXT("The preview ended and the original writers were restored.")
                 : TEXT("Maya restored its own state; Unreal already follows Maya's time.");
+        }
         SendControl(FMtoUProtocol::EncodeModeState(
-            SessionId, ModeRevision, Mode, Control, Detail, CharacterSpace));
+            SessionId, ModeRevision, Mode, Control, Detail, CharacterSpace,
+            bNewExit && bLinkageEndAck && bRestored ? Message.Target : FString()));
         PublishView();
         return;
     }
@@ -744,184 +756,30 @@ void FMtoULinkageSession::NoteLeaveLinkage(
     ModeRevision = Message.ModeRevision;
     Issued.Reset();
     Desired.Reset();
-    Staged.Reset();
     bTransitioning = false;
     bConverged = false;
 
-    FString Residual;
-    if (Message.Target == TEXT("end"))
-    {
-        RestoreBorrowedWriters(Residual);
-    }
+    FenceExplicitExit(Message.Target, ModeRevision);
+    const bool bRestored = Message.Target != TEXT("end") || EndPreview();
     Mode = TEXT("realtime");
     Control = TEXT("maya");
-    if (!Residual.IsEmpty())
-    {
-        // A failed restore ends the session and reports the residual instead
-        // of hiding it behind a successful disconnect.
-        Detail = Residual;
-        Error = Residual;
-        ErrorCode = TEXT("RECOVERY_REFUSED");
-        SessionEndRequestedFor = SessionId;
-    }
-    else
+    if (bRestored)
     {
         Detail = Message.Target == TEXT("end")
             ? TEXT("Preview ended; every borrowed writer was restored.")
             : TEXT("Maya restored its own state; Unreal keeps its takeover.");
     }
     SendControl(FMtoUProtocol::EncodeModeState(
-        SessionId, ModeRevision, Mode, Control, Detail, CharacterSpace));
+        SessionId, ModeRevision, Mode, Control, Detail, CharacterSpace,
+        bLinkageEndAck && bRestored ? Message.Target : FString()));
     PublishView();
 }
 
-void FMtoULinkageSession::StagePoseGroup(const FMtoUPoseGroupMessage& Message, double NowSeconds)
+void FMtoULinkageSession::RejectPose(const FMtoUPoseRejection& Rejection)
 {
-    if (Staged.Num() >= FMtoUProtocol::MaxPendingCameraTargets)
-    {
-        // The scheduler allows one in-flight answer and one waiting answer;
-        // surplus work is refused instead of growing an unbounded backlog.
-        SendError(
-            TEXT("RESOURCE_LIMIT"),
-            TEXT("Linkage groups arrive faster than the game thread applies them."),
-            FString::Printf(TEXT("staged groups %d"), Staged.Num()),
-            ESendErrorKind::Failure, &Message);
-        return;
-    }
-    FMtoUStagedPoseGroup& StagedGroup = Staged.AddDefaulted_GetRef();
-    StagedGroup.Message = Message;
-    StagedGroup.ReceivedSeconds = NowSeconds;
-    NoteQueuePeaks();
-}
-
-bool FMtoULinkageSession::TakeNextStagedGroup(FMtoUPoseGroupMessage& OutMessage)
-{
-    while (!Staged.IsEmpty())
-    {
-        FMtoUStagedPoseGroup Entry = MoveTemp(Staged[0]);
-        Staged.RemoveAt(0);
-        const FMtoUPoseGroupMessage& Group = Entry.Message;
-
-        if (Group.SessionId != SessionId)
-        {
-            SendError(
-                TEXT("INVALID_MESSAGE"),
-                TEXT("A group named another session."),
-                FString::Printf(TEXT("group session %d, current session %d"), Group.SessionId, SessionId),
-                ESendErrorKind::Failure, &Group);
-            continue;
-        }
-        if (bTransitioning)
-        {
-            // The gate is closed during a transition: nothing is accepted for
-            // the previous revision and the last complete display stays. The
-            // refusal is scheduling, so Maya counts it instead of reporting a
-            // conflict; this and the three gates below that mark themselves
-            // scheduling are the only ones that do.
-            SendError(
-                TEXT("MODE_CONFLICT"),
-                TEXT("A group arrived during a time-control transition."),
-                FString::Printf(TEXT("target mode revision %d"), Group.ModeRevision),
-                ESendErrorKind::Scheduling, &Group);
-            continue;
-        }
-        if (Mode != TEXT("linkage"))
-        {
-            SendError(
-                TEXT("LINKAGE_NOT_ACTIVE"),
-                TEXT("A group arrived while another host owns time."),
-                FString::Printf(TEXT("current mode %s"), *Mode),
-                ESendErrorKind::Scheduling, &Group);
-            continue;
-        }
-        if (Group.ModeRevision != ModeRevision)
-        {
-            // A group of a mode Unreal already left was in flight when the
-            // transition happened; only a newer revision is a real conflict.
-            SendError(
-                TEXT("MODE_CONFLICT"),
-                TEXT("A group named a different mode revision."),
-                FString::Printf(TEXT("group mode revision %d, current %d"), Group.ModeRevision, ModeRevision),
-                Group.ModeRevision < ModeRevision ? ESendErrorKind::Scheduling : ESendErrorKind::Failure,
-                &Group);
-            continue;
-        }
-        if (Group.SetRevision != SetRevision)
-        {
-            // A group of the set a removal just closed was in flight; only a
-            // newer set is a real conflict.
-            SendError(
-                TEXT("SET_REVISION_STALE"),
-                TEXT("A group named an older object set."),
-                FString::Printf(TEXT("group set revision %d, current %d"), Group.SetRevision, SetRevision),
-                Group.SetRevision < SetRevision ? ESendErrorKind::Scheduling : ESendErrorKind::Failure,
-                &Group);
-            continue;
-        }
-        {
-            // The group answers for exactly the negotiated set: every object
-            // once, none outside it. A partial group is never applied.
-            FString SetMismatch;
-            TArray<FString> Named;
-            for (const FMtoUPoseGroup& Row : Group.Objects)
-            {
-                if (Named.Contains(Row.ObjectId))
-                {
-                    SetMismatch = FString::Printf(
-                        TEXT("the group names the duplicate object '%s'"), *Row.ObjectId);
-                    break;
-                }
-                Named.Add(Row.ObjectId);
-                if (!SetObjectIds.Contains(Row.ObjectId))
-                {
-                    SetMismatch = FString::Printf(
-                        TEXT("the group names object '%s' outside the current set"), *Row.ObjectId);
-                    break;
-                }
-            }
-            for (const FString& ObjectId : SetObjectIds)
-            {
-                if (SetMismatch.IsEmpty() && !Named.Contains(ObjectId))
-                {
-                    SetMismatch = FString::Printf(
-                        TEXT("the group lacks object '%s' of the current set"), *ObjectId);
-                }
-            }
-            if (!SetMismatch.IsEmpty())
-            {
-                SendError(
-                    TEXT("INVALID_MESSAGE"),
-                    TEXT("A group does not carry exactly the negotiated object set."),
-                    SetMismatch, ESendErrorKind::Failure, &Group);
-                continue;
-            }
-        }
-        if (Group.SpaceRevision != CharacterSpace.Revision)
-        {
-            SendError(
-                TEXT("SPACE_REVISION_STALE"),
-                TEXT("A group named an older common space."),
-                FString::Printf(TEXT("group space revision %d, current %d"), Group.SpaceRevision, CharacterSpace.Revision),
-                ESendErrorKind::Failure, &Group);
-            continue;
-        }
-        if (!Issued.IsSet() || Issued->EvalId != Group.EvalId)
-        {
-            // The target was cancelled or superseded; the last complete
-            // display stays and nothing changes.
-            SendError(
-                TEXT("EVAL_STALE"),
-                TEXT("A group answered a cancelled or superseded target."),
-                FString::Printf(TEXT("group eval %s, current target %s"),
-                    *Group.EvalId,
-                    Issued.IsSet() ? *Issued->EvalId : TEXT("none")),
-                ESendErrorKind::Scheduling, &Group);
-            continue;
-        }
-        OutMessage = MoveTemp(Entry.Message);
-        return true;
-    }
-    return false;
+    SendError(Rejection.Code, Rejection.Detail, Rejection.Detail,
+        Rejection.bScheduling ? ESendErrorKind::Scheduling : ESendErrorKind::Failure,
+        Rejection.EvalId, Rejection.SampleSerial);
 }
 
 void FMtoULinkageSession::NoteGroupApplied(
@@ -1086,18 +944,31 @@ bool FMtoULinkageSession::RequestLeave(
         {
             return Refuse(TEXT("LINKAGE_NOT_ACTIVE"), TEXT("Linkage is not active."));
         }
-        FString Residual;
-        RestoreBorrowedWriters(Residual);
+        if (bLinkageEndAck && InModeRevision <= ModeRevision)
+        {
+            return Refuse(TEXT("MODE_CONFLICT"), TEXT("The end requires a newer mode revision."));
+        }
+        FenceExplicitExit(Target, InModeRevision);
+        const bool bRestored = EndPreview();
         ModeRevision = InModeRevision;
         Mode = TEXT("realtime");
         Control = TEXT("maya");
-        Error = Residual.IsEmpty() ? FString() : Residual;
-        ErrorCode = Residual.IsEmpty() ? FString() : TEXT("RECOVERY_REFUSED");
-        Detail = TEXT("The preview ended and the original writers were restored.");
+        if (bRestored)
+        {
+            Error.Reset();
+            ErrorCode.Reset();
+            Detail = TEXT("The preview ended and the original writers were restored.");
+        }
+        else
+        {
+            OutError = Error;
+            OutErrorCode = ErrorCode;
+        }
         SendControl(FMtoUProtocol::EncodeModeState(
-            SessionId, ModeRevision, Mode, Control, Detail, CharacterSpace));
+            SessionId, ModeRevision, Mode, Control, Detail, CharacterSpace,
+            bLinkageEndAck && bRestored ? Target : FString()));
         PublishView();
-        return true;
+        return bRestored;
     }
     if (bTransitioning)
     {
@@ -1113,31 +984,21 @@ bool FMtoULinkageSession::RequestLeave(
     ModeRevision = InModeRevision;
     Issued.Reset();
     Desired.Reset();
-    Staged.Reset();
     bTransitioning = false;
     bConverged = false;
 
-    FString Residual;
-    if (Target == TEXT("end"))
-    {
-        RestoreBorrowedWriters(Residual);
-    }
+    FenceExplicitExit(Target, InModeRevision);
+    const bool bRestored = Target != TEXT("end") || EndPreview();
     Mode = TEXT("realtime");
     Control = TEXT("maya");
-    if (!Residual.IsEmpty())
-    {
-        Detail = Residual;
-        Error = Residual;
-        ErrorCode = TEXT("RECOVERY_REFUSED");
-        SessionEndRequestedFor = SessionId;
-    }
-    else
+    if (bRestored)
     {
         Detail = Target == TEXT("end")
             ? TEXT("Preview ended; every borrowed writer was restored.")
             : TEXT("Returned to realtime; Unreal keeps its takeover.");
     }
-    SendControl(FMtoUProtocol::EncodeModeState(SessionId, ModeRevision, Mode, Control, Detail, CharacterSpace));
+    SendControl(FMtoUProtocol::EncodeModeState(SessionId, ModeRevision, Mode, Control, Detail, CharacterSpace,
+        bLinkageEndAck && bRestored ? Target : FString()));
     PublishView();
     return true;
 }
@@ -1335,6 +1196,7 @@ bool FMtoULinkageSession::BeginTakeover(
         OutErrorCode = ErrorCode;
         return false;
     }
+    CancelEndAck();
     bWritersBorrowed = true;
     bWritersRestored = false;
     // This takeover answers for its own writers: what an earlier restore could
@@ -1402,7 +1264,6 @@ void FMtoULinkageSession::EndForLostTakeover(const FString& Reason, const TCHAR*
     }
     Issued.Reset();
     Desired.Reset();
-    Staged.Reset();
     bTransitioning = false;
     bConverged = false;
     // The last synchronisation belonged to a sequence that is gone; showing it
@@ -1428,6 +1289,45 @@ void FMtoULinkageSession::EndForLostTakeover(const FString& Reason, const TCHAR*
         SessionId, ModeRevision, Mode, Control, Error, CharacterSpace));
     ReportDiagnostic(ErrorCode, Error, Residual);
     PublishView();
+}
+
+void FMtoULinkageSession::FenceExplicitExit(const FString& Target, int32 ExitRevision)
+{
+    EndAckRevision = bLinkageEndAck && Target == TEXT("end") ? ExitRevision : 0;
+    if (IsAwaitingEndAck() && !bWritersBorrowed && ReturnPreviewDisplay)
+    {
+        ReturnPreviewDisplay();
+    }
+}
+
+bool FMtoULinkageSession::NoteEndAck(const FMtoULinkageEndAck& Ack)
+{
+    if (!IsAwaitingEndAck() || Ack.SessionId != SessionId || Ack.ModeRevision != EndAckRevision)
+    {
+        return false;
+    }
+    CancelEndAck();
+    return true;
+}
+
+bool FMtoULinkageSession::EndPreview()
+{
+    if (bWritersBorrowed && ReturnPreviewDisplay)
+    {
+        ReturnPreviewDisplay();
+    }
+    FString Residual;
+    RestoreBorrowedWriters(Residual);
+    if (Residual.IsEmpty())
+    {
+        return true;
+    }
+    CancelEndAck();
+    Detail = Residual;
+    Error = Residual;
+    ErrorCode = TEXT("RECOVERY_REFUSED");
+    SessionEndRequestedFor = SessionId;
+    return false;
 }
 
 void FMtoULinkageSession::RestoreBorrowedWriters(FString& OutResidual)
@@ -1488,7 +1388,6 @@ void FMtoULinkageSession::NoteQueuePeaks()
 {
     Stats.InFlightPeak = FMath::Max(Stats.InFlightPeak, Issued.IsSet() ? 1 : 0);
     Stats.PendingPeak = FMath::Max(Stats.PendingPeak, Desired.IsSet() ? 1 : 0);
-    Stats.StagedPeak = FMath::Max(Stats.StagedPeak, Staged.Num());
 }
 
 void FMtoULinkageSession::UpdateConvergence(double NowSeconds)
@@ -1540,12 +1439,11 @@ void FMtoULinkageSession::SendControl(TArray<uint8>&& Packet)
 
 void FMtoULinkageSession::SendError(
     const FString& Code, const FString& Message, const FString& Details, ESendErrorKind Kind,
-    const FMtoUPoseGroupMessage* RefusedGroup)
+    const FString& EvalId, int32 SampleSerial)
 {
     SendControl(FMtoUProtocol::EncodeError(
         Code, Message, Details, INDEX_NONE, INDEX_NONE, Kind,
-        RefusedGroup ? RefusedGroup->EvalId : FString(),
-        RefusedGroup ? RefusedGroup->SampleSerial : INDEX_NONE));
+        EvalId, SampleSerial));
     if (Kind == ESendErrorKind::Scheduling)
     {
         // Normal while scrubbing or switching mode: the peer hears the refusal,

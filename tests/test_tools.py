@@ -3,6 +3,8 @@
 import importlib.util
 import json
 import pathlib
+import re
+import struct
 import sys
 import tempfile
 import unittest
@@ -11,11 +13,14 @@ from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(ROOT / "maya" / "MtoULiveLink" / "tests"))
 
 import _project_tools
+import build_maya_sampler as build
 import package
 import validate_project
 import version
+from native_bundle_fixture import sampler_bundle
 
 CONFORMANCE_GENERATOR = ROOT / "protocol" / "generate_unreal_corpus.py"
 
@@ -92,18 +97,115 @@ class ProjectToolTests(unittest.TestCase):
         self.assertEqual(
             [
                 "protocol_version must equal 12",
-                "limits.max_linkage_group_bytes must be a positive integer",
                 "limits.max_control_queue must be a positive integer",
                 "limits.max_set_objects must be a positive integer",
+                "limits.max_cache_intake_frames must be a positive integer",
+                "limits.max_cache_intake_bytes must be a positive integer",
+                "limits.max_cache_memory_bytes must be a positive integer",
                 "case 1 id is duplicated: duplicate",
                 "case 1 operation is unsupported",
                 "case 1 applies_to must contain maya and/or unreal",
                 "case 1 must define exactly one input source",
                 "case 1 rejected case needs a stable error_code",
                 "shot_package_cases must be a non-empty array",
+                "pose_wire_cases must be a non-empty array",
             ],
             module.validate_corpus(invalid),
         )
+
+    def test_pose_wire_projection_keeps_the_literal_and_edited_bytes(self):
+        module = _load_generator("generate_mtou_unreal_corpus_pose")
+        corpus = module.load_corpus()
+        expected = module.pose_wire_case_inputs(corpus)
+        generated_array = module.generated_text().split("{", 1)[1]
+        projected = json.loads(bytes(map(int, re.findall(r"[0-9]+", generated_array))))
+        self.assertEqual(expected, projected["pose_wire_cases"])
+        self.assertEqual(corpus["wire_scenarios"], projected["wire_scenarios"])
+
+        cases = {case["id"]: case for case in expected}
+
+        def data(case_id):
+            return bytes.fromhex(cases[case_id]["wire_hex"])
+
+        self.assertEqual(data("realtime-dual") + data("realtime-dual-changed-same-frame"),
+                         data("framing-two-complete-binary-packets"))
+        for case in expected:
+            decoded = case["expected"].get("decoded")
+            if decoded is None:
+                continue
+            with self.subTest(case=case["id"]):
+                wire = data(case["id"])
+                self.assertEqual(len(wire) - 8, int.from_bytes(wire[:8], "big"))
+                header = struct.unpack_from("<4sBBHIIIIdd", wire, 8)
+                metadata_bytes = header[7]
+                self.assertEqual(
+                    (b"M2UP", 1, decoded["kind"], len(decoded["objects"]),
+                     decoded["session_id"], decoded["set_revision"], decoded["space_revision"],
+                     decoded["maya_frame"], decoded["scene_fps"]),
+                    header[:7] + header[8:],
+                )
+                if decoded["kind"] == 2:
+                    self.assertEqual(8, metadata_bytes)
+                    metadata = decoded["metadata"]
+                    self.assertEqual((metadata["upload_id"], metadata["index"]),
+                                     struct.unpack_from("<II", wire, 48))
+                elif decoded["kind"] == 3:
+                    self.assertEqual(decoded["metadata"], json.loads(wire[48:48 + metadata_bytes]))
+                else:
+                    self.assertEqual(0, metadata_bytes)
+                offset = 48 + metadata_bytes
+                for row in decoded["objects"]:
+                    fields = ("slot", "snapshot_revision", "bone_count", "curve_count")
+                    self.assertEqual(tuple(row[key] for key in fields),
+                                     struct.unpack_from("<IIII", wire, offset))
+                    offset += 16
+                    for matrix in row["matrices"]:
+                        self.assertEqual(tuple(matrix), struct.unpack_from("<16d", wire, offset))
+                        offset += 128
+                    self.assertEqual(tuple(row["curves"]),
+                                     struct.unpack_from(f'<{row["curve_count"]}f', wire, offset))
+                    offset += 4 * row["curve_count"]
+                self.assertEqual(len(wire), offset)
+
+    def test_replaced_cache_upload_samples_preserve_kind2_structure(self):
+        module = _load_generator("generate_mtou_unreal_corpus_cache")
+        cases = {case["id"]: bytes.fromhex(case["wire_hex"])
+                 for case in module.pose_wire_case_inputs(module.load_corpus())}
+        current = cases["cache-index-one"]
+        for suffix, expected_row in (
+            ("wrong-slot", (1, 7, 1, 0)),
+            ("wrong-snapshot", (0, 8, 1, 0)),
+        ):
+            with self.subTest(sample=suffix):
+                late = cases[f"cache-replaced-upload-frame-{suffix}"]
+                self.assertEqual(192, int.from_bytes(late[:8], "big"))
+                self.assertEqual(current[:48], late[:48])
+                self.assertEqual((4, 1), struct.unpack_from("<II", late, 48))
+                self.assertEqual(expected_row, struct.unpack_from("<IIII", late, 56))
+                self.assertEqual(current[72:], late[72:])
+        truncated = cases["cache-replaced-upload-frame-truncated"]
+        self.assertEqual(len(truncated) - 8, int.from_bytes(truncated[:8], "big"))
+        self.assertEqual(cases["cache-replaced-upload-frame-wrong-slot"][8:-1], truncated[8:])
+
+    def test_pose_wire_edits_reject_unknown_base_and_out_of_bounds_changes(self):
+        module = _load_generator("generate_mtou_unreal_corpus_pose_invalid")
+        corpus = module.load_corpus()
+        base = corpus["pose_wire_cases"][0]
+        for case in (
+            {"id": "unknown-base", "base": "missing", "edits": [{"truncate": 1}]},
+            {"id": "bad-replacement", "base": base["id"],
+             "edits": [{"offset": 200, "replace": "ff"}]},
+        ):
+            with self.subTest(case=case["id"]):
+                with self.assertRaisesRegex(ValueError, "invalid wire input"):
+                    module.pose_wire_case_inputs(dict(corpus, pose_wire_cases=[base, case]))
+        with self.assertRaisesRegex(ValueError, "unknown pose case"):
+            module.validate_wire_scenarios(
+                {"wire_scenarios": [{"id": "bad-scenario", "steps": [
+                    {"action": "send_pose", "pose_case": "missing"},
+                ]}]},
+                {base["id"]},
+            )
 
     def test_shot_corpus_edits_use_a_known_case_path_and_error_category(self):
         module = _load_generator("generate_mtou_unreal_corpus_shots")
@@ -202,7 +304,12 @@ class ProjectToolTests(unittest.TestCase):
     def test_packages_contain_only_component_files(self):
         with tempfile.TemporaryDirectory() as directory:
             output = pathlib.Path(directory)
-            maya_result = package.package_maya(output, apply=True)
+            installer = package.load_installer()
+            stage = output / "native"
+            sampler_bundle(stage, installer, _project_tools.maya_version(),
+                           sources=package.build_inputs_sha256())
+            maya_result = package.package_maya(output, apply=True, native_stage=stage,
+                                               preview=True)
             unreal_result = package.package_unreal("5.7", output, apply=True)
 
             with zipfile.ZipFile(output / pathlib.Path(maya_result["archive"]).name) as archive:
@@ -212,6 +319,10 @@ class ProjectToolTests(unittest.TestCase):
             self.assertIn("scripts/mtou_livelink/ui/style.py", names)
             self.assertIn("install.mel", names)
             self.assertIn("scripts/mtou_livelink/install.py", names)
+            self.assertIn("scripts/mtou_livelink/" + installer.SAMPLER_FILE, names)
+            self.assertIn("scripts/mtou_livelink/" + installer.SAMPLER_BUILD_FILE, names)
+            self.assertIn("source/maya/MtoULiveLink/native/maya_pose.cpp", names)
+            self.assertIn("source/tools/build_maya_sampler.py", names)
             self.assertIn("LICENSE", names)
             self.assertIn("NOTICE", names)
             self.assertFalse([name for name in names if name.startswith("tests/")])
@@ -237,6 +348,68 @@ class ProjectToolTests(unittest.TestCase):
                 [name for name in names
                  if {"Binaries", "Intermediate", "Saved"} & set(pathlib.PurePosixPath(name).parts)]
             )
+
+    def test_maya_package_requires_a_sampler_built_from_the_current_sources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = pathlib.Path(directory)
+            with self.assertRaisesRegex(ValueError, "--maya-native-stage"):
+                package.package_maya(output, apply=True)
+            stage = output / "native"
+            installer = package.load_installer()
+            sampler_bundle(stage, installer, _project_tools.maya_version())
+            with self.assertRaisesRegex(ValueError, "different sources"):
+                package.package_maya(output, apply=True, native_stage=stage)
+            self.assertEqual([], list(output.glob("*.zip")))
+
+    def test_maya_build_records_a_commit_only_when_its_inputs_match(self):
+        revision = "a" * 40
+        inputs = build.read_build_inputs()
+        git_blobs = dict(inputs)
+        name = next(iter(git_blobs))
+        git_blobs.pop(name)
+
+        def git(command, *args):
+            if command == "rev-parse":
+                return revision.encode() + b"\n"
+            if args == ("-t", revision):
+                return b"commit\n"
+            self.assertEqual("blob", args[0])
+            return git_blobs.get(args[1].removeprefix(revision + ":"))
+
+        with mock.patch.object(build, "_git", side_effect=git):
+            self.assertIsNone(build._source_revision(None, None, inputs))
+            with self.assertRaisesRegex(ValueError, "source commit does not match"):
+                build._source_revision(revision, None, inputs)
+            git_blobs[name] = inputs[name] + b"changed"
+            self.assertIsNone(build._source_revision(None, None, inputs))
+            git_blobs[name] = inputs[name]
+            self.assertEqual(revision, build._source_revision(None, None, inputs))
+            self.assertEqual(revision, build._source_revision(revision, None, inputs))
+
+    def test_maya_release_packaging_verifies_the_source_commit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = pathlib.Path(directory)
+            stage = output / "native"
+            installer = package.load_installer()
+            digest = package.build_inputs_sha256()
+            sampler_bundle(stage, installer, _project_tools.maya_version(), sources=digest)
+            with self.assertRaisesRegex(ValueError, "requires a sampler built from committed"):
+                package.package_maya(output, apply=True, native_stage=stage)
+            self.assertEqual([], list(output.glob("*.zip")))
+
+            revision = "b" * 40
+            sampler_bundle(stage, installer, _project_tools.maya_version(), sources=digest,
+                           revision=revision)
+            with mock.patch.object(package, "revision_matches_inputs", return_value=False):
+                with self.assertRaisesRegex(ValueError, "source commit does not match"):
+                    package.package_maya(output, apply=True, native_stage=stage, preview=True)
+            with mock.patch.object(package, "revision_matches_inputs", return_value=True) as verify:
+                result = package.package_maya(output, apply=True, native_stage=stage)
+                verify.assert_called_once_with(revision, build.read_build_inputs())
+            with zipfile.ZipFile(output / pathlib.Path(result["archive"]).name) as archive:
+                archived = {name: archive.read("source/" + name)
+                            for name in build.read_build_inputs()}
+                self.assertEqual(digest, build.build_inputs_sha256(archived))
 
     def test_packaging_fails_without_the_legal_files(self):
         with tempfile.TemporaryDirectory() as directory:

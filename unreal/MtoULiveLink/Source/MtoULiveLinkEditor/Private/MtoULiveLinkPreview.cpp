@@ -9,6 +9,7 @@
 #include "MtoULiveLinkBinding.h"
 
 #include "Animation/MorphTarget.h"
+#include "Containers/Ticker.h"
 #include "Distance/DistPoint3Triangle3.h"
 #include "DynamicMesh/DynamicMeshAABBTree3.h"
 #include "DynamicMesh/DynamicMesh3.h"
@@ -823,12 +824,32 @@ FMtoUPreviewReadiness FMtoUPreviewPreparation::RefreshActor(
     AMtoULiveLinkActor& Actor,
     const FMtoUPreviewStageCallback& OnStage)
 {
-    if (!Actor.BeginPreviewBuild())
+    if (Actor.bPreviewRefreshQueued)
     {
-        // A stale or reentrant start is rejected by the actor; its current
-        // readiness remains authoritative.
         return Actor.GetPreviewReadiness();
     }
+    if (!Actor.BeginPreviewBuild())
+    {
+        const FMtoUPreviewReadiness Readiness = Actor.GetPreviewReadiness();
+        if (Readiness.State != EMtoUPreviewState::Building && Actor.IsPoseDisplayActive())
+        {
+            // Begin fenced the old session. Run the requested build outside
+            // the bone callback, after the display has returned its writers.
+            Actor.bPreviewRefreshQueued = true;
+            FTSTicker::GetCoreTicker().AddTicker(TEXT("MtoURefreshPreview"), 0.0f,
+                [WeakActor = TWeakObjectPtr<AMtoULiveLinkActor>(&Actor)](float)
+                {
+                    if (AMtoULiveLinkActor* Target = WeakActor.Get(); Target && Target->bPreviewRefreshQueued)
+                    {
+                        Target->bPreviewRefreshQueued = false;
+                        RefreshActor(*Target);
+                    }
+                    return false;
+                });
+        }
+        return Readiness;
+    }
+    Actor.bPreviewRefreshQueued = false;
     UMtoULiveLinkBinding* Binding = Actor.GetBinding();
     if (!Binding)
     {

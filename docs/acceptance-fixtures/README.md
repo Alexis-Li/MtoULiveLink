@@ -3,7 +3,9 @@
 Placeholder templates of the fixtures in `<fixtures>`
 ([testing.md](../testing.md#acceptance-fixtures)). Copy one into
 `<fixtures>`, replace every `<…>` with the project's own value and point
-`maya.driver` and `maya.scripts` at the checkout under test.
+`maya.driver` at the checkout under test. For streaming workflows, point
+`maya.scripts` at the extracted Maya package's `scripts` directory, including
+the `mtou_livelink/_maya_pose*.pyd` bundled with that checkout's release.
 
 | Template | Test | Placeholders |
 | --- | --- | --- |

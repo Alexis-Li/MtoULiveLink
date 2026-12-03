@@ -7,7 +7,6 @@ import math
 import re
 
 from .config import MAX_FRAME_RATE, MIN_FRAME_RATE, TIME_UNIT_FPS
-from .protocol import finite
 
 
 def centimeters_per_unit(unit):
@@ -36,15 +35,3 @@ def validate_frame_rate(fps):
 
 def format_fps(fps):
     return "{0:g} fps".format(float(fps))
-
-
-def convert_transform(translation, quaternion, scale, *, validate=True):
-    qx, qy, qz, qw = map(float, quaternion)
-    length = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
-    if not length or (validate and (not finite(translation) or not finite(quaternion)
-                                    or not finite(scale))):
-        raise ValueError("transform values must be finite and quaternion length must be non-zero")
-    tx, ty, tz = map(float, translation)
-    sx, sy, sz = map(float, scale)
-    return [tx, tz, ty,
-            -qx / length, -qz / length, -qy / length, qw / length, sx, sz, sy]

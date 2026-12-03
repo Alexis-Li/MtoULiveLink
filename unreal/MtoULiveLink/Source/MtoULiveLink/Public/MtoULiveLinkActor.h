@@ -15,6 +15,7 @@ class USkeletalMeshComponent;
 class USkeletalMesh;
 class UStaticMesh;
 class FMtoUPreviewPreparation;
+class FMtoUPoseDisplay;
 struct FMtoUCharacterComposition;
 
 UENUM()
@@ -219,13 +220,14 @@ public:
      * primary character's subject unless a session negotiated the actor as the
      * second object of its set.
      */
-    FName GetLiveLinkSubject() const { return LiveLinkSubjectName; }
 
     /**
      * The displays evaluate their subject only while a session negotiated this
      * actor as one object of its set; any other placed actor shows no stream.
      */
-    bool IsInLiveLinkSet() const { return bInLiveLinkSet; }
+
+    /** The Actor belongs to the editor World's current MtoU pose display. */
+    bool IsPoseDisplayActive() const { return PoseDisplayOwner != nullptr; }
 
     /** Current negotiated session's transient cache; never serialized on the actor. */
     FMtoUCachePlaybackView GetCachePlaybackView() const;
@@ -305,8 +307,13 @@ public:
 private:
     friend class FMtoULiveLinkSource;
     friend class FMtoUPreviewPreparation;
+    friend class FMtoUPoseDisplay;
+
+    FMtoUPoseDisplay* PoseDisplayOwner = nullptr;
+    bool bPreviewRefreshQueued = false;
 #if WITH_DEV_AUTOMATION_TESTS
     friend class FMtoUPreviewReadinessTestAccess;
+    friend class FMtoUPoseDisplayTestAccess;
 #endif
 
     /** Readiness transitions owned exclusively by the Binding actor. */
@@ -324,8 +331,6 @@ private:
     void ReapplyDisplayTarget();
     void ApplyGarmentVisibility();
     void RefreshComparisonPose();
-    void ApplyModelMorphCurves(
-        const TArray<FName>& CurveNames, const TArray<float>& CurveValues);
     void RebindInputNotifications();
     void UnbindInputNotifications();
     void HandleDriverMeshChanged();
@@ -346,19 +351,14 @@ private:
     void ApplyCharacterPartDisplay();
     void ReconcileCharacterPartComponents(const FMtoUCharacterComposition& Composition);
     void DestroyCharacterPartComponent(UMtoUCharacterPartComponent& Component);
-    void ConfigureLiveLinkInstance(USkeletalMeshComponent& Component);
     /** Point every display at one object's subject and evaluate it; the source negotiates it. */
-    void SetLiveLinkSubject(FName Subject);
     /** The actor left the set: its displays stop evaluating any subject. */
-    void ReleaseLiveLinkSubject();
     /**
      * While the actor is in the set, every display evaluates its subject
      * again if something replaced its anim instance or stopped its Live Link
      * evaluation (a Sequencer restoring the state a muted track saved before
      * the takeover does both). Returns the displays it reconfigured.
      */
-    int32 RestoreLiveLinkEvaluation();
-    void ApplyLiveLinkSubject(USkeletalMeshComponent* Component) const;
     void InheritPrimaryDisplaySettings(USkeletalMeshComponent& Component);
     void HandleCharacterPartMeshChanged();
     void MigrateLegacyPlacement();
@@ -472,9 +472,7 @@ private:
     TArray<FMtoUObservedPartMesh> ObservedPartMeshes;
 
     /** The subject the negotiated session publishes this actor's object as; never saved. */
-    FName LiveLinkSubjectName = FName(TEXT("MtoU_Character"));
     /** A session negotiated this actor as an object of its set; never saved. */
-    bool bInLiveLinkSet = false;
 
     TWeakObjectPtr<USkeletalMesh> ObservedDriverMesh;
     TWeakObjectPtr<UStaticMesh> ObservedPreviewMesh;

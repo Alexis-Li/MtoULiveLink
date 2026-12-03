@@ -18,6 +18,7 @@ if str(SCRIPTS) not in sys.path:
 
 from mtou_livelink import config as mtou_config
 from mtou_livelink import install
+from native_bundle_fixture import sampler_bundle
 
 
 class InstallTests(unittest.TestCase):
@@ -37,6 +38,7 @@ class InstallTests(unittest.TestCase):
         shutil.copytree(SCRIPTS, root / "scripts",
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         shutil.copy2(COMPONENT / "install.mel", root / "install.mel")
+        sampler_bundle(root / "scripts" / install.PACKAGE_DIR, install, mtou_config.__version__)
         return root
 
     def plan(self, root):
@@ -95,6 +97,33 @@ class InstallTests(unittest.TestCase):
         install.apply_install(plan)
         self.assertFalse((self.modules / "MtoULiveLink").exists())
         self.assertIn(root.as_posix(), (self.modules / "MtoULiveLink.mod").read_text())
+
+    def test_failed_registration_restores_the_managed_copy_and_legacy_conflicts(self):
+        original = self.plan(self.component("中文/first"))
+        install.apply_install(original)
+        legacy = self.user_scripts / install.ENTRY_FILE
+        legacy.write_text("old entry", encoding="utf-8")
+        other_mod = self.modules / "Old.mod"
+        other_mod.write_text("+ MtoULiveLink 1.0.0 other\n", encoding="ascii")
+        before = {path.relative_to(self.app): path.read_bytes()
+                  for path in self.app.rglob("*") if path.is_file()}
+        replace = os.replace
+
+        def reject_registration(source, destination):
+            if pathlib.Path(destination) == pathlib.Path(original.mod_path):
+                raise PermissionError("registration blocked")
+            replace(source, destination)
+
+        for target in ("english/new", "中文/new"):
+            with self.subTest(target=target):
+                upgrade = self.plan(self.component(target))
+                with mock.patch.object(install.os, "replace", side_effect=reject_registration):
+                    with self.assertRaisesRegex(PermissionError, "registration blocked"):
+                        install.apply_install(upgrade)
+                after = {path.relative_to(self.app): path.read_bytes()
+                         for path in self.app.rglob("*") if path.is_file()}
+                self.assertEqual(before, after)
+                self.assertEqual([], list(self.app.rglob(".mtou-previous-*")))
 
     def test_folder_extracted_into_modules_uses_its_relative_name(self):
         self.modules.mkdir()
@@ -229,6 +258,70 @@ class InstallTests(unittest.TestCase):
             handle.write("\n")
         self.assertNotEqual(digest, install.content_digest(str(scripts)))
 
+    def test_sampler_copy_requires_matching_build_metadata_and_binary(self):
+        for fault in ("missing", "malformed", "version", "abi", "image", "checksum"):
+            with self.subTest(fault=fault):
+                root = self.component("bad-" + fault)
+                package = root / "scripts" / install.PACKAGE_DIR
+                native = package / install.SAMPLER_FILE
+                receipt = package / install.SAMPLER_BUILD_FILE
+                if fault == "missing":
+                    native.unlink()
+                elif fault == "malformed":
+                    receipt.write_text("[]", encoding="utf-8")
+                elif fault == "checksum":
+                    native.write_bytes(b"corrupted")
+                else:
+                    build = json.loads(receipt.read_text(encoding="utf-8"))
+                    if fault == "version":
+                        build["component_version"] = "99.0.0"
+                    elif fault == "abi":
+                        build["target"] = "cp311-win_amd64"
+                    else:
+                        import hashlib
+                        image = b"not a PE image"
+                        native.write_bytes(image)
+                        build["binary_sha256"] = hashlib.sha256(image).hexdigest()
+                    receipt.write_text(json.dumps(build), encoding="utf-8")
+                with self.assertRaisesRegex(install.InstallError, "Maya sampler"):
+                    self.plan(root)
+                self.assertFalse(self.modules.exists())
+
+    def test_a_loaded_managed_sampler_keeps_its_files_until_maya_restarts(self):
+        first = self.component("中文/first")
+        second = self.component("中文/second")
+        candidate = second / "scripts" / install.PACKAGE_DIR
+        sampler_bundle(candidate, install, mtou_config.__version__, marker=b"rebuild")
+        plan = self.plan(first)
+        install.apply_install(plan)
+        native = pathlib.Path(plan.scripts_dir) / install.PACKAGE_DIR / install.SAMPLER_FILE
+        installed = native.read_bytes()
+        mod = pathlib.Path(plan.mod_path)
+        mod_bytes = mod.read_bytes()
+        retire = self.plan(second)
+        self.addCleanup(native.parent.joinpath("still_here.txt").unlink, missing_ok=True)
+        keep = native.parent / "still_here.txt"
+        keep.write_text("unrelated content", encoding="utf-8")
+        legacy = self.user_scripts / install.ENTRY_FILE
+        legacy.write_text("legacy conflict", encoding="utf-8")
+        with mock.patch.object(install, "_native_is_loaded",
+                               side_effect=lambda p: pathlib.Path(p) == native):
+            with self.assertRaises(install.NativeInUseError):
+                self.plan(second)
+            with self.assertRaises(install.NativeInUseError):
+                install.apply_install(retire)
+            self.assertEqual("unrelated content", keep.read_text(encoding="utf-8"))
+            self.assertTrue(legacy.is_file())
+            self.assertEqual(installed, native.read_bytes())
+            self.assertEqual(mod_bytes, mod.read_bytes())
+            unchanged = self.plan(first)
+            install.apply_install(unchanged)
+            self.assertTrue(keep.is_file())
+        install.apply_install(self.plan(second))
+        self.assertEqual((candidate / install.SAMPLER_FILE).read_bytes(), native.read_bytes())
+        self.assertFalse(keep.exists())
+        self.assertFalse(legacy.exists())
+
     def test_package_missing_an_imported_module_is_refused_before_any_write(self):
         (self.user_scripts / "MtoULiveLink.py").write_text("old", encoding="utf-8")
         for relative in ("mtou_livelink/linkage.py", "mtou_livelink/ui/style.py",
@@ -287,6 +380,7 @@ class InstallTests(unittest.TestCase):
         fake = {"maya": maya, "maya.cmds": cmds, "maya.mel": maya.mel}
         with mock.patch.dict(sys.modules, fake), \
                 mock.patch.dict(os.environ, {"MAYA_MODULE_PATH": ""}), \
+                mock.patch.object(install, "_supports_current_host", return_value=True), \
                 mock.patch("builtins.print"):
             refused = install.install_from_maya(str(root))
             self.assertFalse(refused["installed"])
@@ -448,8 +542,16 @@ class InstallCheckEvaluationTests(unittest.TestCase):
                 json.dumps(results[step]), encoding="utf-8")
             return 1
 
+        import importlib.util
+
+        build_tool = COMPONENT.parents[1] / "tools" / "build_maya_sampler.py"
+        spec = importlib.util.spec_from_file_location("_test_build_maya_sampler", build_tool)
+        build = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(build)
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
+            stage = root / "stage"
+            sampler_bundle(stage, install, self.VERSION, sources=build.build_inputs_sha256())
             old_entry = root / "old.py"
             old_entry.write_text('__version__ = "{0}"\n'.format(self.OLD), encoding="utf-8")
             evidence = root / "evidence"
@@ -459,8 +561,9 @@ class InstallCheckEvaluationTests(unittest.TestCase):
             with mock.patch.object(self.check, "_run_maya", run_maya), \
                     mock.patch("builtins.print"):
                 code = self.check.main(["--maya", "maya", "--old-entry", str(old_entry),
-                                        "--evidence", str(evidence), "--app-dir-template",
-                                        str(root / "prefs-template")])
+                                        "--evidence", str(evidence),
+                                        "--maya-native-stage", str(stage),
+                                        "--app-dir-template", str(root / "prefs-template")])
             summary = json.loads((evidence / "summary.json").read_text(encoding="utf-8"))
         return code, summary
 

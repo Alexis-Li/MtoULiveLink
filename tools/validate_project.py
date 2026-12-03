@@ -47,7 +47,8 @@ FORBIDDEN_DIRS = {
     ".vs",
 }
 FORBIDDEN_SUFFIXES = (
-    ".pyc", ".pyo", ".sln", ".suo", ".opensdf", ".sdf", ".vc.db", ".vc.opendb", ".zip", ".7z",
+    ".pyc", ".pyo", ".pyd", ".sln", ".suo", ".opensdf", ".sdf", ".vc.db", ".vc.opendb",
+    ".zip", ".7z",
 )
 TEXT_SUFFIXES = {
     ".py", ".md", ".json", ".ini", ".uplugin", ".uproject", ".cs", ".cpp", ".h", ".inl",
@@ -57,7 +58,8 @@ JSON_SUFFIXES = {".json", ".uplugin"}
 ABSOLUTE_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/]|(?<![A-Za-z0-9_.-])/(?:Users|home|private/tmp|var/folders)/"
 )
-SHIPPED_SOURCE_DIRS = ("maya/MtoULiveLink/scripts", "unreal/MtoULiveLink/Source")
+SHIPPED_SOURCE_DIRS = ("maya/MtoULiveLink/scripts", "maya/MtoULiveLink/native",
+                       "unreal/MtoULiveLink/Source")
 SHIPPED_SOURCE_SUFFIXES = {".py", ".cpp", ".h", ".inl", ".cs"}
 LEGAL_HEADER = (
     "Copyright (C) 2026 Alexis-Li",

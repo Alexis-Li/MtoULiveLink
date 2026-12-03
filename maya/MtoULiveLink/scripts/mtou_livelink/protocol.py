@@ -4,7 +4,6 @@
 """Protocol framing, message builders and reply validation."""
 
 import json
-from itertools import chain
 import math
 import struct
 from typing import NamedTuple
@@ -17,25 +16,21 @@ from .config import (
     LINKAGE_MODE,
     MAX_CACHE_FRAME_COUNT,
     MAX_CACHE_PAYLOAD_BYTES,
+    MAX_FRAME_RATE,
     MAX_MESSAGE_BYTES,
     MAX_SET_OBJECTS,
+    MIN_FRAME_RATE,
     MODE_CONTROL,
     MODES,
+    POSE_MAGIC,
     PROTOCOL_VERSION,
+    REALTIME_MODE,
     SECONDARY_OBJECT_ID,
     WORKFLOW_ANIMATION,
+    WORKFLOW_MODEL,
     WORKFLOWS,
     __version__,
 )
-
-
-def finite(values):
-    return all(map(math.isfinite, map(float, values)))
-
-
-def validate_pose_values(transforms, curves, label="frame"):
-    if not finite(chain(chain.from_iterable(transforms), curves)):
-        raise ValueError("{0} values must be finite".format(label))
 
 
 def validate_set_objects(set_objects):
@@ -84,49 +79,6 @@ def make_init_message(bones, curves, revision, workflow=WORKFLOW_ANIMATION,
     return message
 
 
-def make_frame_message(transforms, curves, objects=None, *, validated=False):
-    """One realtime sample of the whole set at one Maya time.
-
-    The primary keeps the v9 top-level fields; ``objects`` carries every other
-    object of a two-object set, so both reach Unreal in one message.
-    """
-    if not validated:
-        validate_pose_values(transforms, curves)
-    message = {"type": "frame", "transforms": transforms, "curves": curves}
-    if objects:
-        message["objects"] = _object_rows(objects, "frame", primary_allowed=False,
-                                         validated=validated)
-    return message
-
-
-def _object_rows(objects, label, primary_allowed=True, *, validated=False):
-    rows = []
-    seen = set()
-    for entry in objects:
-        if not isinstance(entry, dict):
-            raise ValueError("{0} object must be an object".format(label))
-        for field in ("object_id", "transforms", "curves"):
-            if field not in entry:
-                raise ValueError(
-                    "{0} object requires field '{1}'".format(label, field))
-        object_id = str(entry["object_id"])
-        if object_id in seen:
-            raise ValueError(
-                "{0} names a duplicate object id {1!r}".format(label, object_id))
-        if not primary_allowed and object_id == CHARACTER_OBJECT_ID:
-            raise ValueError(
-                "{0} object rows carry only the objects beside the primary".format(label))
-        seen.add(object_id)
-        if not validated:
-            validate_pose_values(entry["transforms"], entry["curves"], label)
-        rows.append({
-            "object_id": object_id,
-            "transforms": entry["transforms"],
-            "curves": entry["curves"],
-        })
-    return rows
-
-
 def make_cache_enter_message():
     return {"type": "cache_enter"}
 
@@ -164,6 +116,7 @@ def make_cache_begin_message(revision, start_frame, end_frame, fps, payload_size
 
 
 CHARACTER_SPACE_CONTRACT = "character_space_v1"
+POSE_CONTRACT = "world_matrix_v1"
 LEVEL_WORLD_SPACE = "level_world"
 BINDING_ORIGIN_SPACE = "binding_origin"
 
@@ -173,7 +126,59 @@ DEFAULT_CAPABILITIES = {
     "cache": True,
     "model": True,
     "realtime_metrics": True,
+    "linkage_end_ack": True,
 }
+
+
+CAPABILITY_NOT_NEGOTIATED = "CAPABILITY_NOT_NEGOTIATED"
+
+
+def validate_capabilities(capabilities):
+    if not isinstance(capabilities, dict):
+        raise ValueError("capabilities must be a JSON object")
+    for name, value in capabilities.items():
+        if not isinstance(name, str) or exact_bool(value) is None:
+            raise ValueError("capabilities.{0} must be a JSON boolean".format(name))
+    return capabilities
+
+
+def negotiated_capabilities(offered, acknowledged):
+    """Known, mutually enabled capabilities; omitted and false both disable."""
+    enabled = frozenset(name for name in DEFAULT_CAPABILITIES if acknowledged.get(name) is True)
+    for name in sorted(enabled):
+        if offered.get(name) is not True:
+            raise ValueError("hello_ack enabled an unoffered capability: " + name)
+    return enabled if "linkage" in enabled else enabled.difference(("linkage_end_ack",))
+
+
+def validate_pose_contract(message):
+    if message.get("pose_contract") != POSE_CONTRACT:
+        raise ValueError("pose_contract must be world_matrix_v1. Update Maya and Unreal together.")
+
+
+def required_capability(message):
+    kind = message["type"]
+    if kind.startswith("cache_"):
+        return "cache"
+    if kind in ("mode", "mode_state", "camera_time", "applied", "leave_linkage"):
+        return "linkage"
+    if kind == "realtime_metrics":
+        return "realtime_metrics"
+    if kind in ("init", "ready") and message.get("workflow") == WORKFLOW_MODEL:
+        return "model"
+    if kind == "extension":
+        return message["capability"]
+    if kind == "error" and message["code"] != CAPABILITY_NOT_NEGOTIATED:
+        if "upload_id" in message or "play_id" in message:
+            return "cache"
+        if "eval_id" in message or "sample_serial" in message:
+            return "linkage"
+    return None
+
+
+def capability_error(capability):
+    return {"type": "error", "code": CAPABILITY_NOT_NEGOTIATED, "kind": "failure",
+            "message": "Capability not negotiated", "details": capability}
 
 
 def make_hello_message(maya_version, linear_unit, unit_scale, fps,
@@ -194,17 +199,16 @@ def make_hello_message(maya_version, linear_unit, unit_scale, fps,
     if scale is None or scale <= 0.0:
         raise ValueError("scene unit scale must be a positive finite number")
     rate = finite_float(fps)
-    if rate is None or rate <= 0.0:
-        raise ValueError("scene frame rate must be a positive finite number")
-    declared = dict(DEFAULT_CAPABILITIES)
-    if capabilities:
-        for name, value in capabilities.items():
-            declared[str(name)] = bool(value)
+    if rate is None or not MIN_FRAME_RATE <= rate <= MAX_FRAME_RATE:
+        raise ValueError("scene frame rate must be between 1 and 60")
+    declared = dict(validate_capabilities(
+        DEFAULT_CAPABILITIES if capabilities is None else capabilities))
     message = {
         "type": "hello",
         "version": PROTOCOL_VERSION,
         "host": "maya",
         "space_contract": CHARACTER_SPACE_CONTRACT,
+        "pose_contract": POSE_CONTRACT,
         "maya_subject_id": subject_id,
         "maya_version": str(maya_version),
         "scene": {
@@ -376,37 +380,10 @@ def make_leave_linkage_message(session_id, mode_revision, target, detail=""):
     }
 
 
-def make_group_message(session_id, set_revision, mode_revision, space_revision,
-                       eval_id, transport_serial, sample_serial, objects,
-                       camera, time, *, validated=False):
-    """One complete pose sample answering one linkage target."""
-    if not isinstance(objects, list) or not objects:
-        raise ValueError("linkage group must carry at least one object")
-    rows = _object_rows(objects, "linkage group", validated=validated)
-    return {
-        "type": "group",
-        "session_id": _positive_int(session_id, "session id"),
-        "set_revision": _positive_int(set_revision, "set revision"),
-        "mode_revision": _positive_int(mode_revision, "mode revision"),
-        "space_revision": _positive_int(space_revision, "space revision"),
-        "eval_id": str(eval_id),
-        "transport_serial": _positive_int(transport_serial, "transport serial"),
-        "sample_serial": _positive_int(sample_serial, "sample serial"),
-        "objects": rows,
-        "camera": camera,
-        "time": time,
-    }
-
-
-def group_wire_size(message):
-    """Encoded UTF-8 byte length of one group message.
-
-    The linkage budget meters the complete group, not one object at a time, so
-    the caller compares this against the frozen per-message ceiling.
-    """
-    payload = json.dumps(message, ensure_ascii=False, allow_nan=False,
-                         separators=(",", ":")).encode("utf-8")
-    return len(payload)
+def make_linkage_end_ack(session_id, mode_revision):
+    return {"type": "extension", "capability": "linkage_end_ack", "name": "end_ack",
+            "payload": {"session_id": _positive_int(session_id, "session id"),
+                        "mode_revision": _positive_int(mode_revision, "mode revision")}}
 
 
 def make_remove_object_message(session_id, object_id, set_revision, detail=""):
@@ -432,16 +409,6 @@ def _positive_int(value, label, allow_zero=False):
     return number
 
 
-def make_cache_frame_message(index, transforms, curves, *, validated=False):
-    index = int(index)
-    if index < 0:
-        raise ValueError("cached frame index must not be negative")
-    if not validated:
-        validate_pose_values(transforms, curves)
-    return {"type": "cache_frame", "index": index,
-            "transforms": transforms, "curves": curves}
-
-
 def make_cache_end_message():
     return {"type": "cache_end"}
 
@@ -452,42 +419,56 @@ def make_cache_clear_message(clear_id):
     return {"type": "cache_clear", "clear_id": clear_id}
 
 
-def cache_frame_wire_size(index, transforms, curves, *, validated=False):
-    """Exact transmitted UTF-8 JSON byte length of one cache_frame message.
-
-    The declared upload size must match what Unreal meters at the framing
-    boundary: the JSON payload only, without the length prefix or the
-    cache-file newline.
-    """
-    payload = json.dumps(
-        make_cache_frame_message(index, transforms, curves, validated=validated),
-        ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-    return len(payload.encode("utf-8"))
+def frame_payload(*parts):
+    size = sum(map(len, parts))
+    if not 1 <= size <= MAX_MESSAGE_BYTES:
+        raise ValueError("protocol message length exceeds the supported range")
+    return b"".join((struct.pack(">Q", size), *parts))
 
 
 def encode_message(message):
     payload = json.dumps(message, ensure_ascii=False, allow_nan=False,
                          separators=(",", ":")).encode("utf-8")
-    return struct.pack(">Q", len(payload)) + payload
+    return frame_payload(payload)
 
 
-def recv_exact(sock, size):
+def recv_exact(sock, size, *, allow_clean_eof=False):
     chunks = []
     remaining = size
     while remaining:
         chunk = sock.recv(remaining)
         if not chunk:
-            raise EOFError("connection closed while receiving a protocol message")
+            if allow_clean_eof and not chunks:
+                raise EOFError("connection closed before the next protocol message")
+            raise ValueError("connection closed during an incomplete protocol message")
         chunks.append(chunk)
         remaining -= len(chunk)
     return b"".join(chunks)
 
 
+def read_payload(sock):
+    size = struct.unpack(">Q", recv_exact(sock, 8, allow_clean_eof=True))[0]
+    if not 1 <= size <= MAX_MESSAGE_BYTES:
+        raise ValueError("protocol message length exceeds the supported range")
+    return recv_exact(sock, size)
+
+
+def _invalid_json_constant(value):
+    raise ValueError("invalid JSON constant: " + value)
+
+
+def decode_json_object(payload):
+    value = json.loads(payload.decode("utf-8"), parse_constant=_invalid_json_constant)
+    if not isinstance(value, dict):
+        raise ValueError("protocol message must be a JSON object")
+    return value
+
+
 def recv_message(sock):
-    size = struct.unpack(">Q", recv_exact(sock, 8))[0]
-    if size > MAX_MESSAGE_BYTES:
-        raise ValueError("protocol message length exceeds the supported message size")
-    return json.loads(recv_exact(sock, size).decode("utf-8"))
+    payload = read_payload(sock)
+    if payload.startswith(POSE_MAGIC):
+        raise ValueError("binary pose packets are only sent from Maya to Unreal")
+    return decode_json_object(payload)
 
 
 def exact_int(value):
@@ -564,8 +545,9 @@ class ProtocolVersionMismatch(ValueError):
     ordinary malformed reply.
     """
 
-    def __init__(self, peer_protocol_version):
+    def __init__(self, peer_protocol_version, peer_plugin_version=None):
         self.peer_protocol_version = peer_protocol_version
+        self.peer_plugin_version = peer_plugin_version if isinstance(peer_plugin_version, str) else None
         super(ProtocolVersionMismatch, self).__init__(
             "protocol reply field 'version' is {0}; it must equal the current"
             " protocol version {1}".format(peer_protocol_version, PROTOCOL_VERSION))
@@ -575,9 +557,19 @@ def validate_reply(reply):
     if not isinstance(reply, dict):
         raise ValueError("protocol reply must be a JSON object")
     reply_type = reply.get("type")
+    if not isinstance(reply_type, str):
+        raise ValueError("protocol reply type must be a string")
+    if reply_type == "hello_ack" or "version" in reply:
+        peer_version = exact_int(reply.get("version"))
+        if peer_version is None:
+            raise ValueError("protocol reply field 'version' must equal the current protocol version")
+        if peer_version != PROTOCOL_VERSION:
+            peer_plugin = reply.get("ue_plugin_version") if reply_type == "hello_ack" else None
+            raise ProtocolVersionMismatch(peer_version, peer_plugin)
     if reply_type == "restart_state":
         return validate_restart_message(reply)
     required = {
+        "extension": {"capability": str, "name": str, "payload": dict},
         "ready": {
             "target_instance_id": str,
             "object_id": str,
@@ -624,6 +616,7 @@ def validate_reply(reply):
             "upload_id": (int, float), "play_id": (int, float), "clear_id": int},
         "hello_ack": {
             "source_instance_id": str,
+            "pose_contract": str,
             "version": (int, float),
             "session_id": (int, float),
             "capabilities": dict,
@@ -687,21 +680,12 @@ def validate_reply(reply):
         # ``kind`` may be absent (a peer of another version answers
         # PROTOCOL_VERSION_MISMATCH without one) and then reads as a failure;
         # ``eval_id`` and ``sample_serial`` identify the group an error refused.
-        "error": {"kind": str, "eval_id": str, "sample_serial": (int, float)},
+        "error": {"kind": str, "eval_id": str, "sample_serial": (int, float),
+                  "upload_id": int, "play_id": int},
     }
     fields = required.get(reply_type)
-    if reply_type == "hello_ack" and exact_int(reply.get("version")) != PROTOCOL_VERSION:
-        # A peer of another version answers with another shape; the version is
-        # the reason, whatever else differs.
-        peer_version = exact_int(reply.get("version"))
-        if peer_version is not None:
-            raise ProtocolVersionMismatch(peer_version)
-        raise ValueError(
-            "protocol reply field 'version' must equal the current protocol version")
     if fields is None:
-        raise ValueError(
-            "protocol reply type must be 'ready', 'error', a cache outcome"
-            ", realtime metrics or a linkage message")
+        raise ValueError("unknown or retired protocol reply type: " + reply_type)
     for name, expected_type in fields.items():
         if name not in reply:
             raise ValueError("protocol reply requires field '{0}'".format(name))
@@ -713,6 +697,13 @@ def validate_reply(reply):
     for name, expected_type in optional.get(reply_type, {}).items():
         if name in reply and not isinstance(reply[name], expected_type):
             raise ValueError("protocol reply field '{0}' has the wrong JSON type".format(name))
+    if reply_type == "extension":
+        _opaque_identity(reply["capability"], "extension capability")
+        _opaque_identity(reply["name"], "extension name")
+        if reply["capability"] == "linkage_end_ack" and reply["name"] == "end_ack":
+            for field in ("session_id", "mode_revision"):
+                _positive_int(reply["payload"].get(field), "end_ack " + field)
+        return reply
     if reply_type == "realtime_metrics":
         for name in ("session_id", "set_revision", "editor_fps"):
             value = exact_int(reply[name])
@@ -754,10 +745,10 @@ def validate_reply(reply):
             raise ValueError("ready names an unknown object_id")
     if reply_type == "hello_ack":
         _opaque_identity(reply["source_instance_id"], "source_instance_id")
-        capabilities = reply["capabilities"]
-        if ("realtime_metrics" in capabilities
-                and exact_bool(capabilities["realtime_metrics"]) is None):
-            raise ValueError("hello_ack capabilities.realtime_metrics must be a JSON boolean")
+        validate_pose_contract(reply)
+        validate_capabilities(reply["capabilities"])
+        if exact_int(reply["session_id"]) is None or not 1 <= reply["session_id"] <= 2147483647:
+            raise ValueError("hello_ack session_id must be a positive int32")
         target_ids = []
         for target in reply["targets"]:
             if not isinstance(target, dict):
@@ -775,6 +766,16 @@ def validate_reply(reply):
         raise ValueError(
             "protocol reply field 'kind' must be one of {0}".format(
                 ", ".join(ERROR_KINDS)))
+    if reply_type == "error":
+        for name in ("upload_id", "play_id"):
+            if name in reply and not 1 <= reply[name] <= 2147483647:
+                raise ValueError("error {0} must be a positive int32".format(name))
+    if reply_type == "error" and reply["code"] == CAPABILITY_NOT_NEGOTIATED:
+        _opaque_identity(reply["details"], "capability refusal details")
+        if (reply.get("kind") != "failure"
+                or any(name in reply for name in ("eval_id", "sample_serial", "upload_id",
+                                                 "play_id", "protocol_version", "plugin_version"))):
+            raise ValueError("a capability refusal must be a core failure diagnostic")
     if reply_type == "error" and reply["code"] == PROTOCOL_VERSION_MISMATCH:
         # The refusing release, shown to the user. Either field may be absent
         # (a peer of another version names none), but not of another type.
@@ -785,6 +786,9 @@ def validate_reply(reply):
             raise ValueError(
                 "protocol reply field 'plugin_version' has the wrong JSON type")
     if reply_type == "mode_state":
+        if "leave_target" in reply:
+            if reply["mode"] != REALTIME_MODE or reply["leave_target"] not in ("end", "realtime"):
+                raise ValueError("leave_target must be end or realtime on a realtime mode_state")
         try:
             validate_mode_control(reply["mode"], reply["control"])
         except ValueError as exc:

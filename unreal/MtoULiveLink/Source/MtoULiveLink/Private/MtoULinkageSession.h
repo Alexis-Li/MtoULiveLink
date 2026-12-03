@@ -13,9 +13,9 @@ struct FMtoUCameraTimeTarget;
 struct FMtoUHelloMessage;
 struct FMtoUModeMessage;
 struct FMtoULeaveLinkageMessage;
-struct FMtoUPoseGroupMessage;
 struct FMtoURemoveObjectMessage;
 struct FMtoUAppliedComponent;
+struct FMtoUPoseRejection;
 
 /**
  * True when two targets share one placement (the common anchor of a set);
@@ -43,13 +43,6 @@ struct FMtoULinkagePairing
     FString BindingPath;
     FString Generation;
 };
-/** One staged, immutable pose group and when it arrived. */
-struct FMtoUStagedPoseGroup
-{
-    FMtoUPoseGroupMessage Message;
-    double ReceivedSeconds = 0.0;
-};
-
 /**
  * Protocol v10 linkage state: explicit pairing, the exclusive time-control
  * mode, the desired/issued/applied target triple and the staged pose groups.
@@ -93,10 +86,16 @@ public:
     }
     /** Identity of the latest issue; increases with every issued target. */
     int32 GetIssueSerial() const { return IssueSerial; }
+    const FString* GetIssuedEvalId() const { return Issued.IsSet() ? &Issued->EvalId : nullptr; }
+    void RejectPose(const FMtoUPoseRejection& Rejection);
+    void NotePoseQueueDepth(int32 Depth) { Stats.StagedPeak = FMath::Max(Stats.StagedPeak, Depth); }
 
     /** Current status snapshot for the panel and the editor pump. */
     FMtoULinkageView GetView() const;
     int32 GetModeRevision() const { return ModeRevision; }
+    bool IsAwaitingEndAck() const { return EndAckRevision > 0; }
+    bool NoteEndAck(const FMtoULinkageEndAck& Ack);
+    void CancelEndAck() { EndAckRevision = 0; }
 
     /** Scheduling measurement since the session began or the last reset. */
     const FMtoULinkageScheduleStats& GetScheduleStats() const { return Stats; }
@@ -135,9 +134,6 @@ public:
     void NoteMode(const FMtoUModeMessage& Message, double NowSeconds);
     /** Maya confirms it restored its own timeline, view and gate. */
     void NoteLeaveLinkage(const FMtoULeaveLinkageMessage& Message, double NowSeconds);
-    /** One complete pose sample answering one target. */
-    void StagePoseGroup(const FMtoUPoseGroupMessage& Message, double NowSeconds);
-
     /** The negotiated identity of the streaming session: its primary object. */
     void NegotiateIdentity(const FString& ObjectId, int32 SetRevision);
     /** One more object of the set negotiated after the primary. */
@@ -166,13 +162,6 @@ public:
      * target that moved. Linkage ends then, because the anchor is static.
      */
     bool ValidateCommonAnchor(FString& OutReason) const;
-
-    /**
-     * Take the next staged group that passed the identity checks; a refused
-     * group is consumed, reported and never applied, so the last complete
-     * display stays.
-     */
-    bool TakeNextStagedGroup(FMtoUPoseGroupMessage& OutMessage);
 
     /** Record the actual component evidence and answer with `applied`. */
     void NoteGroupApplied(const FString& EvalId, int32 SampleSerial, bool bApplied,
@@ -204,6 +193,7 @@ public:
      * connection refuses linkage with CACHE_NOT_CLEARED.
      */
     TFunction<bool(FString& OutCode, FString& OutError)> EntryGuard;
+    TFunction<void()> ReturnPreviewDisplay;
 
     /**
      * The session a failed restore asked to end, or 0 when none did; the
@@ -226,7 +216,7 @@ private:
      */
     void SendError(const FString& Code, const FString& Message, const FString& Details,
         ESendErrorKind Kind = ESendErrorKind::Failure,
-        const FMtoUPoseGroupMessage* RefusedGroup = nullptr);
+        const FString& EvalId = FString(), int32 SampleSerial = INDEX_NONE);
     void ReportDiagnostic(const FString& Code, const FString& Message, const FString& Details = FString());
     void PublishView();
     void UpdateConvergence(double NowSeconds);
@@ -248,6 +238,8 @@ private:
     void EndForLostTakeover(const FString& Reason,
         const TCHAR* Code = TEXT("TARGET_UNKNOWN"));
     void RestoreBorrowedWriters(FString& OutResidual);
+    bool EndPreview();
+    void FenceExplicitExit(const FString& Target, int32 ExitRevision);
     // Writes what a restore could not hand back into the view and, the first
     // time it is reported, into the log.
     void ReportResidual(const FString& Residual, const TCHAR* Context);
@@ -267,6 +259,8 @@ private:
     FString Mode = TEXT("realtime");
     FString Control = TEXT("maya");
     int32 ModeRevision = 0;
+    int32 EndAckRevision = 0;
+    bool bLinkageEndAck = false;
     int32 RejectedMayaEntryRevision = 0;
     bool bTransitioning = false;
     double TransitionStartedSeconds = 0.0;
@@ -291,7 +285,6 @@ private:
     // The session whose failed restore asked to end it; 0 when none did.
     int32 SessionEndRequestedFor = 0;
 
-    TArray<FMtoUStagedPoseGroup> Staged;
     FString LastAppliedEvalId;
     int32 LastAppliedSampleSerial = 0;
     bool bLastApplied = false;

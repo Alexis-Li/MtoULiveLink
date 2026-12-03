@@ -8,10 +8,13 @@
 `dev/maya-led-preview`。当前用法、未发布变更和文档索引分别见
 [手册](../README_CN.md)、[CHANGELOG](../CHANGELOG.md#unreleased)和[文档目录](README.md)。
 
-## 开发分支现状
+## 1.2 开发范围
 
 - **实时预览**：Animation 与 Model 两种工作流，单角色或主角色加一个独立
   骨骼对象（道具或副角色），Additional Parts 属于同一角色的组成。
+- **姿势传输与显示**：实时预览、缓存和镜头联动使用同一套骨骼与表情记录。
+  UE 直接更新 Binding Actor 上的完整姿势，连接独立于引擎 Live Link
+  （[ADR 0016](adr/0016-apply-complete-world-matrix-pose-groups.md)）。
 - **角色坐标**：默认让 Maya 的角色世界坐标对齐 UE 关卡。需要沿用旧摆放时，
   可在主 Binding Actor 选择 **以 Binding 为原点**（[#41](https://github.com/Alexis-Li/MtoULiveLink/issues/41)）。
 - **缓存播放**：Maya 捕获并完整上传单角色缓存，由 UE Binding Actor 播放、
@@ -27,8 +30,8 @@
 - **Maya 面板**分为连接、预览、相机和诊断四页，按场景记住设置，并提供操作结果、
   性能和两端版本的诊断信息（[#47](https://github.com/Alexis-Li/MtoULiveLink/issues/47)）。
 
-宿主：Windows 64 位，Maya 2024，stock UE 5.7.4；
-仅编辑器内使用。开发分支使用尚未发布的[协议 v12](../protocol/README.md)。
+宿主为 Windows 64 位、Maya 2024 和官方原版 UE 5.7.4，仅编辑器内使用。
+开发使用尚未发布的[协议 v12](../protocol/README.md)，两端须来自同一构建。
 
 ## 持续约束
 
@@ -49,8 +52,8 @@
 
 ## 1.2 开发计划
 
-接下来是姿势传输重做（#49）、
-由 Maya 控制时间的镜头联动（#50）和交付收尾（#52）。直接驱动关卡角色的调研（#51）
+姿势传输重做（#49）处于两端集成验收。接下来是由 Maya 控制时间的镜头联动（#50）
+和交付收尾（#52）。直接驱动关卡角色的调研（#51）
 排在 1.2 之后。各项需求、依赖和验收入口见[产品方向总工单 #43](https://github.com/Alexis-Li/MtoULiveLink/issues/43)。
 
 ## 下一阶段候选

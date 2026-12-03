@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import argparse
-from copy import deepcopy
 import json
+from copy import deepcopy
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -20,18 +20,15 @@ OUTPUT_PATH = (
     / "MtoUConformanceCorpus.inl"
 )
 SHOT_OUTPUT_PATH = (
-    OUTPUT_PATH.parents[3] / "MtoULiveLinkEditor" / "Private" / "Tests" / "MtoUShotPackageCorpus.inl"
+    OUTPUT_PATH.parents[3] / "MtoULiveLinkEditor"
+    / "Private" / "Tests" / "MtoUShotPackageCorpus.inl"
 )
-# Every wire operation protocol/README.md defines: negotiation, realtime frames,
-# the cache upload and its outcomes, the linkage pairing, the exclusive
-# time-control state, the complete pose group, the application acknowledgement
-# and the removal of the second object of a set.
-# ``unknown_type`` is a message whose ``type`` the protocol does not define: a
-# retired type belongs here.
+# Control and framing cases. Binary cases and their session scenarios have
+# separate inputs so the runners can feed the actual wire bytes.
 OPERATIONS = {
-    "framing", "init", "frame", "ready", "ready_set", "error",
+    "framing", "init", "ready", "ready_set", "error",
     "cache_enter",
-    "cache_begin", "cache_frame", "cache_end",
+    "cache_begin", "cache_end",
     "cache_clear",
     "cache_ready", "cache_playing", "cache_progress", "cache_complete",
     "cache_paused", "cache_resumed", "cache_seeked", "cache_looped",
@@ -41,11 +38,10 @@ OPERATIONS = {
     "restart_request", "restart_prepared", "restart_cancel", "restart_state",
     "mode", "mode_state", "leave_linkage",
     "camera_time",
-    "group",
     "applied",
     "remove_object", "object_removed",
     "resource_limit",
-    "unknown_type",
+    "unknown_type", "extension",
 }
 HOSTS = {"maya", "unreal"}
 # The frozen budgets of protocol/README.md. A resource case names one of these keys and compares
@@ -53,17 +49,19 @@ HOSTS = {"maya", "unreal"}
 # case never carries a multi-megabyte payload of its own.
 LIMIT_KEYS = (
     "max_message_bytes",
-    "max_linkage_group_bytes",
     "max_control_queue",
     "max_cache_payload_bytes",
     "max_cache_frame_count",
     "max_set_objects",
+    "max_cache_intake_frames",
+    "max_cache_intake_bytes",
+    "max_cache_memory_bytes",
 )
 # Stable rejection codes from protocol/README.md; the message text is diagnostic
 # only, so a rejected corpus case must name one of these.
 ERROR_CODES = {
-    "PROTOCOL_VERSION_MISMATCH", "INVALID_MESSAGE", "INVALID_BINDING",
-    "PAIRING_REQUIRED", "TARGET_UNKNOWN", "TARGET_ALREADY_PAIRED",
+    "CAPABILITY_NOT_NEGOTIATED", "PROTOCOL_VERSION_MISMATCH", "INVALID_MESSAGE", "INVALID_BINDING",
+    "BIND_POSE_INVALID", "PAIRING_REQUIRED", "TARGET_UNKNOWN", "TARGET_ALREADY_PAIRED",
     "WRITER_NOT_ISOLATABLE", "SHARED_WRITER", "MOVING_SOCKET",
     "ANCHOR_MISMATCH", "OBJECT_SET_UNSUPPORTED",
     "MODE_CONFLICT", "CACHE_NOT_CLEARED",
@@ -190,6 +188,11 @@ def validate_corpus(corpus: object) -> list[str]:
         shot_case_inputs(corpus)
     except ValueError as exc:
         errors.append(str(exc))
+    try:
+        cases_by_id = {case["id"] for case in pose_wire_case_inputs(corpus)}
+        validate_wire_scenarios(corpus, cases_by_id)
+    except ValueError as exc:
+        errors.append(str(exc))
     return errors
 
 
@@ -224,7 +227,8 @@ def shot_case_inputs(corpus: dict) -> list[dict]:
                 try:
                     _apply_manifest_edit(manifest, edit)
                 except (KeyError, IndexError, TypeError, ValueError) as exc:
-                    raise ValueError(f"shot package case {case_id} has an invalid edit: {edit!r}") from exc
+                    raise ValueError(
+                        f"shot package case {case_id} has an invalid edit: {edit!r}") from exc
         manifests[case_id] = manifest
         raw = json.dumps(manifest, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         raw = raw.replace(json.dumps(_OVERFLOW_MARKER), "1e999")
@@ -250,6 +254,109 @@ def _apply_manifest_edit(manifest, edit):
         target[field] = _OVERFLOW_MARKER
     else:
         raise ValueError("edit must set, remove or overflow one value")
+
+
+def pose_wire_case_inputs(corpus: dict) -> list[dict]:
+    """Resolve literal bytes and edits without using either host's pose encoder."""
+    cases = corpus.get("pose_wire_cases")
+    if not isinstance(cases, list) or not cases:
+        raise ValueError("pose_wire_cases must be a non-empty array")
+    wire_by_id = {}
+    inputs = []
+    for index, case in enumerate(cases):
+        if not isinstance(case, dict):
+            raise ValueError(f"pose wire case {index} must be an object")
+        case_id = case.get("id")
+        if not isinstance(case_id, str) or not case_id or case_id in wire_by_id:
+            raise ValueError(f"pose wire case {index} must have a unique non-empty id")
+        try:
+            wire = _pose_case_bytes(case, wire_by_id)
+        except (IndexError, KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"pose wire case {case_id} has invalid wire input") from exc
+        wire_by_id[case_id] = wire
+        expected = case.get("expected")
+        if (not isinstance(expected, dict)
+                or type(expected.get("accepted")) is not bool
+                or type(expected.get("close")) is not bool
+                or expected.get("display") not in ("applied", "held")
+                or expected.get("upload") not in ("none", "receiving", "discarded")):
+            raise ValueError(
+                f"pose wire case {case_id} needs connection, display and upload outcomes")
+        if expected.get("error_code") is not None and expected["error_code"] not in ERROR_CODES:
+            raise ValueError(f"pose wire case {case_id} has an unknown error code")
+        if "kind" in expected and expected["kind"] not in ERROR_KINDS:
+            raise ValueError(f"pose wire case {case_id} has an unknown error kind")
+        if ("eval_id" in expected) != ("sample_serial" in expected):
+            raise ValueError(f"pose wire case {case_id} needs both linkage reply identities")
+        if "state" in case and not isinstance(case["state"], dict):
+            raise ValueError(f"pose wire case {case_id} state must be an object")
+        if "eof" in case and type(case["eof"]) is not bool:
+            raise ValueError(f"pose wire case {case_id} eof must be boolean")
+        chunks = case.get("chunk_sizes", [])
+        if (not isinstance(chunks, list)
+                or any(type(size) is not int or size < 1 for size in chunks)
+                or sum(chunks) > len(wire)):
+            raise ValueError(f"pose wire case {case_id} has invalid TCP chunk sizes")
+        output = {key: value for key, value in case.items()
+                  if key not in ("base", "edits", "packets", "wire_hex")}
+        inputs.append(dict(output, wire_hex=wire.hex()))
+    return inputs
+
+
+def _pose_case_bytes(case: dict, wire_by_id: dict[str, bytes]) -> bytes:
+    source_fields = set(case) & {"wire_hex", "base", "packets"}
+    if source_fields == {"wire_hex"} and "edits" not in case:
+        wire = bytes.fromhex(case["wire_hex"])
+        if wire:
+            return wire
+    if source_fields == {"packets"} and "edits" not in case:
+        packets = case["packets"]
+        if isinstance(packets, list) and len(packets) >= 2:
+            return b"".join(wire_by_id[base] for base in packets)
+    if source_fields == {"base"} and isinstance(case.get("edits"), list) and case["edits"]:
+        wire = bytearray(wire_by_id[case["base"]])
+        for edit in case["edits"]:
+            if not isinstance(edit, dict):
+                raise ValueError("wire edit must be an object")
+            if set(edit) == {"offset", "replace"}:
+                offset = edit["offset"]
+                data = bytes.fromhex(edit["replace"])
+                if type(offset) is not int or not data or not 0 <= offset <= len(wire) - len(data):
+                    raise ValueError("wire replacement must fit its byte range")
+                wire[offset:offset + len(data)] = data
+            elif set(edit) == {"append"}:
+                wire.extend(bytes.fromhex(edit["append"]))
+            elif set(edit) == {"truncate"}:
+                length = edit["truncate"]
+                if type(length) is not int or not 0 <= length < len(wire):
+                    raise ValueError("wire truncation must remove bytes")
+                del wire[length:]
+            else:
+                raise ValueError("unknown wire edit")
+        return bytes(wire)
+    raise ValueError("expected one literal, list of packets, or edited base")
+
+
+def validate_wire_scenarios(corpus: dict, pose_ids: set[str]) -> None:
+    scenarios = corpus.get("wire_scenarios")
+    if not isinstance(scenarios, list) or not scenarios:
+        raise ValueError("wire_scenarios must be a non-empty array")
+    ids = set()
+    for index, scenario in enumerate(scenarios):
+        if not isinstance(scenario, dict):
+            raise ValueError(f"wire scenario {index} must be an object")
+        identifier = scenario.get("id")
+        if not isinstance(identifier, str) or not identifier or identifier in ids:
+            raise ValueError(f"wire scenario {index} must have a unique non-empty id")
+        ids.add(identifier)
+        steps = scenario.get("steps")
+        if not isinstance(steps, list) or not steps:
+            raise ValueError(f"wire scenario {identifier} must contain steps")
+        for step in steps:
+            if not isinstance(step, dict) or not isinstance(step.get("action"), str):
+                raise ValueError(f"wire scenario {identifier} needs an action for each step")
+            if "pose_case" in step and step["pose_case"] not in pose_ids:
+                raise ValueError(f"wire scenario {identifier} names an unknown pose case")
 
 
 def validate_peer_versions(prefix: str, case: dict) -> list[str]:
@@ -347,6 +454,7 @@ def validate_resource_case(prefix: str, case: dict, limits: dict) -> list[str]:
 def generated_text(corpus_path: Path = CORPUS_PATH) -> str:
     corpus = load_corpus(corpus_path)
     wire = {key: value for key, value in corpus.items() if key != "shot_package_cases"}
+    wire["pose_wire_cases"] = pose_wire_case_inputs(corpus)
     return _generated_bytes(wire, "GMtoUConformanceCorpus")
 
 

@@ -5,12 +5,11 @@
 
 REALTIME_STAGE_LABELS = (
     ("inputs", "角色输入检查"),
-    ("matrices", "骨骼矩阵读取"),
-    ("curves", "曲线读取"),
+    ("matrices_curves", "骨骼矩阵与表情读取"),
     ("compare", "姿势变化检查"),
-    ("transforms", "局部化、分解与坐标转换"),
-    ("validation", "有限值检查"),
-    ("encoding", "JSON 编码"),
+    ("time", "Maya 帧时间读取"),
+    ("encoding", "姿势封包"),
+    ("enqueue", "等待发送入队"),
     ("sample_total", "采样总耗时"),
     ("send", "发送耗时"),
 )
@@ -48,6 +47,9 @@ DIAGNOSTICS = {
     "INVALID_FRAME_RATE": (
         "Maya 场景帧率不受支持",
         "请将 Maya Time Unit 设置为 1–60 fps 范围内的动画帧率。"),
+    "CAPABILITY_NOT_NEGOTIATED": (
+        "当前连接不支持这项功能",
+        "请确认 Maya 和 Unreal 两端都支持这项功能，再重新连接。"),
     "INVALID_MESSAGE": (
         "Maya 与 UE 的传输数据无效",
         "请从同一发行包安装两端组件并重启 Maya 和 UE；若仍失败，请复制完整诊断。"),
@@ -327,6 +329,7 @@ TEXT = {
     "cache_requires_role": "请先完成角色设置并连接 Unreal。",
     "cache_single_character": "缓存播放只支持单个角色。",
     "cache_remove_secondary": "在连接页移除副对象后，再进入缓存播放。",
+    "capability_unavailable": "当前连接不支持这项功能",
     "cache_entered": "缓存播放：实时采样已暂停，点击“捕获并上传”",
     "mode_conflict_linkage": "镜头联动进行中，无法切换预览模式。",
     "exit_linkage_before_mode": "请先“返回实时”或“结束预览”，再切换实时预览与缓存播放。",

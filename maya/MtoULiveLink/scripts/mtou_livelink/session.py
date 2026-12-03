@@ -36,26 +36,33 @@ from .diagnostics import (
 from .mayaapi import cmds, om
 from .performance import StageTimings
 from .protocol import (
+    CAPABILITY_NOT_NEGOTIATED,
+    DEFAULT_CAPABILITIES,
+    capability_error,
     ProtocolVersionMismatch,
     character_space,
     encode_message,
     exact_int,
-    make_frame_message,
+    finite_float,
     make_hello_message,
     make_init_message,
     make_remove_object_message,
     make_restart_cancel_message,
     make_restart_prepared_message,
     make_restart_request_message,
+    make_linkage_end_ack,
+    negotiated_capabilities,
     recv_message,
+    required_capability,
     RESTART_STOP_CODES,
     validate_ready_identities,
     validate_reply,
 )
+from .pose_wire import REALTIME, PoseObject, encode_pose_packet
 from .scene import CharacterSceneError
 from .space import validate_frame_rate
-from .timecontrol import TimeControl
-from .timeline import maya_is_playing, normalize_playback_cap
+from .timecontrol import TimeControl, TimeControlRefused
+from .timeline import MayaTimeline, maya_is_playing, normalize_playback_cap
 
 
 class LatestFrame(object):
@@ -158,6 +165,7 @@ def invalid_reply_diagnostic(error):
     """
     if isinstance(error, ProtocolVersionMismatch):
         return version_mismatch_diagnostic(
+            plugin_version=error.peer_plugin_version,
             protocol_version=error.peer_protocol_version,
             message=str(error), details=str(error))
     return make_diagnostic("INVALID_MESSAGE", str(error), details=str(error))
@@ -264,6 +272,8 @@ class SenderWorker(threading.Thread):
         self._realtime_sent_times = deque()
         self._realtime_replaced = 0
         self._peer_realtime_metrics = False
+        self._peer_capabilities = None
+        self._capability_diagnostic = None
         self._ue_metrics = None
         self._metrics_set_revision = None
         self._metrics_pending_set = None
@@ -271,9 +281,9 @@ class SenderWorker(threading.Thread):
         self._metrics_pending_leave = None
         self._metrics_mode_revision = 0
         self._metrics_peer_realtime = True
-        # Unbounded by design: the cached upload streams hundreds of frames
-        # through the same ordered path. Linkage controls keep their own bound
-        # in the linkage session instead of constraining this queue.
+        # Cache uploads bound pose records in chunks. JSON control messages
+        # share one cap across ordered and carryover delivery.
+        self._queued_controls = 0
         self._ordered = queue.Queue()
         # Controls queued in ordered mode survive the switch back to Latest
         # mode here, so a mode transition can never strand queued work.
@@ -298,17 +308,12 @@ class SenderWorker(threading.Thread):
         self._reason = None
         self._reason_at = None
 
-    def submit(self, frame_message):
-        started = time.perf_counter()
-        packet = encode_message(frame_message)
-        encoded = time.perf_counter() - started
+    def submit(self, packet):
         with self._lock:
-            if self._restart_phase is not None or self._stop_event.is_set():
+            if (self._restart_phase is not None or self._stop_event.is_set()
+                    or self._ordered_mode):
                 return False
-            self._realtime_timings.add("encoding", encoded)
-            if self._ordered_mode:
-                self._ordered.put((packet, True))
-            elif self._latest.put(packet):
+            if self._latest.put(packet):
                 self._realtime_replaced += 1
             return True
 
@@ -339,23 +344,49 @@ class SenderWorker(threading.Thread):
             self._ordered_mode = True
             self._ue_metrics = None
             latest = self._latest.take()
+            self._drain_ordered_locked()
+            if latest is not None:
+                self._ordered.put((latest, True, False))
+
+    def _queue_control_locked(self, pending, packet):
+        if self._queued_controls >= config.MAX_CONTROL_QUEUE:
+            raise StreamingSessionError(
+                "RESOURCE_LIMIT", "The pending control message limit was reached.",
+                "{0} messages are still waiting to send.".format(self._queued_controls))
+        pending.put((packet, False, True))
+        self._queued_controls += 1
+
+    def _drain_ordered_locked(self, keep=False):
         while True:
             try:
-                self._ordered.get_nowait()
-                self._ordered.task_done()
+                item = self._ordered.get_nowait()
             except queue.Empty:
-                break
-        if latest is not None:
-            self._ordered.put((latest, True))
+                return
+            if keep:
+                self._carryover.put(item)
+            elif item[2]:
+                self._queued_controls -= 1
+            self._ordered.task_done()
 
-    def submit_ordered(self, frame_message):
-        packet = encode_message(frame_message)
+    def submit_ordered(self, message, *, pose_capability=None):
+        if pose_capability is None:
+            self._require_message_capability(message)
+            packet = encode_message(message)
+        else:
+            self._require_capability(pose_capability)
+            packet = message
         with self._lock:
-            if self._restart_phase is None:
-                if self._peer_realtime_metrics and frame_message.get("type") == "cache_clear":
-                    self._metrics_pending_clear = frame_message["clear_id"]
+            if (self._restart_phase is not None or self._stop_event.is_set()
+                    or not self._ordered_mode):
+                return False
+            if pose_capability is None:
+                self._queue_control_locked(self._ordered, packet)
+                if self._peer_realtime_metrics and message["type"] == "cache_clear":
+                    self._metrics_pending_clear = message["clear_id"]
                     self._ue_metrics = None
-                self._ordered.put((packet, False))
+            else:
+                self._ordered.put((packet, False, False))
+            return True
 
     def submit_control(self, message, *, discard_latest=False):
         """Queue one control message in order, whichever delivery mode is on.
@@ -364,23 +395,59 @@ class SenderWorker(threading.Thread):
         made while live frames stream (结束预览 after 返回实时, a refused
         entry) travels through the carryover queue that precedes them.
         """
+        self._require_message_capability(message)
         packet = encode_message(message)
         with self._send_lock:
             with self._lock:
-                if self._restart_phase is None:
-                    if self._peer_realtime_metrics:
-                        if message.get("type") == "leave_linkage":
-                            self._metrics_pending_leave = message["mode_revision"]
-                            self._ue_metrics = None
-                        elif message.get("type") == "remove_object":
-                            self._metrics_pending_set = message["set_revision"]
-                            self._ue_metrics = None
-                    if discard_latest:
-                        self._latest.take()
-                    if self._ordered_mode:
-                        self._ordered.put((packet, False))
-                    else:
-                        self._carryover.put((packet, False))
+                if self._restart_phase is not None or self._stop_event.is_set():
+                    return
+                pending = self._ordered if self._ordered_mode else self._carryover
+                self._queue_control_locked(pending, packet)
+                if self._peer_realtime_metrics:
+                    if message["type"] == "leave_linkage":
+                        self._metrics_pending_leave = message["mode_revision"]
+                        self._ue_metrics = None
+                    elif message["type"] == "remove_object":
+                        self._metrics_pending_set = message["set_revision"]
+                        self._ue_metrics = None
+                if discard_latest:
+                    self._latest.take()
+
+    def discard_pending_realtime(self):
+        """Remove unwritten realtime poses without reordering controls."""
+        with self._send_lock:
+            with self._lock:
+                self._latest.take()
+                for pending in (self._carryover, self._ordered):
+                    kept = []
+                    while True:
+                        try:
+                            item = pending.get_nowait()
+                        except queue.Empty:
+                            break
+                        pending.task_done()
+                        if not item[1]:
+                            kept.append(item)
+                    for item in kept:
+                        pending.put(item)
+
+    def supports(self, capability):
+        with self._lock:
+            return capability in (self._peer_capabilities or ())
+
+    def _require_message_capability(self, message):
+        capability = required_capability(message)
+        if capability is not None:
+            self._require_capability(capability)
+
+    def _require_capability(self, capability):
+        if self._hello_message is not None and not self.supports(capability):
+            raise StreamingSessionError(
+                CAPABILITY_NOT_NEGOTIATED, text("capability_unavailable"), capability)
+
+    def capability_diagnostic(self):
+        with self._lock:
+            return dict(self._capability_diagnostic) if self._capability_diagnostic else None
 
     def ordered_pending(self):
         """Approximate count of queued packets not yet sent to Unreal."""
@@ -390,23 +457,7 @@ class SenderWorker(threading.Thread):
         with self._send_lock:
             with self._lock:
                 self._ordered_mode = False
-            if discard_pending:
-                while True:
-                    try:
-                        self._ordered.get_nowait()
-                        self._ordered.task_done()
-                    except queue.Empty:
-                        break
-            else:
-                # Lossless transition: queued ordered packets keep their place
-                # ahead of any subsequent Latest-mode live frames.
-                while True:
-                    try:
-                        packet = self._ordered.get_nowait()
-                    except queue.Empty:
-                        break
-                    self._carryover.put(packet)
-                    self._ordered.task_done()
+                self._drain_ordered_locked(keep=not discard_pending)
 
     def status(self):
         with self._lock:
@@ -628,6 +679,7 @@ class SenderWorker(threading.Thread):
             messages = self._init_messages
             space = self._space
         for message in messages:
+            self._require_message_capability(message)
             if space is not None:
                 message = dict(message, space_revision=space.revision)
             if not self._send_packet(sock, encode_message(message), deadline,
@@ -637,6 +689,24 @@ class SenderWorker(threading.Thread):
 
     def _receive(self, sock, deadline, awaiting):
         reply = validate_reply(recv_message(_DeadlineReader(self, sock, deadline, awaiting)))
+        kind = reply["type"]
+        capabilities = self._peer_capabilities
+        if capabilities is None:
+            if kind == "extension":
+                raise ValueError("extension arrived before the greeting was complete")
+            return reply
+        if kind == "error" and reply["code"] == CAPABILITY_NOT_NEGOTIATED:
+            with self._lock:
+                self._capability_diagnostic = reply
+            return None
+        capability = required_capability(reply)
+        unknown_extension = kind == "extension" and capability not in DEFAULT_CAPABILITIES
+        if capability is not None and not unknown_extension and capability not in capabilities:
+            self._send_packet(sock, encode_message(capability_error(capability)), deadline,
+                              "responding to an unnegotiated capability")
+            return None
+        if kind == "extension":
+            return None
         if (reply["type"] == "mode_state" and reply["mode"] == LINKAGE_MODE
                 and self._hello_reply is not None
                 and reply["session_id"] == self._hello_reply["session_id"]):
@@ -659,6 +729,8 @@ class SenderWorker(threading.Thread):
                 if not select.select([sock], [], [], timeout)[0]:
                     continue
             reply = self._receive(sock, deadline, awaiting)
+            if reply is None:
+                continue
             kind = reply["type"]
             if kind == "restart_state":
                 self._receive_restart_state(reply)
@@ -681,9 +753,7 @@ class SenderWorker(threading.Thread):
         reply = self._read_handshake_reply(sock, "hello_ack")
         if reply is None:
             return False
-        session_id = exact_int(reply["session_id"])
-        if session_id is None or not 0 < session_id <= 2147483647:
-            raise ValueError("hello_ack session_id must be a positive int32")
+        capabilities = negotiated_capabilities(self._hello_message["capabilities"], reply["capabilities"])
         if self._expected_source is not None and reply["source_instance_id"] != self._expected_source:
             self._fail(make_diagnostic("SUBJECT_CHANGED", details="Unreal Source instance changed"))
             return False
@@ -691,9 +761,8 @@ class SenderWorker(threading.Thread):
             self._hello_reply = reply
             space = reply["space"]
             self._space = character_space(space["mode"], space["space_revision"], space["anchor"])
-            self._peer_realtime_metrics = (
-                self._hello_message["capabilities"].get("realtime_metrics") is True
-                and reply["capabilities"].get("realtime_metrics") is True)
+            self._peer_capabilities = capabilities
+            self._peer_realtime_metrics = "realtime_metrics" in capabilities
             if self._restart is not None:
                 self._init_available = False
                 self._state = "preparing_init"
@@ -709,6 +778,8 @@ class SenderWorker(threading.Thread):
                     return
             if select.select([sock], [], [], timeout)[0]:
                 reply = self._receive(sock, deadline, awaiting)
+                if reply is None:
+                    continue
                 if reply["type"] == "restart_state":
                     self._receive_restart_state(reply)
                 elif reply["type"] == "error":
@@ -765,6 +836,11 @@ class SenderWorker(threading.Thread):
             self._detail = "Connected"
             self._warning = merge_object_warnings(warnings)
         return self._warning
+
+    @property
+    def session_id(self):
+        with self._lock:
+            return self._hello_reply["session_id"]
 
     @property
     def space_revision(self):
@@ -849,7 +925,9 @@ class SenderWorker(threading.Thread):
             for pending in (self._carryover, self._ordered if self._ordered_mode else None):
                 if pending is not None:
                     try:
-                        packet, realtime = pending.get_nowait()
+                        packet, realtime, control = pending.get_nowait()
+                        if control:
+                            self._queued_controls -= 1
                         return packet, pending, realtime
                     except queue.Empty:
                         pass
@@ -900,6 +978,8 @@ class SenderWorker(threading.Thread):
             if not select.select([sock], [], [], min(0.01, remaining))[0]:
                 continue
             reply = self._receive(sock, time.monotonic() + 0.25, "receiving streaming data")
+            if reply is None:
+                continue
             if reply["type"] == "restart_state":
                 self._receive_restart_state(reply)
                 continue
@@ -922,12 +1002,15 @@ class SenderWorker(threading.Thread):
                 raise ValueError("unexpected runtime reply: " + reply["type"])
 
     def _send_final_mode_refusal(self, sock, message, deadline):
+        self._require_message_capability(message)
         self._send_packet(sock, encode_message(message), deadline,
                           "sending the final mode refusal")
         # Unreal processes mode statements on its game thread. Closing on TCP
         # write alone can discard the parsed refusal before it reaches that thread.
         while True:
             reply = self._receive(sock, deadline, "waiting for Unreal to confirm the mode refusal")
+            if reply is None:
+                continue
             if (reply["type"] == "mode_state" and reply["mode"] == REALTIME_MODE
                     and reply["session_id"] == message["session_id"]
                     and reply["mode_revision"] == message["mode_revision"]):
@@ -980,6 +1063,19 @@ class SenderWorker(threading.Thread):
         except OSError:
             pass
 
+    def _reply_to_invalid_message(self, diagnostic):
+        if self._socket is None or self._message_in_flight:
+            return
+        message = {"type": "error", "code": diagnostic["code"], "kind": "failure",
+                   "message": diagnostic["message"], "details": diagnostic["details"]}
+        if diagnostic["code"] == "PROTOCOL_VERSION_MISMATCH":
+            message.update(protocol_version=config.PROTOCOL_VERSION, plugin_version=config.__version__)
+        try:
+            self._send_packet(self._socket, encode_message(message), time.monotonic() + 0.25,
+                              "sending the protocol refusal")
+        except (OSError, EOFError, ValueError, _RestartInterrupted):
+            pass
+
     def run(self):
         connected = False
         try:
@@ -1007,8 +1103,11 @@ class SenderWorker(threading.Thread):
         except Exception as exc:
             if not self._stop_event.is_set():
                 reason = self._close_reason()
-                if isinstance(exc, (ValueError, UnicodeError)):
+                if isinstance(exc, ValueError):
                     diagnostic = invalid_reply_diagnostic(exc)
+                    self._reply_to_invalid_message(diagnostic)
+                elif isinstance(exc, StreamingSessionError):
+                    diagnostic = make_diagnostic(exc.code, exc.message, details=exc.details)
                 elif connected and reason is not None:
                     diagnostic = reason
                 else:
@@ -1113,6 +1212,7 @@ class StreamingSession(object):
         # until Unreal confirms it.
         self._removal_pending = None
         self._scene_fps = fps
+        self._timeline = MayaTimeline()
         self._playback_cap = normalize_playback_cap(playback_cap)
         self._playback_state = playback_state or maya_is_playing
         self._is_playing = self._read_playback_state()
@@ -1139,6 +1239,7 @@ class StreamingSession(object):
         self._revision = None
         self._last_sample_time = None
         self._last_frames = (None, None)
+        self._linkage_end_revision = None
         self._sample_timings = StageTimings()
         self._samples = 0
         self._unchanged_samples = 0
@@ -1153,7 +1254,7 @@ class StreamingSession(object):
         # take leases from it, which pause live sampling while they hold one.
         self._time_control = TimeControl(
             pause=self._pause_sampling, resume=self._resume_sampling,
-            on_change=self._on_time_control_changed)
+            on_change=self._on_time_control_changed, check_entry=self._check_time_control_entry)
 
     @property
     def object_id(self):
@@ -1196,6 +1297,10 @@ class StreamingSession(object):
     @property
     def space_revision(self):
         return self._worker.space_revision if self._worker is not None else None
+
+    @property
+    def pose_identity(self):
+        return self._worker.session_id, self._set_revision, self.space_revision
 
     @property
     def hello_reply(self):
@@ -1340,14 +1445,21 @@ class StreamingSession(object):
         return session
 
     def _object_init(self, snapshot, object_id):
-        if len(snapshot.bind_local_transforms) != len(snapshot.bones):
+        if len(snapshot.bind_world_inputs) != len(snapshot.bones):
             raise StreamingSessionError(
                 "BIND_POSE_INVALID",
                 "The captured bind pose does not match the captured skeleton.")
-        bones = [
-            [name, parent, list(snapshot.bind_local_transforms[index])]
-            for index, (name, parent) in enumerate(snapshot.bones)
-        ]
+        bones = []
+        for (name, parent), (world, capture_parent) in zip(
+                snapshot.bones, snapshot.bind_world_inputs):
+            for matrix in (world,) if capture_parent is None else (world, capture_parent):
+                if (len(matrix) != 16 or any(finite_float(value) is None for value in matrix)
+                        or (matrix[3], matrix[7], matrix[11], matrix[15]) != (0, 0, 0, 1)):
+                    raise StreamingSessionError(
+                        "BIND_POSE_INVALID", "The captured bind matrix is not finite affine.", name)
+            binding = ({"world": world} if capture_parent is None else
+                       {"capture_world": world, "capture_parent_world": capture_parent})
+            bones.append([name, parent, binding])
         return make_init_message(
             bones, list(snapshot.curve_names), snapshot.revision,
             workflow=self._workflow,
@@ -1428,6 +1540,12 @@ class StreamingSession(object):
         self._last_sample_time = None
         return True
 
+    def _check_time_control_entry(self, state):
+        capability = "cache" if state == CACHED_MODE else "linkage"
+        if self._worker is not None and not self._worker.supports(capability):
+            raise TimeControlRefused(
+                CAPABILITY_NOT_NEGOTIATED, text("capability_unavailable"), capability)
+
     def _pause_sampling(self):
         """Time-control hook: stop live sampling and deliver in order.
 
@@ -1500,12 +1618,58 @@ class StreamingSession(object):
             return True
         return worker.ordered_pending() == 0
 
-    def submit_cached(self, frame_message):
+    def submit_cached(self, message):
         if not self.is_ready:
             raise StreamingSessionError(
                 "CACHED_PLAYBACK_NOT_READY",
                 "The streaming session is not ready for cached messages.")
-        self._worker.submit_ordered(frame_message)
+        submitted = (self._worker.submit_ordered(message, pose_capability="cache")
+                     if isinstance(message, bytes) else self._worker.submit_ordered(message))
+        if not submitted:
+            raise StreamingSessionError("STREAM_INTERRUPTED", "The ordered cache connection ended.")
+
+    def submit_linkage_pose(self, packet):
+        if (not self.is_ready
+                or not self._worker.submit_ordered(packet, pose_capability="linkage")):
+            raise StreamingSessionError("STREAM_INTERRUPTED", text("linkage_requires_connection"))
+
+    def supports_linkage_end_ack(self):
+        return self._worker is not None and self._worker.supports("linkage_end_ack")
+
+    def fence_linkage_end(self, revision):
+        self._linkage_end_revision = revision
+        self._worker.discard_pending_realtime()
+
+    def capture_linkage_end_baseline(self):
+        if self._time_control.cache_holds_connection():
+            return
+        if not self._sample_and_submit(force=True, capture_only=True) and self.is_ready:
+            self._request_failure(
+                make_diagnostic("SAMPLING_FAILED", "The restored Maya pose could not be read."),
+                recapture_scene=False)
+
+    def note_linkage_end_state(self, revision, mode, leave_target):
+        """Resolve the current connection's wait from an Unreal mode statement."""
+        pending = self._linkage_end_revision
+        if pending is None or revision < pending:
+            return
+        if revision == pending and mode == REALTIME_MODE:
+            self.complete_linkage_end(revision, leave_target)
+        elif revision > pending:
+            self._linkage_end_revision = None
+
+    def complete_linkage_end(self, revision, leave_target="end"):
+        if revision != self._linkage_end_revision:
+            return
+        if leave_target == "end" and self.is_ready:
+            self._worker.submit_control(make_linkage_end_ack(self._worker.session_id, revision),
+                                        discard_latest=True)
+        self._linkage_end_revision = None
+        # A same-revision return to realtime can be Unreal's own transition.
+        # The restored baseline still applies; only a missing target gets the
+        # legacy forced refresh.
+        if not self._sampling_paused and leave_target != "realtime":
+            self._sample_and_submit(force=leave_target is None, immediate=True)
 
     def submit_linkage(self, message):
         """Queue one ordered linkage message; False when the worker is gone."""
@@ -1519,6 +1683,10 @@ class StreamingSession(object):
     def fail_after_mode_refusal(self, diagnostic, message):
         """Fence this session and retain the recovery diagnostic through closing."""
         self._request_failure(diagnostic, recapture_scene=False, final_mode_refusal=message)
+
+    def fail_cache_clear(self, diagnostic):
+        """End an unconfirmed cache exit without resuming real-time poses."""
+        self._request_failure(diagnostic, recapture_scene=False)
 
     def ordered_pending(self):
         if self._worker is None:
@@ -1700,8 +1868,8 @@ class StreamingSession(object):
             return True
         return False
 
-    def _sample_and_submit(self, force=False, *, immediate=False):
-        """Sample immediately when requested. Force also republishes an unchanged pose."""
+    def _sample_and_submit(self, force=False, *, immediate=False, capture_only=False):
+        """Sample immediately when requested. Force also bypasses pose reuse."""
         if self._outcome is not None or self._worker is None:
             return
         state, detail, warning, diagnostic = self._worker.status()
@@ -1717,6 +1885,8 @@ class StreamingSession(object):
             self._emit(StreamingSessionEvent("ready", warning=warning, automatic=automatic))
             if not self.is_ready:
                 return
+        if self._linkage_end_revision is not None and not capture_only:
+            return
         if self._removal_pending is not None:
             # The old set is closed; the new one starts with Unreal's answer.
             return
@@ -1735,16 +1905,20 @@ class StreamingSession(object):
 
         self._samples += 1
         try:
-            self._sample_frame_set(force, record)
+            return self._sample_frame_set(force, record, capture_only=capture_only)
         finally:
             for stage, elapsed in stages.items():
                 self._sample_timings.add(stage, elapsed)
             self._sample_timings.add("sample_total", time.perf_counter() - started)
 
-    def _sample_frame_set(self, republish, record):
+    def _sample_frame_set(self, republish, record, *, capture_only=False):
+        set_revision = self._set_revision
         previous, previous_secondary = (None, None) if republish else self._last_frames
         try:
-            frame = self._scene.sample(previous=previous, timings=record)
+            frame = self._scene.sample_world(previous=previous, timings=record)
+        except FloatingPointError as error:
+            self._report_invalid_pose(CHARACTER_OBJECT_ID, error)
+            return
         except CharacterSceneError as error:
             if not self.is_ready:
                 return
@@ -1754,8 +1928,9 @@ class StreamingSession(object):
                     error.message, details=error.details),
                 recapture_scene=True)
             return
-        # Sampling can synchronously discover a revision and fence this session.
-        if not self.is_ready:
+        # Sampling can synchronously discover a revision and fence this set.
+        if (not self.is_ready or self._removal_pending is not None
+                or self._set_revision != set_revision):
             return
         if frame.revision != self._revision:
             self._request_failure(
@@ -1771,8 +1946,11 @@ class StreamingSession(object):
             # Both objects come from the same evaluation: the set is one
             # message, so Unreal never shows them at two Maya times.
             try:
-                secondary = self._secondary_scene.sample(
+                secondary = self._secondary_scene.sample_world(
                     previous=previous_secondary, timings=record)
+            except FloatingPointError as error:
+                self._report_invalid_pose(SECONDARY_OBJECT_ID, error)
+                return
             except CharacterSceneError as error:
                 if not self.is_ready:
                     return
@@ -1782,7 +1960,8 @@ class StreamingSession(object):
                         text("secondary_reason_prefix") + error.message, details=error.details),
                     recapture_scene=False)
                 return
-            if not self.is_ready:
+            if (not self.is_ready or self._removal_pending is not None
+                    or self._set_revision != set_revision):
                 return
             if secondary.revision != self._secondary_revision:
                 self._request_failure(
@@ -1793,17 +1972,38 @@ class StreamingSession(object):
                             self._secondary_revision, secondary.revision)),
                     recapture_scene=False)
                 return
+        if capture_only:
+            self._last_frames = frame, secondary
+            return True
         if frame is previous and secondary is previous_secondary:
             self._unchanged_samples += 1
             return
-        rows = None
-        if secondary is not None:
-            rows = [{"object_id": SECONDARY_OBJECT_ID,
-                     "transforms": list(secondary.transforms),
-                     "curves": list(secondary.curves)}]
-        if self._worker.submit(make_frame_message(
-                list(frame.transforms), list(frame.curves), rows, validated=True)):
+        started = time.perf_counter()
+        try:
+            maya_frame, scene_fps = self._timeline.sample_time()
+            record("time", time.perf_counter() - started)
+            started = time.perf_counter()
+            rows = [PoseObject.from_sample(0, frame)]
+            if secondary is not None:
+                rows.append(PoseObject.from_sample(1, secondary))
+            packet = encode_pose_packet(
+                REALTIME, self._worker.session_id, set_revision, self.space_revision,
+                maya_frame, scene_fps, rows)
+            record("encoding", time.perf_counter() - started)
+        except (RuntimeError, ValueError) as error:
+            self._request_failure(
+                make_diagnostic("SAMPLING_FAILED", str(error), details=str(error)),
+                recapture_scene=False)
+            return
+        started = time.perf_counter()
+        if self._worker.submit(packet):
             self._last_frames = frame, secondary
+        record("enqueue", time.perf_counter() - started)
+
+    def _report_invalid_pose(self, object_id, error):
+        if self.is_ready:
+            self._emit(StreamingSessionEvent("pose_rejected", diagnostic=make_diagnostic(
+                "SAMPLING_FAILED", str(error), details="{0}: {1}".format(object_id, error))))
 
     def _request_failure(self, diagnostic, recapture_scene, automatic=False,
                          final_mode_refusal=None):

@@ -3,7 +3,7 @@
   "Version": 10,
   "VersionName": "1.0.0",
   "FriendlyName": "MtoU_LiveLink",
-  "Description": "Streams evaluated Maya character animation into Unreal Live Link. Copyright (C) 2026 Alexis-Li. Free software under GPL-3.0-only; no warranty. See LICENSE and NOTICE.",
+  "Description": "Streams evaluated Maya character animation into the Unreal Editor. Copyright (C) 2026 Alexis-Li. Free software under GPL-3.0-only; no warranty. See LICENSE and NOTICE.",
   "Category": "Animation",
   "CreatedBy": "Alexis-Li",
   "CreatedByURL": "https://github.com/Alexis-Li/MtoULiveLink",
@@ -26,10 +26,6 @@
     }
   ],
   "Plugins": [
-    {
-      "Name": "LiveLink",
-      "Enabled": true
-    },
     {
       "Name": "GeometryScripting",
       "Enabled": true

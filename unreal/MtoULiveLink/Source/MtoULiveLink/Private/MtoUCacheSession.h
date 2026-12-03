@@ -4,6 +4,7 @@
 #pragma once
 
 #include "MtoULiveLinkProtocol.h"
+#include "MtoUPoseWire.h"
 #include "MtoUCachePlayback.h"
 
 // Game-thread owner of one negotiated connection's transient animation cache.
@@ -62,7 +63,8 @@ struct FMtoUCacheCommand
     FString ErrorCode;
     FString ErrorDetails;
     FMtoUCacheBeginMessage Begin;
-    FMtoUFrameMessage Frame;
+    FMtoUPosePacket PosePacket;
+    TArray<uint8> PosePayload;
 };
 
 struct FMtoUCacheSessionContext
@@ -90,8 +92,9 @@ struct FMtoUCacheTransition
     int32 FrameCount = 0;
     int32 AppliedFramesThisTick = 0;
     double ElapsedSeconds = 0.0;
-    // Held or positioned source frame for pause, resume, seek, and loop.
-    int32 SourceFrame = INDEX_NONE;
+    // Held or positioned frame for pause, resume, seek, and loop. Pause and
+    // resume can be acknowledged before any pose has been displayed.
+    TOptional<int32> SourceFrame;
     // Frames applied in the segment the outcome belongs to.
     int32 AppliedFrames = 0;
     // Loop transitions only.
@@ -114,7 +117,7 @@ public:
     // Publish applies one buffered pose exactly once, in order. Returns
     // whether the publication path accepted the pose; applied evidence only
     // advances on acceptance.
-    using FPublish = TFunction<bool(const FMtoUFrameMessage&)>;
+    using FPublish = TFunction<bool(TConstArrayView<uint8>)>;
 
     // Bounded informational progress for the current play segment.
     using FProgress = TFunction<void(int32 PlayId, int32 AppliedFrames)>;
@@ -133,7 +136,8 @@ public:
 
     EMtoUCacheState GetState() const { return State; }
     const FString& GetErrorDetails() const { return ErrorDetails; }
-    int32 GetBufferedFrameCount() const { return Frames.Num(); }
+    int32 GetBufferedFrameCount() const { return BufferedFrameCount; }
+    TOptional<FMtoUPoseCacheIntake> GetPoseIntake() const;
     // Frames applied in the current segment; reset by a new segment.
     int32 GetAppliedFrameCount() const { return ScheduleSlots - SegmentStartSlot; }
     int32 GetLastAppliedIndex() const { return LastAppliedIndex; }
@@ -158,7 +162,9 @@ public:
 
     // Captures identities before destructive transitions; callers never need
     // to reconstruct an outcome from the command and post-transition getters.
-    FMtoUCacheTransition HandleCommand(const FMtoUCacheCommand& Command);
+    // The source supplies the negotiated composition and display staging bound
+    // for Begin. An unset bound means the negotiated displays are unavailable.
+    FMtoUCacheTransition HandleCommand(const FMtoUCacheCommand& Command, TOptional<int64> PlaybackBytes = int64{0});
 
     // Advances local replay and emits completion/failure only on the tick
     // that enters that terminal state. Later ticks produce no outcome.
@@ -179,7 +185,7 @@ private:
     void ResetToIdle();
 
     bool HandleEnter(const FMtoUCacheCommand& Command, FString& OutErrorCode, FString& OutDetails);
-    bool HandleBegin(const FMtoUCacheCommand& Command, FString& OutErrorCode, FString& OutDetails);
+    bool HandleBegin(const FMtoUCacheCommand& Command, TOptional<int64> PlaybackBytes, FString& OutErrorCode, FString& OutDetails);
     bool HandleFrame(const FMtoUCacheCommand& Command, FString& OutErrorCode, FString& OutDetails);
     bool HandleEnd(const FMtoUCacheCommand& Command, FString& OutErrorCode, FString& OutDetails);
     bool HandlePlay(const FMtoUCacheCommand& Command, FString& OutErrorCode, FString& OutDetails);
@@ -209,7 +215,7 @@ private:
     void BeginAttempt(int32 PlayId);
     void BeginSegment(int32 StartIndex, int32 FrameCount, int32 StartSlot);
     int32 AppliedInSegment() const { return ScheduleSlots - SegmentStartSlot; }
-    int32 CurrentSourceFrame() const;
+    TOptional<int32> CurrentSourceFrame() const;
     EStep ApplyNextPose();
     EStep FinishSegment();
     void FailPerformance(const FString& Details);
@@ -220,7 +226,10 @@ private:
     FProgress ProgressSink;
     EMtoUCacheState State = EMtoUCacheState::Idle;
     FMtoUCacheBeginMessage Begin;
-    TArray<FMtoUFrameMessage> Frames;
+    TConstArrayView<uint8> GetFrame(int32 Index) const;
+    TArray<uint8> Frames;
+    int32 FrameBytes = 0;
+    int32 BufferedFrameCount = 0;
     int32 ExpectedTransformCount = INDEX_NONE;
     int32 ExpectedCurveCount = INDEX_NONE;
     int32 NegotiatedRevision = 0;

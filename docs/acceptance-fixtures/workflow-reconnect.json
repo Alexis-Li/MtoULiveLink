@@ -31,7 +31,7 @@
   "maya": {
     "exe": "<Maya2024>/bin/maya.exe",
     "driver": "<repo>/maya/MtoULiveLink/tests/maya_gui_linkage_driver.py",
-    "scripts": "<repo>/maya/MtoULiveLink/scripts",
+    "scripts": "<maya-install>/scripts",
     "app_dir_template": "<fixtures>/maya-prefs-minimal",
     "scene": "<MayaScene.ma>",
     "root": "<CharacterRootJoint>",

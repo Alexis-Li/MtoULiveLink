@@ -17,6 +17,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 from character_space_fixture import level_world
+from pose_fixture import realtime_packet, recv_outgoing
 from mtou_livelink import config, protocol, session  # noqa: E402
 
 
@@ -32,7 +33,7 @@ def description(revision=1, **inputs):
 
 def greeting(session_id, source=SOURCE, space_revision=1):
     return {
-        "type": "hello_ack", "session_id": session_id,
+        "type": "hello_ack", "pose_contract": "world_matrix_v1", "session_id": session_id,
         "version": config.PROTOCOL_VERSION, "source_instance_id": source,
         "capabilities": dict(protocol.DEFAULT_CAPABILITIES), "targets": [],
         "space": level_world(space_revision),
@@ -120,7 +121,7 @@ class RestartTransportTests(unittest.TestCase):
     def test_prepared_fences_old_stream_and_fresh_init_uses_latest_inputs(self):
         original, peer = self.open_ready()
         operation = original.request_restart(2)
-        original.submit({"type": "frame", "stale": True})
+        self.assertFalse(original.submit(realtime_packet(1, session_id=11)))
         original.submit_ordered({"type": "cache_end", "stale": True})
         self.assertEqual(protocol.make_restart_request_message(11, 2), protocol.recv_message(peer))
         self.send(peer, state(99, "stopped", code="SUBJECT_CHANGED"))
@@ -140,8 +141,11 @@ class RestartTransportTests(unittest.TestCase):
         self.assertEqual(dict(latest, space_revision=7), negotiated)
         self.send(new_peer, ready(12, negotiated))
         self.wait_for(lambda: fresh.status()[0] == "ready")
-        fresh.submit({"type": "frame", "new": True})
-        self.assertEqual({"type": "frame", "new": True}, protocol.recv_message(new_peer))
+        self.assertTrue(fresh.submit(realtime_packet(8, session_id=12, space_revision=7, revision=8)))
+        received = recv_outgoing(new_peer)
+        self.assertEqual((12, 7, 8, 8.0),
+                         (received.session_id, received.space_revision,
+                          received.objects[0].snapshot_revision, received.maya_frame))
         self.assertIsNone(fresh.restart_status()[0])
         self.assertFalse(select.select([self.listener], [], [], 0)[0])
 

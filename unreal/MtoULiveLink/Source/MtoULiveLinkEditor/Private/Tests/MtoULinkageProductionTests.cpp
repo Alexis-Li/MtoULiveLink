@@ -4,9 +4,10 @@
 #if WITH_DEV_AUTOMATION_TESTS
 #include "MtoULinkage.h"
 #include "MtoURealtimeMetrics.h"
-#include "MtoULiveLinkSource.h"
+#include "MtoUEditorPoseTest.h"
 #include "MtoULinkageSession.h"
 #include "MtoUGuiAcceptance.h"
+#include "MtoUPoseEvidence.h"
 #include "MtoUCharacterSpaceMenu.h"
 #include "MtoULinkageEditor.h"
 #include "MtoUCachePlayback.h"
@@ -30,18 +31,15 @@
 #include "HAL/FileManager.h"
 #include "HAL/PlatformProcess.h"
 #include "ILevelSequenceEditorToolkit.h"
-#include "ILiveLinkClient.h"
 #include "ISequencer.h"
 #include "SequencerSettings.h"
+#include "LevelEditorViewport.h"
 #include "LevelSequence.h"
 #include "LevelSequenceEditorBlueprintLibrary.h"
-#include "LiveLinkInstance.h"
-#include "Features/IModularFeatures.h"
-#include "Roles/LiveLinkAnimationRole.h"
-#include "Roles/LiveLinkAnimationTypes.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/CommandLine.h"
 #include "Misc/CoreDelegates.h"
+#include "Misc/EngineVersion.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Parse.h"
 #include "Misc/Paths.h"
@@ -499,7 +497,49 @@ private:
             });
 
         bRealtimePerformance = FParse::Param(FCommandLine::Get(), TEXT("MtoURealtimePerformance"));
+        bPoseEvidence = MtoUPoseEvidence::IsEnabled(*Fixture);
+        bStandalonePoseCache = bPoseEvidence
+            && Fixture->GetArrayField(TEXT("scenarios")).Num() == 1
+            && Fixture->GetArrayField(TEXT("scenarios"))[0]->AsString() == TEXT("pose_reference_cache");
         Add(TEXT("load the production level and target"), 300.0, [this]() { return BuildScene(); });
+        if (bPoseEvidence && !bRealtimePerformance && !bStandalonePoseCache)
+        {
+            Add(TEXT("open the isolated sequence before Maya connects"), 60.0, [this]() { return OpenSequenceCopy(); });
+            const bool bReferenceLinkage = Fixture->GetArrayField(TEXT("scenarios")).ContainsByPredicate(
+                [](const auto& Scenario) { return Scenario->AsString() == TEXT("pose_reference_linkage"); });
+            if (bReferenceLinkage)
+            {
+                Add(TEXT("note the original track flags and enter the sequence normally"), 60.0, [this]()
+                {
+                    SelectPoseEvidenceLod();
+                    EnablePreviewViewportRealtime();
+                    OriginalSequenceFlags = SequenceAnimationFlags();
+                    Test->TestTrue(TEXT("the copied sequence contains original skeletal animation"),
+                        !OriginalSequenceFlags.IsEmpty());
+                    return SetTimeAndSettle(OracleFrames.Last(), 0.3);
+                });
+                AddNaturalSequenceSamples(ESequenceSamplePhase::Before);
+            }
+            Add(TEXT("record the normal original pose at the recovery frame"), 60.0, [this]()
+            {
+                if (!SetTimeAndSettle(OracleFrames[0], 0.3))
+                {
+                    return false;
+                }
+                RecordWriterPose(BeforePose);
+                if (HasSecondary())
+                {
+                    RecordWriterPose(SecondaryBeforePose, true);
+                }
+                return true;
+            });
+            Add(TEXT("close the isolated sequence before Maya connects"), 60.0, [this]()
+            {
+                GEditor->GetEditorSubsystem<UAssetEditorSubsystem>()->CloseAllEditorsForAsset(MainCopy.Get());
+                SequencerWeak.Reset();
+                return true;
+            });
+        }
         // The greeting pins the pairing generation. Pair every target before
         // Maya opens the connection.
         Add(TEXT("pair the targets before Maya connects"), 30.0, [this]() { return PairTargets(); });
@@ -533,12 +573,21 @@ private:
         {
             return AddRealtimePerformance();
         }
-        Add(TEXT("open the sequence copy"), 60.0, [this]() { return OpenSequenceCopy(); });
-        Add(TEXT("Details renders while connected"), 60.0, [this]() { return RenderDetails(TEXT("connected")); });
-        Add(TEXT("record the sequence-driven pose before any takeover"), 60.0, [this]()
+        if (bStandalonePoseCache)
         {
-            if (!SetTimeAndSettle(OracleFrames[0], 0.5) || !RecordWriterPose(BeforePose)
-                || (HasSecondary() && !RecordWriterPose(SecondaryBeforePose, true)))
+            AddPoseReferenceCache();
+            AddQuitMaya();
+            return true;
+        }
+        if (!bPoseEvidence)
+        {
+            Add(TEXT("open the sequence copy"), 60.0, [this]() { return OpenSequenceCopy(); });
+        }
+        Add(TEXT("Details renders while connected"), 60.0, [this]() { return RenderDetails(TEXT("connected")); });
+        Add(TEXT("check the starting sequence and negotiated targets"), 60.0, [this]()
+        {
+            if (!bPoseEvidence && (!SetTimeAndSettle(OracleFrames[0], 0.5) || !RecordWriterPose(BeforePose)
+                || (HasSecondary() && !RecordWriterPose(SecondaryBeforePose, true))))
             {
                 return false;
             }
@@ -552,7 +601,7 @@ private:
             }
             return true;
         });
-        if (HasSecondary())
+        if (HasSecondary() && !bPoseEvidence)
         {
             AddSetRefusals();
             AddCompositionSwaps();
@@ -609,6 +658,12 @@ private:
                 return true;
             });
         }
+        AddQuitMaya();
+        return true;
+    }
+
+    void AddQuitMaya()
+    {
         Add(TEXT("quit Maya"), 120.0, [this]()
         {
             if (QuitId < 0)
@@ -617,7 +672,6 @@ private:
             }
             return !Driver.IsRunning();
         });
-        return true;
     }
 
     static TSharedRef<FJsonObject> TimingRecord(const FMtoURealtimeTiming& Timing)
@@ -806,7 +860,7 @@ private:
 
     bool BuildScene()
     {
-        const FString Level = Fixture->GetStringField(TEXT("level"));
+        const FString Level = bStandalonePoseCache ? TEXT("/Engine/Maps/Entry") : Fixture->GetStringField(TEXT("level"));
         UWorld* World = UEditorLoadingAndSavingUtils::LoadMap(Level);
         if (!World)
         {
@@ -825,7 +879,7 @@ private:
             Test->AddError(TEXT("Fixture Binding did not load: ") + BindingError);
             return false;
         }
-        if (bRealtimePerformance)
+        if (bRealtimePerformance || bStandalonePoseCache)
         {
             return SpawnTarget() && (!HasSecondary() || SpawnTarget(true));
         }
@@ -898,7 +952,7 @@ private:
         *Space->ContainerPtrToValuePtr<EMtoUCharacterSpace>(Spawned) = EMtoUCharacterSpace::BindingOrigin;
         Spawned->SetBinding(bSecondary ? SecondaryBinding.Get() : Binding.Get());
         (bSecondary ? SecondaryActor : Actor) = Spawned;
-        if (bRealtimePerformance)
+        if (bRealtimePerformance || bStandalonePoseCache)
         {
             return true;
         }
@@ -1006,7 +1060,14 @@ private:
 
     bool StartMaya()
     {
-        bMayaStarted = Driver.Start(*Test, Fixture->GetObjectField(TEXT("maya")), EvidenceDir);
+        const auto Maya = Fixture->GetObjectField(TEXT("maya"));
+        Maya->SetBoolField(TEXT("pose_evidence"), bPoseEvidence);
+        double EndDelay = 0.0;
+        if (FParse::Value(FCommandLine::Get(), TEXT("MtoUPoseEndReplyDelay="), EndDelay) && EndDelay > 0.0)
+        {
+            Maya->SetNumberField(TEXT("pose_end_reply_delay"), EndDelay);
+        }
+        bMayaStarted = Driver.Start(*Test, Maya, EvidenceDir);
         return bMayaStarted;
     }
 
@@ -1173,7 +1234,7 @@ private:
 
     // -------------------------------------------------------------- timeline
 
-    bool SetTimeAndSettle(double DisplayFrame, double SettleSeconds)
+    bool SetTimeAndSettle(double DisplayFrame, double SettleSeconds, bool bEvaluate = true)
     {
         const TSharedPtr<ISequencer> Sequencer = SequencerWeak.Pin();
         if (!Sequencer.IsValid())
@@ -1185,7 +1246,7 @@ private:
             Sequencer->Pause();
             const FFrameTime Tick = FFrameRate::TransformTime(FFrameTime::FromDecimal(DisplayFrame),
                 Sequencer->GetRootDisplayRate(), Sequencer->GetRootTickResolution());
-            Sequencer->SetGlobalTime(Tick);
+            Sequencer->SetGlobalTime(Tick, bEvaluate);
             SettleUntil = FPlatformTime::Seconds() + SettleSeconds;
             return false;
         }
@@ -1195,6 +1256,331 @@ private:
         }
         SettleUntil = 0.0;
         return true;
+    }
+
+    void SelectPoseEvidenceLod()
+    {
+        int32 Lod = INDEX_NONE;
+        if (Fixture->TryGetNumberField(TEXT("pose_force_lod"), Lod))
+        {
+            for (AMtoULiveLinkActor* Owner : {Actor.Get(), SecondaryActor.Get()})
+            {
+                if (Owner)
+                {
+                    for (auto* Display : TInlineComponentArray<USkeletalMeshComponent*>(Owner))
+                    {
+                        if (Display->GetNumLODs() > 0)
+                        {
+                            Display->SetForcedLOD(FMath::Clamp(Lod + 1, 1, Display->GetNumLODs()));
+                            Display->UpdateLODStatus();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    TArray<bool> SequenceAnimationFlags(TArray<TSharedPtr<FJsonValue>>* Details = nullptr) const
+    {
+        TArray<bool> Flags;
+        UMovieScene* MovieScene = ShotCopy->GetMovieScene();
+        for (const FGuid& Guid : {TargetGuid, SecondaryGuid})
+        {
+            if (const FMovieSceneBinding* TargetBinding = MovieScene->FindBinding(Guid))
+            {
+                for (UMovieSceneTrack* Track : TargetBinding->GetTracks())
+                {
+                    for (UMovieSceneSection* Section : Track->GetAllSections())
+                    {
+                        if (const auto* Animation = Cast<UMovieSceneSkeletalAnimationSection>(Section))
+                        {
+                            Flags.Add(Animation->Params.bForceCustomMode);
+                            if (Details)
+                            {
+                                auto Row = MakeShared<FJsonObject>();
+                                Row->SetStringField(TEXT("track"), Track->GetName());
+                                Row->SetStringField(TEXT("section"), Section->GetName());
+                                Row->SetBoolField(TEXT("force_custom_mode"), Animation->Params.bForceCustomMode);
+                                Row->SetBoolField(TEXT("track_muted"), Track->IsLocalEvalDisabled());
+                                Row->SetBoolField(TEXT("row_muted"), Track->IsLocalRowEvalDisabled(Section->GetRowIndex()));
+                                Details->Add(MakeShared<FJsonValueObject>(Row));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Flags;
+    }
+
+    struct FSequencePose
+    {
+        TMap<FName, FVector> World;
+        TArray<FTransform> ComponentPose;
+        FName Writer;
+        bool bSequenceWriter = false;
+    };
+
+    static double ComponentMotion(const FSequencePose& First, const FSequencePose& Other)
+    {
+        double Max = 0.0;
+        if (First.ComponentPose.Num() == Other.ComponentPose.Num())
+        {
+            for (int32 Index = 0; Index < First.ComponentPose.Num(); ++Index)
+            {
+                Max = FMath::Max(Max, FVector::Distance(First.ComponentPose[Index].GetLocation(),
+                    Other.ComponentPose[Index].GetLocation()));
+            }
+        }
+        return Max;
+    }
+
+    void EnablePreviewViewportRealtime()
+    {
+        // Use the ordinary viewport's Realtime setting, as an artist can.
+        // An offscreen or hidden viewport supplies no native editor tick.
+        for (FLevelEditorViewportClient* Viewport : GEditor->GetLevelViewportClients())
+        {
+            if (Viewport && Viewport->GetWorld() == WorldPtr.Get() && Viewport->IsVisible()
+                && !SavedPreviewViewportRealtime.Contains(Viewport))
+            {
+                SavedPreviewViewportRealtime.Add(Viewport);
+                Viewport->AddRealtimeOverride(true, FText::FromString(TEXT("MtoU sequence acceptance")));
+            }
+        }
+    }
+
+    void RestorePreviewViewportRealtime()
+    {
+        for (FLevelEditorViewportClient* Viewport : SavedPreviewViewportRealtime)
+        {
+            if (GEditor->GetLevelViewportClients().Contains(Viewport))
+            {
+                Viewport->RemoveRealtimeOverride(FText::FromString(TEXT("MtoU sequence acceptance")), false);
+            }
+        }
+        SavedPreviewViewportRealtime.Reset();
+    }
+
+    enum class ESequenceSamplePhase { Before, Ended, Disconnected };
+
+    TArray<FSequencePose>& SequenceSamples(ESequenceSamplePhase Phase, int32 Index)
+    {
+        switch (Phase)
+        {
+        case ESequenceSamplePhase::Before:
+            return OriginalSequencePoses[Index];
+        case ESequenceSamplePhase::Ended:
+            return EndedSequencePoses[Index];
+        default:
+            return RecoveredSequencePoses[Index];
+        }
+    }
+
+    void AddNaturalSequenceSamples(ESequenceSamplePhase SamplePhase)
+    {
+        const FString Phase = SamplePhase == ESequenceSamplePhase::Before ? TEXT("before Maya connects")
+            : SamplePhase == ESequenceSamplePhase::Ended ? TEXT("after ending preview") : TEXT("after disconnection");
+        const int32 FrameCount = Fixture->GetArrayField(TEXT("oracle_frames")).Num();
+        for (int32 FrameIndex = 0; FrameIndex < FrameCount; ++FrameIndex)
+        {
+            Add(FString::Printf(TEXT("%s: naturally seek frame %d"), *Phase, FrameIndex), 60.0,
+                [this, Phase, SamplePhase, FrameIndex]()
+                {
+                    const double Frame = OracleFrames[FrameIndex];
+                    const bool bSuppress = SamplePhase == ESequenceSamplePhase::Disconnected && FrameIndex > 0
+                        && FParse::Param(FCommandLine::Get(), TEXT("MtoUPoseNegativeRecovery"));
+                    EnablePreviewViewportRealtime();
+                    if (bSuppress && NegativeRecoveryTicks.IsEmpty())
+                    {
+                        for (AMtoULiveLinkActor* Owner : {Actor.Get(), SecondaryActor.Get()})
+                        {
+                            if (Owner)
+                            {
+                                auto* Display = Owner->GetSkeletalMeshComponent();
+                                NegativeRecoveryTicks.Add(Display, Display->IsComponentTickEnabled());
+                                Display->SetComponentTickEnabled(false);
+                            }
+                        }
+                    }
+                    if (!SetTimeAndSettle(Frame, 0.5))
+                    {
+                        return false;
+                    }
+                    const auto Sequencer = SequencerWeak.Pin();
+                    const double ShownFrame = FFrameRate::TransformTime(Sequencer->GetGlobalTime().Time,
+                        Sequencer->GetRootTickResolution(), Sequencer->GetRootDisplayRate()).AsDecimal();
+                    const FString Tag = FString::Printf(TEXT("%s at %.3f"), *Phase, Frame);
+                    Test->TestTrue(*(Tag + TEXT(": the Sequencer reached the requested time")),
+                        FMath::IsNearlyEqual(Frame, ShownFrame, 1.e-4));
+                    Test->TestTrue(*(Tag + TEXT(": original track flags remain in place")),
+                        SequenceAnimationFlags() == OriginalSequenceFlags);
+                    Test->TestTrue(*(Tag + TEXT(": original tracks remain enabled")), WritersMuted(false, *Tag));
+                    RecordNaturalSequenceSample(FrameIndex, Frame, ShownFrame, SamplePhase, bSuppress, Tag);
+                    return true;
+                });
+        }
+        Add(Phase + TEXT(": verify that the original writers produced distinct poses"), 30.0,
+            [this, Phase, SamplePhase]()
+            {
+                constexpr double Tolerance = 0.05;
+                for (int32 Index = 0; Index < (HasSecondary() ? 2 : 1); ++Index)
+                {
+                    const TArray<FSequencePose>& Samples = SequenceSamples(SamplePhase, Index);
+                    double MaxMotion = 0.0;
+                    for (const FSequencePose& Sample : Samples)
+                    {
+                        if (Sample.bSequenceWriter)
+                        {
+                            MaxMotion = FMath::Max(MaxMotion, ComponentMotion(Samples[0], Sample));
+                        }
+                    }
+                    Log(FString::Printf(TEXT("%s: object %d original writer moved its bones %.6f cm (minimum %.6f cm)"),
+                        *Phase, Index, MaxMotion, Tolerance));
+                    Test->TestTrue(*FString::Printf(TEXT("%s: original animation on object %d writes different poses on natural timeline seeks"),
+                        *Phase, Index), MaxMotion > Tolerance);
+                }
+                return true;
+            });
+    }
+
+    void RecordNaturalSequenceSample(int32 FrameIndex, double Frame, double ShownFrame, ESequenceSamplePhase Phase,
+        bool bSuppress, const FString& Tag)
+    {
+        constexpr double Tolerance = 0.05;
+        auto Record = MakeShared<FJsonObject>();
+        Record->SetNumberField(TEXT("requested_frame"), Frame);
+        Record->SetNumberField(TEXT("sequencer_frame"), ShownFrame);
+        Record->SetBoolField(TEXT("suppressed_evaluation"), bSuppress);
+        const int32 UeSession = MtoUGetLinkageView().Identity.SessionId;
+        Record->SetNumberField(TEXT("unreal_session_id"), UeSession);
+        if (Phase == ESequenceSamplePhase::Ended)
+        {
+            const auto Status = MayaStatus();
+            int32 MayaSession = 0;
+            const bool bValidMayaSession = Status && Status->TryGetNumberField(TEXT("session_id"), MayaSession);
+            Record->SetNumberField(TEXT("maya_session_id"), MayaSession);
+            Test->TestTrue(*(Tag + TEXT(": both hosts retained the same session through the preview end")),
+                bValidMayaSession && MayaSession == RecoverySessionId && UeSession == RecoverySessionId);
+        }
+        Record->SetNumberField(TEXT("editor_frame"), GFrameCounter);
+        Record->SetNumberField(TEXT("editor_world_seconds"), WorldPtr->GetRealTimeSeconds());
+        const TSharedPtr<FJsonObject>* MayaDelivery = nullptr;
+        if (MayaResult && MayaResult->TryGetObjectField(TEXT("pose_delivery"), MayaDelivery))
+        {
+            Record->SetObjectField(TEXT("maya_delivery"), *MayaDelivery);
+        }
+        TArray<TSharedPtr<FJsonValue>> Viewports;
+        for (FLevelEditorViewportClient* Viewport : GEditor->GetLevelViewportClients())
+        {
+            if (Viewport && Viewport->GetWorld() == WorldPtr.Get())
+            {
+                auto Info = MakeShared<FJsonObject>();
+                Info->SetBoolField(TEXT("visible"), Viewport->IsVisible());
+                Info->SetBoolField(TEXT("realtime"), Viewport->IsRealtime());
+                Info->SetStringField(TEXT("realtime_override"), Viewport->GetRealtimeOverrideMessage().ToString());
+                Viewports.Add(MakeShared<FJsonValueObject>(Info));
+            }
+        }
+        Record->SetArrayField(TEXT("world_viewports"), Viewports);
+        TArray<TSharedPtr<FJsonValue>> Flags;
+        SequenceAnimationFlags(&Flags);
+        Record->SetArrayField(TEXT("sections"), Flags);
+        auto Objects = MakeShared<FJsonObject>();
+        for (const bool bSecondary : {false, true})
+        {
+            if (bSecondary && !HasSecondary())
+            {
+                continue;
+            }
+            const int32 Index = bSecondary ? 1 : 0;
+            AMtoULiveLinkActor* Owner = bSecondary ? SecondaryActor.Get() : Actor.Get();
+            USkeletalMeshComponent* Display = Owner->GetSkeletalMeshComponent();
+            const bool bExpectedConnection = Phase == ESequenceSamplePhase::Ended;
+            const bool bConnected = MtoUActorIsConnected(*Owner);
+            const bool bUsesMaya = MtoUEditorPoseTest::UsesMayaPose(*Display);
+            Test->TestEqual(*(Tag + TEXT(": connection state matches the recovery phase")), bConnected, bExpectedConnection);
+            Test->TestFalse(*(Tag + TEXT(": the display is outside Maya pose ownership")), bUsesMaya);
+            // Only observe work issued by the normal Sequencer seek. Waiting for
+            // a pending evaluation does not ask the component to write a pose.
+            Display->HandleExistingParallelEvaluationTask(true, true);
+            const UAnimInstance* Anim = Display->GetAnimInstance();
+            const FName Writer = Anim ? Anim->GetClass()->GetFName() : NAME_None;
+            const UAnimMontage* Montage = Anim ? Anim->GetCurrentActiveMontage() : nullptr;
+            FSequencePose Sample;
+            Sample.Writer = Writer;
+            Sample.bSequenceWriter = Writer == TEXT("AnimSequencerInstance") || Montage != nullptr;
+            Sample.ComponentPose = Display->GetComponentSpaceTransforms();
+            RecordWriterPose(Sample.World, bSecondary);
+            auto Object = MakeShared<FJsonObject>();
+            Object->SetStringField(TEXT("animation_instance"), Writer.ToString());
+            Object->SetStringField(TEXT("active_montage"), GetNameSafe(Montage));
+            Object->SetBoolField(TEXT("sequence_writer"), Sample.bSequenceWriter);
+            Object->SetBoolField(TEXT("connected"), bConnected);
+            Object->SetBoolField(TEXT("uses_maya_pose"), bUsesMaya);
+            Object->SetNumberField(TEXT("bone_revision"), Display->GetBoneTransformRevisionNumber());
+            Object->SetNumberField(TEXT("lod"), Display->GetPredictedLODLevel());
+            Object->SetBoolField(TEXT("actor_hidden_in_editor"), Owner->IsHiddenEd());
+            TArray<TSharedPtr<FJsonValue>> ComponentStates;
+            for (USkeletalMeshComponent* Component : TInlineComponentArray<USkeletalMeshComponent*>(Owner))
+            {
+                auto Info = MakeShared<FJsonObject>();
+                Info->SetStringField(TEXT("name"), Component->GetName());
+                Info->SetBoolField(TEXT("registered"), Component->IsRegistered());
+                Info->SetBoolField(TEXT("visible"), Component->IsVisible());
+                Info->SetBoolField(TEXT("recently_rendered"), Component->WasRecentlyRendered(0.5f));
+                Info->SetNumberField(TEXT("last_render_time_on_screen"), Component->GetLastRenderTimeOnScreen());
+                Info->SetBoolField(TEXT("tick_enabled"), Component->IsComponentTickEnabled());
+                Info->SetBoolField(TEXT("editor_animation_enabled"), Component->GetUpdateAnimationInEditor());
+                Info->SetStringField(TEXT("configured_anim_class"), GetNameSafe(Component->GetAnimClass()));
+                Info->SetNumberField(TEXT("bone_revision"), Component->GetBoneTransformRevisionNumber());
+                Info->SetNumberField(TEXT("animation_mode"), static_cast<int32>(Component->GetAnimationMode()));
+                ComponentStates.Add(MakeShared<FJsonValueObject>(Info));
+            }
+            Object->SetArrayField(TEXT("components"), ComponentStates);
+            auto Landmarks = MakeShared<FJsonObject>();
+            for (const auto& Landmark : Sample.World)
+            {
+                const FVector& Position = Landmark.Value;
+                Landmarks->SetArrayField(Landmark.Key.ToString(), NumberArray({Position.X, Position.Y, Position.Z}));
+            }
+            Object->SetObjectField(TEXT("world_cm"), Landmarks);
+            TArray<FSequencePose>& Samples = SequenceSamples(Phase, Index);
+            const double Motion = Samples.IsEmpty() ? 0.0 : ComponentMotion(Samples[0], Sample);
+            Object->SetNumberField(TEXT("motion_from_first_frame_cm"), Motion);
+            if (Phase != ESequenceSamplePhase::Before)
+            {
+                const FSequencePose& Before = OriginalSequencePoses[Index][FrameIndex];
+                double Delta = 0.0;
+                bool bSameBones = Sample.World.Num() == Before.World.Num();
+                for (const auto& Landmark : Before.World)
+                {
+                    const FVector* Restored = Sample.World.Find(Landmark.Key);
+                    bSameBones &= Restored != nullptr;
+                    if (Restored)
+                    {
+                        Delta = FMath::Max(Delta, FVector::Distance(*Restored, Landmark.Value));
+                    }
+                }
+                Object->SetNumberField(TEXT("world_error_cm"), Delta);
+                Object->SetNumberField(TEXT("component_error_cm"), ComponentMotion(Before, Sample));
+                Object->SetNumberField(TEXT("tolerance_cm"), Tolerance);
+                Log(FString::Printf(TEXT("%s: object %d returned with writer %s, motion %.6f cm, same-frame error %.6f cm"),
+                    *Tag, Index, *Writer.ToString(), Motion, Delta));
+                const bool bRecovered = bSameBones && Delta < Tolerance
+                    && Sample.ComponentPose.Num() == Before.ComponentPose.Num()
+                    && ComponentMotion(Before, Sample) < Tolerance && Sample.bSequenceWriter && Before.bSequenceWriter
+                    && Sample.Writer == Before.Writer;
+                Test->TestTrue(*(Tag + TEXT(": the restored original writer shows the same natural pose")), bRecovered);
+            }
+            Samples.Add(MoveTemp(Sample));
+            Objects->SetObjectField(bSecondary ? TEXT("secondary") : TEXT("character"), Object);
+        }
+        Record->SetObjectField(TEXT("objects"), Objects);
+        const TCHAR* Label = Phase == ESequenceSamplePhase::Before ? TEXT("before")
+            : Phase == ESequenceSamplePhase::Ended ? TEXT("ended") : TEXT("after");
+        WriteJsonFile(FPaths::Combine(EvidenceDir, FString::Printf(TEXT("sequence-%s-%d.json"),
+            Label, FrameIndex)), Record);
     }
 
     /**
@@ -1291,6 +1677,10 @@ private:
 
     void AddScenario(const FString& Scenario, int32 Index)
     {
+        if (!bPoseEvidence && Scenario.StartsWith(TEXT("pose_reference_")))
+        {
+            return;
+        }
         const FString Tag = FString::Printf(TEXT("[%s] "), *Scenario);
         Add(Tag + TEXT("dialog stage"), 30.0, [this, Scenario]()
         {
@@ -1315,6 +1705,27 @@ private:
             AddTimeControl();
             return;
         }
+        if (Scenario == TEXT("pose_reference_cache"))
+        {
+            AddPoseReferenceCache();
+            return;
+        }
+        if (Scenario == TEXT("pose_reference_realtime"))
+        {
+            if (Fixture->HasTypedField<EJson::Number>(TEXT("pose_force_lod")))
+            {
+                Add(TEXT("select each display's available sample LOD"), 30.0, [this]()
+                {
+                    SelectPoseEvidenceLod();
+                    return true;
+                });
+            }
+            for (int32 Frame = 0; Frame < Fixture->GetArrayField(TEXT("oracle_frames")).Num(); ++Frame)
+            {
+                AddPoseReferenceRealtime(Frame);
+            }
+            return;
+        }
         if (Scenario == TEXT("lifecycle_check"))
         {
             // After the Unreal exits before it: one more round, the same census.
@@ -1327,6 +1738,11 @@ private:
         if (Scenario == TEXT("arms"))
         {
             AddArmsReplacement(true);
+        }
+        if (bPoseEvidence)
+        {
+            Add(Tag + TEXT("reopen the isolated sequence for linkage"), 60.0,
+                [this]() { return SequencerWeak.IsValid() || OpenMain(); });
         }
         Add(Tag + TEXT("enter linkage"), 120.0, [this, Index]()
         {
@@ -1368,16 +1784,15 @@ private:
                 *LinkageAnchor.ToHumanReadableString(), *AnchorTransform.ToHumanReadableString()));
             Test->TestTrue(*(Tag + TEXT("the muted writers leave the target at its placement")),
                 LinkageAnchor.Equals(AnchorTransform, 0.01));
-            Test->TestNotNull(*(Tag + TEXT("the primary display evaluates Live Link")),
-                Cast<ULiveLinkInstance>(Actor->GetSkeletalMeshComponent()->GetAnimInstance()));
+            // The first complete linkage result below proves that takeover
+            // reached the actual bone and Morph outputs of both actors.
+
             if (HasSecondary())
             {
                 Log(FString::Printf(TEXT("%ssecond target during linkage %s"), *Tag,
                     *SecondaryActor->GetActorTransform().ToHumanReadableString()));
                 Test->TestTrue(*(Tag + TEXT("both targets share the anchor during linkage")),
                     SecondaryActor->GetActorTransform().Equals(AnchorTransform, 0.01));
-                Test->TestNotNull(*(Tag + TEXT("the second object's display evaluates Live Link")),
-                    Cast<ULiveLinkInstance>(SecondaryActor->GetSkeletalMeshComponent()->GetAnimInstance()));
                 Test->TestEqual(*(Tag + TEXT("linkage holds both objects")), NegotiatedObjects(), 2);
             }
             return true;
@@ -1410,7 +1825,39 @@ private:
             AddArmsReplacement(false);
             return;
         }
-        if (Index == 0)
+        if (Scenario == TEXT("pose_reference_linkage"))
+        {
+            for (int32 Frame = 0; Frame < Fixture->GetArrayField(TEXT("oracle_frames")).Num(); ++Frame)
+            {
+                AddOracle(Frame, false);
+            }
+            if (FParse::Param(FCommandLine::Get(), TEXT("MtoUPoseProbeDisconnectOnly")))
+            {
+                // The public disconnect separates native recovery from a
+                // second lease acquired by an automatic realtime pose.
+                Add(Tag + TEXT("disconnect while linkage is active"), 120.0, [this]()
+                {
+                    if (RecoveryDisconnectId < 0)
+                    {
+                        RecoveryDisconnectId = SendMaya(TEXT("disconnect"));
+                        return false;
+                    }
+                    return MayaAcked(RecoveryDisconnectId) && !MayaSessionOpen()
+                        && !MtoUActorIsConnected(*Actor)
+                        && (!HasSecondary() || !MtoUActorIsConnected(*SecondaryActor));
+                });
+                AddNaturalSequenceSamples(ESequenceSamplePhase::Disconnected);
+            }
+            else
+            {
+                const TCHAR* Exit = FParse::Param(FCommandLine::Get(), TEXT("MtoUPoseFastUnrealEnd"))
+                    ? TEXT("fast_end") : FParse::Param(FCommandLine::Get(), TEXT("MtoUPoseUnrealEnd"))
+                    ? TEXT("end") : TEXT("maya_end");
+                AddExit(Exit, Tag, true);
+            }
+            return;
+        }
+        else if (Index == 0)
         {
             if (HasSecondary())
             {
@@ -1563,20 +2010,32 @@ private:
         return true;
     }
 
-    void AddOracle(int32 FrameIndex)
+    void AddOracle(int32 FrameIndex, bool bCheckLandmarks = true)
     {
         const FString Name = FString::Printf(TEXT("oracle frame %d"), FrameIndex);
-        Add(Name + TEXT(": converge"), 120.0, [this, FrameIndex]()
+        Add(Name + TEXT(": converge"), 120.0, [this, FrameIndex, bCheckLandmarks]()
         {
             if (!SetTimeAndSettleOnce(OracleFrames[FrameIndex]))
             {
                 return false;
             }
             const FMtoULinkageView View = MtoUGetLinkageView();
+            // The two readers must identify the same applied group.
+            if (!bCheckLandmarks)
+            {
+                const auto Status = MayaStatus();
+                FString EvalId;
+                int32 Serial = 0;
+                if (!Status || !Status->TryGetStringField(TEXT("applied_eval_id"), EvalId) || EvalId != View.AppliedEvalId
+                    || !Status->TryGetNumberField(TEXT("applied_sample_serial"), Serial) || Serial != View.AppliedSampleSerial)
+                {
+                    return false;
+                }
+            }
             return View.bConverged && !View.AppliedEvalId.IsEmpty()
                 && FMath::IsNearlyEqual(View.AppliedDisplayFrame, OracleFrames[FrameIndex], 0.01);
         });
-        Add(Name + TEXT(": compare world and screen"), 60.0, [this, FrameIndex]()
+        Add(Name + TEXT(": compare world and screen"), 60.0, [this, FrameIndex, bCheckLandmarks]()
         {
             if (SnapshotId < 0)
             {
@@ -1587,12 +2046,18 @@ private:
             {
                 return false;
             }
-            // The bones follow the group at once; the displays refresh their
-            // Morph weights with their next evaluation, which a busy editor
-            // frame can delay. Wait for that, and fail if it never happens.
-            const double MorphDelta = DisplayedMorphDelta();
+            const bool bInject = !bCheckLandmarks && FrameIndex == OracleFrames.Num() - 1
+                && FParse::Param(FCommandLine::Get(), TEXT("MtoUPoseNegativeMorph"));
+            FLinkageMorphCheck Check;
+            if (!bCheckLandmarks)
+            {
+                Check = CheckLinkageMorphs(bInject);
+            }
+            const double MorphDelta = bCheckLandmarks ? DisplayedMorphDelta() : Check.MaxError;
+            const double MorphTolerance = Fixture->GetNumberField(TEXT("morph_tolerance"));
             const double Now = FPlatformTime::Seconds();
-            if (MorphDelta >= Fixture->GetNumberField(TEXT("morph_tolerance")))
+            // Give an ordinary display its next evaluation to refresh weights.
+            if (MorphDelta >= MorphTolerance && !bInject && Check.Errors.IsEmpty())
             {
                 if (MorphWaitStarted == 0.0)
                 {
@@ -1603,17 +2068,485 @@ private:
                     return false;
                 }
             }
-            if (MorphWaitStarted != 0.0)
-            {
-                Log(FString::Printf(TEXT("oracle frame %d: the displays needed %.2f s to show Maya's Morph weights (delta now %.5f)"),
-                    FrameIndex, Now - MorphWaitStarted, MorphDelta));
-                MorphWaitStarted = 0.0;
-            }
+            MorphWaitStarted = 0.0;
             SnapshotId = -1;
             SettledFrame = -1.0;
-            CompareOracle(FrameIndex);
+            if (!bCheckLandmarks)
+            {
+                const bool bMorphsMatch = Check.Errors.IsEmpty() && MorphDelta < MorphTolerance;
+                Test->TestTrue(*FString::Printf(TEXT("oracle frame %.3f actual Morph delta %.6f (limit %.6f), %d coverage errors"),
+                    OracleFrames[FrameIndex], MorphDelta, MorphTolerance, Check.Errors.Num()), bMorphsMatch);
+                auto Verdict = MakeShared<FJsonObject>();
+                Verdict->SetBoolField(TEXT("passed"), bMorphsMatch);
+                Verdict->SetNumberField(TEXT("max_error"), MorphDelta);
+                Verdict->SetNumberField(TEXT("tolerance"), MorphTolerance);
+                Verdict->SetArrayField(TEXT("errors"), Check.Errors);
+                Verdict->SetArrayField(TEXT("displays"), Check.Displays);
+                Verdict->SetStringField(TEXT("negative_control_curve"), Check.InjectedCurve);
+                Verdict->SetObjectField(TEXT("maya_snapshot"), MayaResult->GetObjectField(TEXT("snapshot")));
+                LinkageMorphVerdicts.Add(FrameIndex, Verdict);
+            }
+            if (bCheckLandmarks)
+            {
+                CompareOracle(FrameIndex);
+            }
             return true;
         });
+        if (bPoseEvidence)
+        {
+            const FString Label = FString::Printf(TEXT("linkage-%d"), FrameIndex);
+            ExpectPoseEvidence(Label);
+            Add(Name + TEXT(": record every displayed bone and Morph"), 60.0, [this, Label, FrameIndex]()
+            {
+                if (!RequestPoseEvidence(Label))
+                {
+                    return false;
+                }
+                const auto Verdict = LinkageMorphVerdicts.FindRef(FrameIndex);
+                USkeletalMeshComponent* InjectedDisplay = NegativeMorphDisplay.Get();
+                if (InjectedDisplay)
+                {
+                    InjectedDisplay->HandleExistingParallelEvaluationTask(true, true);
+                    InjectedDisplay->ActiveMorphTargets.Add(NegativeMorphTarget, NegativeMorphIndex);
+                    InjectedDisplay->MorphTargetWeights[NegativeMorphIndex] = 1.0f;
+                }
+                WritePoseEvidence(Label, OracleFrames[FrameIndex], nullptr, TEXT("ue-"), Verdict);
+                if (Verdict && !Verdict->GetBoolField(TEXT("passed")))
+                {
+                    WritePoseEvidence(Label, OracleFrames[FrameIndex], nullptr, TEXT("failed-ue-"), Verdict);
+                }
+                if (InjectedDisplay)
+                {
+                    InjectedDisplay->ActiveMorphTargets.Remove(NegativeMorphTarget);
+                    InjectedDisplay->MorphTargetWeights[NegativeMorphIndex] = 0.0f;
+                    NegativeMorphDisplay.Reset();
+                }
+                return true;
+            });
+        }
+    }
+
+    bool RequestPoseEvidence(const FString& Label, const TCHAR* Action = TEXT("pose_evidence"))
+    {
+        if (PoseEvidenceId < 0)
+        {
+            auto Fields = MakeShared<FJsonObject>();
+            Fields->SetStringField(TEXT("name"), Label);
+            PoseEvidenceId = Driver.Send(Action, Fields);
+            return false;
+        }
+        if (!MayaAcked(PoseEvidenceId))
+        {
+            return false;
+        }
+        PoseEvidenceId = -1;
+        return true;
+    }
+
+    void ExpectPoseEvidence(const FString& Label)
+    {
+        ExpectedPoseDisplays.AddUnique(TEXT("ue-") + Label + TEXT(".json"));
+    }
+
+    void WritePoseEvidence(const FString& Label, double Frame, const TSharedPtr<FJsonObject>& Realtime = nullptr,
+        const TCHAR* Prefix = TEXT("ue-"), const TSharedPtr<FJsonObject>& LinkageMorphVerdict = nullptr)
+    {
+        auto Row = MakeShared<FJsonObject>();
+        Row->SetNumberField(TEXT("frame"), Frame);
+        Row->SetStringField(TEXT("engine"), FEngineVersion::Current().ToString());
+        const FMtoULinkageView Link = MtoUGetLinkageView();
+        Row->SetStringField(TEXT("mode"), Link.Mode);
+        Row->SetStringField(TEXT("eval_id"), Link.AppliedEvalId);
+        Row->SetNumberField(TEXT("sample_serial"), Link.AppliedSampleSerial);
+        const FMtoUCachePlaybackView Cache = Actor->GetCachePlaybackView();
+        Row->SetNumberField(TEXT("cache_source_frame"), Cache.CurrentSourceFrame);
+        Row->SetNumberField(TEXT("cache_frame_count"), Cache.FrameCount);
+        if (Realtime)
+        {
+            Row->SetObjectField(TEXT("realtime"), Realtime);
+        }
+        if (LinkageMorphVerdict)
+        {
+            Row->SetObjectField(TEXT("morph_check"), LinkageMorphVerdict);
+        }
+        auto Objects = MakeShared<FJsonObject>();
+        Objects->SetObjectField(TEXT("character"), MtoUPoseEvidence::Actor(*Actor));
+        if (SecondaryActor.IsValid())
+        {
+            Objects->SetObjectField(TEXT("secondary"), MtoUPoseEvidence::Actor(*SecondaryActor));
+        }
+        Row->SetObjectField(TEXT("objects"), Objects);
+        WriteJsonFile(FPaths::Combine(EvidenceDir, Prefix + Label + TEXT(".json")), Row);
+    }
+
+    bool ReadRealtimeStamp(FString& Stamp, double& SampleFrame) const
+    {
+        const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveLinkageSource().Pin();
+        const FMtoUAppliedDisplayGroup* Main = Source
+            ? Source->GetLastDisplayedSampleForTest(TEXT("character")) : nullptr;
+        const FMtoUAppliedDisplayGroup* Second = Source && HasSecondary()
+            ? Source->GetLastDisplayedSampleForTest(TEXT("secondary")) : nullptr;
+        if (!Main || (HasSecondary() && Main != Second)
+            || !MtoUEditorPoseTest::UsesMayaPose(*Actor->GetSkeletalMeshComponent())
+            || (HasSecondary() && !MtoUEditorPoseTest::UsesMayaPose(*SecondaryActor->GetSkeletalMeshComponent())))
+        {
+            return false;
+        }
+        Stamp = FString::Printf(TEXT("%llu/%llu/%llu"), Main->Group.Session, Main->Group.Epoch,
+            Main->Group.Generation);
+        SampleFrame = Main->Group.SampleTime;
+        return true;
+    }
+
+    void AddPoseReferenceRealtime(int32 Index)
+    {
+        const FString Label = FString::Printf(TEXT("realtime-%d"), Index);
+        ExpectPoseEvidence(Label);
+        const double Frame = Fixture->GetArrayField(TEXT("oracle_frames"))[Index]->AsNumber();
+        double TestDelay = 0.0;
+        if (Index == 1)
+        {
+            Fixture->TryGetNumberField(TEXT("pose_realtime_test_delay"), TestDelay);
+        }
+        Add(Label + TEXT(": record the requested pose after all displays apply it"), 120.0,
+            [this, Label, Frame, TestDelay, CommandId = -1, SentBefore = 0, PriorStamp = FString(),
+                bObservedPriorAfterAck = false]() mutable
+        {
+            const TSharedPtr<FJsonObject>* Delivery = nullptr;
+            const TOptional<FMtoURealtimeMetrics> Metrics = MtoUGetRealtimeMetrics(*Actor);
+            int32 Sent = 0;
+            FString Stamp;
+            double SampleFrame = 0.0;
+            // This scenario drives exactly one stopped pose at a time. Equal
+            // counts rule out an outstanding older packet or a coalesced one.
+            // Apply counts only generations finalized by every animation component.
+            if (!MayaResult || !MayaResult->TryGetObjectField(TEXT("pose_delivery"), Delivery)
+                || !(*Delivery)->TryGetNumberField(TEXT("sent"), Sent) || Sent < 1 || !Metrics.IsSet()
+                || Metrics->Parse.Count != static_cast<uint64>(Sent)
+                || Metrics->Retarget.Count != static_cast<uint64>(Sent)
+                || Metrics->Apply.Count != static_cast<uint64>(Sent) || !ReadRealtimeStamp(Stamp, SampleFrame))
+            {
+                return false;
+            }
+            if (CommandId < 0)
+            {
+                SentBefore = Sent;
+                PriorStamp = Stamp;
+                if (LastRealtimeEvidenceStamp != Stamp)
+                {
+                    LastRealtimeEvidenceLabel = TEXT("initial");
+                }
+                auto Fields = MakeShared<FJsonObject>();
+                Fields->SetStringField(TEXT("name"), Label);
+                Fields->SetNumberField(TEXT("frame"), Frame);
+                Fields->SetNumberField(TEXT("send_delay"), TestDelay);
+                CommandId = Driver.Send(TEXT("pose_realtime"), Fields);
+                return false;
+            }
+            const TSharedPtr<FJsonObject>* Request = nullptr;
+            if (!MayaAcked(CommandId) || !MayaResult->TryGetObjectField(TEXT("realtime_pose"), Request))
+            {
+                return false;
+            }
+            bool bReuse = false;
+            bObservedPriorAfterAck |= Sent == SentBefore && Stamp == PriorStamp;
+            if ((*Request)->GetStringField(TEXT("label")) != Label
+                || !(*Request)->TryGetBoolField(TEXT("reuse"), bReuse)
+                || (*Request)->GetNumberField(TEXT("frame")) != Frame
+                || (*Request)->GetIntegerField(TEXT("sent_before")) != SentBefore
+                || (*Request)->GetStringField(TEXT("sha256")) != (*Delivery)->GetStringField(TEXT("sha256"))
+                || Sent != SentBefore + (bReuse ? 0 : 1) || (Stamp == PriorStamp) != bReuse
+                || (!bReuse && !FMath::IsNearlyEqual(SampleFrame, Frame, 1.e-4))
+                || !RequestPoseEvidence(Label))
+            {
+                return false;
+            }
+            const double DeliverySeconds = (*Delivery)->GetNumberField(TEXT("seconds"))
+                - (*Request)->GetNumberField(TEXT("seconds"));
+            if (TestDelay > 0.0)
+            {
+                Test->TestTrue(TEXT("the delayed pose reaches Unreal only after the injected send delay"),
+                    !bReuse && bObservedPriorAfterAck && DeliverySeconds >= TestDelay);
+            }
+            auto Record = MakeShared<FJsonObject>();
+            Record->SetStringField(TEXT("sha256"), (*Delivery)->GetStringField(TEXT("sha256")));
+            Record->SetStringField(TEXT("generation"), Stamp);
+            Record->SetNumberField(TEXT("applied_maya_frame"), SampleFrame);
+            Record->SetStringField(TEXT("prior_generation"), PriorStamp);
+            Record->SetNumberField(TEXT("sent_before"), SentBefore);
+            Record->SetNumberField(TEXT("sent"), Sent);
+            Record->SetNumberField(TEXT("parsed"), Metrics->Parse.Count);
+            Record->SetNumberField(TEXT("retargeted"), Metrics->Retarget.Count);
+            Record->SetNumberField(TEXT("applied_to_all_components"), Metrics->Apply.Count);
+            Record->SetNumberField(TEXT("readback_seconds"), FPlatformTime::Seconds());
+            Record->SetBoolField(TEXT("observed_prior_display_after_ack"), bObservedPriorAfterAck);
+            if (bReuse)
+            {
+                Record->SetStringField(TEXT("reused_from"), LastRealtimeEvidenceLabel);
+            }
+            else
+            {
+                Record->SetNumberField(TEXT("request_to_send_seconds"), DeliverySeconds);
+            }
+            LastRealtimeEvidenceStamp = Stamp;
+            LastRealtimeEvidenceLabel = Label;
+            WritePoseEvidence(Label, Frame, Record);
+            return true;
+        });
+    }
+
+    void AddPoseReferenceCache()
+    {
+        Add(TEXT("wait for a complete initial real-time display"), 60.0, [this]()
+        {
+            const auto Metrics = MtoUGetRealtimeMetrics(*Actor);
+            return Metrics.IsSet() && Metrics->Apply.Count > 0 && MayaControlEnabled(TEXT("cached"));
+        });
+        Add(TEXT("select the Cached Playback panel"), 60.0, [this, bSelected = false]() mutable
+        {
+            if (!bSelected)
+            {
+                bSelected = SendOnce(TEXT("mode"), TEXT("cached"));
+            }
+            return bSelected && MayaPanelMode() == TEXT("cached") && MayaControlEnabled(TEXT("capture"));
+        });
+        const auto& Range = Fixture->GetArrayField(TEXT("pose_cache_range"));
+        const int32 First = static_cast<int32>(Range[0]->AsNumber());
+        const int32 Last = static_cast<int32>(Range[1]->AsNumber());
+        const double CaptureTimeout = FMath::Max(1200.0, 120.0 + 2.0 * (Last - First + 1));
+        Add(TEXT("capture and upload the fixed cache range"), CaptureTimeout, [this]()
+        {
+            if (HasSecondary())
+            {
+                Test->AddError(TEXT("Cached Playback evidence requires one object."));
+                return true;
+            }
+            if (SnapshotId < 0)
+            {
+                if (MayaPanelMode() != TEXT("cached") || !MayaControlEnabled(TEXT("capture")))
+                {
+                    return false;
+                }
+                auto Fields = MakeShared<FJsonObject>();
+                Fields->SetArrayField(TEXT("range"), Fixture->GetArrayField(TEXT("pose_cache_range")));
+                SnapshotId = Driver.Send(TEXT("capture"), Fields);
+                return false;
+            }
+            return MayaAcked(SnapshotId) && Actor->GetCachePlaybackView().State == EMtoUCacheState::Ready;
+        });
+        Add(TEXT("record the complete uploaded cache"), 120.0, [this]()
+        {
+            if (!RequestPoseEvidence(TEXT("cache"), TEXT("cache_evidence")))
+            {
+                return false;
+            }
+            WritePoseEvidence(TEXT("cache"), Actor->GetCachePlaybackView().CurrentSourceFrame);
+            SnapshotId = -1;
+            return true;
+        });
+        TArray<int32> SampleFrames;
+        for (const int32 Frame : {First, First + (Last - First) / 2, Last})
+        {
+            SampleFrames.AddUnique(Frame);
+        }
+        for (const int32 Frame : SampleFrames)
+        {
+            ExpectPoseEvidence(FString::Printf(TEXT("cache-source-%d"), Frame));
+            Add(FString::Printf(TEXT("seek and inspect full display at source frame %d"), Frame),
+                30.0, [this, Frame]()
+            {
+                if (PoseEvidenceSettle == 0.0)
+                {
+                    if (!Test->TestTrue(TEXT("the installed cache can seek to the selected source frame"),
+                            Actor->SeekCachedPlayback(Frame)))
+                    {
+                        return true;
+                    }
+                    PoseEvidenceSettle = FPlatformTime::Seconds() + 1.0;
+                    return false;
+                }
+                if (FPlatformTime::Seconds() < PoseEvidenceSettle
+                    || Actor->GetCachePlaybackView().CurrentSourceFrame != Frame)
+                {
+                    return false;
+                }
+                WritePoseEvidence(FString::Printf(TEXT("cache-source-%d"), Frame), Frame);
+                PoseEvidenceSettle = 0.0;
+                return true;
+            });
+        }
+    }
+
+    struct FLinkageMorphCheck
+    {
+        double MaxError = 0.0;
+        TArray<TSharedPtr<FJsonValue>> Errors;
+        TArray<TSharedPtr<FJsonValue>> Displays;
+        FString InjectedCurve;
+    };
+
+    FLinkageMorphCheck CheckLinkageMorphs(bool bInject)
+    {
+        FLinkageMorphCheck Check;
+        const auto Error = [&Check](const FString& Message)
+        {
+            Check.Errors.Add(MakeShared<FJsonValueString>(Message));
+        };
+        const TSharedPtr<FJsonObject>* Snapshot = nullptr;
+        const TSharedPtr<FJsonObject>* Objects = nullptr;
+        const TSharedPtr<FJsonObject>* Status = nullptr;
+        FString EvalId;
+        double SnapshotTime = 0.0;
+        int32 Serial = 0;
+        const FMtoULinkageView View = MtoUGetLinkageView();
+        if (!MayaResult.IsValid() || !MayaResult->TryGetObjectField(TEXT("snapshot"), Snapshot)
+            || !(*Snapshot)->TryGetObjectField(TEXT("objects"), Objects)
+            || !(*Snapshot)->TryGetNumberField(TEXT("time"), SnapshotTime)
+            || !FMath::IsFinite(SnapshotTime) || !(*Snapshot)->TryGetObjectField(TEXT("status"), Status)
+            || !(*Status)->TryGetStringField(TEXT("applied_eval_id"), EvalId) || EvalId != View.AppliedEvalId
+            || !(*Status)->TryGetNumberField(TEXT("applied_sample_serial"), Serial) || Serial != View.AppliedSampleSerial)
+        {
+            Error(TEXT("Maya did not supply a snapshot at the applied linkage time"));
+            return Check;
+        }
+        for (const bool bSecondary : {false, true})
+        {
+            if (bSecondary && !HasSecondary())
+            {
+                continue;
+            }
+            const FString ObjectId = bSecondary ? SecondaryObjectId : FString(TEXT("character"));
+            const TSharedPtr<FJsonObject>* Row = nullptr;
+            const TSharedPtr<FJsonObject>* Agreement = nullptr;
+            const TSharedPtr<FJsonObject>* Weights = nullptr;
+            const TArray<TSharedPtr<FJsonValue>>* Manifest = nullptr;
+            const TArray<TSharedPtr<FJsonValue>>* Accepted = nullptr;
+            AMtoULiveLinkActor* Owner = bSecondary ? SecondaryActor.Get() : Actor.Get();
+            if (!Owner || !Owner->GetBinding() || !(*Objects)->TryGetObjectField(ObjectId, Row)
+                || !(*Row)->TryGetObjectField(TEXT("morph_agreement"), Agreement)
+                || !(*Agreement)->TryGetArrayField(TEXT("manifest"), Manifest)
+                || !(*Agreement)->TryGetArrayField(TEXT("accepted"), Accepted)
+                || !(*Agreement)->TryGetObjectField(TEXT("weights"), Weights))
+            {
+                Error(ObjectId + TEXT(" lacks the negotiated Maya Morph snapshot or an Unreal target"));
+                continue;
+            }
+            TSet<FName> ManifestNames;
+            TSet<FName> AcceptedNames;
+            for (const auto& Name : *Manifest)
+            {
+                ManifestNames.Add(FName(*Name->AsString()));
+            }
+            for (const auto& Name : *Accepted)
+            {
+                AcceptedNames.Add(FName(*Name->AsString()));
+            }
+            if (ManifestNames.Num() != Manifest->Num() || ManifestNames.Contains(NAME_None)
+                || AcceptedNames.Num() != Accepted->Num() || (*Weights)->Values.Num() != AcceptedNames.Num())
+            {
+                Error(ObjectId + TEXT(" has inconsistent negotiated Maya Morph names and values"));
+            }
+            TArray<USkeletalMeshComponent*> Displays{Owner->GetSkeletalMeshComponent()};
+            for (const auto& Part : Owner->GetCharacterPartComponents())
+            {
+                Displays.Add(Part);
+            }
+            TMap<USkeletalMesh*, int32> ExpectedMeshes;
+            ++ExpectedMeshes.FindOrAdd(Owner->GetBinding()->SkeletalMesh);
+            for (const FMtoUCharacterPart& Part : Owner->GetBinding()->AdditionalParts)
+            {
+                if (Part.bEnabled && Part.SkeletalMesh)
+                {
+                    ++ExpectedMeshes.FindOrAdd(Part.SkeletalMesh);
+                }
+            }
+            TSet<FName> ShownAgreement;
+            for (USkeletalMeshComponent* Display : Displays)
+            {
+                USkeletalMesh* Mesh = Display ? Display->GetSkeletalMeshAsset() : nullptr;
+                int32* Remaining = ExpectedMeshes.Find(Mesh);
+                if (!Mesh || !Display->IsRegistered() || !Remaining || *Remaining <= 0)
+                {
+                    Error(ObjectId + TEXT(" has a missing or unexpected display component"));
+                    continue;
+                }
+                --*Remaining;
+                auto Record = MakeShared<FJsonObject>();
+                auto Compared = MakeShared<FJsonObject>();
+                Record->SetStringField(TEXT("object"), ObjectId);
+                Record->SetStringField(TEXT("component"), Display->GetName());
+                Record->SetNumberField(TEXT("lod"), Display->GetPredictedLODLevel());
+                Record->SetObjectField(TEXT("weights"), Compared);
+                Check.Displays.Add(MakeShared<FJsonValueObject>(Record));
+                for (const UMorphTarget* Morph : Mesh->GetMorphTargets())
+                {
+                    const FName Name = Morph->GetFName();
+                    if (!ManifestNames.Contains(Name))
+                    {
+                        continue;
+                    }
+                    ShownAgreement.Add(Name);
+                    double MayaWeight = 0.0;
+                    if (!AcceptedNames.Contains(Name)
+                        || !(*Weights)->TryGetNumberField(Morph->GetName(), MayaWeight) || !FMath::IsFinite(MayaWeight))
+                    {
+                        Error(ObjectId + TEXT(" lacks a negotiated Maya value for ") + Morph->GetName());
+                        continue;
+                    }
+                    // The dedicated negative run flips one known inactive zero
+                    // in the component's evaluated display state after convergence.
+                    if (bInject && Check.InjectedCurve.IsEmpty() && MayaWeight == 0.0)
+                    {
+                        Display->HandleExistingParallelEvaluationTask(true, true);
+                        int32 MeshIndex = INDEX_NONE;
+                        Mesh->FindMorphTargetAndIndex(Name, MeshIndex);
+                        if (!Display->ActiveMorphTargets.Contains(Morph)
+                            && Display->MorphTargetWeights.IsValidIndex(MeshIndex)
+                            && Display->MorphTargetWeights[MeshIndex] == 0.0f)
+                        {
+                            Display->ActiveMorphTargets.Add(Morph, MeshIndex);
+                            Display->MorphTargetWeights[MeshIndex] = 1.0f;
+                            Check.InjectedCurve = Morph->GetName();
+                            NegativeMorphDisplay = Display;
+                            NegativeMorphTarget = Morph;
+                            NegativeMorphIndex = MeshIndex;
+                        }
+                    }
+                    const int32* Index = Display->ActiveMorphTargets.Find(Morph);
+                    if (Index && !Display->MorphTargetWeights.IsValidIndex(*Index))
+                    {
+                        Error(ObjectId + TEXT(" has no Unreal display weight for ") + Morph->GetName());
+                        continue;
+                    }
+                    // Unreal represents an inactive installed Morph Target as zero.
+                    const double UnrealWeight = Index ? Display->MorphTargetWeights[*Index] : 0.0;
+                    Compared->SetArrayField(Morph->GetName(), NumberArray({MayaWeight, UnrealWeight}));
+                    if (!FMath::IsFinite(UnrealWeight))
+                    {
+                        Error(ObjectId + TEXT(" has a nonfinite Unreal display weight for ") + Morph->GetName());
+                        continue;
+                    }
+                    Check.MaxError = FMath::Max(Check.MaxError, FMath::Abs(MayaWeight - UnrealWeight));
+                }
+                Record->SetNumberField(TEXT("compared"), Compared->Values.Num());
+            }
+            for (const auto& Expected : ExpectedMeshes)
+            {
+                if (Expected.Value != 0)
+                {
+                    Error(ObjectId + TEXT(" is missing a configured Unreal display"));
+                }
+            }
+            if (!ShownAgreement.Includes(AcceptedNames))
+            {
+                Error(ObjectId + TEXT(" is missing negotiated Morph Targets on its active displays"));
+            }
+        }
+        if (bInject && Check.InjectedCurve.IsEmpty())
+        {
+            Error(TEXT("the negative control could not find an agreed final-frame zero Morph"));
+        }
+        return Check;
     }
 
     /** The largest gap between Maya's snapshot Morph weights and what a display shows. */
@@ -2512,7 +3445,7 @@ private:
         if (TimeControlPhase == 0)
         {
             // What Unreal shows before Maya moves: a frozen preview keeps it.
-            SubjectPositions(TimeControlShownBefore);
+            DisplayedPositions(TimeControlShownBefore);
             TSharedRef<FJsonObject> Fields = MakeShared<FJsonObject>();
             Fields->SetNumberField(TEXT("frame"), Frame);
             TimeControlId = Driver.Send(TEXT("time"), Fields);
@@ -2530,12 +3463,11 @@ private:
             TimeControlWaitStarted = FPlatformTime::Seconds();
             return false;
         }
-        // Wait for the subject to show the snapshot's pose; a preview whose
-        // live poses are discarded never does.
+        // Compare the final skeletal component with Maya's moved snapshot.
         const double Tolerance = Fixture->GetNumberField(TEXT("world_tolerance_cm"));
         TMap<FName, FVector> Shown;
         int32 Compared = 0;
-        const double Distance = SubjectPositions(Shown) ? SnapshotDistance(Shown, Compared) : TNumericLimits<double>::Max();
+        const double Distance = DisplayedPositions(Shown) ? SnapshotDistance(Shown, Compared) : TNumericLimits<double>::Max();
         const bool bShown = Compared > 0 && Distance <= Tolerance;
         if (!bShown && FPlatformTime::Seconds() - TimeControlWaitStarted < 10.0)
         {
@@ -2543,7 +3475,7 @@ private:
         }
         int32 ComparedBefore = 0;
         const double Moved = SnapshotDistance(TimeControlShownBefore, ComparedBefore);
-        Log(FString::Printf(TEXT("%s: Maya frame %.1f on the Live Link subject: %d bones, max %.4f cm; "
+        Log(FString::Printf(TEXT("%s: Maya frame %.1f on the displayed mesh: %d bones, max %.4f cm; "
             "%.4f cm from the pose shown before"), *Tag, Frame, Compared, Distance, ComparedBefore > 0 ? Moved : -1.0));
         Test->TestTrue(*(Tag + TEXT(": Unreal shows Maya's current pose")), bShown);
         // Only a pose that moved beyond the tolerance tells a live preview
@@ -2557,35 +3489,27 @@ private:
         return true;
     }
 
-    /** Root-space positions of every bone on the Live Link subject; false while it has no complete frame. */
-    bool SubjectPositions(TMap<FName, FVector>& Out) const
+    /** Actual character component positions after a complete display commit. */
+    bool DisplayedPositions(TMap<FName, FVector>& Out) const
     {
         Out.Reset();
-        if (!IModularFeatures::Get().IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName))
+        const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveLinkageSource().Pin();
+        const USkeletalMeshComponent* Display = Actor->GetSkeletalMeshComponent();
+        const USkeletalMesh* Mesh = Display ? Display->GetSkeletalMeshAsset() : nullptr;
+        if (!Source || !Source->GetLastDisplayedSampleForTest(TEXT("character")) || !Mesh
+            || !MtoUEditorPoseTest::UsesMayaPose(*Display))
         {
             return false;
         }
-        ILiveLinkClient& Client =
-            IModularFeatures::Get().GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
-        FLiveLinkSubjectFrameData Frame;
-        if (!Client.EvaluateFrame_AnyThread(Actor->GetLiveLinkSubject(), ULiveLinkAnimationRole::StaticClass(), Frame))
+        const FReferenceSkeleton& Skeleton = Mesh->GetRefSkeleton();
+        const TArray<FTransform>& Positions = Display->GetComponentSpaceTransforms();
+        if (Positions.Num() != Skeleton.GetNum())
         {
             return false;
         }
-        const FLiveLinkSkeletonStaticData* Static = Frame.StaticData.Cast<FLiveLinkSkeletonStaticData>();
-        const FLiveLinkAnimationFrameData* Animation = Frame.FrameData.Cast<FLiveLinkAnimationFrameData>();
-        if (!Static || !Animation || Animation->Transforms.Num() != Static->BoneNames.Num())
+        for (int32 Index = 0; Index < Positions.Num(); ++Index)
         {
-            return false;
-        }
-        // The subject's root space is Maya's world in the common axes.
-        TArray<FTransform> Root;
-        Root.Reserve(Animation->Transforms.Num());
-        for (int32 Index = 0; Index < Animation->Transforms.Num(); ++Index)
-        {
-            const int32 Parent = Static->BoneParents.IsValidIndex(Index) ? Static->BoneParents[Index] : INDEX_NONE;
-            Root.Add(Parent >= 0 && Parent < Index ? Animation->Transforms[Index] * Root[Parent] : Animation->Transforms[Index]);
-            Out.Add(Static->BoneNames[Index], Root[Index].GetLocation());
+            Out.Add(Skeleton.GetBoneName(Index), Positions[Index].GetLocation());
         }
         return true;
     }
@@ -2955,12 +3879,11 @@ private:
             HeldSince.Reset();
             if (DelayMs > 0.0)
             {
-                // Injection point: Unreal's set completion barrier. Every
-                // published group is held for the tier's delay after the
-                // barrier first sees it, under natural ticking.
+                // Delay complete-group preparation during natural world
+                // updates. No component may change before the whole set is ready.
                 MtoUSetLinkageApplyProbe([this, DelayMs](EMtoULinkageApplyStage Stage, const FString&, const FString& Generation)
                 {
-                    if (Stage != EMtoULinkageApplyStage::Published)
+                    if (Stage != EMtoULinkageApplyStage::Preparing)
                     {
                         return true;
                     }
@@ -3556,7 +4479,9 @@ private:
             RefusalPhase = 1;
             return false;
         }
-        if (Actor->IsInLiveLinkSet() || SecondaryActor->IsInLiveLinkSet())
+        if (MtoUActorIsConnected(*Actor) || MtoUActorIsConnected(*SecondaryActor)
+            || MtoUEditorPoseTest::UsesMayaPose(*Actor->GetSkeletalMeshComponent())
+            || MtoUEditorPoseTest::UsesMayaPose(*SecondaryActor->GetSkeletalMeshComponent()))
         {
             return false;
         }
@@ -3576,7 +4501,9 @@ private:
             *UEnum::GetValueAsString(Actor->GetConnectionState()),
             *UEnum::GetValueAsString(SecondaryActor->GetConnectionState())));
         Test->TestFalse(*(What + TEXT(" leaves no object streaming")),
-            Actor->IsInLiveLinkSet() || SecondaryActor->IsInLiveLinkSet());
+            MtoUActorIsConnected(*Actor) || MtoUActorIsConnected(*SecondaryActor)
+            || MtoUEditorPoseTest::UsesMayaPose(*Actor->GetSkeletalMeshComponent())
+            || MtoUEditorPoseTest::UsesMayaPose(*SecondaryActor->GetSkeletalMeshComponent()));
         RefusalPhase = 0;
         return true;
     }
@@ -4094,14 +5021,14 @@ private:
                 DelayUntil = 0.0;
                 MtoUSetLinkageApplyProbe([this](EMtoULinkageApplyStage Stage, const FString& ObjectId, const FString&)
                 {
-                    if (Stage != EMtoULinkageApplyStage::Published || ObjectId != SecondaryObjectId)
+                    if (Stage != EMtoULinkageApplyStage::Preparing || ObjectId != SecondaryObjectId)
                     {
                         return true;
                     }
                     if (DelayUntil == 0.0)
                     {
-                        // The first group after the time change: hold the second
-                        // object's subject for part of the convergence window.
+                        // Hold the second object's preparation in the first
+                        // group after the time change.
                         DelayUntil = FPlatformTime::Seconds() + 1.2;
                     }
                     ++HeldChecks;
@@ -4230,8 +5157,8 @@ private:
                 return false;
             }
             SettledFrame = -1.0;
-            Test->TestNotNull(TEXT("the restored display evaluates Live Link again"),
-                Cast<ULiveLinkInstance>(SecondaryActor->GetSkeletalMeshComponent()->GetAnimInstance()));
+            Test->TestTrue(TEXT("the restored display evaluates the Maya pose again"),
+                MtoUEditorPoseTest::UsesMayaPose(*SecondaryActor->GetSkeletalMeshComponent()));
             Log(FString::Printf(TEXT("[inject] the whole set converged again at %.1f"), View.AppliedDisplayFrame));
             CheckFrameWatch();
             return true;
@@ -4657,8 +5584,17 @@ private:
         });
     }
 
-    void AddExit(const FString& Scenario, const FString& Tag)
+    void AddExit(const FString& Scenario, const FString& Tag, bool bSampleNaturalRecovery = false)
     {
+        if (bSampleNaturalRecovery)
+        {
+            Add(Tag + TEXT("identify the connected session before the preview ends"), 30.0, [this]()
+            {
+                RecoverySessionId = MtoUGetLinkageView().Identity.SessionId;
+                Test->TestTrue(TEXT("the production preview ended from a live session"), RecoverySessionId > 0);
+                return true;
+            });
+        }
         Add(Tag + TEXT("leave"), 120.0, [this, Scenario]() { return Leave(Scenario); });
         Add(Tag + TEXT("both hosts restored"), 120.0, [this, Scenario, Tag]()
         {
@@ -4708,6 +5644,73 @@ private:
                 return true;
             });
         }
+        if (bSampleNaturalRecovery)
+        {
+            AddNaturalSequenceSamples(ESequenceSamplePhase::Ended);
+            if (FParse::Param(FCommandLine::Get(), TEXT("MtoUPoseEditAfterEnd")))
+            {
+                Add(Tag + TEXT("a new same-frame Maya edit drives the real display again"), 60.0, [this]()
+                {
+                    const TSharedPtr<FJsonObject>* Delivery = nullptr;
+                    if (!MayaResult->TryGetObjectField(TEXT("pose_delivery"), Delivery))
+                    {
+                        return false;
+                    }
+                    int32 Sent = 0;
+                    (*Delivery)->TryGetNumberField(TEXT("sent"), Sent);
+                    if (EndEditId < 0)
+                    {
+                        DeliveriesBeforeEndEdit = Sent;
+                        EndEditId = SendMaya(TEXT("end_pose_edit"));
+                        return false;
+                    }
+                    const TSharedPtr<FJsonObject>* Edit = nullptr;
+                    if (!MayaAcked(EndEditId) || Sent <= DeliveriesBeforeEndEdit
+                        || !MayaResult->TryGetObjectField(TEXT("end_pose_edit"), Edit)
+                        || !MtoUEditorPoseTest::UsesMayaPose(*Actor->GetSkeletalMeshComponent()))
+                    {
+                        return false;
+                    }
+                    const double Weight = (*Edit)->GetNumberField(TEXT("value"));
+                    const FString Curve = (*Edit)->GetStringField(TEXT("curve"));
+                    const TArray<double> Shown = MtoUGuiAcceptance::DisplayedMorphWeights(*Actor, FName(*Curve));
+                    if (Shown.IsEmpty() || Shown.ContainsByPredicate([Weight](double Received)
+                        { return FMath::Abs(Received - Weight) >= 0.01; }))
+                    {
+                        return false;
+                    }
+                    Test->TestEqual(TEXT("a single real edit published one new pose"), Sent, DeliveriesBeforeEndEdit + 1);
+                    WriteJsonFile(FPaths::Combine(EvidenceDir, TEXT("same-frame-end-edit.json")), (*Edit).ToSharedRef());
+                    return true;
+                });
+            }
+            Add(Tag + TEXT("disconnect Maya before observing the restored sequence"), 120.0, [this, Tag]()
+            {
+                if (RecoveryDisconnectId < 0)
+                {
+                    const FMtoULinkageView View = MtoUGetLinkageView();
+                    Test->TestTrue(*(Tag + TEXT("the linkage exit returned the original writers")),
+                        View.bWritersRestored && View.RecoveryResidual.IsEmpty());
+                    RecoveryDisconnectId = SendMaya(TEXT("disconnect"));
+                    return false;
+                }
+                return MayaAcked(RecoveryDisconnectId) && !MayaSessionOpen()
+                    && !MtoUActorIsConnected(*Actor)
+                    && (!HasSecondary() || !MtoUActorIsConnected(*SecondaryActor));
+            });
+            AddNaturalSequenceSamples(ESequenceSamplePhase::Disconnected);
+            Add(Tag + TEXT("retain the restored native display"), 60.0, [this]()
+            {
+                if (!SetTimeAndSettle(OracleFrames[0], 0.3))
+                {
+                    return false;
+                }
+                const FString Label = FString::Printf(TEXT("after-linkage-%d"), RecoveredPoseCount++);
+                WritePoseEvidence(Label, OracleFrames[0], nullptr, TEXT("native-"));
+                return true;
+            });
+            return;
+        }
         Add(Tag + TEXT("the original writers drive the target again"), 120.0, [this, Scenario, Tag]()
         {
             return RecoverAfter(Scenario, Tag);
@@ -4733,6 +5736,14 @@ private:
         else if (Scenario == TEXT("maya_end"))
         {
             SendMaya(TEXT("leave"), TEXT("end"));
+        }
+        else if (Scenario == TEXT("fast_end"))
+        {
+            Test->TestTrue(TEXT("Unreal returns realtime before ending preview"),
+                MtoURequestLinkageLeave(TEXT("realtime"), View.Identity.ModeRevision + 1, Error));
+            const FMtoULinkageView Realtime = MtoUGetLinkageView();
+            Test->TestTrue(TEXT("Unreal ends the still-borrowed preview immediately"),
+                MtoURequestLinkageLeave(TEXT("end"), Realtime.Identity.ModeRevision + 1, Error));
         }
         else if (Scenario == TEXT("close_sequencer"))
         {
@@ -4809,9 +5820,31 @@ private:
             OpenMain();
             return false;
         }
+        if (bPoseEvidence)
+        {
+            if (MtoUEditorPoseTest::UsesMayaPose(*Actor->GetSkeletalMeshComponent())
+                || (HasSecondary() && MtoUEditorPoseTest::UsesMayaPose(*SecondaryActor->GetSkeletalMeshComponent())))
+            {
+                // A legacy fixture that returns only the Sequence time writer
+                // may still be connected. Finish that connection before testing
+                // the restored Sequencer pose, so the two writers never compete.
+                if (MayaSessionOpen() && !bDisconnectSent)
+                {
+                    SendMaya(TEXT("disconnect"));
+                    bDisconnectSent = true;
+                }
+                return false;
+            }
+        }
         if (!SetTimeAndSettle(OracleFrames[0], 0.5))
         {
             return false;
+        }
+        if (bPoseEvidence)
+        {
+            const FString Label = FString::Printf(TEXT("after-linkage-%d"), RecoveredPoseCount++);
+            WritePoseEvidence(Label, OracleFrames[0], nullptr, TEXT("native-"));
+            bDisconnectSent = false;
         }
         const double MaxDelta = PoseDelta(BeforePose, false);
         Log(FString::Printf(TEXT("%s: the sequence animation drives the target again, max delta %.4f cm from before the takeover"),
@@ -4830,6 +5863,14 @@ private:
 
     void Finish()
     {
+        for (const auto& Entry : NegativeRecoveryTicks)
+        {
+            if (auto* Display = Entry.Key.Get())
+            {
+                Display->SetComponentTickEnabled(Entry.Value);
+            }
+        }
+        RestorePreviewViewportRealtime();
         StopFrameWatch();
         MtoUSetLinkageApplyProbe(nullptr);
         RestoreLoopMode();
@@ -4887,6 +5928,15 @@ private:
         {
             WriteJsonFile(FPaths::Combine(EvidenceDir, TEXT("realtime-performance.json")), Performance.ToSharedRef());
         }
+        if (bPoseEvidence)
+        {
+            TArray<TSharedPtr<FJsonValue>> Samples;
+            for (const FString& Name : ExpectedPoseDisplays)
+            {
+                Samples.Add(MakeShared<FJsonValueString>(Name));
+            }
+            Evidence->SetArrayField(TEXT("pose_display_samples"), Samples);
+        }
         WriteJsonFile(FPaths::Combine(EvidenceDir, TEXT("ue-run.json")), Evidence.ToSharedRef());
     }
 
@@ -4895,6 +5945,10 @@ private:
     TSharedPtr<FJsonObject> Fixture, MayaResult, Evidence;
     TSharedPtr<FJsonObject> Performance;
     bool bRealtimePerformance = false;
+    bool bPoseEvidence = false;
+    TArray<FString> ExpectedPoseDisplays;
+    FString LastRealtimeEvidenceStamp, LastRealtimeEvidenceLabel;
+    bool bStandalonePoseCache = false;
     int32 SpaceSession = 0;
     MtoUGuiAcceptance::FCharacterSpaceMenu SpaceMenu;
     double PerformanceNextSample = 0.0;
@@ -4923,6 +5977,15 @@ private:
     TMap<int32, TMap<FName, FOracleRotation>> OracleRotations;
     TArray<TWeakObjectPtr<UMovieSceneTrack>> WriterTracks;
     TArray<FString> ProtectedPackages;
+    TArray<bool> OriginalSequenceFlags;
+    TSet<FLevelEditorViewportClient*> SavedPreviewViewportRealtime;
+    TArray<FSequencePose> OriginalSequencePoses[2], EndedSequencePoses[2], RecoveredSequencePoses[2];
+    int32 RecoveryDisconnectId = -1, RecoverySessionId = 0;
+    int32 EndEditId = -1, DeliveriesBeforeEndEdit = 0;
+    TMap<TWeakObjectPtr<USkeletalMeshComponent>, bool> NegativeRecoveryTicks;
+    TWeakObjectPtr<USkeletalMeshComponent> NegativeMorphDisplay;
+    const UMorphTarget* NegativeMorphTarget = nullptr;
+    int32 NegativeMorphIndex = INDEX_NONE;
     TMap<FName, FVector> BeforePose;
     // The second object of the set, when the fixture names one.
     TStrongObjectPtr<UMtoULiveLinkBinding> SecondaryBinding, WrongBinding;
@@ -4971,6 +6034,8 @@ private:
     double RefusalStarted = 0.0, RemovalStarted = 0.0;
     double SettleUntil = 0.0, SettledFrame = -1.0, MorphWaitStarted = 0.0;
     int32 EnterRequested = -1, StageId = -1, SnapshotId = -1, ShotId = -1, QuitId = -1, EndAfterRealtime = -1;
+    int32 PoseEvidenceId = -1;
+    double PoseEvidenceSettle = 0.0;
     double MayaTimeBefore = 0.0;
     FString MayaCameraBefore, LeaveIssued, LastApplied;
     double PlayStarted = 0.0, MaxLag = 0.0;
@@ -5000,6 +6065,8 @@ private:
     ESequencerLoopMode LoopModeBefore = ESequencerLoopMode::SLM_NoLoop;
     bool bLoopModeChanged = false;
     bool Reconnected = true;
+    int32 RecoveredPoseCount = 0;
+    TMap<int32, TSharedPtr<FJsonObject>> LinkageMorphVerdicts;
     FTransform LinkageAnchor;
     bool bAnchorKeyed = false;
     bool bAnchorMoved = false;
@@ -5038,6 +6105,23 @@ bool FMtoULinkageProductionSequenceTest::RunTest(const FString& Parameters)
     }
     FAutomationTestFramework::Get().EnqueueLatentCommand(
         MakeShared<FProductionLinkageCommand>(this, Fixture));
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUPoseEvidenceConfigurationTest, "MtoULiveLink.Editor.PoseEvidenceConfiguration",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUPoseEvidenceConfigurationTest::RunTest(const FString& Parameters)
+{
+    (void)Parameters;
+    FJsonObject Fixture;
+    TestFalse(TEXT("an absent field leaves pose evidence disabled"), MtoUPoseEvidence::IsEnabled(Fixture));
+    Fixture.SetBoolField(TEXT("pose_evidence"), false);
+    TestFalse(TEXT("false leaves pose evidence disabled"), MtoUPoseEvidence::IsEnabled(Fixture));
+    Fixture.SetStringField(TEXT("pose_evidence"), TEXT("true"));
+    TestFalse(TEXT("a string leaves pose evidence disabled"), MtoUPoseEvidence::IsEnabled(Fixture));
+    Fixture.SetBoolField(TEXT("pose_evidence"), true);
+    TestTrue(TEXT("true enables pose evidence"), MtoUPoseEvidence::IsEnabled(Fixture));
     return true;
 }
 #endif
