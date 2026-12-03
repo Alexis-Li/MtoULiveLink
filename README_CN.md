@@ -7,6 +7,8 @@ MtoU_LiveLink 连接同一台电脑上的 Maya 与 Unreal Editor，让你在 May
 缓存播放，可在 Maya 中跟随 Level Sequence 的镜头与时间，在主角色旁加入一个
 骨骼副对象，不会创建动画或预览资产。也可把 UE 相机包和可选的场景模型离线导入 Maya。
 
+本文包含[未发布变更](CHANGELOG.md#unreleased)。使用已发布版本时，请查看对应版本标签的说明。
+
 ## 兼容性
 
 - 64 位 Windows
@@ -18,14 +20,13 @@ MtoU_LiveLink 连接同一台电脑上的 Maya 与 Unreal Editor，让你在 May
 
 ## 安装
 
-从仓库的 Releases 页面下载同一版本的两个压缩包：`MtoULiveLink-<版本>.zip`
-（Maya）和 `MtoULiveLink-<版本>-UE5.7.zip`（Unreal 源码插件）。以下组件路径
-均相对于本仓库根目录，与压缩包内容一致。
+从仓库的 Releases 页面下载同一版本的两个压缩包。`MtoULiveLink-<版本>.zip`
+（Maya）和 `MtoULiveLink-<版本>-UE5.7.zip`（Unreal 源码插件）分别安装。
 
 **Maya**
 
-1. 把 Maya 组件文件夹（`maya/MtoULiveLink/`，或 `MtoULiveLink-<版本>.zip`
-   解压后的文件夹）放在一个长期保留的位置。
+1. 把 Maya 压缩包完整解压到一个长期保留的文件夹。包内已带 64 位 Windows 上
+   Maya 2024 所需的预编译采样组件，装好即可使用。
 2. 打开 Maya，把文件夹中的 `install.mel` 拖入视口。
 3. 在提示中确认。工具架上会出现 **MtoU** 按钮（已有按钮会沿用），点击即可打开。
 
@@ -34,30 +35,40 @@ MtoU_LiveLink 连接同一台电脑上的 Maya 与 Unreal Editor，让你在 May
 该文件夹。文件夹路径包含中文等非英文字符时，Maya 无法从该路径加载，安装会把
 工具复制到 `modules/MtoULiveLink`，原文件夹之后可以删除。发现不是用 `install.mel`
 装上的旧版本（例如 Maya scripts 目录中的 `MtoULiveLink.py`）时，安装会列出
-它们并询问，确认后删除，取消则不做任何修改。当前 Maya 已打开过旧版本时，
-按提示重启 Maya。
+它们并询问，确认后删除，取消则不做任何修改。当前 Maya 已打开过另一版本时，
+按提示重启 Maya。如果提示安装副本正在使用，先关闭所有正在使用它的 Maya，
+再打开 Maya，在启动 MtoU 前拖入新版的 `install.mel`。
+
+从仓库源码开发时，请先[构建并打包 Maya 采样组件](maya/MtoULiveLink/native/README.md)，
+再安装生成的压缩包。
 
 **Unreal**
 
 1. 将 `unreal/MtoULiveLink/`（或 Unreal 压缩包中的 `MtoULiveLink` 文件夹）复制到
    `<Project>/Plugins/MtoULiveLink/`。
 2. 编译 Unreal 项目。
-3. 启用 **Live Link** 和 **MtoU_LiveLink**，然后重启 Unreal Editor。
+3. 启用 **MtoU_LiveLink**，然后重启 Unreal Editor。MtoU 独立于 Unreal 自带的
+   **Live Link** 插件运行。
 
 **升级、回退与卸载**
 
-Maya 与 Unreal 组件成对升级和回退。协议 v12 的开发快照也须使用同一构建的两端：
-相同协议号不代表这些未发布快照互通。缺少必需身份字段时会停止协商，并提示更新
-双端。先结束当前会话，然后：
+Maya 与 Unreal 组件成对升级和回退，请使用同一发布版本或同一次开发构建的两端。
+未发布的协议 v12 开发版本之间切换时也要成对更换。请先结束当前会话。
 
-- 升级：把新版 Maya 组件的 `install.mel` 拖入 Maya，替换 Unreal 插件，
-  再重新连接。每个场景首次使用新版面板时，请在 **连接** 页设置角色和所需的副对象。
+- **升级。** 关闭 Unreal Editor，替换插件，重新编译项目并打开编辑器。
+  把新版 Maya 组件的 `install.mel` 拖入 Maya，按提示完成安装后再连接。
+  每个场景首次使用新版面板时，请在 **连接** 页设置角色和所需的副对象。
   旧版的 Follow Scene（跟随场景）传输上限会转为 **60** 帧／秒。
-- 回退：拖入上一版本 Maya 组件的 `install.mel`。上一版本没有 `install.mel`
+- **重新捕获旧临时缓存。** 在 Maya 的 **预览** 页选择 **缓存播放**，对需要检查的
+  帧范围点击 **捕获并上传**。
+- **更新外部动画蓝图。** 如果动画蓝图或其他工具订阅了旧版 Live Link 的
+  `MtoU_Character` 或 `MtoU_Secondary`，升级前请改用其他动画输入。
+  MtoU 会直接在自己的 Binding Actor 上预览。
+- **回退。** 拖入上一版本 Maya 组件的 `install.mel`。上一版本没有 `install.mel`
   时，先删除下方卸载列出的文件，再按该版本的说明安装。最后恢复上一版本的
   Unreal 插件构建并重新连接。
-- 卸载 Maya 组件：删除用户 Maya 目录 `modules` 中的 `MtoULiveLink.mod` 和
-  `MtoULiveLink` 文件夹（如有），删除工具架上的 MtoU 按钮，然后重启 Maya。
+- **卸载 Maya 组件。** 关闭 Maya，删除用户 Maya 目录 `modules` 中的
+  `MtoULiveLink.mod` 和 `MtoULiveLink` 文件夹（如有），再打开 Maya 删除工具架上的 MtoU 按钮。
 
 ## 准备角色
 
@@ -94,13 +105,13 @@ Maya 与 Unreal 组件成对升级和回退。协议 v12 的开发快照也须�
   相同数值。
 - 新增、删除、启用、停用或替换部件会结束旧会话，并为同一角色与目标自动发起
   新协商。已生成的服装预览会保留；Primary Driver、Preview Static Mesh、
-  **Driver Garment Slot Override** 或相关导入数据变更后需要 **Refresh Preview**。
+  **Driver Garment Slot Override** 或相关导入数据变更后，请点击 **刷新预览**。
 - 重命名部件或调整列表顺序无需重连。
 
 ## 首次连接
 
 1. 在 Unreal 的 **工具（Tools）> MtoU Live Link** 打开独立面板。**首次设置检查**
-   会显示 Live Link 监听、关卡中的 Binding Actor 和 Maya 连接状态，以及每项未完成时的下一步。
+   会显示 MtoU 监听、关卡中的 Binding Actor 和 Maya 连接状态，以及每项未完成时的下一步。
 2. 创建 **MtoU_LiveLink Binding** 资产，指定 **Primary Driver Skeletal Mesh**，按需
    添加 **Additional Parts**，再从内容浏览器把资产拖入关卡。面板可以**选中**或
    **定位**当前关卡中的 Binding Actor。单角色自动连接要求关卡只有一个 Binding Actor。
@@ -112,6 +123,7 @@ Maya 与 Unreal 组件成对升级和回退。协议 v12 的开发快照也须�
    **选中重名骨骼**，以及设置或移除副对象。名称和路径太长时，悬停可看全文。
 4. 工作流选 **动画**，点顶部的 **连接**。在 Maya 摆姿、拖动时间轴或播放动画，
    就能在 Unreal 里看到效果。
+5. 调姿结束后，在 Maya 顶部点击 **断开**。Unreal 会将角色交还给连接前的动画驱动，并恢复原有更新设置。
 
 主 Binding Actor 的 **预览控制 > 角色坐标** 默认为 **关卡坐标**。角色会按 Maya
 里的摆放显示，也会跟随 Maya 父组上的动画。移动、旋转或缩放关卡里的 Binding Actor
@@ -154,7 +166,7 @@ BlendShape 差异、骨骼名称映射等仍可从 **此前的连接差异** 查
 实时预览会在姿势变化时发送新姿势，角色静止时会跳过重复的姿势。**性能** 会显示
 **Maya 采样** 和 **UE 应用** 的实测耗时，并与场景的每帧时间预算比较。下方还会显示
 实际发送频率、等待发送时被更新姿势替换的帧数，以及 UE 编辑器帧率。没有读数时
-显示“—”，例如兼容的旧版 UE 组件没有回传性能数据。**完整诊断** 会列出两端的宿主、
+显示“—”，例如 Unreal 还没有显示第一组姿势时。**完整诊断** 会列出两端的宿主、
 实际加载的插件和协议版本。对端未提供的宿主或版本项也显示“—”。
 
 Unreal 的 **MtoU Live Link** 面板会显示最近的错误码、中文说明、下一步和上次结束原因。
@@ -182,14 +194,14 @@ Binding Actor 的 **高级设置与诊断** 也有这个复制按钮。
 32 秒，持续编辑不会延长期限；失败或超时后停止，不重试。
 
 参与主体必须保持为同一实例。Maya 设置另一角色、删除或卸载根骨骼、打开或新建
-场景、关闭面板，Unreal 更换或移除 Source、切换或关闭关卡、删除或替换参与的
+场景、关闭 Maya 面板，Unreal 切换或关闭关卡、删除或替换参与的
 Actor、更换其 Binding 实例，或更改配对，都会停止连接。同名重建不会恢复连接。
 手动断开、网络断线、协商拒绝和资源恢复失败也会停止；之后编辑不会自行连接。
-在仍存在的 Maya 面板、Unreal Source 或 Actor Details 查看原因，修正输入后明确
+在 Maya 面板、MtoU Live Link 面板或 Actor Details 查看原因，修正输入后明确
 点击“连接”。Unreal 重启后同样需要明确连接。
 
 模型预览在 Primary Driver、Preview Static Mesh、**Driver Garment Slot Override**
-或相关导入数据改变后，仍须显式 **Refresh Preview**。预览未就绪时自动协商停止，
+或相关导入数据改变后，仍须点击 **刷新预览**。预览未就绪时自动协商停止，
 不会代为刷新。显式刷新也会结束流，完成后须点击“连接”；动画预览不依赖服装
 预览就绪。
 
@@ -201,7 +213,8 @@ Actor、更换其 Binding 实例，或更改配对，都会停止连接。同名
 需要检查一段动画时，在同一页切到 **缓存播放**。**捕获范围** 可选 **播放范围**，
 使用 Maya 当前的播放区间，也可选 **自定义**，输入整数起止帧。点击 **捕获并上传**，
 等待出现“缓存已就绪”。捕获时可以点 **取消捕获**。范围包括两个端点，场景帧率在
-捕获开始时固定，Maya 的播放范围不受影响。支持单帧及负数起始帧。
+捕获开始时固定，Maya 的播放范围不受影响。支持单帧及负数起始帧。若捕获途中改了
+场景帧率，请设好所需帧率后重新捕获。
 
 在 Unreal 的 **MtoU Live Link** 面板 **常用操作** 中查看源帧范围、帧率、当前已应用源帧及状态。
 点击“播放”从首帧开始，停止或播放结束后点击“再次播放”可回放保留的缓存。
@@ -217,8 +230,8 @@ Actor、更换其 Binding 实例，或更改配对，都会停止连接。同名
 就绪、播放、暂停、定位、循环、停止和失败。经过定位或循环轮次后结束的播放会
 显示为播放段完成。
 
-单次捕获上限为 20,000 帧或 1 GiB，达到上限时请缩短范围。无效范围会在采样前
-报错。采样或上传失败会返回实时预览并显示原因；回放失败时 UE 仍保留完整缓存，
+单次捕获最多 20,000 帧，上传上限为 1 GiB。超出任一上限时请缩短范围。无效范围会在
+采样前报错。采样或上传失败会返回实时预览并显示原因；回放失败时 UE 仍保留完整缓存，
 可再次播放。
 
 ## 从 Unreal 导入相机

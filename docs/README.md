@@ -34,3 +34,4 @@
 | 0013 | Upload caches before identity-scoped local replay | [0013](adr/0013-upload-the-cache-before-local-replay.md) |
 | 0014 | One time authority per mode, and one staged pose group per target | [0014](adr/0014-one-time-authority-and-staged-pose-groups.md) |
 | 0015 | GPL notices and section 7 terms, without a license gate | [0015](adr/0015-gpl-notices-without-a-license-gate.md) |
+| 0016 | Send world matrices and publish one complete display update | [0016](adr/0016-apply-complete-world-matrix-pose-groups.md) |
