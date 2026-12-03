@@ -4,6 +4,7 @@
 #pragma once
 
 #include "MtoULiveLinkProtocol.h"
+#include "MtoUPoseWire.h"
 #include "MtoUCachePlayback.h"
 
 // Game-thread owner of one negotiated connection's transient animation cache.
@@ -62,7 +63,8 @@ struct FMtoUCacheCommand
     FString ErrorCode;
     FString ErrorDetails;
     FMtoUCacheBeginMessage Begin;
-    FMtoUFrameMessage Frame;
+    FMtoUPosePacket PosePacket;
+    TArray<uint8> PosePayload;
 };
 
 struct FMtoUCacheSessionContext
@@ -114,7 +116,7 @@ public:
     // Publish applies one buffered pose exactly once, in order. Returns
     // whether the publication path accepted the pose; applied evidence only
     // advances on acceptance.
-    using FPublish = TFunction<bool(const FMtoUFrameMessage&)>;
+    using FPublish = TFunction<bool(TConstArrayView<uint8>)>;
 
     // Bounded informational progress for the current play segment.
     using FProgress = TFunction<void(int32 PlayId, int32 AppliedFrames)>;
@@ -133,7 +135,8 @@ public:
 
     EMtoUCacheState GetState() const { return State; }
     const FString& GetErrorDetails() const { return ErrorDetails; }
-    int32 GetBufferedFrameCount() const { return Frames.Num(); }
+    int32 GetBufferedFrameCount() const { return BufferedFrameCount; }
+    TOptional<FMtoUPoseCacheIntake> GetPoseIntake() const;
     // Frames applied in the current segment; reset by a new segment.
     int32 GetAppliedFrameCount() const { return ScheduleSlots - SegmentStartSlot; }
     int32 GetLastAppliedIndex() const { return LastAppliedIndex; }
@@ -220,7 +223,10 @@ private:
     FProgress ProgressSink;
     EMtoUCacheState State = EMtoUCacheState::Idle;
     FMtoUCacheBeginMessage Begin;
-    TArray<FMtoUFrameMessage> Frames;
+    TConstArrayView<uint8> GetFrame(int32 Index) const;
+    TArray<uint8> Frames;
+    int32 FrameBytes = 0;
+    int32 BufferedFrameCount = 0;
     int32 ExpectedTransformCount = INDEX_NONE;
     int32 ExpectedCurveCount = INDEX_NONE;
     int32 NegotiatedRevision = 0;

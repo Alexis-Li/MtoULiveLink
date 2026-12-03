@@ -26,11 +26,9 @@ const TCHAR* ToString(EMtoUCacheState State)
     return TEXT("Unknown");
 }
 
-// Conservative parsed-memory estimate for one buffered cached frame, derived
-// only from the negotiated transform/curve counts before any allocation.
-constexpr int64 PerTransformParsedBytes = sizeof(FMtoUTransform);
-constexpr int64 PerCurveParsedBytes = sizeof(double);
-constexpr int64 PerFrameOverheadBytes = 64;
+// Bounded queue plus decoder, in-flight pose, and display scratch.
+constexpr int64 FixedCacheOverhead = FMtoUProtocol::MaxQueuedCacheBytes
+    + 12 * FMtoUProtocol::MaxMessageBytes + 2 * 1024 * 1024;
 } // namespace
 
 FMtoUCacheSession::FMtoUCacheSession()
@@ -70,7 +68,9 @@ void FMtoUCacheSession::ResetToIdle()
 {
     State = EMtoUCacheState::Idle;
     Begin = FMtoUCacheBeginMessage();
-    Frames.Reset();
+    Frames.Empty();
+    FrameBytes = 0;
+    BufferedFrameCount = 0;
     ActualPayloadBytes = 0;
     NextFrame = 0;
     SegmentFrameCount = 0;
@@ -114,7 +114,7 @@ void FMtoUCacheSession::BeginAttempt(int32 PlayId)
     LastSeenPlayId = PlayId;
     ActivePlayId = PlayId;
     NextFrame = 0;
-    SegmentFrameCount = Frames.Num();
+    SegmentFrameCount = BufferedFrameCount;
     SegmentStartIndex = 0;
     ScheduleSlots = 0;
     SegmentStartSlot = 0;
@@ -239,7 +239,7 @@ FMtoUCacheTransition FMtoUCacheSession::HandleCommand(const FMtoUCacheCommand& C
             Result.UploadId = ActiveUploadId;
             bAccepted = HandleEnd(Command, Result.ErrorCode, Result.Details);
             Result.Kind = EKind::Ready;
-            Result.FrameCount = Frames.Num();
+            Result.FrameCount = BufferedFrameCount;
             break;
         case FMtoUCacheCommand::EKind::Play:
             Result.UploadId = ActiveUploadId;
@@ -357,6 +357,12 @@ bool FMtoUCacheSession::HandleBegin(
     FString& OutDetails)
 {
     const FMtoUCacheBeginMessage& Incoming = Command.Begin;
+    if (!Command.ErrorCode.IsEmpty())
+    {
+        OutErrorCode = Command.ErrorCode;
+        OutDetails = Command.ErrorDetails;
+        return false;
+    }
     if (Incoming.UploadId <= LastSeenUploadId)
     {
         OutErrorCode = TEXT("CACHE_METADATA_INVALID");
@@ -365,7 +371,6 @@ bool FMtoUCacheSession::HandleBegin(
                  " (last seen %d)."),
             Incoming.UploadId,
             LastSeenUploadId);
-        ResetToIdle();
         return false;
     }
     LastSeenUploadId = Incoming.UploadId;
@@ -382,25 +387,24 @@ bool FMtoUCacheSession::HandleBegin(
         ResetToIdle();
         return false;
     }
-    // Preflight the predicted parsed transient allocation from the negotiated
-    // transform/curve counts before allocating anything. Overflow-safe:
-    // every factor is bounded by frozen protocol limits.
-    const int64 PerFrameBytes =
-        static_cast<int64>(FMath::Max(ExpectedTransformCount, 0)) * PerTransformParsedBytes
-        + static_cast<int64>(FMath::Max(ExpectedCurveCount, 0)) * PerCurveParsedBytes
-        + PerFrameOverheadBytes;
-    const int64 PredictedParsedBytes =
-        static_cast<int64>(Incoming.FrameCount) * PerFrameBytes;
-    if (PredictedParsedBytes > FMtoUProtocol::MaxCacheParsedMemoryBytes)
+    const int64 PerFrameBytes = 64 + static_cast<int64>(ExpectedTransformCount) * 128
+        + static_cast<int64>(ExpectedCurveCount) * 4;
+    const int64 ExpectedBytes = static_cast<int64>(Incoming.FrameCount) * PerFrameBytes;
+    if (PerFrameBytes > FMtoUProtocol::MaxMessageBytes
+        || ExpectedBytes > FMtoUProtocol::MaxCachePayloadBytes
+        || ExpectedBytes > FMtoUProtocol::MaxCacheParsedMemoryBytes - FixedCacheOverhead)
     {
         OutErrorCode = TEXT("CACHE_PAYLOAD_TOO_LARGE");
-        OutDetails = FString::Printf(
-            TEXT("predicted parsed cache memory %lld bytes exceeds the fixed"
-                 " budget of %lld bytes."),
-            PredictedParsedBytes,
-            FMtoUProtocol::MaxCacheParsedMemoryBytes);
+        OutDetails = TEXT("The fixed-width pose records exceed the cache memory budget.");
         ResetToIdle();
-        UE_LOG(LogMtoUCacheSession, Warning, TEXT("Rejected cache upload (%s): %s"), *OutErrorCode, *OutDetails);
+        return false;
+    }
+    if (ExpectedBytes != Incoming.PayloadSize)
+    {
+        OutErrorCode = TEXT("CACHE_METADATA_INVALID");
+        OutDetails = FString::Printf(TEXT("Expected %lld payload bytes for the declared frames; received a declaration of %lld."),
+            ExpectedBytes, Incoming.PayloadSize);
+        ResetToIdle();
         return false;
     }
 
@@ -409,7 +413,10 @@ bool FMtoUCacheSession::HandleBegin(
     ActiveUploadId = Incoming.UploadId;
     ActivePlayId = 0;
     Begin = Incoming;
-    Frames.Reset(Begin.FrameCount);
+    Frames.Empty();
+    Frames.Reserve(static_cast<int32>(ExpectedBytes));
+    FrameBytes = static_cast<int32>(PerFrameBytes);
+    BufferedFrameCount = 0;
     ActualPayloadBytes = 0;
     NextFrame = 0;
     SegmentFrameCount = 0;
@@ -429,6 +436,22 @@ bool FMtoUCacheSession::HandleBegin(
     bPositionedBySeek = false;
     State = EMtoUCacheState::Receiving;
     return true;
+}
+
+TOptional<FMtoUPoseCacheIntake> FMtoUCacheSession::GetPoseIntake() const
+{
+    if (State != EMtoUCacheState::Receiving)
+    {
+        return {};
+    }
+    return FMtoUPoseCacheIntake{ActiveUploadId, static_cast<uint32>(BufferedFrameCount),
+        static_cast<uint32>(Begin.FrameCount), Begin.StartFrame, Begin.Fps, Begin.PayloadSize, ActualPayloadBytes};
+}
+
+TConstArrayView<uint8> FMtoUCacheSession::GetFrame(int32 Index) const
+{
+    check(Index >= 0 && Index < BufferedFrameCount);
+    return MakeArrayView(Frames.GetData() + Index * FrameBytes, FrameBytes);
 }
 
 bool FMtoUCacheSession::HandleFrame(
@@ -458,12 +481,12 @@ bool FMtoUCacheSession::HandleFrame(
         return false;
     }
 
-    if (Command.Index != Frames.Num() || Frames.Num() >= Begin.FrameCount)
+    if (Command.Index != BufferedFrameCount || BufferedFrameCount >= Begin.FrameCount)
     {
         OutErrorCode = TEXT("CACHE_FRAME_INDEX_INVALID");
         OutDetails = FString::Printf(
             TEXT("Expected cached frame index %d, got %d."),
-            Frames.Num(),
+            BufferedFrameCount,
             Command.Index);
         ResetToIdle();
         return false;
@@ -487,24 +510,16 @@ bool FMtoUCacheSession::HandleFrame(
         return false;
     }
 
-    FString ValidationError;
-    bool bStructural = false;
-    if (!FMtoUProtocol::ValidateFrame(
-            Command.Frame,
-            ExpectedTransformCount,
-            ExpectedCurveCount,
-            ValidationError,
-            bStructural))
+    if (Command.PosePayload.Num() != FrameBytes || Command.EncodedBytes != FrameBytes)
     {
         OutErrorCode = TEXT("CACHE_FRAME_CONTENTS_INVALID");
-        OutDetails = FString::Printf(TEXT("Cached frame %d: %s"), Command.Index, *ValidationError);
+        OutDetails = TEXT("The pose record does not match the declared cache width.");
         ResetToIdle();
-        UE_LOG(LogMtoUCacheSession, Warning, TEXT("Rejected cache upload (%s): %s"), *OutErrorCode, *OutDetails);
         return false;
     }
-
-    ActualPayloadBytes += Command.EncodedBytes;
-    Frames.Add(Command.Frame);
+    Frames.Append(Command.PosePayload.GetData(), FrameBytes);
+    ActualPayloadBytes += FrameBytes;
+    ++BufferedFrameCount;
     return true;
 }
 
@@ -521,12 +536,12 @@ bool FMtoUCacheSession::HandleEnd(
             TEXT("cache_end arrived while the cache state is %s."), ToString(State));
         return false;
     }
-    if (Frames.Num() != Begin.FrameCount)
+    if (BufferedFrameCount != Begin.FrameCount)
     {
         OutErrorCode = TEXT("CACHE_INVALID_STATE");
         OutDetails = FString::Printf(
             TEXT("cache_end arrived after %d of %d declared frames."),
-            Frames.Num(),
+            BufferedFrameCount,
             Begin.FrameCount);
         ResetToIdle();
         return false;
@@ -645,7 +660,7 @@ bool FMtoUCacheSession::HandleSeek(int32 SourceFrame, FString& OutErrorCode, FSt
         return false;
     }
     const int32 Index = SourceFrame - Begin.StartFrame;
-    if (!Frames.IsValidIndex(Index))
+    if (!(Index >= 0 && Index < BufferedFrameCount))
     {
         OutErrorCode = TEXT("CACHE_SEEK_INVALID");
         OutDetails = FString::Printf(
@@ -653,7 +668,7 @@ bool FMtoUCacheSession::HandleSeek(int32 SourceFrame, FString& OutErrorCode, FSt
         return false;
     }
     // The target is displayed immediately; only then does the seek hold.
-    if (Publish && !Publish(Frames[Index]))
+    if (Publish && !Publish(GetFrame(Index)))
     {
         OutErrorCode = TEXT("CACHE_SEEK_FAILED");
         OutDetails = FString::Printf(
@@ -674,7 +689,7 @@ bool FMtoUCacheSession::HandleSeek(int32 SourceFrame, FString& OutErrorCode, FSt
     // A seek opens a new segment: its schedule starts at the displayed frame
     // and only a later resume advances past it.
     NextFrame = Index + 1;
-    BeginSegment(Index, Frames.Num() - Index, 0);
+    BeginSegment(Index, BufferedFrameCount - Index, 0);
     ScheduleSlots = 1;
     ScheduleBaseline = Now();
     PausedAt = Now();
@@ -737,7 +752,7 @@ FMtoUCacheSession::EStep FMtoUCacheSession::FinishSegment()
         // the same continuous schedule instead of restarting it.
         ++LoopRound;
         bWrappedInAttempt = true;
-        BeginSegment(0, Frames.Num(), ScheduleSlots);
+        BeginSegment(0, BufferedFrameCount, ScheduleSlots);
         NextFrame = 0;
         return EStep::Wrapped;
     }
@@ -768,7 +783,7 @@ FMtoUCacheSession::EStep FMtoUCacheSession::FinishSegment()
 
 FMtoUCacheSession::EStep FMtoUCacheSession::ApplyNextPose()
 {
-    if (NextFrame >= Frames.Num())
+    if (NextFrame >= BufferedFrameCount)
     {
         // The segment's final pose was already applied by the previous update
         // or by a seek onto it; this update only settles the outcome.
@@ -797,7 +812,7 @@ FMtoUCacheSession::EStep FMtoUCacheSession::ApplyNextPose()
     bool bAccepted = true;
     if (Publish)
     {
-        bAccepted = Publish(Frames[NextFrame]);
+        bAccepted = Publish(GetFrame(NextFrame));
     }
     if (!bAccepted)
     {
@@ -814,7 +829,7 @@ FMtoUCacheSession::EStep FMtoUCacheSession::ApplyNextPose()
         ProgressSink(ActivePlayId, AppliedInSegment());
     }
 
-    if (NextFrame >= Frames.Num())
+    if (NextFrame >= BufferedFrameCount)
     {
         return FinishSegment();
     }

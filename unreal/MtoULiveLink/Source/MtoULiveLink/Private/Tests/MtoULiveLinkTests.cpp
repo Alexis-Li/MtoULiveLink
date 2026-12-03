@@ -14,6 +14,8 @@
 #include "UObject/EnumProperty.h"
 #include "MtoULiveLinkSource.h"
 #include "MtoULiveLinkTestAnimInstance.h"
+#include "MtoUPoseTestPackets.h"
+#include "MtoUPoseAnimInstance.h"
 #include "MtoULinkage.h"
 #include "MtoULinkageSession.h"
 #include "MtoUPanelState.h"
@@ -27,13 +29,10 @@
 #include "Engine/SkeletalMeshSocket.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
-#include "Features/IModularFeatures.h"
 #include "HAL/PlatformProcess.h"
 #include "HAL/ThreadSafeCounter.h"
-#include "ILiveLinkClient.h"
 #include "IPAddress.h"
 #include "Interfaces/IPluginManager.h"
-#include "LiveLinkInstance.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/CommandLine.h"
 #include "Misc/EngineVersion.h"
@@ -43,8 +42,6 @@
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
 #include "ReferenceSkeleton.h"
-#include "Roles/LiveLinkAnimationRole.h"
-#include "Roles/LiveLinkAnimationTypes.h"
 #include "SocketSubsystem.h"
 #include "Sockets.h"
 #include "Tests/EnsureScope.h"
@@ -117,24 +114,57 @@ public:
     }
 };
 
+namespace
+{
+using namespace MtoUPoseTestPackets;
+
+FVector ReadCacheRoot(TConstArrayView<uint8> Payload)
+{
+    FMtoUPosePacket Packet;
+    FMtoUDecodedPose Pose;
+    FMtoUPoseRejection Rejection;
+    FString Error;
+    if (!ensure(MtoUPoseWire::Inspect(Payload, Packet, Error)
+        && MtoUPoseWire::Decode(Payload, Packet, Pose, Rejection)
+        && Pose.Rows.Num() == 1 && !Pose.Rows[0].Worlds.IsEmpty()))
+    {
+        return FVector::ZeroVector;
+    }
+    const FVector Maya = Pose.Rows[0].Worlds[0].GetOrigin();
+    return FVector(Maya.X, Maya.Z, Maya.Y);
+}
+}
+
 // Deliver delayed A envelopes through the real queues after B negotiates.
 // Operation IDs collide deliberately; assertions inspect wire replies and poses.
 class FMtoUSessionIsolationTestAccess
 {
 public:
     static void ObserveApplied(FMtoULiveLinkSource& Source,
-        TFunction<void(uint64, const FMtoUFrameMessage&)> Observer)
+        TFunction<void(uint64, TConstArrayView<uint8>)> Observer)
     {
         Source.CacheSession.SetPublish([&Source, Observer = MoveTemp(Observer)](
-            const FMtoUFrameMessage& Frame)
+            TConstArrayView<uint8> Frame)
         {
-            const bool bApplied = Source.PublishFrameOnGameThread(Frame);
+            const bool bApplied = Source.ApplyCachePoseOnGameThread(Frame);
             if (bApplied)
             {
                 Observer(Source.GameThreadSession, Frame);
             }
             return bApplied;
         });
+    }
+
+    static const FMtoUSessionObject* NegotiatedObject(
+        const FMtoULiveLinkSource& Source, const FString& ObjectId)
+    {
+        return Source.SessionObjects.FindByPredicate([&ObjectId](const FMtoUSessionObject& Object)
+            { return Object.ObjectId == ObjectId; });
+    }
+
+    static int32 QueuedLinkagePoses(const FMtoULiveLinkSource& Source)
+    {
+        return Source.QueuedLinkagePoses.Load();
     }
 
     static uint64 Session(const FMtoULiveLinkSource& Source)
@@ -149,10 +179,13 @@ public:
         Frame.UploadId = 1;
         Frame.Kind = FMtoUCacheCommand::EKind::Frame;
         Frame.Index = 1;
-        Frame.Frame.Transforms.Add({FVector(777), FQuat::Identity, FVector::OneVector});
-        Frame.Frame.Transforms.Add({FVector::ZeroVector, FQuat::Identity, FVector::OneVector});
-        Frame.Frame.Curves.Add(0);
-        Frame.EncodedBytes = 200;
+        FMatrix Root = FMatrix::Identity;
+        Root.SetOrigin(FVector(777));
+        Frame.PosePayload = CachePayload({static_cast<uint32>(OldSession), 1, 1, 1002, 30},
+            {0, 9, {Root, Root}, {0.0f}}, 1, 1);
+        Frame.EncodedBytes = Frame.PosePayload.Num();
+        FString InspectError;
+        ensure(MtoUPoseWire::Inspect(Frame.PosePayload, Frame.PosePacket, InspectError));
         Source.CacheCommands.Produce(MoveTemp(Frame), [] { return false; });
         for (const auto Kind : {FMtoUCacheCommand::EKind::End,
                 FMtoUCacheCommand::EKind::Play, FMtoUCacheCommand::EKind::Clear})
@@ -359,27 +392,20 @@ TArray<uint8> Packet(const FString& Text)
     return Bytes;
 }
 
-FString TransformJson(const FTransform& Transform)
+TArray<int32> ReferenceParents(const FReferenceSkeleton& Skeleton)
 {
-    const FVector Translation = Transform.GetTranslation();
-    const FQuat Rotation = Transform.GetRotation();
-    const FVector Scale = Transform.GetScale3D();
-    return FString::Printf(
-        TEXT("[%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g]"),
-        Translation.X,
-        Translation.Y,
-        Translation.Z,
-        Rotation.X,
-        Rotation.Y,
-        Rotation.Z,
-        Rotation.W,
-        Scale.X,
-        Scale.Y,
-        Scale.Z);
+    TArray<int32> Parents;
+    for (int32 Index = 0; Index < Skeleton.GetNum(); ++Index)
+    {
+        Parents.Add(Skeleton.GetParentIndex(Index));
+    }
+    return Parents;
 }
 
 FString ReferenceSkeletonBonesJson(const FReferenceSkeleton& Skeleton, const TArray<FTransform>* BindPose = nullptr)
 {
+    const TArray<FMatrix> Worlds = MayaWorlds(
+        BindPose ? *BindPose : Skeleton.GetRefBonePose(), ReferenceParents(Skeleton));
     FString Bones;
     for (int32 Index = 0; Index < Skeleton.GetNum(); ++Index)
     {
@@ -387,13 +413,34 @@ FString ReferenceSkeletonBonesJson(const FReferenceSkeleton& Skeleton, const TAr
         {
             Bones += TEXT(",");
         }
-        Bones += FString::Printf(
-            TEXT("[\"%s\",%d,%s]"),
-            *Skeleton.GetBoneName(Index).ToString(),
-            Skeleton.GetParentIndex(Index),
-            *TransformJson(BindPose ? (*BindPose)[Index] : Skeleton.GetRefBonePose()[Index]));
+        Bones += FString::Printf(TEXT("[\"%s\",%d,%s]"),
+            *Skeleton.GetBoneName(Index).ToString(), Skeleton.GetParentIndex(Index), *BindJson(Worlds[Index]));
     }
     return Bones;
+}
+
+TArray<FMtoURawBind> RawBindFixture(const TArray<FTransform>& Locals, const TArray<int32>& Parents)
+{
+    TArray<FMtoURawBind> Bind;
+    for (const FMatrix& World : MayaWorlds(Locals, Parents))
+    {
+        Bind.Add({World, {}});
+    }
+    return Bind;
+}
+
+TOptional<FMatrix> FindStructuralRootFixture(const TArray<FTransform>& Locals,
+    const FTransform& TargetRoot, const TArray<int32>& Parents,
+    const TArray<FMtoUWeightedBoneReference>& Evidence,
+    TFunctionRef<bool(FMtoUStructuralRootImportEvidence&)> ReadImport)
+{
+    FMtoUSourcePoseBinding SourceBinding;
+    FMtoUPoseMathFailure Failure;
+    if (!SourceBinding.Build(RawBindFixture(Locals, Parents), Parents, Failure))
+    {
+        return {};
+    }
+    return MtoUFindPoseStructuralRootCorrection(SourceBinding, TargetRoot, Evidence, ReadImport);
 }
 
 bool AddUniformMorph(USkeletalMesh& Mesh, FName Name, const FVector3f& PositionDelta)
@@ -444,6 +491,112 @@ bool PollUntil(TFunctionRef<bool()> Predicate, double TimeoutSeconds = 1.0)
     }
     while (FPlatformTime::Seconds() < Deadline);
     return Predicate();
+}
+
+void TickPoseWorld(UWorld* World)
+{
+    if (World)
+    {
+        ++GFrameCounter;
+        World->Tick(LEVELTICK_All, 1.0f / 60.0f);
+    }
+}
+
+FSample CurrentSample(const FMtoULiveLinkSource& Source, double MayaFrame, double Fps = 24)
+{
+    const FMtoULinkageView View = Source.GetLinkageSession().GetView();
+    return {static_cast<uint32>(FMtoUSessionIsolationTestAccess::Session(Source)),
+        static_cast<uint32>(View.Identity.SetRevision), static_cast<uint32>(View.Identity.SpaceRevision),
+        MayaFrame, Fps};
+}
+
+FRow TwoBonePose(const FVector& Root, TArray<float> Curves, const FVector& RootScale = FVector::OneVector,
+    const FVector& ChildScale = FVector::OneVector)
+{
+    const TArray<FTransform> Local{FTransform(FQuat::Identity, Root, RootScale),
+        FTransform(FQuat::Identity, FVector::ZeroVector, ChildScale)};
+    return {0, 9, MayaWorlds(Local, {INDEX_NONE, 0}), MoveTemp(Curves)};
+}
+
+TArray<uint8> TwoBoneLive(const FMtoULiveLinkSource& Source, const FVector& Root,
+    TArray<float> Curves = {0.0f}, const FVector& RootScale = FVector::OneVector,
+    const FVector& ChildScale = FVector::OneVector)
+{
+    const FRow Row = TwoBonePose(Root, MoveTemp(Curves), RootScale, ChildScale);
+    return Realtime(CurrentSample(Source, 1), MakeArrayView(&Row, 1));
+}
+
+TArray<uint8> LivePacket(const FMtoULiveLinkSource& Source, const FRow& Row, double MayaFrame = 1)
+{
+    return Realtime(CurrentSample(Source, MayaFrame), MakeArrayView(&Row, 1));
+}
+
+struct FObservedPose
+{
+    TArray<FName> BoneNames;
+    TArray<int32> BoneParents;
+    TArray<FTransform> Transforms;
+    TArray<FName> PropertyNames;
+    TArray<float> PropertyValues;
+    FMtoUDisplayGroup Sample;
+};
+
+// Read the actual display components after the world has committed a group.
+// Layout follows the active meshes, including bones and Morphs unique to parts.
+bool ObserveDisplayedPose(const FMtoULiveLinkSource& Source, const FString& ObjectId, FObservedPose& Out)
+{
+    Out = {};
+    const FMtoUAppliedDisplayGroup* Applied = Source.GetLastDisplayedSampleForTest(ObjectId);
+    const FMtoUSessionObject* Object = FMtoUSessionIsolationTestAccess::NegotiatedObject(Source, ObjectId);
+    AMtoULiveLinkActor* Actor = Object ? Object->Actor.Get() : nullptr;
+    if (!Actor || !Actor->IsPoseDisplayActive() || !Applied)
+    {
+        return false;
+    }
+    Out.Sample = Applied->Group;
+    Out.PropertyNames = Object->AcceptedCurveNames;
+    Out.PropertyValues.Init(0.0f, Out.PropertyNames.Num());
+    TArray<USkeletalMeshComponent*> Components{Actor->GetSkeletalMeshComponent()};
+    for (UMtoUCharacterPartComponent* Part : Actor->GetCharacterPartComponents())
+    {
+        Components.Add(Part);
+    }
+    if (USkeletalMeshComponent* Follower = Actor->GetModelFollowerComponent())
+    {
+        Components.Add(Follower);
+    }
+    for (USkeletalMeshComponent* Component : Components)
+    {
+        USkeletalMesh* Mesh = Component ? Component->GetSkeletalMeshAsset() : nullptr;
+        if (!Mesh || !Component->IsRegistered())
+        {
+            continue;
+        }
+        const FReferenceSkeleton& Skeleton = Mesh->GetRefSkeleton();
+        const TArray<FTransform>& Displayed = Component->GetComponentSpaceTransforms();
+        for (int32 Bone = 0; Bone < FMath::Min(Skeleton.GetNum(), Displayed.Num()); ++Bone)
+        {
+            const FName Name = Skeleton.GetBoneName(Bone);
+            if (Out.BoneNames.Contains(Name))
+            {
+                continue;
+            }
+            const int32 Parent = Skeleton.GetParentIndex(Bone);
+            Out.BoneNames.Add(Name);
+            Out.BoneParents.Add(Parent == INDEX_NONE ? INDEX_NONE : Out.BoneNames.Find(Skeleton.GetBoneName(Parent)));
+            Out.Transforms.Add(Parent == INDEX_NONE ? Displayed[Bone]
+                : Displayed[Bone].GetRelativeTransform(Displayed[Parent]));
+        }
+        for (int32 Curve = 0; Curve < Out.PropertyNames.Num(); ++Curve)
+        {
+            const FName Name = Out.PropertyNames[Curve];
+            if (Mesh->FindMorphTarget(Name))
+            {
+                Out.PropertyValues[Curve] = Component->GetMorphTarget(Name);
+            }
+        }
+    }
+    return !Out.Transforms.IsEmpty();
 }
 
 bool WaitForStatus(const TSharedRef<FMtoULiveLinkSource>& Source, const FString& Text)
@@ -525,7 +678,7 @@ FSocket* ConnectGreetedLoopback(
     FSocket* Socket = ConnectLoopback(SocketSubsystem, Port);
     if (Socket)
     {
-        const TArray<uint8> Hello = Packet(FString::Printf(TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD
+        const TArray<uint8> Hello = Packet(FString::Printf(TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_POSE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD
             ",\"maya_subject_id\":\"automation-subject\",\"host\":\"maya\",\"maya_version\":\"2024\","
             "\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1,\"fps\":24},"
             "\"capabilities\":{\"linkage\":true,\"cache\":true,\"model\":true%s}}"),
@@ -569,6 +722,13 @@ bool ReceivePacket(
         }
         return false;
     });
+}
+
+bool FinishGreeting(FSocket& Socket, FMtoULiveLinkSource& Source)
+{
+    TArray<uint8> Payload;
+    return ReceivePacket(Socket, Payload, [&Source]() { Source.Update(); }, true)
+        && FromUtf8(Payload).Contains(TEXT("\"type\":\"hello_ack\""));
 }
 
 bool WaitForClose(FSocket& Socket)
@@ -646,38 +806,55 @@ bool PairLinkageTarget(AMtoULiveLinkActor* Actor, const FString& ObjectId = TEXT
     return MtoUPairLinkageTarget(*Actor, ObjectId, Error);
 }
 
-FMtoUFrameMessage FrameFromPose(const TArray<FTransform>& Pose)
+bool EvaluateRetargetedPose(const TArray<FTransform>& CurrentPose,
+    const TArray<FTransform>& SourceBindPose, const TArray<FTransform>& TargetRefPose,
+    const TArray<int32>& Parents, FMtoUTargetPose& OutPose, FString& OutError,
+    EMtoUCharacterSpace Space = EMtoUCharacterSpace::BindingOrigin,
+    const TOptional<FMatrix>& RootCorrection = {}, FMtoUPoseMathFailure* OutFailure = nullptr)
 {
-    FMtoUFrameMessage Frame;
-    for (const FTransform& Transform : Pose)
+    const TArray<FMtoURawBind> RawBind = RawBindFixture(SourceBindPose, Parents);
+    TArray<int32> Mapping;
+    for (int32 Index = 0; Index < Parents.Num(); ++Index)
     {
-        Frame.Transforms.Add({
-            Transform.GetTranslation(), Transform.GetRotation(), Transform.GetScale3D()});
+        Mapping.Add(Index);
     }
-    return Frame;
+    FMtoUSourcePoseBinding Source;
+    FMtoUTargetPoseBinding Target;
+    FMtoUEvaluatedSourcePose Evaluated;
+    FMtoUPoseMathFailure Failure;
+    if (!Source.Build(RawBind, Parents, Failure)
+        || !Target.Build(Source, TargetRefPose, Parents, Mapping, {}, 0, Failure)
+        || !Source.Evaluate(MtoUPoseTestPackets::MayaWorlds(CurrentPose, Parents), Evaluated, Failure)
+        || !Target.Evaluate(Evaluated, {}, Space, RootCorrection, OutPose, Failure))
+    {
+        OutError = Failure.Detail;
+        if (OutFailure)
+        {
+            *OutFailure = Failure;
+        }
+        return false;
+    }
+    return true;
 }
 
-TArray<FTransform> RetargetPose(
-    const TArray<FTransform>& CurrentPose,
-    const TArray<FTransform>& SourceBindPose,
-    const TArray<FTransform>& TargetRefPose,
-    const TArray<int32>& BoneParents)
+TArray<FTransform> RetargetPose(const TArray<FTransform>& CurrentPose,
+    const TArray<FTransform>& SourceBindPose, const TArray<FTransform>& TargetRefPose,
+    const TArray<int32>& Parents)
 {
-    FLiveLinkFrameDataStruct FrameData;
+    FMtoUTargetPose Pose;
     FString Error;
-    const bool bBuilt = FMtoUProtocol::MakeRetargetedFrameData(
-        FrameFromPose(CurrentPose), {}, SourceBindPose, TargetRefPose, BoneParents,
-        FrameData, Error, EMtoUCharacterSpace::BindingOrigin);
+    const bool bBuilt = EvaluateRetargetedPose(
+        CurrentPose, SourceBindPose, TargetRefPose, Parents, Pose, Error);
     ensureMsgf(bBuilt, TEXT("shared retarget test input rejected: %s"), *Error);
-    const FLiveLinkAnimationFrameData* Animation = FrameData.Cast<FLiveLinkAnimationFrameData>();
-    return Animation ? Animation->Transforms : TArray<FTransform>();
+    return MoveTemp(Pose.Locals);
 }
+
 }
 
 namespace
 {
 FMtoUCacheCommand MakeCacheBeginCommand(int32 Revision, int32 FrameCount,
-    double Fps = 30.0, int32 UploadId = 1)
+    double Fps = 30.0, int32 UploadId = 1, int32 BoneCount = 1, int32 CurveCount = 0)
 {
     FMtoUCacheCommand Command;
     Command.Kind = FMtoUCacheCommand::EKind::Begin;
@@ -687,24 +864,23 @@ FMtoUCacheCommand MakeCacheBeginCommand(int32 Revision, int32 FrameCount,
     Command.Begin.StartFrame = 1001;
     Command.Begin.EndFrame = 1001 + FrameCount - 1;
     Command.Begin.FrameCount = FrameCount;
-    Command.Begin.PayloadSize = 64ll * FrameCount;
+    Command.Begin.PayloadSize = (64ll + 128ll * BoneCount + 4ll * CurveCount) * FrameCount;
     return Command;
 }
 
 FMtoUCacheCommand MakeCachedFrameCommand(int32 Index, float Value,
-    int64 EncodedBytes = 64, int32 CurveCount = 0)
+    uint32 UploadId = 1, uint32 Revision = 7, int32 StartFrame = 1001)
 {
     FMtoUCacheCommand Command;
     Command.Kind = FMtoUCacheCommand::EKind::Frame;
     Command.Index = Index;
-    Command.EncodedBytes = EncodedBytes;
-    FMtoUTransform Transform;
-    Transform.Translation = FVector(Value, 0.0, 0.0);
-    Command.Frame.Transforms.Add(Transform);
-    for (int32 Curve = 0; Curve < CurveCount; ++Curve)
-    {
-        Command.Frame.Curves.Add(0.5);
-    }
+    FMatrix World = FMatrix::Identity;
+    World.SetOrigin(FVector(Value, 0.0, 0.0));
+    Command.PosePayload = CachePayload({1, 1, 1, double(StartFrame + Index), 30},
+        {0, Revision, {World}, {}}, UploadId, static_cast<uint32>(Index));
+    Command.EncodedBytes = Command.PosePayload.Num();
+    FString Error;
+    ensure(MtoUPoseWire::Inspect(Command.PosePayload, Command.PosePacket, Error));
     return Command;
 }
 
@@ -839,182 +1015,7 @@ struct FMtoULinkageTestHooks
     }
 };
 
-/**
- * One linkage session the corpus group cases run against. It is a bare
- * session over placed, paired Binding actors, entered through the same
- * Maya-started `mode` statement the product handles, with the evaluation the
- * case answers issued by the editor hook and every reply captured. Pairings
- * live in a global table, so Finish clears them and destroys the world.
- */
-class FMtoUCorpusGroupHarness
-{
-public:
-    FMtoUCorpusGroupHarness() = default;
-    FMtoUCorpusGroupHarness(const FMtoUCorpusGroupHarness&) = delete;
-    FMtoUCorpusGroupHarness& operator=(const FMtoUCorpusGroupHarness&) = delete;
-    ~FMtoUCorpusGroupHarness() { Finish(); }
-
-    /** Who starts the linkage entry the case runs against. */
-    enum class EEntry : uint8
-    {
-        /** Maya's `mode` statement: the pose gate is open at once. */
-        MayaStarted,
-        /** The editor's request: the gate stays closed until Maya confirms. */
-        EditorStarted
-    };
-
-    bool Begin(FAutomationTestBase& Test, const FString& CaseId, int32 SessionId,
-        int32 ModeRevision, const TArray<FString>& InSetObjects, const FString& EvalId,
-        EEntry Entry = EEntry::MayaStarted)
-    {
-        SetObjects = InSetObjects;
-        World = UWorld::CreateWorld(EWorldType::Editor, false);
-        if (!World || !GEngine)
-        {
-            Test.AddError(FString::Printf(TEXT("%s editor world is not created"), *CaseId));
-            return false;
-        }
-        FWorldContext& WorldContext = GEngine->CreateNewWorldContext(EWorldType::Editor);
-        WorldContext.SetCurrentWorld(World);
-        World->InitializeActorsForPlay(FURL());
-        for (const FString& ObjectId : SetObjects)
-        {
-            AMtoULiveLinkActor* Actor = AddBoundActor(*World);
-            if (!Actor)
-            {
-                Test.AddError(FString::Printf(TEXT("%s binding actor for '%s' is not created"),
-                    *CaseId, *ObjectId));
-                return false;
-            }
-            Actor->PostRegisterAllComponents();
-            Actors.Add(Actor);
-        }
-        Session.SendReply = [this](TArray<uint8>&& Packet, bool)
-        {
-            FMtoUFrameDecoder Decoder;
-            Decoder.Append(Packet.GetData(), Packet.Num());
-            TArray<uint8> Payload;
-            FString DecodeError;
-            TSharedPtr<FJsonObject> Reply;
-            if (Decoder.Pop(Payload, DecodeError) == EMtoUDecodeResult::Message
-                && JsonObjectFromBytes(Payload, Reply))
-            {
-                Replies.Add(Reply);
-            }
-        };
-        Hooks.PlannedTargets = 1;
-        Hooks.Install();
-        // The editor offers the evaluation the case answers.
-        const TFunction<bool(FMtoUCameraTimeTarget&)> Synthetic = Hooks.Hooks.EvaluateCameraTime;
-        Hooks.Hooks.EvaluateCameraTime = [Synthetic, EvalId](FMtoUCameraTimeTarget& OutTarget)
-        {
-            if (!Synthetic(OutTarget))
-            {
-                return false;
-            }
-            OutTarget.EvalId = EvalId;
-            return true;
-        };
-        Session.SetHooks(Hooks.Hooks);
-        for (int32 Index = 0; Index < SetObjects.Num(); ++Index)
-        {
-            FString PairError;
-            FString PairCode;
-            if (!Session.PairTarget(*Actors[Index], SetObjects[Index], PairError, PairCode))
-            {
-                Test.AddError(FString::Printf(TEXT("%s pairing '%s' failed: %s"),
-                    *CaseId, *SetObjects[Index], *PairError));
-                return false;
-            }
-        }
-        Session.BeginSession(SessionId);
-        Session.SetCharacterSpace({EMtoUCharacterSpace::LevelWorld, SpaceRevision});
-        Session.NegotiateIdentity(SetObjects[0], SetRevision);
-        for (int32 Index = 1; Index < SetObjects.Num(); ++Index)
-        {
-            Session.NegotiateObject(SetObjects[Index]);
-        }
-        bool bEntered = false;
-        if (Entry == EEntry::MayaStarted)
-        {
-            FMtoUModeMessage Statement;
-            Statement.SessionId = SessionId;
-            Statement.ModeRevision = ModeRevision;
-            Statement.Mode = TEXT("linkage");
-            Statement.Control = TEXT("unreal");
-            Statement.Transition = TEXT("ready");
-            Session.NoteMode(Statement, 0.0);
-            Session.Tick(FPlatformTime::Seconds(), true);
-            const FMtoULinkageView View = Session.GetView();
-            bEntered = View.Mode == TEXT("linkage") && !View.bTransitioning
-                && View.TargetEvalId == EvalId;
-            Test.TestTrue(*FString::Printf(
-                TEXT("%s enters linkage and issues its own evaluation"), *CaseId), bEntered);
-        }
-        else
-        {
-            FString EnterError;
-            FString EnterCode;
-            bEntered = Session.RequestEnter(ModeRevision, EnterError, EnterCode)
-                && Session.GetView().bTransitioning;
-            Test.TestTrue(*FString::Printf(
-                TEXT("%s enters linkage and waits for Maya"), *CaseId), bEntered);
-        }
-        // The entry statements are not under judgement; the group replies are.
-        Replies.Reset();
-        return bEntered;
-    }
-
-    /** The last error the session sent, or null. */
-    TSharedPtr<FJsonObject> LastError() const
-    {
-        for (int32 Index = Replies.Num() - 1; Index >= 0; --Index)
-        {
-            if (Replies[Index]->GetStringField(TEXT("type")) == TEXT("error"))
-            {
-                return Replies[Index];
-            }
-        }
-        return nullptr;
-    }
-
-    void Finish()
-    {
-        if (!World)
-        {
-            return;
-        }
-        Session.EndSession();
-        Session.SetHooks(FMtoULinkageHooks());
-        Session.SendReply = nullptr;
-        for (const TWeakObjectPtr<AMtoULiveLinkActor>& Actor : Actors)
-        {
-            if (Actor.IsValid())
-            {
-                Session.ClearTarget(*Actor);
-            }
-        }
-        Actors.Reset();
-        World->DestroyWorld(false);
-        GEngine->DestroyWorldContext(World);
-        World = nullptr;
-        CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
-    }
-
-    FMtoULinkageSession Session;
-    FMtoULinkageTestHooks Hooks;
-    TArray<TSharedPtr<FJsonObject>> Replies;
-    /** The revisions the connection negotiates; set before Begin. */
-    int32 SetRevision = 1;
-    int32 SpaceRevision = 1;
-
-private:
-    UWorld* World = nullptr;
-    TArray<TWeakObjectPtr<AMtoULiveLinkActor>> Actors;
-    TArray<FString> SetObjects;
-};
 }
-
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUConformanceCorpusTest,
     "MtoULiveLink.Protocol.ConformanceCorpus",
@@ -1096,37 +1097,7 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
     }
 
     int32 ApplicableCount = 0;
-    int32 GroupCaseCount = 0;
-    int32 GroupSessionJudgedCount = 0;
-    int32 GroupParseRefusedCount = 0;
     const TArray<TSharedPtr<FJsonValue>>& Cases = Corpus->GetArrayField(TEXT("cases"));
-    // The corpus's own accepted group case declares the current linkage
-    // identity; the identity cases that follow are judged against it.
-    int32 GroupCurrentModeRevision = 0;
-    for (const TSharedPtr<FJsonValue>& CaseValue : Cases)
-    {
-        const TSharedPtr<FJsonObject> Case = CaseValue->AsObject();
-        if (Case->GetStringField(TEXT("operation")) != TEXT("group")
-            || !Case->GetObjectField(TEXT("expected"))->GetBoolField(TEXT("accepted")))
-        {
-            continue;
-        }
-        if (Case->HasField(TEXT("payloads")))
-        {
-            const TArray<TSharedPtr<FJsonValue>> Payloads = Case->GetArrayField(TEXT("payloads"));
-            if (Payloads.Num() > 0)
-            {
-                GroupCurrentModeRevision = FMath::Max(GroupCurrentModeRevision,
-                    static_cast<int32>(Payloads[0]->AsObject()->GetNumberField(TEXT("mode_revision"))));
-            }
-        }
-        else
-        {
-            GroupCurrentModeRevision = FMath::Max(GroupCurrentModeRevision,
-                static_cast<int32>(Case->GetObjectField(TEXT("payload"))->GetNumberField(TEXT("mode_revision"))));
-        }
-    }
-    TMap<FString, int32> GroupAppliedSamples;
     // A refused protocol version is answered with an error that names this
     // side's release: the protocol it implements and the plugin version the
     // engine loaded from the descriptor. Every init, hello, frame and cache_begin case
@@ -1204,18 +1175,13 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
             {
                 TestEqual(*FString::Printf(TEXT("%s pins the group budget"), *Id),
                     FMtoUProtocol::MaxLinkageGroupBytes, Limit);
-                // The runtime refuses an oversized group before it gains any
-                // staged ownership.
+                FMtoUFrameDecoder Decoder;
+                const TArray<uint8> Header = Prefix(Measured);
+                Decoder.Append(Header.GetData(), Header.Num());
+                TArray<uint8> Payload;
                 FString Error;
-                FString ErrorCode;
-                FMtoUPoseGroupMessage Group;
-                const TArray<uint8> Oversized = JsonBytes(Case->TryGetField(TEXT("payload")));  // payload-only cases
-                const bool bAccepted = FMtoUProtocol::ParseGroup(
-                    Oversized, Measured, Group, Error, &ErrorCode);
-                TestFalse(*FString::Printf(TEXT("%s the oversized group is refused"), *Id),
-                    bAccepted);
-                TestEqual(*FString::Printf(TEXT("%s names the frozen code"), *Id),
-                    ErrorCode, Expected->GetStringField(TEXT("error_code")));
+                TestTrue(*FString::Printf(TEXT("%s length is refused before reading the body"), *Id),
+                    Decoder.Pop(Payload, Error) == EMtoUDecodeResult::Error);
             }
             else if (BudgetName == TEXT("max_control_queue"))
             {
@@ -1537,182 +1503,6 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
             continue;
         }
 
-        if (Operation == TEXT("group"))
-        {
-            // A group is judged by a real linkage session: the identity checks
-            // (mode, set and space revisions, the negotiated object set, the
-            // issued evaluation) belong to the session, not the parser. The
-            // case enters linkage over placed, paired Binding actors, answers
-            // the evaluation the editor issued and captures what the session
-            // sends, so the refusal the peer hears (its code, its kind and the
-            // refused sample) is the one asserted.
-            ++GroupCaseCount;
-            TArray<TArray<uint8>> PayloadBytes;
-            if (Case->HasField(TEXT("payloads")))
-            {
-                for (const TSharedPtr<FJsonValue>& PayloadValue : Case->GetArrayField(TEXT("payloads")))
-                {
-                    PayloadBytes.Add(JsonBytes(PayloadValue));
-                }
-            }
-            else
-            {
-                TArray<uint8> Bytes;
-                FString CaseError;
-                if (!CaseBytes(Case, Bytes, CaseError))
-                {
-                    AddError(FString::Printf(TEXT("%s %s"), *Id, *CaseError));
-                    continue;
-                }
-                PayloadBytes.Add(MoveTemp(Bytes));
-            }
-            FString Error;
-            FString ErrorCode = TEXT("INVALID_MESSAGE");
-            FString ErrorKind = TEXT("failure");
-            bool bAccepted = false;
-            FMtoUPoseGroupMessage Judged;
-            TSharedPtr<FJsonObject> Refusal;
-            FMtoUPoseGroupMessage First;
-            bool bParseRefused = false;
-            if (!FMtoUProtocol::ParseGroup(PayloadBytes[0], PayloadBytes[0].Num(), First, Error, &ErrorCode))
-            {
-                // The parser refused the message before any session saw it:
-                // the worker answers with the default kind and no group
-                // identity, because there is no parsed group to name.
-                bParseRefused = true;
-                const TArray<uint8> Wire = FMtoUProtocol::EncodeError(ErrorCode, Error);
-                FMtoUFrameDecoder Decoder;
-                Decoder.Append(Wire.GetData(), Wire.Num());
-                TArray<uint8> WirePayload;
-                FString DecodeError;
-                TSharedPtr<FJsonObject> Reply;
-                if (Decoder.Pop(WirePayload, DecodeError) == EMtoUDecodeResult::Message
-                    && JsonObjectFromBytes(WirePayload, Reply))
-                {
-                    ErrorKind = Reply->GetStringField(TEXT("kind"));
-                    TestFalse(*FString::Printf(TEXT("%s a parser refusal names no group"), *Id),
-                        Reply->HasField(TEXT("eval_id")) || Reply->HasField(TEXT("sample_serial")));
-                }
-            }
-            else
-            {
-                TArray<FString> SetObjects;
-                if (Case->HasField(TEXT("negotiated_set")))
-                {
-                    for (const TSharedPtr<FJsonValue>& Object : Case->GetArrayField(TEXT("negotiated_set")))
-                    {
-                        SetObjects.Add(Object->AsString());
-                    }
-                }
-                else
-                {
-                    SetObjects.Add(TEXT("character"));
-                }
-                FMtoUCorpusGroupHarness Harness;
-                // The corpus's current mode revision is the one its accepted
-                // group names; an older one is the stale-mode case.
-                if (!Harness.Begin(*this, Id, First.SessionId, 4, SetObjects, First.EvalId))
-                {
-                    continue;
-                }
-                for (int32 Index = 0; Index < PayloadBytes.Num(); ++Index)
-                {
-                    FMtoUPoseGroupMessage Group;
-                    if (Index == 0)
-                    {
-                        Group = First;
-                    }
-                    else if (!FMtoUProtocol::ParseGroup(
-                            PayloadBytes[Index], PayloadBytes[Index].Num(), Group, Error, &ErrorCode))
-                    {
-                        AddError(FString::Printf(TEXT("%s payload %d is not parseable: %s"),
-                            *Id, Index, *Error));
-                        break;
-                    }
-                    Harness.Replies.Reset();
-                    Harness.Session.StagePoseGroup(Group, FPlatformTime::Seconds());
-                    FMtoUPoseGroupMessage Taken;
-                    bAccepted = Harness.Session.TakeNextStagedGroup(Taken);
-                    if (bAccepted && Index + 1 < PayloadBytes.Num())
-                    {
-                        // An earlier publication of the case was applied: the
-                        // display confirms it, which closes the issue, so a
-                        // repeat of that sample meets a cancelled target.
-                        Harness.Session.NoteGroupApplied(Taken.EvalId, Taken.SampleSerial, true,
-                            Taken.UeDisplayFrame, TArray<FMtoUAppliedComponent>(),
-                            FString(), FPlatformTime::Seconds());
-                        continue;
-                    }
-                    if (bAccepted)
-                    {
-                        Judged = MoveTemp(Taken);
-                        break;
-                    }
-                    Refusal = Harness.LastError();
-                    TestTrue(*FString::Printf(TEXT("%s the refusal reaches the peer"), *Id),
-                        Refusal.IsValid());
-                    if (Refusal.IsValid())
-                    {
-                        ErrorCode = Refusal->GetStringField(TEXT("code"));
-                        ErrorKind = Refusal->GetStringField(TEXT("kind"));
-                        Error = Refusal->GetStringField(TEXT("message")) + TEXT(" ")
-                            + Refusal->GetStringField(TEXT("details"));
-                        // The refusal names the sample it refused, so Maya
-                        // frees exactly that slot.
-                        TestEqual(*FString::Printf(TEXT("%s names the refused evaluation"), *Id),
-                            Refusal->GetStringField(TEXT("eval_id")), Group.EvalId);
-                        TestEqual(*FString::Printf(TEXT("%s names the refused sample"), *Id),
-                            static_cast<int32>(Refusal->GetNumberField(TEXT("sample_serial"))),
-                            Group.SampleSerial);
-                    }
-                    break;
-                }
-            }
-            ++(bParseRefused ? GroupParseRefusedCount : GroupSessionJudgedCount);
-            TestEqual(*FString::Printf(TEXT("%s acceptance"), *Id), bAccepted, bExpectedAccepted);
-            // Every case of the group family is a per-message rejection: the
-            // session answers with its stable code and keeps the connection
-            // (protocol/README.md), so a refusal here never carries the
-            // close-after flag.
-            TestEqual(*FString::Printf(TEXT("%s close classification"), *Id), false, bExpectedClose);
-            if (!bAccepted)
-            {
-                TestEqual(*FString::Printf(TEXT("%s stable error code"), *Id),
-                    ErrorCode, Expected->GetStringField(TEXT("error_code")));
-                if (Expected->HasField(TEXT("kind")))
-                {
-                    TestEqual(*FString::Printf(TEXT("%s error kind"), *Id),
-                        ErrorKind, Expected->GetStringField(TEXT("kind")));
-                }
-                else
-                {
-                    AddError(FString::Printf(TEXT("%s is a rejected group case without an expected kind"), *Id));
-                }
-                if (Keywords)
-                {
-                    TestTrue(*FString::Printf(TEXT("%s diagnostic keywords"), *Id),
-                        ContainsKeywords(Error, *Keywords));
-                }
-            }
-            else if (Case->HasField(TEXT("expected_counts")))
-            {
-                const TSharedPtr<FJsonObject> Counts = Case->GetObjectField(TEXT("expected_counts"));
-                TestEqual(*FString::Printf(TEXT("%s object row count"), *Id),
-                    Judged.Objects.Num(),
-                    static_cast<int32>(Counts->GetNumberField(TEXT("objects"))));
-                if (Judged.Objects.Num() > 0)
-                {
-                    TestEqual(*FString::Printf(TEXT("%s first row transform count"), *Id),
-                        Judged.Objects[0].Transforms.Num(),
-                        static_cast<int32>(Counts->GetNumberField(TEXT("transforms"))));
-                    TestEqual(*FString::Printf(TEXT("%s first row curve count"), *Id),
-                        Judged.Objects[0].Curves.Num(),
-                        static_cast<int32>(Counts->GetNumberField(TEXT("curves"))));
-                }
-            }
-            continue;
-        }
-
         if (Operation == TEXT("mode")
             || Operation == TEXT("leave_linkage"))
         {
@@ -1748,65 +1538,6 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
             {
                 TestEqual(*FString::Printf(TEXT("%s stable error code"), *Id),
                     ErrorCode, Expected->GetStringField(TEXT("error_code")));
-                if (Keywords)
-                {
-                    TestTrue(*FString::Printf(TEXT("%s diagnostic keywords"), *Id),
-                        ContainsKeywords(Error, *Keywords));
-                }
-            }
-            continue;
-        }
-
-        if (Operation == TEXT("frame"))
-        {
-            TArray<uint8> Bytes;
-            {
-                FString CaseError;
-                if (!CaseBytes(Case, Bytes, CaseError))
-                {
-                    AddError(FString::Printf(TEXT("%s %s"), *Id, *CaseError));
-                    continue;
-                }
-            }
-            FMtoUFrameMessage Message;
-            FString Error;
-            FString ErrorCode;
-            bool bStructural = true;
-            bool bAccepted = FMtoUProtocol::ParseFrame(Bytes, Message, Error, &ErrorCode);
-            if (bAccepted && Case->HasField(TEXT("expected_counts")))
-            {
-                const TSharedPtr<FJsonObject> Counts = Case->GetObjectField(TEXT("expected_counts"));
-                TMap<FString, FIntPoint> ObjectCounts;
-                const TSharedPtr<FJsonObject>* Objects = nullptr;
-                if (Counts->TryGetObjectField(TEXT("objects"), Objects))
-                {
-                    for (const TPair<FString, TSharedPtr<FJsonValue>>& Object : (*Objects)->Values)
-                    {
-                        const TSharedPtr<FJsonObject> Row = Object.Value->AsObject();
-                        ObjectCounts.Add(Object.Key, FIntPoint(
-                            static_cast<int32>(Row->GetNumberField(TEXT("transforms"))),
-                            static_cast<int32>(Row->GetNumberField(TEXT("curves")))));
-                    }
-                }
-                bAccepted = FMtoUProtocol::ValidateFrame(
-                    Message,
-                    static_cast<int32>(Counts->GetNumberField(TEXT("transforms"))),
-                    static_cast<int32>(Counts->GetNumberField(TEXT("curves"))),
-                    Error,
-                    bStructural,
-                    &ObjectCounts);
-            }
-            TestEqual(*FString::Printf(TEXT("%s acceptance"), *Id), bAccepted, bExpectedAccepted);
-            TestEqual(*FString::Printf(TEXT("%s close classification"), *Id),
-                !bAccepted && bStructural, bExpectedClose);
-            if (!bAccepted)
-            {
-                TestEqual(*FString::Printf(TEXT("%s stable error code"), *Id),
-                    ErrorCode, Expected->GetStringField(TEXT("error_code")));
-                if (ErrorCode == TEXT("PROTOCOL_VERSION_MISMATCH"))
-                {
-                    JudgeVersionRefusal(Id, ErrorCode, Error);
-                }
                 if (Keywords)
                 {
                     TestTrue(*FString::Printf(TEXT("%s diagnostic keywords"), *Id),
@@ -2490,18 +2221,6 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
                 Command.Kind = FMtoUCacheCommand::EKind::Begin;
                 bAccepted = FMtoUProtocol::ParseCacheBegin(Bytes, Command.Begin, Error, ErrorCode);
             }
-            else if (Operation == TEXT("cache_frame"))
-            {
-                Command.Kind = FMtoUCacheCommand::EKind::Frame;
-                bAccepted = FMtoUProtocol::ParseCacheFrame(
-                    Bytes,
-                    INDEX_NONE,
-                    INDEX_NONE,
-                    Command.Index,
-                    Command.Frame,
-                    Error,
-                    &ErrorCode);
-            }
             else if (Operation == TEXT("cache_end"))
             {
                 Command.Kind = FMtoUCacheCommand::EKind::End;
@@ -2544,9 +2263,9 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
                     SeedBegin.Begin.StartFrame = 0;
                     SeedBegin.Begin.EndFrame = 0;
                     SeedBegin.Begin.FrameCount = 1;
-                    SeedBegin.Begin.PayloadSize = 96;
+                    SeedBegin.Begin.PayloadSize = 192;
                     FMtoUCacheCommand SeedFrame =
-                        MakeCachedFrameCommand(0, 1.0f, 64);
+                        MakeCachedFrameCommand(0, 1.0f, 1, SeedBegin.Begin.Revision, 0);
                     FMtoUCacheCommand SeedEnd;
                     SeedEnd.Kind = FMtoUCacheCommand::EKind::End;
                     TestTrue(*FString::Printf(TEXT("%s seeds an uploaded session"), *Id),
@@ -2564,27 +2283,6 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
                     ErrorCode = TEXT("INVALID_MESSAGE");
                 }
             }
-            else if (Operation == TEXT("cache_frame") && bAccepted
-                && Case->HasField(TEXT("expected_counts")))
-            {
-                // Cached frames never close the connection over value
-                // problems; they reject the whole upload with a stable code.
-                const TSharedPtr<FJsonObject> Counts = Case->GetObjectField(TEXT("expected_counts"));
-                bool bStructural = false;
-                FString ValidationError;
-                if (!FMtoUProtocol::ValidateFrame(
-                        Command.Frame,
-                        static_cast<int32>(Counts->GetNumberField(TEXT("transforms"))),
-                        static_cast<int32>(Counts->GetNumberField(TEXT("curves"))),
-                        ValidationError,
-                        bStructural))
-                {
-                    bAccepted = false;
-                    ErrorCode = TEXT("CACHE_FRAME_CONTENTS_INVALID");
-                    Error = ValidationError;
-                }
-            }
-
             TestEqual(*FString::Printf(TEXT("%s acceptance"), *Id), bAccepted, bExpectedAccepted);
             TestEqual(*FString::Printf(TEXT("%s close classification"), *Id),
                 !bAccepted && ErrorCode == TEXT("INVALID_MESSAGE"), bExpectedClose);
@@ -2610,13 +2308,7 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
         VersionRefusalCases > 0);
     TestEqual(TEXT("every protocol version refusal had its error judged"),
         VersionRefusalsJudged, VersionRefusalCases);
-    // A group case is judged by a session or refused by the parser before any
-    // session sees it; none is skipped.
-    TestEqual(TEXT("every group case was judged by a session or refused by the parser"),
-        GroupSessionJudgedCount + GroupParseRefusedCount, GroupCaseCount);
-    AddInfo(FString::Printf(
-        TEXT("Conformance corpus: %d cases apply to Unreal; %d group cases: %d judged by a linkage session, %d refused at the parse layer."),
-        ApplicableCount, GroupCaseCount, GroupSessionJudgedCount, GroupParseRefusedCount));
+    AddInfo(FString::Printf(TEXT("Conformance corpus: %d cases apply to Unreal."), ApplicableCount));
     return true;
 }
 
@@ -2639,9 +2331,9 @@ bool FMtoUCacheSessionTest::RunTest(const FString& Parameters)
         TSharedRef<FMtoUCacheSession> Session = MakeShared<FMtoUCacheSession>();
         Session->SetClock([&Clock]() { return Clock; });
         Session->BeginSession({1, 0, 7});
-        Session->SetPublish([&Applied](const FMtoUFrameMessage& Frame) -> bool
+        Session->SetPublish([&Applied](TConstArrayView<uint8> Frame) -> bool
         {
-            Applied.Add(static_cast<float>(Frame.Transforms[0].Translation.X));
+            Applied.Add(static_cast<float>(ReadCacheRoot(Frame).X));
             return true;
         });
         Session->SetProgressSink([&ProgressPlays](int32 PlayId, int32 AppliedFrames)
@@ -2659,7 +2351,7 @@ bool FMtoUCacheSessionTest::RunTest(const FString& Parameters)
         for (int32 Index = 0; Index < Values.Num() && bOk; ++Index)
         {
             bOk = (Result = Session.HandleCommand(
-                MakeCachedFrameCommand(Index, Values[Index], 64))).bAccepted;
+                MakeCachedFrameCommand(Index, Values[Index], UploadId, Revision))).bAccepted;
         }
         if (bOk)
         {
@@ -2699,7 +2391,7 @@ bool FMtoUCacheSessionTest::RunTest(const FString& Parameters)
 
     // Actual encoded bytes are metered against the frozen limit with
     // overflow-safe accumulation.
-    FMtoUCacheCommand HugeFrame = MakeCachedFrameCommand(0, 10.0f, 64);
+    FMtoUCacheCommand HugeFrame = MakeCachedFrameCommand(0, 10.0f, 5);
     HugeFrame.EncodedBytes = (1ll << 40);
     TestFalse(TEXT("overflow-safe byte metering rejects the upload"),
         (Result = Session->HandleCommand(HugeFrame)).bAccepted);
@@ -2710,15 +2402,13 @@ bool FMtoUCacheSessionTest::RunTest(const FString& Parameters)
 
     FMtoUCacheCommand UnderdeclaredBegin =
         MakeCacheBeginCommand(7, 2, 30.0, 6);
-    UnderdeclaredBegin.Begin.PayloadSize = 8;
-    TestTrue(TEXT("underdeclared upload begins"),
+    UnderdeclaredBegin.Begin.PayloadSize = 383;
+    TestFalse(TEXT("underdeclared fixed-width upload is rejected before buffering"),
         (Result = Session->HandleCommand(UnderdeclaredBegin)).bAccepted);
-    TestTrue(TEXT("frame within declaration is accepted"),
-        (Result = Session->HandleCommand(MakeCachedFrameCommand(0, 11.0f, 8))).bAccepted);
-    TestFalse(TEXT("actual bytes above the declared size reject the upload"),
-        (Result = Session->HandleCommand(MakeCachedFrameCommand(1, 12.0f, 8))).bAccepted);
-    TestEqual(TEXT("low-declared-size code"),
-        Result.ErrorCode, FString(TEXT("CACHE_PAYLOAD_TOO_LARGE")));
+    TestEqual(TEXT("underdeclared upload metadata code"),
+        Result.ErrorCode, FString(TEXT("CACHE_METADATA_INVALID")));
+    TestEqual(TEXT("underdeclared upload leaves no frames"),
+        Session->GetBufferedFrameCount(), 0);
 
     // Parsed-memory preflight from negotiated counts, before any allocation.
     // With the production counts of this session the prediction stays inside
@@ -2731,7 +2421,7 @@ bool FMtoUCacheSessionTest::RunTest(const FString& Parameters)
     TSharedRef<FMtoUCacheSession> BudgetSession =
         MakeSession(BudgetClock, BudgetApplied, BudgetProgress);
     BudgetSession->BeginSession({10000, 5000, 7});
-    FMtoUCacheCommand HugeBegin = MakeCacheBeginCommand(7, 20000, 30.0, 1);
+    FMtoUCacheCommand HugeBegin = MakeCacheBeginCommand(7, 20000, 30.0, 1, 10000, 5000);
     TestFalse(TEXT("predicted parsed memory above the budget rejects the upload"),
         (Result = BudgetSession->HandleCommand(HugeBegin)).bAccepted);
     TestEqual(TEXT("memory preflight code"),
@@ -2741,19 +2431,22 @@ bool FMtoUCacheSessionTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("memory-rejected upload identity reuse code"),
         Result.ErrorCode, FString(TEXT("CACHE_METADATA_INVALID")));
 
-    // A documented large production Character (701 bones, 500 BlendShapes)
-    // stays supported at the maximum frozen frame count within the fixed
-    // parsed-memory budget.
-    double ProductionClock = 10.0;
-    TArray<float> ProductionApplied;
-    TArray<int32> ProductionProgress;
-    TSharedRef<FMtoUCacheSession> ProductionSession =
-        MakeSession(ProductionClock, ProductionApplied, ProductionProgress);
-    ProductionSession->BeginSession({701, 500, 7});
-    TestTrue(TEXT("a 701-bone production character at the maximum frame count"
-                  " stays inside the fixed cache budget"),
-        (Result = ProductionSession->HandleCommand(
-            MakeCacheBeginCommand(7, 20000, 30.0, 1))).bAccepted);
+    // Check the fixed-width receiver capacity at the 701-bone, 500-curve fixture size.
+    constexpr int32 ProductionBones = 701;
+    constexpr int32 ProductionCurves = 500;
+    constexpr int64 ProductionFrameBytes = 64 + 128 * ProductionBones + 4 * ProductionCurves;
+    constexpr int32 MaxProductionFrames = FMtoUProtocol::MaxCachePayloadBytes / ProductionFrameBytes;
+    FMtoUCacheSession ProductionSession;
+    ProductionSession.BeginSession({ProductionBones, ProductionCurves, 7});
+    TestFalse(TEXT("one frame above the fixed-width cache budget is rejected"),
+        (Result = ProductionSession.HandleCommand(MakeCacheBeginCommand(
+            7, MaxProductionFrames + 1, 30.0, 1, ProductionBones, ProductionCurves))).bAccepted);
+    TestEqual(TEXT("capacity has a stable refusal code"),
+        Result.ErrorCode, FString(TEXT("CACHE_PAYLOAD_TOO_LARGE")));
+    TestTrue(TEXT("the largest whole production cache fits"),
+        (Result = ProductionSession.HandleCommand(MakeCacheBeginCommand(
+            7, MaxProductionFrames, 30.0, 2, ProductionBones, ProductionCurves))).bAccepted);
+    ProductionSession.EndSession();
 
     // Atomic Ready then identity-matched playback.
     TestTrue(TEXT("complete upload becomes Ready"),
@@ -2850,7 +2543,7 @@ bool FMtoUCacheSessionTest::RunTest(const FString& Parameters)
     // Publication refusal must not advance applied evidence or complete.
     TSharedRef<FMtoUCacheSession> RefusingSession =
         MakeSession(Clock, Applied, ProgressPlays);
-    RefusingSession->SetPublish([](const FMtoUFrameMessage&) -> bool
+    RefusingSession->SetPublish([](TConstArrayView<uint8>) -> bool
     {
         return false;
     });
@@ -2915,9 +2608,9 @@ bool FMtoUCacheSegmentTest::RunTest(const FString& Parameters)
         {
             Session.SetClock([this]() { return Clock; });
             Session.BeginSession({1, 0, 7});
-            Session.SetPublish([this](const FMtoUFrameMessage& Frame) -> bool
+            Session.SetPublish([this](TConstArrayView<uint8> Frame) -> bool
             {
-                Applied.Add(static_cast<float>(Frame.Transforms[0].Translation.X));
+                Applied.Add(static_cast<float>(ReadCacheRoot(Frame).X));
                 return true;
             });
             Session.SetProgressSink([this](int32 PlayId, int32 AppliedFrames)
@@ -2931,7 +2624,7 @@ bool FMtoUCacheSegmentTest::RunTest(const FString& Parameters)
             for (int32 Index = 0; Index < FrameCount; ++Index)
             {
                 check(Session.HandleCommand(
-                    MakeCachedFrameCommand(Index, static_cast<float>(Index))).bAccepted);
+                    MakeCachedFrameCommand(Index, static_cast<float>(Index), UploadId, 7, 100)).bAccepted);
             }
             check(Session.HandleCommand(
                 MakeSimpleCacheCommand(FMtoUCacheCommand::EKind::End)).bAccepted);
@@ -3145,7 +2838,7 @@ bool FMtoUCacheNegativeSourceFrameTest::RunTest(const FString& Parameters)
     double Clock = 10.0;
     FMtoUCacheSession Session;
     Session.SetClock([&Clock]() { return Clock; });
-    Session.SetPublish([](const FMtoUFrameMessage&) { return true; });
+    Session.SetPublish([](TConstArrayView<uint8>) { return true; });
     Session.BeginSession({1, 0, 7});
 
     auto Upload = [this, &Session](int32 Start, int32 End, int32 UploadId)
@@ -3157,7 +2850,7 @@ bool FMtoUCacheNegativeSourceFrameTest::RunTest(const FString& Parameters)
         for (int32 Index = 0; Index <= End - Start; ++Index)
         {
             TestTrue(TEXT("negative range frame accepted"), Session.HandleCommand(
-                MakeCachedFrameCommand(Index, static_cast<float>(Start + Index))).bAccepted);
+                MakeCachedFrameCommand(Index, static_cast<float>(Start + Index), UploadId, 7, Start)).bAccepted);
         }
         TestTrue(TEXT("negative range ready"), Session.HandleCommand(
             MakeSimpleCacheCommand(FMtoUCacheCommand::EKind::End)).bAccepted);
@@ -3211,9 +2904,6 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUCacheTransitionTest,
 bool FMtoUCacheTransitionTest::RunTest(const FString& Parameters)
 {
     (void)Parameters;
-    // Expected: the rejection paths below log their refusal by design.
-    AddExpectedMessagePlain(TEXT("Rejected cache"), ELogVerbosity::Warning,
-        EAutomationExpectedMessageFlags::Contains, 0);
     // Expected: the missed-window cases log the stop they cause.
     AddExpectedMessagePlain(TEXT("Cached playback stopped without dropping frames"),
         ELogVerbosity::Warning,
@@ -3224,7 +2914,7 @@ bool FMtoUCacheTransitionTest::RunTest(const FString& Parameters)
     int32 Publications = 0;
     FMtoUCacheSession Session;
     Session.SetClock([&Clock]() { return Clock; });
-    Session.SetPublish([&Publications](const FMtoUFrameMessage&)
+    Session.SetPublish([&Publications](TConstArrayView<uint8>)
     {
         ++Publications;
         return true;
@@ -3235,7 +2925,7 @@ bool FMtoUCacheTransitionTest::RunTest(const FString& Parameters)
         const auto Receiving = Session.HandleCommand(MakeCacheBeginCommand(Revision, 1, 30.0, UploadId));
         TestTrue(TEXT("begin accepted"), Receiving.bAccepted);
         TestEqual(TEXT("begin reports expected frames"), Receiving.FrameCount, 1);
-        TestTrue(TEXT("frame accepted"), Session.HandleCommand(MakeCachedFrameCommand(0, 42.0f, 64)).bAccepted);
+        TestTrue(TEXT("frame accepted"), Session.HandleCommand(MakeCachedFrameCommand(0, 42.0f, UploadId, Revision)).bAccepted);
         const auto Ready = Session.HandleCommand(MakeSimpleCacheCommand(ECommand::End));
         TestEqual(TEXT("complete upload outcome"), Ready.Kind, EKind::Ready);
         TestEqual(TEXT("ready upload identity"), Ready.UploadId, UploadId);
@@ -3293,7 +2983,7 @@ bool FMtoUCacheTransitionTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("rejected begin carries incoming identity after reset"), RejectedBegin.UploadId, 2);
     TestFalse(TEXT("invalid cache command is rejected"), RejectedBegin.bAccepted);
     Session.HandleCommand(MakeCacheBeginCommand(7, 1, 30.0, 3));
-    const auto RejectedFrame = Session.HandleCommand(MakeCachedFrameCommand(-1, 42.0f, 64));
+    const auto RejectedFrame = Session.HandleCommand(MakeCachedFrameCommand(-1, 42.0f, 3));
     TestEqual(TEXT("rejected frame retains pre-reset upload identity"), RejectedFrame.UploadId, 3);
     TestFalse(TEXT("invalid cache command is rejected"), RejectedFrame.bAccepted);
     Session.HandleCommand(MakeCacheBeginCommand(7, 1, 30.0, 4));
@@ -3316,14 +3006,14 @@ bool FMtoUCacheTransitionTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("new session cancels old terminal work"), Session.Tick().Kind, EKind::None);
     TestEqual(TEXT("new session releases old frames"), Session.GetBufferedFrameCount(), 0);
     TestTrue(TEXT("new revision accepts fresh upload one"),
-        Session.HandleCommand(MakeCacheBeginCommand(8, 1, 30.0, 1)).bAccepted);
+        Session.HandleCommand(MakeCacheBeginCommand(8, 1, 30.0, 1, 2)).bAccepted);
     TestEqual(TEXT("new transform count is authoritative"),
-        Session.HandleCommand(MakeCachedFrameCommand(0, 42.0f, 64)).ErrorCode,
+        Session.HandleCommand(MakeCachedFrameCommand(0, 42.0f)).ErrorCode,
         FString(TEXT("CACHE_FRAME_CONTENTS_INVALID")));
     Session.BeginSession({1, 1, 9});
-    Session.HandleCommand(MakeCacheBeginCommand(9, 1, 30.0, 1));
+    Session.HandleCommand(MakeCacheBeginCommand(9, 1, 30.0, 1, 1, 1));
     TestEqual(TEXT("new curve count is authoritative"),
-        Session.HandleCommand(MakeCachedFrameCommand(0, 42.0f, 64)).ErrorCode,
+        Session.HandleCommand(MakeCachedFrameCommand(0, 42.0f)).ErrorCode,
         FString(TEXT("CACHE_FRAME_CONTENTS_INVALID")));
     Session.BeginSession({1, 0, 10});
     Upload(10, 1);
@@ -3541,7 +3231,7 @@ bool FMtoUInitValidationTest::RunTest(const FString& Parameters)
             Bones += TEXT(",");
         }
         Bones += FString::Printf(
-            TEXT("[\"bone_%d\",%d,[0,0,0,0,0,0,1,1,1,1]]"), Index, Index - 1);
+            TEXT("[\"bone_%d\",%d,%s]"), Index, Index - 1, *BindJson(FMatrix::Identity));
     }
     const FString Valid = FString::Printf(
         TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[%s],\"curves\":[\"Smile\"]}"), *Bones);
@@ -3551,7 +3241,7 @@ bool FMtoUInitValidationTest::RunTest(const FString& Parameters)
 
     TestTrue(TEXT("701 parent-first bones are accepted"), FMtoUProtocol::ParseInit(Utf8(Valid), Message, Error));
     TestEqual(TEXT("all bones are retained"), Message.Bones.Num(), 701);
-    TestEqual(TEXT("all bind transforms are retained"), Message.SourceBindLocalPose.Num(), 701);
+    TestEqual(TEXT("all bind transforms are retained"), Message.SourceBind.Num(), 701);
     TestTrue(TEXT("animation workflow is retained"), Message.Workflow == FMtoUWorkflows::Animation);
     TestTrue(TEXT("blendshape transmission is retained"), Message.bBlendshapesEnabled);
     TestFalse(TEXT("protocol version 2 is rejected"),
@@ -3560,7 +3250,7 @@ bool FMtoUInitValidationTest::RunTest(const FString& Parameters)
     ErrorCode.Reset();
     TestFalse(TEXT("protocol-v3 clients are rejected"),
         FMtoUProtocol::ParseInit(Utf8(
-            TEXT("{\"type\":\"init\",\"version\":3,\"bones\":[[\"root\",-1,[0,0,0,0,0,0,1,1,1,1]]],\"curves\":[]}")), Message, Error, &ErrorCode));
+            TEXT("{\"type\":\"init\",\"version\":3,\"bones\":[[\"root\",-1,{\"world\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}]],\"curves\":[]}")), Message, Error, &ErrorCode));
     TestEqual(TEXT("protocol-v3 clients report a version mismatch"), ErrorCode, FString(TEXT("PROTOCOL_VERSION_MISMATCH")));
     TestFalse(TEXT("version must have numeric JSON type"),
         FMtoUProtocol::ParseInit(Utf8(Valid.Replace(TEXT(MTOU_PROTOCOL_VERSION_FIELD), TEXT("\"version\":\"4\""))), Message, Error));
@@ -3583,23 +3273,23 @@ bool FMtoUInitValidationTest::RunTest(const FString& Parameters)
         TEXT("\"blendshapes_enabled\":true"), TEXT("\"blendshapes_enabled\":\"true\""))), Message, Error));
     TestTrue(TEXT("duplicate Maya short bone names are retained for Unreal remapping"),
         FMtoUProtocol::ParseInit(Utf8(
-        TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[[\"root\",-1,[0,0,0,0,0,0,1,1,1,1]],[\"root\",0,[0,0,0,0,0,0,1,1,1,1]]],\"curves\":[]}")), Message, Error));
+        TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[[\"root\",-1,{\"world\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}],[\"root\",0,{\"world\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}]],\"curves\":[]}")), Message, Error));
     TestFalse(TEXT("a second root is rejected"), FMtoUProtocol::ParseInit(Utf8(
-        TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[[\"root\",-1,[0,0,0,0,0,0,1,1,1,1]],[\"other\",-1,[0,0,0,0,0,0,1,1,1,1]]],\"curves\":[]}")), Message, Error));
+        TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[[\"root\",-1,{\"world\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}],[\"other\",-1,{\"world\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}]],\"curves\":[]}")), Message, Error));
     TestFalse(TEXT("parents must precede children"), FMtoUProtocol::ParseInit(Utf8(
-        TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[[\"root\",-1,[0,0,0,0,0,0,1,1,1,1]],[\"child\",1,[0,0,0,0,0,0,1,1,1,1]]],\"curves\":[]}")), Message, Error));
-    TestFalse(TEXT("bind-local transform is required"), FMtoUProtocol::ParseInit(Utf8(
+        TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[[\"root\",-1,{\"world\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}],[\"child\",1,{\"world\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}]],\"curves\":[]}")), Message, Error));
+    TestFalse(TEXT("raw bind record is required"), FMtoUProtocol::ParseInit(Utf8(
         TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[[\"root\",-1]],\"curves\":[]}")), Message, Error));
-    TestFalse(TEXT("bind-local quaternion must be normalized"), FMtoUProtocol::ParseInit(Utf8(
-        TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[[\"root\",-1,[0,0,0,0,0,0,2,1,1,1]]],\"curves\":[]}")), Message, Error));
-    TestFalse(TEXT("bind-local transform must be invertible"), FMtoUProtocol::ParseInit(Utf8(
-        TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[[\"root\",-1,[0,0,0,0,0,0,1,0,1,1]]],\"curves\":[]}")), Message, Error));
+    TestFalse(TEXT("bind world matrix must be affine"), FMtoUProtocol::ParseInit(Utf8(
+        TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[[\"root\",-1,{\"world\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,2]}]],\"curves\":[]}")), Message, Error));
+    TestTrue(TEXT("singular bind has a valid affine shape and is checked during binding"), FMtoUProtocol::ParseInit(Utf8(
+        TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[[\"root\",-1,{\"world\":[0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}]],\"curves\":[]}")), Message, Error));
 
     TestTrue(TEXT("tiny non-zero bind scale is accepted"), FMtoUProtocol::ParseInit(Utf8(
-        TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[[\"root\",-1,[0,0,0,0,0,0,1,1e-12,1e-12,1e-12]]],\"curves\":[]}")), Message, Error));
+        TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[[\"root\",-1,{\"world\":[1e-12,0,0,0,0,1e-12,0,0,0,0,1e-12,0,0,0,0,1]}]],\"curves\":[]}")), Message, Error));
 
     const FString MarkerJson =
-        TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[[\"@\",-1,[0,0,0,0,0,0,1,1,1,1]]],\"curves\":[]}");
+        TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[[\"@\",-1,{\"world\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}]],\"curves\":[]}");
     TArray<uint8> OverlongUtf8 = Utf8(MarkerJson);
     const int32 OverlongMarker = OverlongUtf8.Find(static_cast<uint8>('@'));
     OverlongUtf8[OverlongMarker] = 0xc0;
@@ -3616,46 +3306,31 @@ bool FMtoUInitValidationTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("invalid UTF-8 diagnostic is actionable"), Error.Contains(TEXT("UTF-8")));
 
     TestTrue(TEXT("valid multibyte UTF-8 names are accepted"), FMtoUProtocol::ParseInit(Utf8(
-        TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[[\"根\",-1,[0,0,0,0,0,0,1,1,1,1]]],\"curves\":[\"笑\"]}")), Message, Error));
+        TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[[\"根\",-1,{\"world\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}]],\"curves\":[\"笑\"]}")), Message, Error));
     TestTrue(TEXT("multibyte bone name is preserved"), Message.Bones[0].Name == FName(TEXT("根")));
     TestTrue(TEXT("multibyte curve name is preserved"), Message.Curves[0] == FName(TEXT("笑")));
 
     const FString OverlongName = FString::ChrN(NAME_SIZE, TEXT('x'));
     TestFalse(TEXT("overlong bone name is rejected before FName construction"), FMtoUProtocol::ParseInit(Utf8(
-        FString::Printf(TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[[\"root\",-1,[0,0,0,0,0,0,1,1,1,1]],[\"%s\",0,[0,0,0,0,0,0,1,1,1,1]]],\"curves\":[]}"),
+        FString::Printf(TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[[\"root\",-1,{\"world\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}],[\"%s\",0,{\"world\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}]],\"curves\":[]}"),
             *OverlongName)), Message, Error));
     TestTrue(TEXT("overlong bone diagnostic identifies the limit"), Error.Contains(TEXT("Bone 1"))
         && Error.Contains(TEXT("NAME_SIZE")));
     TestFalse(TEXT("embedded NUL bone name is rejected before truncation"), FMtoUProtocol::ParseInit(Utf8(
-        TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[[\"root\",-1,[0,0,0,0,0,0,1,1,1,1]],[\"bad\\u0000tail\",0,[0,0,0,0,0,0,1,1,1,1]]],\"curves\":[]}")),
+        TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[[\"root\",-1,{\"world\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}],[\"bad\\u0000tail\",0,{\"world\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}]],\"curves\":[]}")),
         Message, Error));
     TestTrue(TEXT("embedded NUL bone diagnostic is actionable"), Error.Contains(TEXT("Bone 1"))
         && Error.Contains(TEXT("U+0000")));
     TestFalse(TEXT("overlong curve name is rejected before FName construction"), FMtoUProtocol::ParseInit(Utf8(
-        FString::Printf(TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[[\"root\",-1,[0,0,0,0,0,0,1,1,1,1]]],\"curves\":[\"%s\"]}"),
+        FString::Printf(TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[[\"root\",-1,{\"world\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}]],\"curves\":[\"%s\"]}"),
             *OverlongName)), Message, Error));
     TestTrue(TEXT("overlong curve diagnostic identifies the limit"), Error.Contains(TEXT("Curve 0"))
         && Error.Contains(TEXT("NAME_SIZE")));
     TestFalse(TEXT("embedded NUL curve name is rejected before truncation"), FMtoUProtocol::ParseInit(Utf8(
-        TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[[\"root\",-1,[0,0,0,0,0,0,1,1,1,1]]],\"curves\":[\"bad\\u0000tail\"]}")),
+        TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[[\"root\",-1,{\"world\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}]],\"curves\":[\"bad\\u0000tail\"]}")),
         Message, Error));
     TestTrue(TEXT("embedded NUL curve diagnostic is actionable"), Error.Contains(TEXT("Curve 0"))
         && Error.Contains(TEXT("U+0000")));
-
-    FMtoUInitMessage Small;
-    Small.Bones = {{FName(TEXT("root")), INDEX_NONE}, {FName(TEXT("jaw")), 0}};
-    Small.Curves = {FName(TEXT("Smile")), FName(TEXT("Blink_R"))};
-    FLiveLinkStaticDataStruct StaticData = FMtoUProtocol::MakeStaticData(Small, {FName(TEXT("Smile"))});
-    const FLiveLinkSkeletonStaticData* Skeleton = StaticData.Cast<FLiveLinkSkeletonStaticData>();
-    TestNotNull(TEXT("native skeleton data is built"), Skeleton);
-    if (Skeleton)
-    {
-        TestEqual(TEXT("native bone count"), Skeleton->BoneNames.Num(), 2);
-        TestTrue(TEXT("native bone name"), Skeleton->BoneNames[1] == FName(TEXT("jaw")));
-        TestEqual(TEXT("native bone parent"), Skeleton->BoneParents[1], 0);
-        TestEqual(TEXT("native accepted curve count"), Skeleton->PropertyNames.Num(), 1);
-        TestTrue(TEXT("native accepted curve name"), Skeleton->PropertyNames[0] == FName(TEXT("Smile")));
-    }
 
     FMtoUFrameDecoder Decoder;
     TArray<uint8> ReplyPayload;
@@ -3711,113 +3386,93 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUFrameValidationTest,
 bool FMtoUFrameValidationTest::RunTest(const FString& Parameters)
 {
     (void)Parameters;
-    const FString Valid = TEXT(
-        "{\"type\":\"frame\",\"transforms\":[[1,2,3,0,0,0,1,1,1,1]],\"curves\":[0.5,0.25]}");
-    FMtoUFrameMessage Frame;
-    FString Error;
-    bool bStructural = false;
-
     FString RoutedType;
+    FString Error;
     TestTrue(TEXT("streaming type route skips nested values"), FMtoUProtocol::PeekType(Utf8(
-        TEXT("{\"metadata\":{\"type\":\"wrong\"},\"values\":[1,2,3],\"type\":\"cache_frame\"}")),
-        RoutedType,
-        Error));
-    TestEqual(TEXT("streaming type route reads the root field"),
-        RoutedType, FString(TEXT("cache_frame")));
+        TEXT("{\"metadata\":{\"type\":\"wrong\"},\"values\":[1,2,3],\"type\":\"cache_enter\"}")),
+        RoutedType, Error));
+    TestEqual(TEXT("streaming type route reads the root field"), RoutedType, FString(TEXT("cache_enter")));
+    TestFalse(TEXT("the retired JSON pose type is undefined"), FMtoUProtocol::IsDefinedMessageType(TEXT("frame")));
 
-    TestTrue(TEXT("valid frame parses"), FMtoUProtocol::ParseFrame(Utf8(Valid), Frame, Error));
-    TestTrue(TEXT("matching counts and finite values validate"),
-        FMtoUProtocol::ValidateFrame(Frame, 1, 2, Error, bStructural));
-    TestFalse(TEXT("valid frame is not structural"), bStructural);
-
-    TestFalse(TEXT("transform count mismatch is rejected"),
-        FMtoUProtocol::ValidateFrame(Frame, 2, 2, Error, bStructural));
-    TestTrue(TEXT("transform count mismatch is structural"), bStructural);
-    TestFalse(TEXT("curve count mismatch is rejected"),
-        FMtoUProtocol::ValidateFrame(Frame, 1, 1, Error, bStructural));
-    TestTrue(TEXT("curve count mismatch is structural"), bStructural);
-
-    int32 CacheIndex = INDEX_NONE;
-    FString CacheErrorCode;
-    FMtoUFrameMessage CacheFrame;
-    TestFalse(TEXT("cached transform count is rejected during parse"),
-        FMtoUProtocol::ParseCacheFrame(
-            Utf8(TEXT("{\"type\":\"cache_frame\",\"index\":0,\"transforms\":[[0,0,0,0,0,0,1,1,1,1],[0,0,0,0,0,0,1,1,1,1]],\"curves\":[0]}")),
-            1,
-            1,
-            CacheIndex,
-            CacheFrame,
-            Error,
-            &CacheErrorCode));
-    TestEqual(TEXT("cached transform mismatch keeps its stable code"),
-        CacheErrorCode, FString(TEXT("CACHE_FRAME_CONTENTS_INVALID")));
-    TestTrue(TEXT("cached transform mismatch allocates no parsed arrays"),
-        CacheFrame.Transforms.IsEmpty() && CacheFrame.Curves.IsEmpty());
-
-    TestFalse(TEXT("cached curve count is rejected during parse"),
-        FMtoUProtocol::ParseCacheFrame(
-            Utf8(TEXT("{\"type\":\"cache_frame\",\"index\":0,\"transforms\":[[0,0,0,0,0,0,1,1,1,1]],\"curves\":[0,1]}")),
-            1,
-            1,
-            CacheIndex,
-            CacheFrame,
-            Error,
-            &CacheErrorCode));
-    TestEqual(TEXT("cached curve mismatch keeps its stable code"),
-        CacheErrorCode, FString(TEXT("CACHE_FRAME_CONTENTS_INVALID")));
-    TestTrue(TEXT("cached curve mismatch allocates no parsed arrays"),
-        CacheFrame.Transforms.IsEmpty() && CacheFrame.Curves.IsEmpty());
-
-    FMtoUFrameMessage NonFinite;
-    TestTrue(TEXT("overflowing JSON number parses for frame validation"), FMtoUProtocol::ParseFrame(Utf8(
-        TEXT("{\"type\":\"frame\",\"transforms\":[[0,0,0,0,0,0,1,1,1,1]],\"curves\":[1e400]}")), NonFinite, Error));
-    TestFalse(TEXT("non-finite value is rejected"),
-        FMtoUProtocol::ValidateFrame(NonFinite, 1, 1, Error, bStructural));
-    TestFalse(TEXT("non-finite frame does not close the connection"), bStructural);
-    TestTrue(TEXT("non-finite diagnostic identifies curve"), Error.Contains(TEXT("curve 0")));
-
-    FMtoUFrameMessage FloatOverflow;
-    TestTrue(TEXT("finite double curve parses"), FMtoUProtocol::ParseFrame(Utf8(
-        TEXT("{\"type\":\"frame\",\"transforms\":[[0,0,0,0,0,0,1,1,1,1]],\"curves\":[1e40]}")),
-        FloatOverflow, Error));
-    TestTrue(TEXT("overflow fixture is finite as double"), FMath::IsFinite(FloatOverflow.Curves[0]));
-    TestFalse(TEXT("curve that overflows Live Link float is rejected"),
-        FMtoUProtocol::ValidateFrame(FloatOverflow, 1, 1, Error, bStructural));
-    TestFalse(TEXT("float narrowing overflow does not close the connection"), bStructural);
-    TestTrue(TEXT("float narrowing diagnostic identifies curve"), Error.Contains(TEXT("curve 0"))
-        && Error.Contains(TEXT("float")));
-
-    TestFalse(TEXT("each transform requires ten numbers"), FMtoUProtocol::ParseFrame(Utf8(
-        TEXT("{\"type\":\"frame\",\"transforms\":[[0,0,0]],\"curves\":[]}")), Frame, Error));
-    TestTrue(TEXT("zero quaternion has valid JSON shape"), FMtoUProtocol::ParseFrame(Utf8(
-        TEXT("{\"type\":\"frame\",\"transforms\":[[0,0,0,0,0,0,0,1,1,1]],\"curves\":[]}")), Frame, Error));
-    TestFalse(TEXT("zero quaternion is rejected"),
-        FMtoUProtocol::ValidateFrame(Frame, 1, 0, Error, bStructural));
-    TestTrue(TEXT("zero quaternion is structural"), bStructural);
-    TestTrue(TEXT("unnormalized quaternion has valid JSON shape"), FMtoUProtocol::ParseFrame(Utf8(
-        TEXT("{\"type\":\"frame\",\"transforms\":[[0,0,0,0,0,0,2,1,1,1]],\"curves\":[]}")), Frame, Error));
-    TestFalse(TEXT("unnormalized quaternion is rejected"),
-        FMtoUProtocol::ValidateFrame(Frame, 1, 0, Error, bStructural));
-    TestTrue(TEXT("unnormalized quaternion is structural"), bStructural);
-
-    FMtoUFrameMessage NativeFrame;
-    NativeFrame.Transforms = {{FVector(1.0, 2.0, 3.0), FQuat::Identity, FVector::OneVector}};
-    NativeFrame.Curves = {0.5, 0.25};
-    TestTrue(TEXT("native frame is validated before float narrowing"),
-        FMtoUProtocol::ValidateFrame(NativeFrame, 1, 2, Error, bStructural));
-    FLiveLinkFrameDataStruct FrameData = FMtoUProtocol::MakeFrameData(NativeFrame, {1});
-    const FLiveLinkAnimationFrameData* Animation = FrameData.Cast<FLiveLinkAnimationFrameData>();
-    TestNotNull(TEXT("native animation data is built"), Animation);
-    if (Animation)
+    FMatrix World = FMatrix::Identity;
+    World.SetOrigin(FVector(1.0, 3.0, 2.0));
+    FRow Row{0, 9, {World}, {0.5f, 0.25f}};
+    const FSample Sample{3, 2, 1, -3.25, 24000.0 / 1001.0};
+    const TArray<uint8> Wire = Realtime(Sample, MakeArrayView(&Row, 1));
+    const TConstArrayView<uint8> Payload = MakeArrayView(Wire).RightChop(8);
+    FMtoUPosePacket PacketLayout;
+    if (!TestTrue(TEXT("valid frame binary layout is recognized"),
+        MtoUPoseWire::Inspect(Payload, PacketLayout, Error)))
     {
-        TestEqual(TEXT("native transform count"), Animation->Transforms.Num(), 1);
-        TestTrue(TEXT("native translation"),
-            Animation->Transforms[0].GetTranslation().Equals(FVector(1.0, 2.0, 3.0)));
-        TestEqual(TEXT("only accepted curve is published"), Animation->PropertyValues.Num(), 1);
-        TestEqual(TEXT("accepted curve value"), Animation->PropertyValues[0], 0.25f);
-        TestTrue(TEXT("validated curve remains finite in Live Link data"),
-            FMath::IsFinite(Animation->PropertyValues[0]));
+        return false;
     }
+    TestTrue(TEXT("negative Maya subframe is exact"), PacketLayout.MayaFrame == Sample.MayaFrame);
+    TestTrue(TEXT("fractional Maya rate is exact"), PacketLayout.SceneFps == Sample.SceneFps);
+    FMtoUPoseRowIdentity ExpectedRow{0, 9, 1, 2};
+    FMtoUPoseIntake Intake;
+    Intake.SessionId = Sample.SessionId;
+    Intake.SetRevision = Sample.SetRevision;
+    Intake.SpaceRevision = Sample.SpaceRevision;
+    Intake.Objects = MakeArrayView(&ExpectedRow, 1);
+    FMtoUPoseRejection Rejection;
+    TestTrue(TEXT("matching counts and identity are admitted"),
+        MtoUPoseWire::ValidateIdentity(PacketLayout, Intake, Rejection));
+    ExpectedRow.BoneCount = 2;
+    TestFalse(TEXT("realtime bone count mismatch is rejected"),
+        MtoUPoseWire::ValidateIdentity(PacketLayout, Intake, Rejection));
+    TestTrue(TEXT("realtime bone count mismatch is structural"), Rejection.bClose);
+    ExpectedRow.BoneCount = 1;
+    ExpectedRow.CurveCount = 1;
+    TestFalse(TEXT("realtime curve count mismatch is rejected"),
+        MtoUPoseWire::ValidateIdentity(PacketLayout, Intake, Rejection));
+    TestTrue(TEXT("realtime curve count mismatch is structural"), Rejection.bClose);
+    TestFalse(TEXT("a truncated matrix packet is rejected before admission"),
+        MtoUPoseWire::Inspect(Payload.LeftChop(7), PacketLayout, Error));
+
+    Intake.bCacheNegotiated = true;
+    FMtoUPoseCacheIntake Cache;
+    Cache.UploadId = 8;
+    Cache.FrameCount = 1;
+    Cache.StartFrame = -3;
+    Cache.SceneFps = Sample.SceneFps;
+    const TArray<uint8> CacheBytes = CachePayload({3, 2, 1, -3, Sample.SceneFps}, Row, 8, 0);
+    Cache.PayloadSize = CacheBytes.Num();
+    Intake.Cache = &Cache;
+    if (!TestTrue(TEXT("cache layout is recognized"), MtoUPoseWire::Inspect(CacheBytes, PacketLayout, Error)))
+    {
+        return false;
+    }
+    for (const FMtoUPoseRowIdentity& Wrong : {FMtoUPoseRowIdentity{0, 9, 2, 2}, {0, 9, 1, 1}})
+    {
+        ExpectedRow = Wrong;
+        TestFalse(TEXT("cached bone or curve count mismatch is rejected at admission"),
+            MtoUPoseWire::ValidateIdentity(PacketLayout, Intake, Rejection));
+        TestEqual(TEXT("cached count mismatch keeps the stable code"),
+            FString(Rejection.Code), FString(TEXT("CACHE_FRAME_CONTENTS_INVALID")));
+        TestTrue(TEXT("cached count mismatch discards the upload and keeps the connection"),
+            Rejection.bDiscardUpload && !Rejection.bClose);
+    }
+    ExpectedRow = {0, 9, 1, 2};
+    FMtoUDecodedPose Pose;
+    if (!TestTrue(TEXT("the binary pose decodes"),
+        MtoUPoseWire::Inspect(Payload, PacketLayout, Error)
+        && MtoUPoseWire::Decode(Payload, PacketLayout, Pose, Rejection)))
+    {
+        return false;
+    }
+    TestEqual(TEXT("raw Maya translation keeps its three axes"),
+        Pose.Rows[0].Worlds[0].GetOrigin(), FVector(1.0, 3.0, 2.0));
+    TestEqual(TEXT("decoded curve keeps its weight"), Pose.Rows[0].Curves[1], 0.25f);
+
+    Row.Curves[0] = std::numeric_limits<float>::infinity();
+    const TArray<uint8> InfiniteWire = Realtime(Sample, MakeArrayView(&Row, 1));
+    const TConstArrayView<uint8> Infinite = MakeArrayView(InfiniteWire).RightChop(8);
+    TestTrue(TEXT("non-finite curve still has a recognizable layout"),
+        MtoUPoseWire::Inspect(Infinite, PacketLayout, Error));
+    TestFalse(TEXT("non-finite curve is dropped"),
+        MtoUPoseWire::Decode(Infinite, PacketLayout, Pose, Rejection));
+    TestFalse(TEXT("non-finite frame keeps the connection open"), Rejection.bClose);
+    TestTrue(TEXT("non-finite diagnostic names the curve index"), Rejection.Detail.Contains(TEXT("curve 0")));
     return true;
 }
 
@@ -3836,30 +3491,16 @@ bool FMtoUBindPoseInvariantTest::RunTest(const FString& Parameters)
         FTransform(FRotator(0.0, -10.0, 0.0), FVector(2.0, 0.0, 0.0)),
         FTransform(FRotator(-20.0, 5.0, 0.0), FVector(0.0, 12.0, 0.0)),
     };
-    FMtoUFrameMessage SourceBindFrame;
-    for (const FTransform& Transform : SourceBindLocalPose)
-    {
-        SourceBindFrame.Transforms.Add({
-            Transform.GetTranslation(), Transform.GetRotation(), Transform.GetScale3D()});
-    }
-
-    FLiveLinkFrameDataStruct FrameData;
-    FString Error;
-    TestTrue(TEXT("a valid bind pose retargets"), FMtoUProtocol::MakeRetargetedFrameData(
-        SourceBindFrame, {}, SourceBindLocalPose, TargetRefLocalPose, {INDEX_NONE, 0},
-        FrameData, Error, EMtoUCharacterSpace::BindingOrigin));
-    const FLiveLinkAnimationFrameData* Animation = FrameData.Cast<FLiveLinkAnimationFrameData>();
-    TestNotNull(TEXT("retargeted animation data is built"), Animation);
-    if (!Animation)
+    const TArray<FTransform> Pose = RetargetPose(
+        SourceBindLocalPose, SourceBindLocalPose, TargetRefLocalPose, {INDEX_NONE, 0});
+    if (!TestEqual(TEXT("retargeted transform count"), Pose.Num(), 2))
     {
         return false;
     }
-    TestEqual(TEXT("retargeted transform count"), Animation->Transforms.Num(), 2);
     for (int32 Index = 0; Index < TargetRefLocalPose.Num(); ++Index)
     {
-        TestTrue(
-            *FString::Printf(TEXT("source bind bone %d maps to target reference pose"), Index),
-            Animation->Transforms[Index].Equals(TargetRefLocalPose[Index]));
+        TestTrue(*FString::Printf(TEXT("source bind bone %d maps to target reference pose"), Index),
+            Pose[Index].Equals(TargetRefLocalPose[Index]));
     }
     return true;
 }
@@ -4025,7 +3666,11 @@ bool FMtoUTinyScaleRetargetingTest::RunTest(const FString& Parameters)
     (void)Parameters;
     for (double Size : {1.e-3, 1.e-12, -1.e-12})
     {
-        const FTransform Tiny(FRotator(12.0, 25.0, -8.0), FVector(2.0, 3.0, 4.0), FVector(Size));
+        // The frozen Maya corpus separately checks its gimbal convention at
+        // sub-threshold scales. Use an X-axis turn here to pin visible orientation
+        // under reflection as well as the non-zero scale through retargeting.
+        const FTransform Tiny(FQuat(FVector::XAxisVector, UE_PI / 9.0),
+            FVector(2.0, 3.0, 4.0), FVector(FMath::Abs(Size), Size, FMath::Abs(Size)));
         const FTransform Child(FQuat::Identity, FVector(1.0, 0.0, 0.0));
         const TArray<FTransform> Bind = {FTransform::Identity, Child};
         const TArray<int32> Parents = {INDEX_NONE, 0};
@@ -4039,7 +3684,15 @@ bool FMtoUTinyScaleRetargetingTest::RunTest(const FString& Parameters)
                 FMath::Abs(FMath::Abs(Output[0].GetScale3D()[Axis] / Size) - 1.0) < 1.e-6);
         }
         TestTrue(TEXT("tiny parent rotation and translation survive"),
-            Output[0].ToMatrixWithScale().Equals(Tiny.ToMatrixWithScale(), 1.e-15));
+            Output[0].GetTranslation().Equals(Tiny.GetTranslation(), 1.e-9));
+        const FMatrix NormalizedOutput = Output[0].ToMatrixWithScale().ApplyScale(1.0 / FMath::Abs(Size));
+        const FMatrix NormalizedInput = Tiny.ToMatrixWithScale().ApplyScale(1.0 / FMath::Abs(Size));
+        for (int32 Axis = 0; Axis < 3; ++Axis)
+        {
+            TestTrue(TEXT("tiny parent matrix keeps the orientation and sign of every axis"),
+                NormalizedOutput.GetScaledAxis(static_cast<EAxis::Type>(Axis + 1)).Equals(
+                    NormalizedInput.GetScaledAxis(static_cast<EAxis::Type>(Axis + 1)), 1.e-6));
+        }
         TestTrue(TEXT("child scale remains one"), Output[1].GetScale3D().Equals(FVector::OneVector, 1.e-3));
         const TArray<FTransform> BindOutput = RetargetPose({Tiny, Child}, {Tiny, Child}, Bind, Parents);
         TestTrue(TEXT("tiny bind component inverse restores reference"), BindOutput.Num() == 2
@@ -4075,17 +3728,20 @@ bool FMtoUSingularRetargetTransformTest::RunTest(const FString& Parameters)
         Modified[Bone].SetScale3D(Scale);
         return Modified;
     };
+    FMtoUPoseMathFailure Failure;
     const auto RetargetAttempt = [&](
         const TArray<FTransform>& CurrentPose,
         const TArray<FTransform>& BindPose,
         const TArray<FTransform>& RefPose,
         FString& OutError)
     {
-        FLiveLinkFrameDataStruct FrameData;
-        const bool bBuilt = FMtoUProtocol::MakeRetargetedFrameData(
-            FrameFromPose(CurrentPose), {}, BindPose, RefPose, Parents, FrameData, OutError, EMtoUCharacterSpace::BindingOrigin);
-        TestNull(TEXT("a rejected pose publishes no frame data"),
-            bBuilt ? nullptr : FrameData.Cast<FLiveLinkAnimationFrameData>());
+        FMtoUTargetPose Pose;
+        const bool bBuilt = EvaluateRetargetedPose(
+            CurrentPose, BindPose, RefPose, Parents, Pose, OutError, EMtoUCharacterSpace::BindingOrigin, {}, &Failure);
+        if (!bBuilt)
+        {
+            TestTrue(TEXT("a rejected pose produces no display data"), Pose.Locals.IsEmpty());
+        }
         return bBuilt;
     };
 
@@ -4097,17 +3753,17 @@ bool FMtoUSingularRetargetTransformTest::RunTest(const FString& Parameters)
     TestFalse(TEXT("a zero-scale source current parent is rejected"),
         RetargetAttempt(WithScale(Current, 0, FVector(0.0, 1.0, 1.0)), SourceBind, TargetRef, Error));
     TestTrue(TEXT("the source current rejection names the bone and matrix set"),
-        Error.Contains(TEXT("Bone 0")) && Error.Contains(TEXT("source current")));
+        Failure.Error == EMtoUPoseMathError::Singular && Failure.BoneIndex == 1 && Failure.ParentIndex == 0);
 
     TestFalse(TEXT("a zero-scale source current leaf is rejected"),
-        RetargetAttempt(WithScale(Current, 1, FVector(1.0, 1.0, 0.0)), SourceBind, TargetRef, Error));
+        RetargetAttempt(WithScale(Current, 1, FVector::ZeroVector), SourceBind, TargetRef, Error));
     TestTrue(TEXT("the source current leaf rejection names the bone"),
-        Error.Contains(TEXT("Bone 1")) && Error.Contains(TEXT("source current")));
+        Failure.Error == EMtoUPoseMathError::Singular && Failure.BoneIndex == 1);
 
     TestFalse(TEXT("a zero-scale source bind transform is rejected"),
         RetargetAttempt(Current, WithScale(SourceBind, 0, FVector(0.0, 0.0, 0.0)), TargetRef, Error));
     TestTrue(TEXT("the bind rejection names the bone and matrix set"),
-        Error.Contains(TEXT("Bone 0")) && Error.Contains(TEXT("source bind")));
+        Failure.Error == EMtoUPoseMathError::Singular && Failure.BoneIndex == 0);
 
     TestFalse(TEXT("a zero-scale target reference transform is rejected"),
         RetargetAttempt(Current, SourceBind, WithScale(TargetRef, 0, FVector(1.0, 0.0, 1.0)), Error));
@@ -4659,23 +4315,13 @@ bool FMtoUWorldOffsetTest::RunTest(const FString& Parameters)
     AMtoULiveLinkActor* Actor = World->SpawnActor<AMtoULiveLinkActor>(
         AMtoULiveLinkActor::StaticClass(), PlacedTransform);
     TestNotNull(TEXT("binding actor is spawned"), Actor);
-    if (Actor)
-    {
-        TestTrue(TEXT("Live Link animation updates continuously in the editor"),
-            Actor->GetSkeletalMeshComponent()->GetUpdateAnimationInEditor());
-    }
+    TestTrue(TEXT("a newly placed actor has no active streaming display"), Actor && !Actor->IsPoseDisplayActive());
 
     const FTransform StreamedRoot(FRotator(5.0, 15.0, 25.0), FVector(7.0, 8.0, 9.0));
-    FMtoUFrameMessage Frame;
-    Frame.Transforms = {{StreamedRoot.GetTranslation(), StreamedRoot.GetRotation(), StreamedRoot.GetScale3D()}};
-    const FLiveLinkFrameDataStruct FrameData = FMtoUProtocol::MakeFrameData(Frame, {});
-    const FLiveLinkAnimationFrameData* AnimationData = FrameData.Cast<FLiveLinkAnimationFrameData>();
-    TestNotNull(TEXT("animation frame is built"), AnimationData);
-    if (AnimationData)
-    {
-        TestTrue(TEXT("Root motion stays in Live Link frame"),
-            AnimationData->Transforms[0].Equals(StreamedRoot));
-    }
+    const TArray<FTransform> Pose = RetargetPose({StreamedRoot}, {FTransform::Identity},
+        {FTransform::Identity}, {INDEX_NONE});
+    TestTrue(TEXT("root motion remains in the displayed pose"),
+        Pose.Num() == 1 && Pose[0].Equals(StreamedRoot));
     if (Actor)
     {
         TestTrue(TEXT("Actor placement is unchanged"),
@@ -4707,8 +4353,8 @@ bool FMtoUSourceShutdownTest::RunTest(const FString& Parameters)
 
     Source->StopListener();
     Source->StopListener();
-    TestTrue(TEXT("shutdown request remains idempotent"), Source->RequestSourceShutdown());
-    TestFalse(TEXT("stopped source is no longer valid"), Source->IsSourceStillValid());
+    TestTrue(TEXT("listener remains stopped after a second shutdown"),
+        Source->GetPanelSessionView().ListenerState == EMtoUListenerState::Stopped);
 
     FSocket* Replacement = Port > 0
         ? BindLoopback(*SocketSubsystem, static_cast<uint16>(Port), true)
@@ -4738,15 +4384,6 @@ bool FMtoUSourceSocketFlowTest::RunTest(const FString& Parameters)
     {
         return false;
     }
-    IModularFeatures& Features = IModularFeatures::Get();
-    TestTrue(TEXT("Live Link client feature is available"),
-        Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName));
-    if (!Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName))
-    {
-        return false;
-    }
-    ILiveLinkClient& LiveLinkClient =
-        Features.GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
 
     FSocket* Reservation = BindLoopback(*SocketSubsystem, 0, true);
     TestNotNull(TEXT("test port can be reserved"), Reservation);
@@ -4771,18 +4408,12 @@ bool FMtoUSourceSocketFlowTest::RunTest(const FString& Parameters)
     TestNotNull(TEXT("placed binding actor is created"), Actor);
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    const FGuid SourceGuid = LiveLinkClient.AddSource(Source);
-    TestTrue(TEXT("Live Link source receives a guid"), SourceGuid.IsValid());
     TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
 
     AMtoULiveLinkActor* ExtraActor = World ? AddBoundActor(*World) : nullptr;
     TestNotNull(TEXT("second binding actor fixture is created"), ExtraActor);
     FSocket* MultipleActorClient = ConnectGreetedLoopback(*SocketSubsystem, Port);
     TestNotNull(TEXT("multiple-actor validation client connects"), MultipleActorClient);
-    const TArray<uint8> MultipleActorInit = Packet(
-        TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[[\"Bone01\",-1,[0,0,0,0,0,0,1,1,1,1]],[\"Bone02\",0,[0,0,0,0,0,0,1,1,1,1]]],\"curves\":[]}"));
-    TestTrue(TEXT("multiple-actor init is sent"), MultipleActorClient
-        && SendBytes(*MultipleActorClient, MultipleActorInit.GetData(), MultipleActorInit.Num()));
     TArray<uint8> Payload;
     TestTrue(TEXT("multiple actors produce a framed rejection"),
         MultipleActorClient && ReceivePacket(
@@ -4806,31 +4437,31 @@ bool FMtoUSourceSocketFlowTest::RunTest(const FString& Parameters)
     const FReferenceSkeleton* TestSkeleton = TestMesh ? &TestMesh->GetRefSkeleton() : nullptr;
     TestTrue(TEXT("test mesh has the two streamed bones"),
         TestSkeleton && TestSkeleton->GetNum() >= 2);
-    const FString RootBoneName = TestSkeleton && TestSkeleton->GetNum() >= 1
-        ? TestSkeleton->GetBoneName(0).ToString()
-        : TEXT("Bone01");
-    const FString ChildBoneName = TestSkeleton && TestSkeleton->GetNum() >= 2
-        ? TestSkeleton->GetBoneName(1).ToString()
-        : TEXT("Bone02");
-    const FString RootBind = TestSkeleton && TestSkeleton->GetNum() >= 1
-        ? TransformJson(TestSkeleton->GetRefBonePose()[0])
-        : TEXT("[0,0,0,0,0,0,1,1,1,1]");
-    const FString ChildBind = TestSkeleton && TestSkeleton->GetNum() >= 2
-        ? TransformJson(TestSkeleton->GetRefBonePose()[1])
-        : TEXT("[0,0,0,0,0,0,1,1,1,1]");
-    const TArray<uint8> Init = Packet(FString::Printf(
-        TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[[\"%s\",-1,%s],[\"%s\",0,%s]],\"curves\":[\"Missing\"]}"),
-        *RootBoneName,
-        *RootBind,
-        *ChildBoneName,
-        *ChildBind));
-    if (Primary)
+    if (!TestSkeleton || TestSkeleton->GetNum() != 2)
     {
-        TestTrue(TEXT("partial init prefix is sent"), SendBytes(*Primary, Init.GetData(), 3));
-        FPlatformProcess::Sleep(0.02f);
-        TestTrue(TEXT("remaining init bytes are sent"),
-            SendBytes(*Primary, Init.GetData() + 3, Init.Num() - 3));
+        DestroySocket(*SocketSubsystem, Primary);
+        Source->StopListener();
+        World->DestroyWorld(false);
+        GEngine->DestroyWorldContext(World);
+        return false;
     }
+    const FString Bones = ReferenceSkeletonBonesJson(*TestSkeleton);
+    const TArray<uint8> Init = Packet(FString::Printf(
+        TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[%s],\"curves\":[\"Missing\"]}"),
+        *Bones));
+    if (!TestTrue(TEXT("greeting acknowledgement arrives before the fragmented init"),
+        Primary && FinishGreeting(*Primary, *Source)))
+    {
+        DestroySocket(*SocketSubsystem, Primary);
+        Source->StopListener();
+        World->DestroyWorld(false);
+        GEngine->DestroyWorldContext(World);
+        return false;
+    }
+    TestTrue(TEXT("partial init prefix is sent"), SendBytes(*Primary, Init.GetData(), 3));
+    FPlatformProcess::Sleep(0.02f);
+    TestTrue(TEXT("remaining init bytes are sent"),
+        SendBytes(*Primary, Init.GetData() + 3, Init.Num() - 3));
 
     Payload.Reset();
     TestTrue(TEXT("partial init produces ready response"), Primary && ReceivePacket(
@@ -4863,144 +4494,90 @@ bool FMtoUSourceSocketFlowTest::RunTest(const FString& Parameters)
             && AfterSecondary.LastDiagnostic.SessionId == BeforeSecondary.LastDiagnostic.SessionId
             && AfterSecondary.DiagnosticRevision > BeforeSecondary.DiagnosticRevision);
 
-    const FLiveLinkSubjectKey SubjectKey(SourceGuid, FName(TEXT("MtoU_Character")));
-    const TArray<uint8> ReferencePoseFrame = Packet(FString::Printf(
-        TEXT("{\"type\":\"frame\",\"transforms\":[%s,%s],\"curves\":[0]}"),
-        *RootBind,
-        *ChildBind));
-    TestTrue(TEXT("target reference-pose diagnostic frame is sent"),
-        Primary && SendBytes(
-            *Primary, ReferencePoseFrame.GetData(), ReferencePoseFrame.Num()));
-    FLiveLinkSubjectFrameData ReferenceEvaluatedFrame;
-    const bool bReferenceEvaluated = PollUntil([&]()
+    const uint32 SessionId = static_cast<uint32>(BeforeSecondary.PrimarySessionId);
+    const auto MakeRow = [&](const TArray<FTransform>& Locals, float Curve)
     {
-        Source->Update();
-        LiveLinkClient.ForceTick();
-        if (!LiveLinkClient.EvaluateFrameFromSource_AnyThread(
-                SubjectKey, ULiveLinkAnimationRole::StaticClass(), ReferenceEvaluatedFrame))
+        return FRow{0, 9, MayaWorlds(Locals, {INDEX_NONE, 0}), {Curve}};
+    };
+    const auto LocalsAt = [&](const FVector& Root)
+    {
+        TArray<FTransform> Locals = TestSkeleton->GetRefBonePose();
+        Locals[0].SetTranslation(Root);
+        return Locals;
+    };
+    const auto Send = [&](const TArray<uint8>& Bytes)
+    {
+        return Primary && SendBytes(*Primary, Bytes.GetData(), Bytes.Num());
+    };
+    const auto SendLive = [&](const FRow& Row, double FrameNumber)
+    {
+        return Send(Realtime({SessionId, 1, 1, FrameNumber, 24000.0 / 1001.0}, MakeArrayView(&Row, 1)));
+    };
+    const auto Pump = [&]() { Source->Update(); TickPoseWorld(World); };
+    const auto Sample = [&]() { return Source->GetLastDisplayedSampleForTest(TEXT("character")); };
+    USkeletalMeshComponent* Component = Actor->GetSkeletalMeshComponent();
+    const auto Root = [&]()
+    {
+        const TArray<FTransform>& Poses = Component->GetComponentSpaceTransforms();
+        return Poses.Num() == 2 ? Poses[0].GetTranslation() : FVector::ZeroVector;
+    };
+    const auto Displays = [&](double FrameNumber, const FVector& Expected)
+    {
+        return PollUntil([&]()
         {
-            return false;
-        }
-        const FLiveLinkAnimationFrameData* Animation =
-            ReferenceEvaluatedFrame.FrameData.Cast<FLiveLinkAnimationFrameData>();
-        return Animation && Animation->Transforms.Num() == 2;
-    });
-    TestTrue(TEXT("target reference-pose frame reaches Live Link"), bReferenceEvaluated);
-    if (bReferenceEvaluated && TestSkeleton)
+            Pump();
+            const FMtoUAppliedDisplayGroup* Applied = Sample();
+            return Applied && Applied->Group.SampleTime == FrameNumber && Root().Equals(Expected);
+        });
+    };
+    const TArray<FTransform>& Reference = TestSkeleton->GetRefBonePose();
+    TestTrue(TEXT("target reference-pose diagnostic frame is sent"), SendLive(MakeRow(Reference, 0), -2.25));
+    if (TestTrue(TEXT("target reference-pose frame reaches the component"),
+        Displays(-2.25, Reference[0].GetTranslation())))
     {
-        const FLiveLinkAnimationFrameData* Animation =
-            ReferenceEvaluatedFrame.FrameData.Cast<FLiveLinkAnimationFrameData>();
-        TestTrue(TEXT("target reference-pose root remains undistorted"),
-            Animation->Transforms[0].Equals(TestSkeleton->GetRefBonePose()[0], 1.0e-3f));
+        const TArray<FTransform>& Displayed = Component->GetComponentSpaceTransforms();
+        TestTrue(TEXT("target reference-pose root remains undistorted"), Displayed[0].Equals(Reference[0], 1.e-3));
         TestTrue(TEXT("target reference-pose child remains undistorted"),
-            Animation->Transforms[1].Equals(TestSkeleton->GetRefBonePose()[1], 1.0e-3f));
+            Displayed[1].GetRelativeTransform(Displayed[0]).Equals(Reference[1], 1.e-3));
+        TestTrue(TEXT("the displayed sample keeps the fractional Maya rate"),
+            Sample()->Group.SceneFps == 24000.0 / 1001.0);
     }
-
-    const TArray<uint8> NonFinite = Packet(
-        TEXT("{\"type\":\"frame\",\"transforms\":[[0,0,0,0,0,0,1,1,1,1],[0,0,0,0,0,0,1,1,1,1]],\"curves\":[1e400]}"));
-    const TArray<uint8> Valid = Packet(
-        TEXT("{\"type\":\"frame\",\"transforms\":[[1,2,3,0,0,0,1,1,1,1],[0,0,0,0,0,0,1,1,1,1]],\"curves\":[0.5]}"));
-    TArray<uint8> Combined = NonFinite;
-    Combined.Append(Valid);
-    AddExpectedError(TEXT("Dropped frame: Non-finite curve 0."),
-        EAutomationExpectedErrorFlags::Contains, 1);
-    TestTrue(TEXT("combined invalid and valid frame packets are sent"),
-        Primary && SendBytes(*Primary, Combined.GetData(), Combined.Num()));
-
-    FLiveLinkSubjectFrameData EvaluatedFrame;
-    const bool bEvaluated = PollUntil([&]()
+    TestTrue(TEXT("non-finite binary frame is sent"),
+        SendLive(MakeRow(LocalsAt(FVector(999)), std::numeric_limits<float>::infinity()), -1.25));
+    TestTrue(TEXT("the invalid frame leaves a diagnostic"), PollUntil([&]()
     {
-        Source->Update();
-        LiveLinkClient.ForceTick();
-        if (!LiveLinkClient.EvaluateFrameFromSource_AnyThread(
-                SubjectKey, ULiveLinkAnimationRole::StaticClass(), EvaluatedFrame))
-        {
-            return false;
-        }
-        const FLiveLinkAnimationFrameData* Animation =
-            EvaluatedFrame.FrameData.Cast<FLiveLinkAnimationFrameData>();
-        return Animation
-            && Animation->Transforms.IsValidIndex(0)
-            && Animation->Transforms[0].GetTranslation().Equals(FVector(1.0, 2.0, 3.0));
-    });
-    TestTrue(TEXT("following valid frame is evaluated after the non-finite frame"), bEvaluated);
+        Pump();
+        return Source->GetPanelSessionView().LastDiagnostic.Code == TEXT("FRAME_DROPPED");
+    }));
+    TestTrue(TEXT("the invalid frame leaves the preceding display intact"),
+        Sample() && Sample()->Group.SampleTime == -2.25 && Root().Equals(Reference[0].GetTranslation()));
+    TestTrue(TEXT("valid frame follows the dropped frame"), SendLive(MakeRow(LocalsAt(FVector(1, 2, 3)), 0.5f), -0.25));
+    TestTrue(TEXT("following valid frame is displayed"), Displays(-0.25, FVector(1, 2, 3)));
     const FMtoUPanelSessionView AfterDrop = Source->GetPanelSessionView();
-    TestTrue(TEXT("the primary frame drop still updates the main diagnostic after a secondary refusal"),
+    TestTrue(TEXT("the primary frame drop updates its diagnostic after a second client refusal"),
         AfterDrop.bConnected && AfterDrop.LastDiagnostic.Code == TEXT("FRAME_DROPPED")
             && AfterDrop.LastDiagnostic.SessionId == AfterSecondary.PrimarySessionId
             && AfterDrop.LastConnectionRefusal.Code == TEXT("SECOND_CLIENT_REJECTED")
             && AfterDrop.LastConnectionRefusal.SessionId == AfterSecondary.LastConnectionRefusal.SessionId);
-    if (bEvaluated)
-    {
-        const FLiveLinkAnimationFrameData* Animation =
-            EvaluatedFrame.FrameData.Cast<FLiveLinkAnimationFrameData>();
-        TestTrue(TEXT("following valid frame keeps the transmitted root translation"),
-            Animation->Transforms[0].GetTranslation().Equals(FVector(1.0, 2.0, 3.0)));
-    }
-
-    USkeletalMeshComponent* SkeletalMeshComponent =
-        Actor ? Actor->GetSkeletalMeshComponent() : nullptr;
-    TestNotNull(TEXT("binding actor exposes its skeletal mesh component"), SkeletalMeshComponent);
-    TestTrue(TEXT("editor skeletal mesh component tick is enabled"),
-        SkeletalMeshComponent && SkeletalMeshComponent->IsComponentTickEnabled());
-    TestTrue(TEXT("editor skeletal mesh component is registered"),
-        SkeletalMeshComponent && SkeletalMeshComponent->IsRegistered());
-    TestTrue(TEXT("editor world actors are initialized"),
-        World && World->AreActorsInitialized());
-    ULiveLinkInstance* LiveLinkInstance = SkeletalMeshComponent
-        ? Cast<ULiveLinkInstance>(SkeletalMeshComponent->GetAnimInstance())
-        : nullptr;
-    TestNotNull(TEXT("binding actor owns a Live Link animation instance"), LiveLinkInstance);
-    TestTrue(TEXT("Live Link animation evaluation is enabled"),
-        LiveLinkInstance && LiveLinkInstance->GetEnableLiveLinkEvaluation());
-
-    const TArray<uint8> NextValid = Packet(
-        TEXT("{\"type\":\"frame\",\"transforms\":[[11,12,13,0,0,0,1,1,1,1],[0,0,0,0,0,0,1,1,1,1]],\"curves\":[0.75]}"));
-    TestTrue(TEXT("next editor animation frame is sent"),
-        Primary && SendBytes(*Primary, NextValid.GetData(), NextValid.Num()));
-    bool bSecondFrameEvaluated = false;
-    bool bSubjectEvaluatedAfterSecondSend = false;
-    FVector LastCachedRoot = FVector::ZeroVector;
-    PollUntil([&]()
-    {
-        Source->Update();
-        LiveLinkClient.ForceTick();
-        FLiveLinkSubjectFrameData SecondFrame;
-        if (LiveLinkClient.EvaluateFrameFromSource_AnyThread(
-                SubjectKey, ULiveLinkAnimationRole::StaticClass(), SecondFrame))
-        {
-            if (const FLiveLinkAnimationFrameData* Animation =
-                    SecondFrame.FrameData.Cast<FLiveLinkAnimationFrameData>())
-            {
-                if (Animation->Transforms.IsValidIndex(0))
-                {
-                    bSubjectEvaluatedAfterSecondSend = true;
-                    LastCachedRoot = Animation->Transforms[0].GetTranslation();
-                    bSecondFrameEvaluated = LastCachedRoot.Equals(FVector(11.0, 12.0, 13.0));
-                }
-            }
-        }
-        return bSecondFrameEvaluated;
-    });
-    TestTrue(TEXT("Live Link subject remains evaluable after the second send"),
-        bSubjectEvaluatedAfterSecondSend);
-    if (!bSecondFrameEvaluated)
-    {
-        AddError(FString::Printf(
-            TEXT("Expected second cached root (11, 12, 13), got %s."),
-            *LastCachedRoot.ToString()));
-    }
-    TestTrue(TEXT("second frame reaches the Live Link subject cache"), bSecondFrameEvaluated);
+    TestTrue(TEXT("registered editor component is driven by the pose display"),
+        Component->IsRegistered() && Actor->IsPoseDisplayActive());
+    TestTrue(TEXT("editor world actors are initialized"), World->AreActorsInitialized());
+    TestTrue(TEXT("next editor animation frame is sent"), SendLive(MakeRow(LocalsAt(FVector(11, 12, 13)), 0.75f), 0.25));
+    TestTrue(TEXT("the second frame reaches the actual component"), Displays(0.25, FVector(11, 12, 13)));
 
     // Cached Playback round trip on the same negotiated connection: enter,
     // upload a complete cache with identity and authoritative revision,
     // receive identity-matched Ready, then let Unreal apply every frame
     // locally exactly once in order while Maya sends no animation data.
-    FLiveLinkSubjectFrameData CachedEvaluated;
     auto SendLine = [&](const FString& Text)
     {
         const TArray<uint8> Bytes = Packet(Text);
         return Primary && SendBytes(*Primary, Bytes.GetData(), Bytes.Num());
+    };
+    const auto CacheFrame = [&](uint32 Upload, int32 FrameIndex, int32 Start, const FVector& Position)
+    {
+        return Cache({SessionId, 1, 1, double(Start + FrameIndex), 30},
+            MakeRow(LocalsAt(Position), 0.0f), Upload, static_cast<uint32>(FrameIndex));
     };
     TestTrue(TEXT("cache entry is sent"),
         SendLine(TEXT("{\"type\":\"cache_enter\"}")));
@@ -5008,11 +4585,11 @@ bool FMtoUSourceSocketFlowTest::RunTest(const FString& Parameters)
     Source->Update();
     TestTrue(TEXT("cache entry retains updates"), Source->GetTimeControlView().bConnected);
     TestTrue(TEXT("cache_begin is sent"),
-        SendLine(TEXT("{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":9,\"fps\":30,\"start_frame\":2001,\"end_frame\":2002,\"frame_count\":2,\"payload_size\":512}")));
+        SendLine(TEXT("{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":9,\"fps\":30,\"start_frame\":2001,\"end_frame\":2002,\"frame_count\":2,\"payload_size\":648}")));
     TestTrue(TEXT("cached frame 0 is sent"),
-        SendLine(TEXT("{\"type\":\"cache_frame\",\"index\":0,\"transforms\":[[21,22,23,0,0,0,1,1,1,1],[0,0,0,0,0,0,1,1,1,1]],\"curves\":[0]}")));
+        Send(CacheFrame(1, 0, 2001, FVector(21, 22, 23))));
     TestTrue(TEXT("negative cached frame index keeps the session open"),
-        SendLine(TEXT("{\"type\":\"cache_frame\",\"index\":-1,\"transforms\":[[21,22,23,0,0,0,1,1,1,1],[0,0,0,0,0,0,1,1,1,1]],\"curves\":[0]}")));
+        Send(CacheFrame(1, -1, 2001, FVector(21, 22, 23))));
     Payload.Reset();
     TestTrue(TEXT("negative index reports the stable index error"), Primary && ReceivePacket(
         *Primary, Payload, [&]() { Source->Update(); }));
@@ -5026,17 +4603,17 @@ bool FMtoUSourceSocketFlowTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("underdeclared cache_begin is sent"),
         SendLine(TEXT("{\"type\":\"cache_begin\",\"upload_id\":2,\"revision\":9,\"fps\":30,\"start_frame\":2001,\"end_frame\":2002,\"frame_count\":2,\"payload_size\":64}")));
     TestTrue(TEXT("frame exceeding the declared size is sent"),
-        SendLine(TEXT("{\"type\":\"cache_frame\",\"index\":0,\"transforms\":[[61,62,63,0,0,0,1,1,1,1],[0,0,0,0,0,0,1,1,1,1]],\"curves\":[0]}")));
+        Send(CacheFrame(2, 0, 2001, FVector(61, 62, 63))));
     Payload.Reset();
-    TestTrue(TEXT("low-declared-size upload reports CACHE_PAYLOAD_TOO_LARGE"),
+    TestTrue(TEXT("underdeclared fixed-width upload is rejected"),
         Primary && ReceivePacket(*Primary, Payload, [&]() { Source->Update(); }));
-    TestTrue(TEXT("size violation uses the stable resource code"),
-        FromUtf8(Payload).Contains(TEXT("CACHE_PAYLOAD_TOO_LARGE")));
+    TestTrue(TEXT("size violation uses the stable metadata code"),
+        FromUtf8(Payload).Contains(TEXT("CACHE_METADATA_INVALID")));
 
     TestTrue(TEXT("valid upload begins after the rejected attempt"),
-        SendLine(TEXT("{\"type\":\"cache_begin\",\"upload_id\":3,\"revision\":9,\"fps\":30,\"start_frame\":2001,\"end_frame\":2002,\"frame_count\":2,\"payload_size\":512}"))
-        && SendLine(TEXT("{\"type\":\"cache_frame\",\"index\":0,\"transforms\":[[21,22,23,0,0,0,1,1,1,1],[0,0,0,0,0,0,1,1,1,1]],\"curves\":[0]}"))
-        && SendLine(TEXT("{\"type\":\"cache_frame\",\"index\":1,\"transforms\":[[31,32,33,0,0,0,1,1,1,1],[0,0,0,0,0,0,1,1,1,1]],\"curves\":[0]}"))
+        SendLine(TEXT("{\"type\":\"cache_begin\",\"upload_id\":3,\"revision\":9,\"fps\":30,\"start_frame\":2001,\"end_frame\":2002,\"frame_count\":2,\"payload_size\":648}"))
+        && Send(CacheFrame(3, 0, 2001, FVector(21, 22, 23)))
+        && Send(CacheFrame(3, 1, 2001, FVector(31, 32, 33)))
         && SendLine(TEXT("{\"type\":\"cache_end\"}")));
 
     Payload.Reset();
@@ -5065,10 +4642,8 @@ bool FMtoUSourceSocketFlowTest::RunTest(const FString& Parameters)
     // touching the ready upload or producing an error flood.
     TArray<uint8> RejectedBeginPipeline = Packet(TEXT(
         "{\"type\":\"cache_begin\",\"upload_id\":4,\"revision\":9,\"fps\":0,"
-        "\"start_frame\":1,\"end_frame\":1,\"frame_count\":1,\"payload_size\":256}"));
-    RejectedBeginPipeline.Append(Packet(TEXT(
-        "{\"type\":\"cache_frame\",\"index\":0,\"transforms\":[[71,72,73,0,0,0,1,1,1,1],"
-        "[0,0,0,0,0,0,1,1,1,1]],\"curves\":[0]}")));
+        "\"start_frame\":1,\"end_frame\":1,\"frame_count\":1,\"payload_size\":324}"));
+    RejectedBeginPipeline.Append(CacheFrame(4, 0, 1, FVector(71, 72, 73)));
     RejectedBeginPipeline.Append(Packet(TEXT("{\"type\":\"cache_end\"}")));
     TestTrue(TEXT("rejected begin and its pipelined upload are sent together"),
         Primary && SendBytes(
@@ -5090,12 +4665,27 @@ bool FMtoUSourceSocketFlowTest::RunTest(const FString& Parameters)
         const bool bSilent = !Primary->Recv(Buffer, sizeof(Buffer), Read) || Read <= 0;
         TestTrue(TEXT("poisoned frame/end data produces no error flood"), bSilent);
     }
+    TArray<uint8> ReusedUpload = Packet(TEXT(
+        "{\"type\":\"cache_begin\",\"upload_id\":4,\"revision\":9,\"fps\":30,"
+        "\"start_frame\":1,\"end_frame\":1,\"frame_count\":1,\"payload_size\":324}"));
+    ReusedUpload.Append(CacheFrame(4, 0, 1, FVector(71, 72, 73)));
+    ReusedUpload.Append(Packet(TEXT("{\"type\":\"cache_end\"}")));
+    TestTrue(TEXT("a corrected upload still carries the rejected identity"),
+        Primary && SendBytes(*Primary, ReusedUpload.GetData(), ReusedUpload.Num()));
+    Payload.Reset();
+    TestTrue(TEXT("Maya receives the same-identity rejection"),
+        Primary && ReceivePacket(*Primary, Payload, Pump));
+    const FString ReusedReply = FromUtf8(Payload);
+    TestTrue(TEXT("the correction is rejected with its own unchanged identity"),
+        ReusedReply.Contains(TEXT("\"type\":\"error\""))
+        && ReusedReply.Contains(TEXT("CACHE_METADATA_INVALID"))
+        && ReusedReply.Contains(TEXT("\"upload_id\":4")));
+    AddInfo(TEXT("Same-identity cache retry: ") + ReusedReply);
+    TestEqual(TEXT("the original cache remains ready after the corrected retry"),
+        Source->GetActorCachePlaybackView(*Actor).State, EMtoUCacheState::Ready);
 
-    // While the cache owns the session, live frames must not reach Live Link.
-    const TArray<uint8> IntrudingLiveFrame = Packet(
-        TEXT("{\"type\":\"frame\",\"transforms\":[[99,98,97,0,0,0,1,1,1,1],[0,0,0,0,0,0,1,1,1,1]],\"curves\":[0]}"));
-    TestTrue(TEXT("intruding live frame is sent during ownership"),
-        Primary && SendBytes(*Primary, IntrudingLiveFrame.GetData(), IntrudingLiveFrame.Num()));
+    TestTrue(TEXT("intruding live frame is sent during cache ownership"),
+        SendLive(MakeRow(LocalsAt(FVector(99, 98, 97)), 0), 1.25));
     {
         FPlatformProcess::Sleep(0.05f);
         Source->Update();
@@ -5124,18 +4714,9 @@ bool FMtoUSourceSocketFlowTest::RunTest(const FString& Parameters)
     FString CompletionPayload;
     PollUntil([&]()
     {
-        Source->Update();
-        LiveLinkClient.ForceTick();
-        if (LiveLinkClient.EvaluateFrameFromSource_AnyThread(
-                SubjectKey, ULiveLinkAnimationRole::StaticClass(), CachedEvaluated))
-        {
-            if (const FLiveLinkAnimationFrameData* Animation =
-                    CachedEvaluated.FrameData.Cast<FLiveLinkAnimationFrameData>())
-            {
-                CacheRoot = Animation->Transforms[0].GetTranslation();
-                bIntruderVisible |= CacheRoot.Equals(FVector(99.0, 98.0, 97.0));
-            }
-        }
+        Pump();
+        CacheRoot = Root();
+        bIntruderVisible |= CacheRoot.Equals(FVector(99, 98, 97));
         bFirstCachedPoseApplied =
             bFirstCachedPoseApplied || CacheRoot.Equals(FVector(21.0, 22.0, 23.0));
         bSecondCachedPoseApplied = CacheRoot.Equals(FVector(31.0, 32.0, 33.0));
@@ -5164,6 +4745,8 @@ bool FMtoUSourceSocketFlowTest::RunTest(const FString& Parameters)
         && CompletionPayload.Contains(TEXT("elapsed_seconds")));
     TestEqual(TEXT("actor shows the final applied source frame"),
         Source->GetActorCachePlaybackView(*Actor).CurrentSourceFrame, 2002);
+    AddInfo(FString::Printf(TEXT("Retained upload 3 displayed frame %d, root %s"),
+        Source->GetActorCachePlaybackView(*Actor).CurrentSourceFrame, *CacheRoot.ToString()));
     TestTrue(TEXT("completed cache retains updates"), Source->GetTimeControlView().bConnected);
     TestTrue(TEXT("Unreal can replay the retained cache"),
         Source->StartActorCachedPlayback(*Actor));
@@ -5187,8 +4770,8 @@ bool FMtoUSourceSocketFlowTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("stopped cache retains updates"), Source->GetTimeControlView().bConnected);
     // The valid upload after the rejected identity is admitted normally.
     TestTrue(TEXT("new upload after poisoned identity is sent"),
-        SendLine(TEXT("{\"type\":\"cache_begin\",\"upload_id\":5,\"revision\":9,\"fps\":30,\"start_frame\":3001,\"end_frame\":3001,\"frame_count\":1,\"payload_size\":256}"))
-        && SendLine(TEXT("{\"type\":\"cache_frame\",\"index\":0,\"transforms\":[[51,52,53,0,0,0,1,1,1,1],[0,0,0,0,0,0,1,1,1,1]],\"curves\":[0]}"))
+        SendLine(TEXT("{\"type\":\"cache_begin\",\"upload_id\":5,\"revision\":9,\"fps\":30,\"start_frame\":3001,\"end_frame\":3001,\"frame_count\":1,\"payload_size\":324}"))
+        && Send(CacheFrame(5, 0, 3001, FVector(51, 52, 53)))
         && SendLine(TEXT("{\"type\":\"cache_end\"}")));
     Payload.Reset();
     TestTrue(TEXT("new upload after poison reaches ready"), Primary && ReceivePacket(
@@ -5196,43 +4779,47 @@ bool FMtoUSourceSocketFlowTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("ready response belongs to the newer upload"),
         FromUtf8(Payload).Contains(TEXT("\"type\":\"cache_ready\""))
         && FromUtf8(Payload).Contains(TEXT("\"upload_id\":5")));
+    TestTrue(TEXT("the newer upload plays"), Source->StartActorCachedPlayback(*Actor));
+    TestTrue(TEXT("the newer upload's pose is displayed"), Displays(3001, FVector(51, 52, 53)));
+    AddInfo(FString::Printf(TEXT("New upload 5 displayed frame %d, root %s"),
+        Source->GetActorCachePlaybackView(*Actor).CurrentSourceFrame, *Root().ToString()));
+    // Consume the new playback's replies before reading the next upload outcome.
+    FString NewPlaybackReplies;
+    TestTrue(TEXT("the newer upload completes"), PollUntil([&]()
+    {
+        Pump();
+        uint8 Buffer[4096];
+        int32 Read = 0;
+        while (Primary->Recv(Buffer, sizeof(Buffer), Read) && Read > 0)
+        {
+            NewPlaybackReplies += FromUtf8(TArray<uint8>(Buffer, Read));
+        }
+        return NewPlaybackReplies.Contains(TEXT("\"type\":\"cache_complete\""));
+    }));
 
     // Far-surplus cardinalities stay under the framing ceiling but are
     // rejected before parsed transform/curve arrays gain queue ownership.
-    FString ExcessTransforms;
-    FString ExcessCurves;
-    constexpr int32 ExcessCount = 4096;
-    ExcessTransforms.Reserve(ExcessCount * 24);
-    ExcessCurves.Reserve(ExcessCount * 2);
-    for (int32 Index = 0; Index < ExcessCount; ++Index)
-    {
-        if (Index > 0)
-        {
-            ExcessTransforms += TEXT(",");
-            ExcessCurves += TEXT(",");
-        }
-        ExcessTransforms += TEXT("[0,0,0,0,0,0,1,1,1,1]");
-        ExcessCurves += TEXT("0");
-    }
-    const TArray<uint8> ExcessFrame = Packet(FString::Printf(TEXT(
-        "{\"type\":\"cache_frame\",\"index\":0,\"transforms\":[%s],\"curves\":[%s]}"),
-        *ExcessTransforms,
-        *ExcessCurves));
+    FRow ExcessRow;
+    ExcessRow.SnapshotRevision = 9;
+    ExcessRow.Worlds.Init(FMatrix::Identity, 4096);
+    ExcessRow.Curves.Init(0.0f, 4096);
+    const TArray<uint8> ExcessFrame = Cache({SessionId, 1, 1, 4001, 30}, ExcessRow, 6, 0);
     TestTrue(TEXT("surplus-count fixture stays below the framing ceiling"),
         ExcessFrame.Num() - 8 < FMtoUProtocol::MaxMessageBytes);
     TestTrue(TEXT("surplus-count upload begin is sent"),
-        SendLine(TEXT("{\"type\":\"cache_begin\",\"upload_id\":6,\"revision\":9,\"fps\":30,\"start_frame\":4001,\"end_frame\":4001,\"frame_count\":1,\"payload_size\":1000000}")));
+        SendLine(TEXT("{\"type\":\"cache_begin\",\"upload_id\":6,\"revision\":9,\"fps\":30,\"start_frame\":4001,\"end_frame\":4001,\"frame_count\":1,\"payload_size\":324}")));
     TestTrue(TEXT("surplus-count cache frame is sent"), Primary && SendBytes(
         *Primary, ExcessFrame.GetData(), ExcessFrame.Num()));
-    FPlatformProcess::Sleep(0.05f);
-    TestEqual(TEXT("surplus-count frame gains no parsed queue ownership"),
-        Source->GetQueuedCacheFrameCount(), 0);
     Payload.Reset();
     TestTrue(TEXT("surplus-count frame reports a recoverable error"), Primary && ReceivePacket(
         *Primary, Payload, [&]() { Source->Update(); }));
     TestTrue(TEXT("surplus-count error is stable and identity-scoped"),
         FromUtf8(Payload).Contains(TEXT("CACHE_FRAME_CONTENTS_INVALID"))
         && FromUtf8(Payload).Contains(TEXT("\"upload_id\":6")));
+    TestEqual(TEXT("surplus-count frame leaves no queue ownership after the refusal"),
+        Source->GetQueuedCacheFrameCount(), 0);
+    TestEqual(TEXT("surplus-count frame leaves no playable cache"),
+        Source->GetCacheSessionState(), EMtoUCacheState::Idle);
 
     // Switching back to live preview clears the Unreal buffer first; the
     // cleared outcome arrives before the resumed live pose can be evaluated.
@@ -5243,37 +4830,16 @@ bool FMtoUSourceSocketFlowTest::RunTest(const FString& Parameters)
         *Primary, Payload, [&]() { Source->Update(); }));
     TestTrue(TEXT("cleared outcome received"),
         FromUtf8(Payload).Contains(TEXT("\"type\":\"cache_cleared\"")));
-    const TArray<uint8> AfterClearLive = Packet(
-        TEXT("{\"type\":\"frame\",\"transforms\":[[41,42,43,0,0,0,1,1,1,1],[0,0,0,0,0,0,1,1,1,1]],\"curves\":[0]}"));
-    TestTrue(TEXT("live frame after clear is sent"),
-        Primary && SendBytes(*Primary, AfterClearLive.GetData(), AfterClearLive.Num()));
-    bool bLiveResumed = false;
-    PollUntil([&]()
-    {
-        Source->Update();
-        LiveLinkClient.ForceTick();
-        FLiveLinkSubjectFrameData ResumedFrame;
-        if (LiveLinkClient.EvaluateFrameFromSource_AnyThread(
-                SubjectKey, ULiveLinkAnimationRole::StaticClass(), ResumedFrame))
-        {
-            if (const FLiveLinkAnimationFrameData* Animation =
-                    ResumedFrame.FrameData.Cast<FLiveLinkAnimationFrameData>())
-            {
-                bLiveResumed = Animation->Transforms.IsValidIndex(0)
-                    && Animation->Transforms[0].GetTranslation().Equals(FVector(41.0, 42.0, 43.0));
-            }
-        }
-        return bLiveResumed;
-    });
-    TestTrue(TEXT("live sampling resumes after the cached session clears"), bLiveResumed);
+    TestTrue(TEXT("live frame after clear is sent"), SendLive(MakeRow(LocalsAt(FVector(41, 42, 43)), 0), 2.25));
+    TestTrue(TEXT("live sampling resumes after the cache clears"), Displays(2.25, FVector(41, 42, 43)));
 
     // An older clear cannot reset the worker's upload stamp before the Game
     // Thread rejects it; subsequent frames still belong to this upload.
     TestTrue(TEXT("new cache entry after clear is sent"),
         SendLine(TEXT("{\"type\":\"cache_enter\"}")));
     TestTrue(TEXT("new two-frame upload begins"),
-        SendLine(TEXT("{\"type\":\"cache_begin\",\"upload_id\":7,\"revision\":9,\"fps\":30,\"start_frame\":5001,\"end_frame\":5002,\"frame_count\":2,\"payload_size\":512}"))
-        && SendLine(TEXT("{\"type\":\"cache_frame\",\"index\":0,\"transforms\":[[11,12,13,0,0,0,1,1,1,1],[0,0,0,0,0,0,1,1,1,1]],\"curves\":[0]}")));
+        SendLine(TEXT("{\"type\":\"cache_begin\",\"upload_id\":7,\"revision\":9,\"fps\":30,\"start_frame\":5001,\"end_frame\":5002,\"frame_count\":2,\"payload_size\":648}"))
+        && Send(CacheFrame(7, 0, 5001, FVector(11, 12, 13))));
     TestTrue(TEXT("old clear identity is sent during the new upload"),
         SendLine(TEXT("{\"type\":\"cache_clear\",\"clear_id\":1}")));
     Payload.Reset();
@@ -5282,7 +4848,7 @@ bool FMtoUSourceSocketFlowTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("old clear rejection is a metadata error"),
         FromUtf8(Payload).Contains(TEXT("CACHE_METADATA_INVALID")));
     TestTrue(TEXT("new upload continues after stale clear"),
-        SendLine(TEXT("{\"type\":\"cache_frame\",\"index\":1,\"transforms\":[[21,22,23,0,0,0,1,1,1,1],[0,0,0,0,0,0,1,1,1,1]],\"curves\":[0]}"))
+        Send(CacheFrame(7, 1, 5001, FVector(21, 22, 23)))
         && SendLine(TEXT("{\"type\":\"cache_end\"}")));
     Payload.Reset();
     TestTrue(TEXT("new upload reaches Ready after stale clear"), Primary && ReceivePacket(
@@ -5299,10 +4865,10 @@ bool FMtoUSourceSocketFlowTest::RunTest(const FString& Parameters)
         FromUtf8(Payload).Contains(TEXT("\"type\":\"cache_cleared\""))
         && FromUtf8(Payload).Contains(TEXT("\"clear_id\":2")));
 
-    const TArray<uint8> WrongCount = Packet(
-        TEXT("{\"type\":\"frame\",\"transforms\":[],\"curves\":[0.5]}"));
-    TestTrue(TEXT("structurally invalid frame is sent"),
-        Primary && SendBytes(*Primary, WrongCount.GetData(), WrongCount.Num()));
+    FRow WrongCount = MakeRow(Reference, 0.5f);
+    WrongCount.Worlds.Pop();
+    TestTrue(TEXT("structurally invalid frame is sent"), SendLive(WrongCount, 3.25));
+    TestTrue(TEXT("structural mismatch returns an error"), Primary && ReceivePacket(*Primary, Payload, Pump));
     TestTrue(TEXT("structural count mismatch closes the session"),
         Primary && WaitForClose(*Primary));
 
@@ -5310,18 +4876,14 @@ bool FMtoUSourceSocketFlowTest::RunTest(const FString& Parameters)
         WaitForStatus(Source, TEXT("Listening on")));
     const bool bDisconnectedFrameCleared = PollUntil([&]()
     {
-        Source->Update();
-        LiveLinkClient.ForceTick();
-        FLiveLinkSubjectFrameData StaleFrame;
-        return !LiveLinkClient.EvaluateFrameFromSource_AnyThread(
-            SubjectKey, ULiveLinkAnimationRole::StaticClass(), StaleFrame);
+        Pump();
+        return !Sample() && !Actor->IsPoseDisplayActive();
     });
     TestTrue(TEXT("disconnect clears the last streamed pose"), bDisconnectedFrameCleared);
     TestFalse(TEXT("disconnect releases background updates"), Source->GetTimeControlView().bConnected);
 
     DestroySocket(*SocketSubsystem, Primary);
     Source->StopListener();
-    LiveLinkClient.RemoveSource(Source);
     if (World)
     {
         World->DestroyWorld(false);
@@ -5349,15 +4911,6 @@ bool FMtoUCacheClearRestoresLivePreviewTest::RunTest(const FString& Parameters)
     {
         return false;
     }
-    IModularFeatures& Features = IModularFeatures::Get();
-    TestTrue(TEXT("Live Link client feature is available"),
-        Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName));
-    if (!Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName))
-    {
-        return false;
-    }
-    ILiveLinkClient& LiveLinkClient =
-        Features.GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
 
     FSocket* Reservation = BindLoopback(*SocketSubsystem, 0, true);
     TestNotNull(TEXT("test port can be reserved"), Reservation);
@@ -5415,8 +4968,6 @@ bool FMtoUCacheClearRestoresLivePreviewTest::RunTest(const FString& Parameters)
 #endif
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    const FGuid SourceGuid = LiveLinkClient.AddSource(Source);
-    TestTrue(TEXT("Live Link source receives a guid"), SourceGuid.IsValid());
     TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
 
     const USkeletalMesh* TestMesh = Actor
@@ -5432,12 +4983,11 @@ bool FMtoUCacheClearRestoresLivePreviewTest::RunTest(const FString& Parameters)
         ? TestSkeleton->GetBoneName(1).ToString()
         : TEXT("Bone02");
     const FString RootBind = TestSkeleton && TestSkeleton->GetNum() >= 1
-        ? TransformJson(TestSkeleton->GetRefBonePose()[0])
-        : TEXT("[0,0,0,0,0,0,1,1,1,1]");
+        ? BindJson(MayaWorlds(TestSkeleton->GetRefBonePose(), ReferenceParents(*TestSkeleton))[0])
+        : BindJson(FMatrix::Identity);
     const FString ChildBind = TestSkeleton && TestSkeleton->GetNum() >= 2
-        ? TransformJson(TestSkeleton->GetRefBonePose()[1])
-        : TEXT("[0,0,0,0,0,0,1,1,1,1]");
-    const FLiveLinkSubjectKey SubjectKey(SourceGuid, FName(TEXT("MtoU_Character")));
+        ? BindJson(MayaWorlds(TestSkeleton->GetRefBonePose(), ReferenceParents(*TestSkeleton))[1])
+        : BindJson(FMatrix::Identity);
 
     auto SendText = [&](FSocket* Client, const FString& Text) -> bool
     {
@@ -5509,23 +5059,19 @@ bool FMtoUCacheClearRestoresLivePreviewTest::RunTest(const FString& Parameters)
         return PollUntil([&]()
         {
             Source->Update();
-            LiveLinkClient.ForceTick();
-            FLiveLinkSubjectFrameData Evaluated;
-            if (!LiveLinkClient.EvaluateFrameFromSource_AnyThread(
-                    SubjectKey, ULiveLinkAnimationRole::StaticClass(), Evaluated))
+            TickPoseWorld(World);
+            FObservedPose Evaluated;
+            if (!ObserveDisplayedPose(*Source, TEXT("character"), Evaluated))
             {
                 return false;
             }
-            const FLiveLinkAnimationFrameData* Animation =
-                Evaluated.FrameData.Cast<FLiveLinkAnimationFrameData>();
+            const FObservedPose* Animation =
+                &Evaluated;
             return Animation && Animation->Transforms.IsValidIndex(0)
                 && Animation->Transforms[0].GetTranslation().Equals(Expected);
         });
     };
-    // Visible-chain proof: pump the ordinary Live Link tick plus the component
-    // animation tick, then read the displayed skeletal bone. This exercises
-    // the LiveLinkInstance -> SkeletalMeshComponent path instead of only
-    // proving the subject cache is readable.
+    // Read the visible component from its owning editor world after a world tick.
     FVector LastDisplayedSeen = FVector::ZeroVector;
     bool bDisplaySeen = false;
     auto WaitDisplayedRoot = [&](const FVector& Expected) -> bool
@@ -5536,7 +5082,7 @@ bool FMtoUCacheClearRestoresLivePreviewTest::RunTest(const FString& Parameters)
         return PollUntil([&]()
         {
             Source->Update();
-            LiveLinkClient.ForceTick();
+            TickPoseWorld(World);
             USkeletalMeshComponent* Display =
                 Actor ? Actor->GetSkeletalMeshComponent() : nullptr;
             if (!Display || !Display->IsRegistered())
@@ -5560,11 +5106,9 @@ bool FMtoUCacheClearRestoresLivePreviewTest::RunTest(const FString& Parameters)
     };
     auto SendLiveAndExpect = [&](FSocket* Client, const FVector& Root, const TCHAR* What) -> void
     {
-        const FString Text = FString::Printf(
-            TEXT("{\"type\":\"frame\",\"transforms\":[[%.17g,%.17g,%.17g,0,0,0,1,1,1,1],[0,0,0,0,0,0,1,1,1,1]],\"curves\":[0]}"),
-            Root.X, Root.Y, Root.Z);
-        TestTrue(What, Client && SendText(Client, Text));
-        TestTrue(*(FString(What) + TEXT(" reaches Live Link")), WaitEvaluatedRoot(Root));
+        const TArray<uint8> Bytes = TwoBoneLive(*Source, Root);
+        TestTrue(What, Client && SendBytes(*Client, Bytes.GetData(), Bytes.Num()));
+        TestTrue(*(FString(What) + TEXT(" reaches the component")), WaitEvaluatedRoot(Root));
         const bool bDisplayed = WaitDisplayedRoot(Root);
         if (!bDisplayed)
         {
@@ -5581,7 +5125,6 @@ bool FMtoUCacheClearRestoresLivePreviewTest::RunTest(const FString& Parameters)
     TestNotNull(TEXT("first Maya client connects"), Primary);
     if (!Primary)
     {
-        LiveLinkClient.RemoveSource(Source);
         if (World)
         {
             World->DestroyWorld(false);
@@ -5598,6 +5141,7 @@ bool FMtoUCacheClearRestoresLivePreviewTest::RunTest(const FString& Parameters)
         *RootBind,
         *ChildBoneName,
         *ChildBind));
+    TestTrue(TEXT("first greeting is acknowledged before init"), FinishGreeting(*Primary, *Source));
     TestTrue(TEXT("init is sent"), SendBytes(*Primary, Init.GetData(), Init.Num()));
     TArray<uint8> Payload;
     TestTrue(TEXT("negotiation reaches ready"), ReceivePacket(
@@ -5610,16 +5154,9 @@ bool FMtoUCacheClearRestoresLivePreviewTest::RunTest(const FString& Parameters)
     USkeletalMeshComponent* DisplayComponent =
         Actor ? Actor->GetSkeletalMeshComponent() : nullptr;
     TestNotNull(TEXT("binding actor exposes its skeletal mesh component"), DisplayComponent);
-    TestTrue(TEXT("editor skeletal mesh component tick is enabled"),
-        DisplayComponent && DisplayComponent->IsComponentTickEnabled());
     TestTrue(TEXT("editor skeletal mesh component is registered"),
         DisplayComponent && DisplayComponent->IsRegistered());
-    ULiveLinkInstance* DisplayInstance = DisplayComponent
-        ? Cast<ULiveLinkInstance>(DisplayComponent->GetAnimInstance())
-        : nullptr;
-    TestNotNull(TEXT("binding actor owns a Live Link animation instance"), DisplayInstance);
-    TestTrue(TEXT("Live Link animation evaluation is enabled"),
-        DisplayInstance && DisplayInstance->GetEnableLiveLinkEvaluation());
+    TestTrue(TEXT("the component accepts the negotiated pose display"), Actor->IsPoseDisplayActive());
 
     // Disable the configured viewport Realtime and verify the connection
     // demand survives without changing that setting.
@@ -5711,7 +5248,7 @@ bool FMtoUCacheClearRestoresLivePreviewTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("disconnect cleanup removes the background update demand"), PollUntil([&]()
         {
             Source->Update();
-            LiveLinkClient.ForceTick();
+            TickPoseWorld(World);
             return HasNoDemand();
         }));
     TestTrue(TEXT("disconnect removes the background update demand"), HasNoDemand());
@@ -5748,7 +5285,6 @@ bool FMtoUCacheClearRestoresLivePreviewTest::RunTest(const FString& Parameters)
             }
         }
 #endif
-        LiveLinkClient.RemoveSource(Source);
         if (World)
         {
             World->DestroyWorld(false);
@@ -5759,6 +5295,7 @@ bool FMtoUCacheClearRestoresLivePreviewTest::RunTest(const FString& Parameters)
         }
         return false;
     }
+    TestTrue(TEXT("replacement greeting is acknowledged before init"), FinishGreeting(*Reconnect, *Source));
     TestTrue(TEXT("reconnected init is sent"), SendBytes(*Reconnect, Init.GetData(), Init.Num()));
     Payload.Reset();
     TestTrue(TEXT("reconnected negotiation reaches ready"), ReceivePacket(
@@ -5781,7 +5318,6 @@ bool FMtoUCacheClearRestoresLivePreviewTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("active shutdown removes the background update demand"), HasNoDemand());
     TestTrue(TEXT("active shutdown preserves the enabled base realtime"), BaseRealtimeMatches(true));
     DestroySocket(*SocketSubsystem, Reconnect);
-    LiveLinkClient.RemoveSource(Source);
 
     // Restore the user's original viewport Realtime preference.
 #if WITH_EDITOR
@@ -5827,7 +5363,6 @@ struct FMtoUNaturalRefreshState
     ISocketSubsystem* SocketSubsystem = nullptr;
     FSocket* Client = nullptr;
     TSharedPtr<FMtoULiveLinkSource> Source;
-    FGuid SourceGuid;
     UWorld* EditorWorld = nullptr;
     AMtoULiveLinkActor* Actor = nullptr;
     FName RootBoneId = NAME_None;
@@ -5897,16 +5432,6 @@ bool FMtoUCacheClearNaturalRefreshTest::RunTest(const FString& Parameters)
             return true;
         }
         State->SocketSubsystem = SocketSubsystem;
-        IModularFeatures& Features = IModularFeatures::Get();
-        Self->TestTrue(TEXT("Live Link client feature is available"),
-            Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName));
-        if (!Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName))
-        {
-            State->bSetupFailed = true;
-            return true;
-        }
-        ILiveLinkClient& LiveLinkClient =
-            Features.GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
 
         UWorld* EditorWorld = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
         Self->TestNotNull(TEXT("real editor world is available"), EditorWorld);
@@ -5974,9 +5499,6 @@ bool FMtoUCacheClearNaturalRefreshTest::RunTest(const FString& Parameters)
         State->Source = Source;
         State->PreviousSource = MtoUSetActiveSource(Source);
         State->bActiveSourceSet = true;
-        const FGuid SourceGuid = LiveLinkClient.AddSource(Source);
-        State->SourceGuid = SourceGuid;
-        Self->TestTrue(TEXT("Live Link source receives a guid"), SourceGuid.IsValid());
         Self->TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
 
         USkeletalMeshComponent* DisplayComponent = Actor->GetSkeletalMeshComponent();
@@ -5998,9 +5520,9 @@ bool FMtoUCacheClearNaturalRefreshTest::RunTest(const FString& Parameters)
         State->InitPacket = FString::Printf(
             TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[[\"%s\",-1,%s],[\"%s\",0,%s]],\"curves\":[\"Missing\"]}"),
             *RootBoneName,
-            *TransformJson(TestSkeleton->GetRefBonePose()[0]),
+            *BindJson(MayaWorlds(TestSkeleton->GetRefBonePose(), ReferenceParents(*TestSkeleton))[0]),
             *ChildBoneName,
-            *TransformJson(TestSkeleton->GetRefBonePose()[1]));
+            *BindJson(MayaWorlds(TestSkeleton->GetRefBonePose(), ReferenceParents(*TestSkeleton))[1]));
 
         FSocket* Client = ConnectGreetedLoopback(*SocketSubsystem, Port, true);
         Self->TestNotNull(TEXT("Maya client connects"), Client);
@@ -6010,6 +5532,11 @@ bool FMtoUCacheClearNaturalRefreshTest::RunTest(const FString& Parameters)
             return true;
         }
         State->Client = Client;
+        if (!Self->TestTrue(TEXT("the natural refresh greeting is acknowledged"), FinishGreeting(*Client, *Source)))
+        {
+            State->bSetupFailed = true;
+            return true;
+        }
         const TArray<uint8> InitBytes = Packet(State->InitPacket);
         Self->TestTrue(TEXT("init is sent"), SendBytes(*Client, InitBytes.GetData(), InitBytes.Num()));
         TArray<uint8> Payload;
@@ -6026,16 +5553,9 @@ bool FMtoUCacheClearNaturalRefreshTest::RunTest(const FString& Parameters)
         Self->TestTrue(TEXT("negotiation supplies no preview timing samples"),
             BeforePose.IsSet() && BeforePose->Parse.Count == 0
                 && BeforePose->Retarget.Count == 0 && BeforePose->Apply.Count == 0);
-        Self->TestTrue(TEXT("editor skeletal mesh component tick is enabled"),
-            DisplayComponent && DisplayComponent->IsComponentTickEnabled());
         Self->TestTrue(TEXT("editor skeletal mesh component is registered"),
             DisplayComponent && DisplayComponent->IsRegistered());
-        ULiveLinkInstance* DisplayInstance = DisplayComponent
-            ? Cast<ULiveLinkInstance>(DisplayComponent->GetAnimInstance())
-            : nullptr;
-        Self->TestNotNull(TEXT("binding actor owns a Live Link animation instance"), DisplayInstance);
-        Self->TestTrue(TEXT("Live Link animation evaluation is enabled"),
-            DisplayInstance && DisplayInstance->GetEnableLiveLinkEvaluation());
+        Self->TestTrue(TEXT("the component accepts the negotiated pose display"), Actor->IsPoseDisplayActive());
 
         for (FLevelEditorViewportClient* ViewportClient : GEditor->GetLevelViewportClients())
         {
@@ -6074,8 +5594,7 @@ bool FMtoUCacheClearNaturalRefreshTest::RunTest(const FString& Parameters)
         {
             return true;
         }
-        const TArray<uint8> Bytes = Packet(
-            TEXT("{\"type\":\"frame\",\"transforms\":[[101,102,103,0,0,0,1,1,1,1],[0,0,0,0,0,0,1,1,1,1]],\"curves\":[0]}"));
+        const TArray<uint8> Bytes = TwoBoneLive(*State->Source, FVector(101, 102, 103));
         Self->TestTrue(TEXT("natural live frame after clear is sent"),
             SendBytes(*State->Client, Bytes.GetData(), Bytes.Num()));
         return true;
@@ -6121,8 +5640,7 @@ bool FMtoUCacheClearNaturalRefreshTest::RunTest(const FString& Parameters)
         {
             return true;
         }
-        const TArray<uint8> Bytes = Packet(
-            TEXT("{\"type\":\"frame\",\"transforms\":[[111,112,113,0,0,0,1,1,1,1],[0,0,0,0,0,0,1,1,1,1]],\"curves\":[0]}"));
+        const TArray<uint8> Bytes = TwoBoneLive(*State->Source, FVector(111, 112, 113));
         Self->TestTrue(TEXT("second natural live frame is sent"),
             SendBytes(*State->Client, Bytes.GetData(), Bytes.Num()));
         return true;
@@ -6205,8 +5723,7 @@ bool FMtoUCacheClearNaturalRefreshTest::RunTest(const FString& Parameters)
         {
             return true;
         }
-        const TArray<uint8> Bytes = Packet(
-            TEXT("{\"type\":\"frame\",\"transforms\":[[121,122,123,0,0,0,1,1,1,1],[0,0,0,0,0,0,1,1,1,1]],\"curves\":[0]}"));
+        const TArray<uint8> Bytes = TwoBoneLive(*State->Source, FVector(121, 122, 123));
         Self->TestTrue(TEXT("natural live frame after recovery is sent"),
             SendBytes(*State->Client, Bytes.GetData(), Bytes.Num()));
         return true;
@@ -6326,12 +5843,6 @@ bool FMtoUCacheClearNaturalRefreshTest::RunTest(const FString& Parameters)
         {
             State->Source->StopListener();
         }
-        if (IModularFeatures::Get().IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName)
-            && State->Source.IsValid())
-        {
-            IModularFeatures::Get().GetModularFeature<ILiveLinkClient>(
-                ILiveLinkClient::ModularFeatureName).RemoveSource(State->Source);
-        }
         if (State->bActiveSourceSet)
         {
             MtoUSetActiveSource(State->PreviousSource);
@@ -6391,15 +5902,6 @@ bool FMtoUCacheSessionReconnectTest::RunTest(const FString& Parameters)
     {
         return false;
     }
-    IModularFeatures& Features = IModularFeatures::Get();
-    TestTrue(TEXT("Live Link client feature is available"),
-        Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName));
-    if (!Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName))
-    {
-        return false;
-    }
-    ILiveLinkClient& LiveLinkClient =
-        Features.GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
 
     FSocket* Reservation = BindLoopback(*SocketSubsystem, 0, true);
     TestNotNull(TEXT("test port can be reserved"), Reservation);
@@ -6425,10 +5927,8 @@ bool FMtoUCacheSessionReconnectTest::RunTest(const FString& Parameters)
     CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    const FGuid SourceGuid = LiveLinkClient.AddSource(Source);
     // The v9 workflows negotiate without a linkage pairing.
     const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
-    TestTrue(TEXT("Live Link source receives a guid"), SourceGuid.IsValid());
     TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
 
     const USkeletalMesh* TestMesh = Actor
@@ -6444,18 +5944,24 @@ bool FMtoUCacheSessionReconnectTest::RunTest(const FString& Parameters)
         ? TestSkeleton->GetBoneName(1).ToString()
         : TEXT("Bone02");
     const FString RootBind = TestSkeleton && TestSkeleton->GetNum() >= 1
-        ? TransformJson(TestSkeleton->GetRefBonePose()[0])
-        : TEXT("[0,0,0,0,0,0,1,1,1,1]");
+        ? BindJson(MayaWorlds(TestSkeleton->GetRefBonePose(), ReferenceParents(*TestSkeleton))[0])
+        : BindJson(FMatrix::Identity);
     const FString ChildBind = TestSkeleton && TestSkeleton->GetNum() >= 2
-        ? TransformJson(TestSkeleton->GetRefBonePose()[1])
-        : TEXT("[0,0,0,0,0,0,1,1,1,1]");
+        ? BindJson(MayaWorlds(TestSkeleton->GetRefBonePose(), ReferenceParents(*TestSkeleton))[1])
+        : BindJson(FMatrix::Identity);
     const TArray<uint8> Init = Packet(FString::Printf(
         TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[[\"%s\",-1,%s],[\"%s\",0,%s]],\"curves\":[\"Missing\"]}"),
         *RootBoneName,
         *RootBind,
         *ChildBoneName,
         *ChildBind));
-    const FLiveLinkSubjectKey SubjectKey(SourceGuid, FName(TEXT("MtoU_Character")));
+
+    const auto SendCached = [&](FSocket* Client, uint32 Upload, uint32 Index, int32 Start, const FVector& Root)
+    {
+        const TArray<uint8> Bytes = Cache(CurrentSample(*Source, Start + Index, 30),
+            TwoBonePose(Root, {0.0f}), Upload, Index);
+        return Client && SendBytes(*Client, Bytes.GetData(), Bytes.Num());
+    };
 
     auto SendText = [&](FSocket* Client, const FString& Text) -> bool
     {
@@ -6468,7 +5974,7 @@ bool FMtoUCacheSessionReconnectTest::RunTest(const FString& Parameters)
     };
     auto NegotiateReady = [&](FSocket* Client) -> FString
     {
-        if (!Client || !SendBytes(*Client, Init.GetData(), Init.Num()))
+        if (!Client || !FinishGreeting(*Client, *Source) || !SendBytes(*Client, Init.GetData(), Init.Num()))
         {
             return FString();
         }
@@ -6503,10 +6009,9 @@ bool FMtoUCacheSessionReconnectTest::RunTest(const FString& Parameters)
         return PollUntil([&]()
         {
             Source->Update();
-            LiveLinkClient.ForceTick();
-            FLiveLinkSubjectFrameData StaleFrame;
-            return !LiveLinkClient.EvaluateFrameFromSource_AnyThread(
-                SubjectKey, ULiveLinkAnimationRole::StaticClass(), StaleFrame);
+            TickPoseWorld(World);
+            FObservedPose StaleFrame;
+            return !ObserveDisplayedPose(*Source, TEXT("character"), StaleFrame);
         });
     };
     // Live Link keeps the first cached pose of a play only once the ready
@@ -6518,8 +6023,8 @@ bool FMtoUCacheSessionReconnectTest::RunTest(const FString& Parameters)
         return PollUntil([&]()
         {
             Source->Update();
-            LiveLinkClient.ForceTick();
-            return LiveLinkClient.GetSubjectRole_AnyThread(SubjectKey) != nullptr;
+            TickPoseWorld(World);
+            return Source->FindNegotiatedActorOnGameThread(TEXT("character")) == Actor && Actor->IsPoseDisplayActive();
         }, 5.0);
     };
     TFunction<void()> AfterFirstApplied;
@@ -6534,13 +6039,12 @@ bool FMtoUCacheSessionReconnectTest::RunTest(const FString& Parameters)
         const bool bCompleted = PollUntil([&]()
         {
             Source->Update();
-            LiveLinkClient.ForceTick();
-            FLiveLinkSubjectFrameData Evaluated;
-            if (LiveLinkClient.EvaluateFrameFromSource_AnyThread(
-                    SubjectKey, ULiveLinkAnimationRole::StaticClass(), Evaluated))
+            TickPoseWorld(World);
+            FObservedPose Evaluated;
+            if (ObserveDisplayedPose(*Source, TEXT("character"), Evaluated))
             {
-                if (const FLiveLinkAnimationFrameData* Animation =
-                        Evaluated.FrameData.Cast<FLiveLinkAnimationFrameData>())
+                if (const FObservedPose* Animation =
+                        &Evaluated)
                 {
                     if (Animation->Transforms.IsValidIndex(0))
                     {
@@ -6590,13 +6094,13 @@ bool FMtoUCacheSessionReconnectTest::RunTest(const FString& Parameters)
     FPlatformProcess::Sleep(0.02f);
     Source->Update();
     TestTrue(TEXT("session A upload is sent"),
-        SendText(Primary, TEXT("{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":9,\"fps\":30,\"start_frame\":2001,\"end_frame\":2002,\"frame_count\":2,\"payload_size\":512}"))
-        && SendText(Primary, TEXT("{\"type\":\"cache_frame\",\"index\":0,\"transforms\":[[21,22,23,0,0,0,1,1,1,1],[0,0,0,0,0,0,1,1,1,1]],\"curves\":[0]}"))
-        && SendText(Primary, TEXT("{\"type\":\"cache_frame\",\"index\":1,\"transforms\":[[31,32,33,0,0,0,1,1,1,1],[0,0,0,0,0,0,1,1,1,1]],\"curves\":[0]}"))
+        SendText(Primary, TEXT("{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":9,\"fps\":30,\"start_frame\":2001,\"end_frame\":2002,\"frame_count\":2,\"payload_size\":648}"))
+        && SendCached(Primary, 1, 0, 2001, FVector(21, 22, 23))
+        && SendCached(Primary, 1, 1, 2001, FVector(31, 32, 33))
         && SendText(Primary, TEXT("{\"type\":\"cache_end\"}")));
     TestTrue(TEXT("session A upload produces identity-matched ready"),
         ReceiveText(Primary).Contains(TEXT("\"type\":\"cache_ready\"")));
-    TestTrue(TEXT("the ready subject is registered before session A plays"), WarmSubject());
+    TestTrue(TEXT("the negotiated display is active before session A plays"), WarmSubject());
     TestTrue(TEXT("session A play is started from the actor"),
         Source->StartActorCachedPlayback(*Actor));
     {
@@ -6605,7 +6109,7 @@ bool FMtoUCacheSessionReconnectTest::RunTest(const FString& Parameters)
             PlayToCompletion(Primary, 1, FVector(21.0, 22.0, 23.0), FVector(31.0, 32.0, 33.0), Completion));
     }
     TestTrue(TEXT("stale in-flight upload is sent before transport loss"),
-        SendText(Primary, TEXT("{\"type\":\"cache_begin\",\"upload_id\":2,\"revision\":9,\"fps\":30,\"start_frame\":2001,\"end_frame\":2002,\"frame_count\":2,\"payload_size\":512}")));
+        SendText(Primary, TEXT("{\"type\":\"cache_begin\",\"upload_id\":2,\"revision\":9,\"fps\":30,\"start_frame\":2001,\"end_frame\":2002,\"frame_count\":2,\"payload_size\":648}")));
     DestroySocket(*SocketSubsystem, Primary);
     TestTrue(TEXT("transport loss returns source to listening"), WaitListening());
     TestTrue(TEXT("transport loss clears the last streamed pose"), WaitNoSubject());
@@ -6625,12 +6129,11 @@ bool FMtoUCacheSessionReconnectTest::RunTest(const FString& Parameters)
         while (FPlatformTime::Seconds() < Deadline)
         {
             Source->Update();
-            LiveLinkClient.ForceTick();
+            TickPoseWorld(World);
             uint32 PendingBytes = 0;
             bUnexpectedReply |= Reconnect->HasPendingData(PendingBytes) && PendingBytes > 0;
-            FLiveLinkSubjectFrameData Frame;
-            bUnexpectedPose |= LiveLinkClient.EvaluateFrameFromSource_AnyThread(
-                SubjectKey, ULiveLinkAnimationRole::StaticClass(), Frame);
+            FObservedPose Frame;
+            bUnexpectedPose |= ObserveDisplayedPose(*Source, TEXT("character"), Frame);
             FPlatformProcess::Sleep(0.001f);
         }
         TestFalse(FString::Printf(TEXT("%s: A cannot emit replies on B"), Stage), bUnexpectedReply);
@@ -6655,9 +6158,9 @@ bool FMtoUCacheSessionReconnectTest::RunTest(const FString& Parameters)
     FPlatformProcess::Sleep(0.02f);
     Source->Update();
     TestTrue(TEXT("reconnected upload is sent"),
-        SendText(Reconnect, TEXT("{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":9,\"fps\":30,\"start_frame\":2001,\"end_frame\":2002,\"frame_count\":2,\"payload_size\":512}"))
-        && SendText(Reconnect, TEXT("{\"type\":\"cache_frame\",\"index\":0,\"transforms\":[[41,42,43,0,0,0,1,1,1,1],[0,0,0,0,0,0,1,1,1,1]],\"curves\":[0]}"))
-        && SendText(Reconnect, TEXT("{\"type\":\"cache_frame\",\"index\":1,\"transforms\":[[51,52,53,0,0,0,1,1,1,1],[0,0,0,0,0,0,1,1,1,1]],\"curves\":[0]}"))
+        SendText(Reconnect, TEXT("{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":9,\"fps\":30,\"start_frame\":2001,\"end_frame\":2002,\"frame_count\":2,\"payload_size\":648}"))
+        && SendCached(Reconnect, 1, 0, 2001, FVector(41, 42, 43))
+        && SendCached(Reconnect, 1, 1, 2001, FVector(51, 52, 53))
         && SendText(Reconnect, TEXT("{\"type\":\"cache_end\"}")));
     {
         const FString ReadyText = ReceiveText(Reconnect);
@@ -6682,7 +6185,7 @@ bool FMtoUCacheSessionReconnectTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("clear is acknowledged"),
         ReceiveText(Reconnect).Contains(TEXT("\"type\":\"cache_cleared\"")));
     TestTrue(TEXT("duplicate upload after clear is sent"),
-        SendText(Reconnect, TEXT("{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":9,\"fps\":30,\"start_frame\":2001,\"end_frame\":2002,\"frame_count\":2,\"payload_size\":512}")));
+        SendText(Reconnect, TEXT("{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":9,\"fps\":30,\"start_frame\":2001,\"end_frame\":2002,\"frame_count\":2,\"payload_size\":648}")));
     TestTrue(TEXT("same-session stale upload stays rejected after clear"),
         ReceiveText(Reconnect).Contains(TEXT("CACHE_METADATA_INVALID")));
     // The actor allocates every play identity itself, so a reused identity
@@ -6692,8 +6195,8 @@ bool FMtoUCacheSessionReconnectTest::RunTest(const FString& Parameters)
         Source->GetActorCachePlaybackView(*Actor).CanPlay()
         || Source->StartActorCachedPlayback(*Actor));
     TestTrue(TEXT("increasing upload after stale rejections is sent"),
-        SendText(Reconnect, TEXT("{\"type\":\"cache_begin\",\"upload_id\":2,\"revision\":9,\"fps\":30,\"start_frame\":3001,\"end_frame\":3001,\"frame_count\":1,\"payload_size\":256}"))
-        && SendText(Reconnect, TEXT("{\"type\":\"cache_frame\",\"index\":0,\"transforms\":[[55,56,57,0,0,0,1,1,1,1],[0,0,0,0,0,0,1,1,1,1]],\"curves\":[0]}"))
+        SendText(Reconnect, TEXT("{\"type\":\"cache_begin\",\"upload_id\":2,\"revision\":9,\"fps\":30,\"start_frame\":3001,\"end_frame\":3001,\"frame_count\":1,\"payload_size\":324}"))
+        && SendCached(Reconnect, 2, 0, 3001, FVector(55, 56, 57))
         && SendText(Reconnect, TEXT("{\"type\":\"cache_end\"}")));
     TestTrue(TEXT("increasing upload stays usable after stale rejections"),
         ReceiveText(Reconnect).Contains(TEXT("\"upload_id\":2")));
@@ -6712,9 +6215,9 @@ bool FMtoUCacheSessionReconnectTest::RunTest(const FString& Parameters)
     FPlatformProcess::Sleep(0.02f);
     Source->Update();
     TestTrue(TEXT("third upload is sent"),
-        SendText(Third, TEXT("{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":9,\"fps\":30,\"start_frame\":2001,\"end_frame\":2002,\"frame_count\":2,\"payload_size\":512}"))
-        && SendText(Third, TEXT("{\"type\":\"cache_frame\",\"index\":0,\"transforms\":[[61,62,63,0,0,0,1,1,1,1],[0,0,0,0,0,0,1,1,1,1]],\"curves\":[0]}"))
-        && SendText(Third, TEXT("{\"type\":\"cache_frame\",\"index\":1,\"transforms\":[[71,72,73,0,0,0,1,1,1,1],[0,0,0,0,0,0,1,1,1,1]],\"curves\":[0]}"))
+        SendText(Third, TEXT("{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":9,\"fps\":30,\"start_frame\":2001,\"end_frame\":2002,\"frame_count\":2,\"payload_size\":648}"))
+        && SendCached(Third, 1, 0, 2001, FVector(61, 62, 63))
+        && SendCached(Third, 1, 1, 2001, FVector(71, 72, 73))
         && SendText(Third, TEXT("{\"type\":\"cache_end\"}")));
     {
         const FString ReadyText = ReceiveText(Third);
@@ -6722,7 +6225,7 @@ bool FMtoUCacheSessionReconnectTest::RunTest(const FString& Parameters)
             ReadyText.Contains(TEXT("\"type\":\"cache_ready\""))
             && ReadyText.Contains(TEXT("\"upload_id\":1")));
     }
-    TestTrue(TEXT("the ready subject is registered before the third session plays"), WarmSubject());
+    TestTrue(TEXT("the negotiated display is active before the third session plays"), WarmSubject());
     TestTrue(TEXT("third play is started from the actor"),
         Source->StartActorCachedPlayback(*Actor));
     {
@@ -6736,7 +6239,6 @@ bool FMtoUCacheSessionReconnectTest::RunTest(const FString& Parameters)
     MtoUClearLinkageTarget(*Actor);
     MtoUSetActiveSource(PreviousSource);
     Source->StopListener();
-    LiveLinkClient.RemoveSource(Source);
     if (World)
     {
         World->DestroyWorld(false);
@@ -6787,20 +6289,16 @@ bool FMtoUMayaCacheReconnectTest::RunTest(const FString& Parameters)
     AMtoULiveLinkActor* Actor = AddBoundActor(*World);
     TestNotNull(TEXT("real host binding actor"), Actor);
     CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
-    ILiveLinkClient& Client = IModularFeatures::Get().GetModularFeature<ILiveLinkClient>(
-        ILiveLinkClient::ModularFeatureName);
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    const FGuid Guid = Client.AddSource(Source);
     const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
-    const FLiveLinkSubjectKey Key(Guid, FName(TEXT("MtoU_Character")));
     TArray<uint64> Sessions;
     TArray<FVector> Applied;
     TArray<FVector> Evaluated;
     FMtoUSessionIsolationTestAccess::ObserveApplied(*Source,
-        [&](uint64 Session, const FMtoUFrameMessage& Frame)
+        [&](uint64 Session, TConstArrayView<uint8> Frame)
         {
             Sessions.Add(Session);
-            Applied.Add(Frame.Transforms[0].Translation);
+            Applied.Add(ReadCacheRoot(Frame));
         });
     const FReferenceSkeleton& Skeleton = Actor->GetSkeletalMeshComponent()
         ->GetSkeletalMeshAsset()->GetRefSkeleton();
@@ -6830,7 +6328,7 @@ bool FMtoUMayaCacheReconnectTest::RunTest(const FString& Parameters)
     {
         const int32 Before = Applied.Num();
         Source->Update();
-        Client.ForceTick();
+        TickPoseWorld(World);
         FString ProgressText;
         TSharedPtr<FJsonObject> Progress;
         if (FFileHelper::LoadFileToString(ProgressText, *Result)
@@ -6861,11 +6359,10 @@ bool FMtoUMayaCacheReconnectTest::RunTest(const FString& Parameters)
         }
         if (Applied.Num() > Before)
         {
-            FLiveLinkSubjectFrameData Frame;
-            if (Client.EvaluateFrameFromSource_AnyThread(Key,
-                    ULiveLinkAnimationRole::StaticClass(), Frame))
+            FObservedPose Frame;
+            if (ObserveDisplayedPose(*Source, TEXT("character"), Frame))
             {
-                const auto* Animation = Frame.FrameData.Cast<FLiveLinkAnimationFrameData>();
+                const auto* Animation = &Frame;
                 if (Animation && !Animation->Transforms.IsEmpty())
                 {
                     Evaluated.Add(Animation->Transforms[0].GetTranslation());
@@ -6899,7 +6396,7 @@ bool FMtoUMayaCacheReconnectTest::RunTest(const FString& Parameters)
     else { AddError(TEXT("Invalid Maya result JSON")); }
     TestEqual(TEXT("default and retained cycles apply four frames; custom range applies three"),
         Applied.Num(), 11);
-    TestEqual(TEXT("every cached frame can be evaluated from the Live Link subject"),
+    TestEqual(TEXT("every cached frame is committed to the active display"),
         Evaluated.Num(), 11);
     if (Applied.Num() == 11 && Evaluated.Num() == 11)
     {
@@ -6928,7 +6425,6 @@ bool FMtoUMayaCacheReconnectTest::RunTest(const FString& Parameters)
         }
     }
     Source->StopListener();
-    Client.RemoveSource(Source);
     MtoUSetActiveSource(PreviousSource);
     World->DestroyWorld(false);
     GEngine->DestroyWorldContext(World);
@@ -6971,21 +6467,14 @@ bool FMtoUMayaInteractivePlaybackTest::RunTest(const FString& Parameters)
     AMtoULiveLinkActor* Actor = AddBoundActor(*World);
     TestNotNull(TEXT("real host binding actor"), Actor);
     CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
-    ILiveLinkClient& Client = IModularFeatures::Get().GetModularFeature<ILiveLinkClient>(
-        ILiveLinkClient::ModularFeatureName);
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    const FGuid Guid = Client.AddSource(Source);
     const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
-    const FLiveLinkSubjectKey Key(Guid, FName(TEXT("MtoU_Character")));
     TArray<FVector> Applied;
+    const USkeletalMeshComponent* Display = Actor->GetSkeletalMeshComponent();
     FMtoUSessionIsolationTestAccess::ObserveApplied(*Source,
-        [&](uint64 Session, const FMtoUFrameMessage& Frame)
+        [&](uint64, TConstArrayView<uint8>)
         {
-            (void)Session;
-            if (!Frame.Transforms.IsEmpty())
-            {
-                Applied.Add(Frame.Transforms[0].Translation);
-            }
+            Applied.Add(Display->GetComponentSpaceTransforms()[0].GetLocation());
         });
     const FReferenceSkeleton& Skeleton = Actor->GetSkeletalMeshComponent()
         ->GetSkeletalMeshAsset()->GetRefSkeleton();
@@ -7026,7 +6515,7 @@ bool FMtoUMayaInteractivePlaybackTest::RunTest(const FString& Parameters)
     const auto PumpOnce = [&]()
     {
         Source->Update();
-        Client.ForceTick();
+        TickPoseWorld(World);
     };
     const auto ProcessAlive = [&]()
     {
@@ -7058,12 +6547,11 @@ bool FMtoUMayaInteractivePlaybackTest::RunTest(const FString& Parameters)
     };
     const auto EvaluateRoot = [&]() -> TOptional<FVector>
     {
-        FLiveLinkSubjectFrameData Frame;
-        if (Client.EvaluateFrameFromSource_AnyThread(
-                Key, ULiveLinkAnimationRole::StaticClass(), Frame))
+        FObservedPose Frame;
+        if (ObserveDisplayedPose(*Source, TEXT("character"), Frame))
         {
-            if (const FLiveLinkAnimationFrameData* Animation =
-                    Frame.FrameData.Cast<FLiveLinkAnimationFrameData>())
+            if (const FObservedPose* Animation =
+                    &Frame)
             {
                 if (!Animation->Transforms.IsEmpty())
                 {
@@ -7167,10 +6655,12 @@ bool FMtoUMayaInteractivePlaybackTest::RunTest(const FString& Parameters)
 
     // Seek forward, seek backward, and refuse an unsampled frame.
     TestTrue(TEXT("seek forward is accepted"), Actor->SeekCachedPlayback(20));
+    TestTrue(TEXT("seek displays its target pose"), WaitPose(20, 3.0));
     const FMtoUCachePlaybackView ForwardView = Actor->GetCachePlaybackView();
     TestEqual(TEXT("seek holds playback"), ForwardView.State, EMtoUCacheState::Paused);
     TestEqual(TEXT("seek reports its target"), ForwardView.CurrentSourceFrame, 20);
-    TestTrue(TEXT("seek displays its target pose"), WaitPose(20, 3.0));
+    AddInfo(FString::Printf(TEXT("Forward seek displayed source frame %d at root X %.6f cm"),
+        ForwardView.CurrentSourceFrame, Display->GetComponentSpaceTransforms()[0].GetLocation().X));
     TestTrue(TEXT("seek backward is accepted"), Actor->SeekCachedPlayback(5));
     TestTrue(TEXT("backward seek displays its target pose"), WaitPose(5, 3.0));
     TestFalse(TEXT("an unsampled source frame is refused"), Actor->SeekCachedPlayback(99));
@@ -7208,6 +6698,11 @@ bool FMtoUMayaInteractivePlaybackTest::RunTest(const FString& Parameters)
     }
     TestTrue(TEXT("both rounds replay every captured frame in order"),
         bLoopFramesInOrder);
+    if (bLoopFramesInOrder)
+    {
+        AddInfo(FString::Printf(TEXT("Read back %d displayed roots in order across the first two loop rounds"),
+            2 * FrameCount));
+    }
     TestTrue(TEXT("loop selection is turned off mid-round"), Actor->SetCachedLoopEnabled(false));
     TestTrue(TEXT("the current round completes instead of wrapping again"),
         WaitActor([](const FMtoUCachePlaybackView& View)
@@ -7421,7 +6916,6 @@ bool FMtoUMayaInteractivePlaybackTest::RunTest(const FString& Parameters)
     }
 
     Source->StopListener();
-    Client.RemoveSource(Source);
     MtoUSetActiveSource(PreviousSource);
     World->DestroyWorld(false);
     GEngine->DestroyWorldContext(World);
@@ -7435,21 +6929,13 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUCacheBackpressureSocketTest,
 bool FMtoUCacheBackpressureSocketTest::RunTest(const FString& Parameters)
 {
     (void)Parameters;
+    CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
     ISocketSubsystem* SocketSubsystem = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
     TestNotNull(TEXT("platform socket subsystem is available"), SocketSubsystem);
     if (!SocketSubsystem)
     {
         return false;
     }
-    IModularFeatures& Features = IModularFeatures::Get();
-    TestTrue(TEXT("Live Link client feature is available"),
-        Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName));
-    if (!Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName))
-    {
-        return false;
-    }
-    ILiveLinkClient& LiveLinkClient =
-        Features.GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
 
     FSocket* Reservation = BindLoopback(*SocketSubsystem, 0, true);
     TestNotNull(TEXT("test port can be reserved"), Reservation);
@@ -7474,8 +6960,6 @@ bool FMtoUCacheBackpressureSocketTest::RunTest(const FString& Parameters)
     TestNotNull(TEXT("placed binding actor is created"), Actor);
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    const FGuid SourceGuid = LiveLinkClient.AddSource(Source);
-    TestTrue(TEXT("Live Link source receives a guid"), SourceGuid.IsValid());
     TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
 
     FSocket* Primary = ConnectGreetedLoopback(*SocketSubsystem, Port);
@@ -7483,13 +6967,14 @@ bool FMtoUCacheBackpressureSocketTest::RunTest(const FString& Parameters)
     if (!Primary)
     {
         Source->StopListener();
-        LiveLinkClient.RemoveSource(Source);
         return false;
     }
     const FString InitText = TEXT(
         "{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\","
         "\"blendshapes_enabled\":true,\"bones\":[[\"Bone01\",-1,"
-        "[0,0,0,0,0,0,1,1,1,1]],[\"Bone02\",0,[0,0,0,0,0,0,1,1,1,1]]],\"curves\":[]}");
+        "{\"world\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}],[\"Bone02\",0,{\"world\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}]],\"curves\":[]}");
+    TestTrue(TEXT("the greeting is acknowledged before init"),
+        Primary && FinishGreeting(*Primary, *Source));
     const TArray<uint8> InitBytes = Packet(InitText);
     TestTrue(TEXT("init is sent"),
         SendBytes(*Primary, InitBytes.GetData(), InitBytes.Num()));
@@ -7509,7 +6994,8 @@ bool FMtoUCacheBackpressureSocketTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("cache entry is sent"), SendLine(TEXT("{\"type\":\"cache_enter\"}")));
     TestTrue(TEXT("cache begin is sent"), SendLine(TEXT(
         "{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":9,\"fps\":30,"
-        "\"start_frame\":1,\"end_frame\":1000,\"frame_count\":1000,\"payload_size\":2000000}")));
+        "\"start_frame\":1,\"end_frame\":1000,\"frame_count\":1000,\"payload_size\":320000}")));
+    const uint32 SessionId = CurrentSample(*Source, 1).SessionId;
     const int32 FloodCount = static_cast<int32>(FMtoUProtocol::MaxQueuedCacheFrames) * 2;
     TAtomic<bool> bStopSender{false};
     TAtomic<bool> bSenderDone{false};
@@ -7521,11 +7007,8 @@ bool FMtoUCacheBackpressureSocketTest::RunTest(const FString& Parameters)
             {
                 break;
             }
-            const FString FrameText = FString::Printf(TEXT(
-                "{\"type\":\"cache_frame\",\"index\":%d,"
-                "\"transforms\":[[0,0,0,0,0,0,1,1,1,1],[0,0,0,0,0,0,1,1,1,1]],\"curves\":[]}"),
-                Index);
-            const TArray<uint8> Bytes = Packet(FrameText);
+            const TArray<uint8> Bytes = Cache({SessionId, 1, 1, double(Index + 1), 30},
+                TwoBonePose(FVector::ZeroVector, {}), 1, Index);
             if (!SendBytes(*Primary, Bytes.GetData(), Bytes.Num()) || bStopSender.Load())
             {
                 break;
@@ -7559,7 +7042,6 @@ bool FMtoUCacheBackpressureSocketTest::RunTest(const FString& Parameters)
     PollUntil([&]() { return bSenderDone.Load(); });
 
     DestroySocket(*SocketSubsystem, Primary);
-    LiveLinkClient.RemoveSource(Source);
     if (World)
     {
         World->DestroyWorld(false);
@@ -7648,7 +7130,7 @@ bool FMtoUPostProcessIsolationTest::RunTest(const FString& Parameters)
         ProductionComponent->SetSkeletalMeshAsset(Driver);
         ProductionComponent->SetUpdateAnimationInEditor(true);
         ProductionComponent->SetAnimationMode(EAnimationMode::AnimationBlueprint, true);
-        ProductionComponent->SetAnimInstanceClass(ULiveLinkInstance::StaticClass());
+        ProductionComponent->SetAnimInstanceClass(UMtoULiveLinkConflictingPostProcess::StaticClass());
         ProductionComponent->InitializeAnimScriptInstance();
         ProductionComponent->SetDisablePostProcessBlueprint(false);
     }
@@ -7716,15 +7198,6 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
     {
         return false;
     }
-    IModularFeatures& Features = IModularFeatures::Get();
-    TestTrue(TEXT("Live Link client feature is available"),
-        Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName));
-    if (!Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName))
-    {
-        return false;
-    }
-    ILiveLinkClient& LiveLinkClient =
-        Features.GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
 
     FSocket* Reservation = BindLoopback(*SocketSubsystem, 0, true);
     TestNotNull(TEXT("test port can be reserved"), Reservation);
@@ -7778,10 +7251,8 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
     CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    const FGuid SourceGuid = LiveLinkClient.AddSource(Source);
     // The v9 workflows negotiate without a linkage pairing.
     const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
-    TestTrue(TEXT("Live Link source receives a guid"), SourceGuid.IsValid());
     TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
 
     auto DriverInitPacket = [&](
@@ -7799,8 +7270,8 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
         }
         const FString RootBoneName = TestSkeleton->GetBoneName(0).ToString();
         const FString ChildBoneName = TestSkeleton->GetBoneName(1).ToString();
-        const FString RootBind = TransformJson(TestSkeleton->GetRefBonePose()[0]);
-        const FString ChildBind = TransformJson(TestSkeleton->GetRefBonePose()[1]);
+        const FString RootBind = BindJson(MayaWorlds(TestSkeleton->GetRefBonePose(), ReferenceParents(*TestSkeleton))[0]);
+        const FString ChildBind = BindJson(MayaWorlds(TestSkeleton->GetRefBonePose(), ReferenceParents(*TestSkeleton))[1]);
         return Packet(FString::Printf(
             TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"%s\",\"blendshapes_enabled\":%s,\"bones\":[[\"%s\",-1,%s],[\"%s\",0,%s]],\"curves\":%s}"),
             *Workflow,
@@ -7812,7 +7283,16 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
             *CurvesJson));
     };
 
-    FSocket* ModelClient = ConnectGreetedLoopback(*SocketSubsystem, Port);
+    const auto ConnectForInit = [&]()
+    {
+        FSocket* Peer = ConnectGreetedLoopback(*SocketSubsystem, Port);
+        if (!Peer || !FinishGreeting(*Peer, *Source))
+        {
+            DestroySocket(*SocketSubsystem, Peer);
+        }
+        return Peer;
+    };
+    FSocket* ModelClient = ConnectForInit();
     TestNotNull(TEXT("model client connects"), ModelClient);
     const TArray<uint8> ModelInit = DriverInitPacket(
         FMtoUWorkflows::Model, true, TEXT("[]"));
@@ -7877,9 +7357,8 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("Model preview creates the original Driver follower"),
         DriverDisplay && DriverDisplay->GetSkeletalMeshAsset() == VisibleTargetBefore);
 
-    const FLiveLinkSubjectKey ModelSubjectKey(SourceGuid, FName(TEXT("MtoU_Character")));
 
-    FSocket* BoneOnlyClient = ConnectGreetedLoopback(*SocketSubsystem, Port);
+    FSocket* BoneOnlyClient = ConnectForInit();
     TestNotNull(TEXT("bone-only model client connects"), BoneOnlyClient);
     SkeletalMeshComponent->SetMorphTarget(FName(TEXT("Unaccepted")), 0.75f);
     // Real Maya always sends the complete curve manifest even with BS
@@ -7898,44 +7377,38 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
         && FromUtf8(Payload).Contains(TEXT("\"workflow\":\"model\""))
         && Actor
         && Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset() == GeneratedPreview);
-    SkeletalMeshComponent->SetDisablePostProcessBlueprint(false);
     Actor->OnConstruction(Actor->GetActorTransform());
     TestTrue(TEXT("construction preserves the negotiated Model display target"),
         Actor->GetDisplayTarget() == EMtoUDisplayTarget::GeneratedPreview
-        && SkeletalMeshComponent->GetSkeletalMeshAsset() == GeneratedPreview
-        && SkeletalMeshComponent->GetDisablePostProcessBlueprint());
-    SkeletalMeshComponent->SetDisablePostProcessBlueprint(false);
+        && SkeletalMeshComponent->GetSkeletalMeshAsset() == GeneratedPreview);
     Actor->PostRegisterAllComponents();
     TestTrue(TEXT("registration preserves the negotiated Model display target"),
         Actor->GetDisplayTarget() == EMtoUDisplayTarget::GeneratedPreview
-        && SkeletalMeshComponent->GetSkeletalMeshAsset() == GeneratedPreview
-        && SkeletalMeshComponent->GetDisablePostProcessBlueprint());
+        && SkeletalMeshComponent->GetSkeletalMeshAsset() == GeneratedPreview);
     TestTrue(TEXT("bone-only ready reports zero accepted Morphs despite the full manifest"),
         FromUtf8(Payload).Contains(TEXT("\"accepted_morph_count\":0")));
     TestTrue(TEXT("bone-only result is visibly excluded from model acceptance"),
         Actor && Actor->GetConnectionState() == EMtoUConnectionState::ConnectedBoneOnly);
-    TestEqual(TEXT("bone-only connection clears every Generated Morph"),
-        SkeletalMeshComponent->GetMorphTarget(FName(TEXT("Unaccepted"))), 0.0f);
 
-    const TArray<uint8> BoneOnlyFrame = Packet(
-        TEXT("{\"type\":\"frame\",\"transforms\":[[1,2,3,0,0,0,1,1,1,1],[0,0,0,0,0,0,1,1,1,1]],\"curves\":[0.9,0.25,0.75]}"));
+    const TArray<uint8> BoneOnlyFrame = TwoBoneLive(*Source, FVector(1, 2, 3), {0.9f, 0.25f, 0.75f});
     TestTrue(TEXT("bone-only manifest frame is sent"), BoneOnlyClient
         && SendBytes(*BoneOnlyClient, BoneOnlyFrame.GetData(), BoneOnlyFrame.Num()));
-    FLiveLinkSubjectFrameData BoneOnlyEvaluatedFrame;
+    FObservedPose BoneOnlyEvaluatedFrame;
     const bool bBoneOnlyFrameEvaluated = PollUntil([&]()
     {
         Source->Update();
-        LiveLinkClient.ForceTick();
-        return LiveLinkClient.EvaluateFrameFromSource_AnyThread(
-            ModelSubjectKey,
-            ULiveLinkAnimationRole::StaticClass(),
-            BoneOnlyEvaluatedFrame);
+        TickPoseWorld(World);
+        return ObserveDisplayedPose(*Source, TEXT("character"), BoneOnlyEvaluatedFrame);
     });
-    const FLiveLinkSkeletonStaticData* BoneOnlyStatic = bBoneOnlyFrameEvaluated
-        ? BoneOnlyEvaluatedFrame.StaticData.Cast<FLiveLinkSkeletonStaticData>()
+    TestTrue(TEXT("the actual bone-only display bypasses Driver post-process animation"),
+        bBoneOnlyFrameEvaluated && SkeletalMeshComponent->GetDisablePostProcessBlueprint());
+    TestEqual(TEXT("the first bone-only display clears every Generated Morph"),
+        SkeletalMeshComponent->GetMorphTarget(FName(TEXT("Unaccepted"))), 0.0f);
+    const FObservedPose* BoneOnlyStatic = bBoneOnlyFrameEvaluated
+        ? &BoneOnlyEvaluatedFrame
         : nullptr;
-    const FLiveLinkAnimationFrameData* BoneOnlyAnimation = bBoneOnlyFrameEvaluated
-        ? BoneOnlyEvaluatedFrame.FrameData.Cast<FLiveLinkAnimationFrameData>()
+    const FObservedPose* BoneOnlyAnimation = bBoneOnlyFrameEvaluated
+        ? &BoneOnlyEvaluatedFrame
         : nullptr;
     TestTrue(TEXT("bone-only session keeps StaticData, Ready, and FrameData consistent"),
         BoneOnlyStatic
@@ -7955,7 +7428,7 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
         Actor && Actor->GetPreviewReadiness().State == EMtoUPreviewState::Ready
         && Actor->GetModelDiagnosticLevel() == EMtoUModelDiagnosticLevel::BoneOnly);
 
-    FSocket* EmptyIntersectionClient = ConnectGreetedLoopback(*SocketSubsystem, Port);
+    FSocket* EmptyIntersectionClient = ConnectForInit();
     TestNotNull(TEXT("empty-intersection bone-only model client connects"), EmptyIntersectionClient);
     const TArray<uint8> EmptyIntersectionInit = DriverInitPacket(
         FMtoUWorkflows::Model,
@@ -7979,7 +7452,7 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("source returns to listening after empty-intersection bone-only disconnect"),
         WaitForStatus(Source, TEXT("Listening on")));
 
-    FSocket* BoneDrivenClient = ConnectGreetedLoopback(*SocketSubsystem, Port);
+    FSocket* BoneDrivenClient = ConnectForInit();
     TestNotNull(TEXT("bone-driven model client connects"), BoneDrivenClient);
     const TArray<uint8> BoneDrivenInit = DriverInitPacket(
         FMtoUWorkflows::Model, true, TEXT("[]"));
@@ -8001,25 +7474,21 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
         Actor->GetModelDiagnostics().Contains(TEXT("Maya current BlendShape count: 0"))
         && Actor->GetModelDiagnostics().Contains(TEXT("Bone-driven outfit"))
         && Actor->GetModelDiagnosticLevel() == EMtoUModelDiagnosticLevel::Full);
-    const TArray<uint8> BoneDrivenFrame = Packet(
-        TEXT("{\"type\":\"frame\",\"transforms\":[[1,2,3,0,0,0,1,1,1,1],[0,0,0,0,0,0,1,1e-12,1e-12,1e-12]],\"curves\":[]}"));
+    const TArray<uint8> BoneDrivenFrame = TwoBoneLive(*Source, FVector(1, 2, 3), {}, FVector(1, 1, 1), FVector(1e-12));
     TestTrue(TEXT("bone-driven frame is sent"), BoneDrivenClient
         && SendBytes(*BoneDrivenClient, BoneDrivenFrame.GetData(), BoneDrivenFrame.Num()));
-    FLiveLinkSubjectFrameData BoneDrivenEvaluatedFrame;
+    FObservedPose BoneDrivenEvaluatedFrame;
     const bool bBoneDrivenFrameEvaluated = PollUntil([&]()
     {
         Source->Update();
-        LiveLinkClient.ForceTick();
-        return LiveLinkClient.EvaluateFrameFromSource_AnyThread(
-            ModelSubjectKey,
-            ULiveLinkAnimationRole::StaticClass(),
-            BoneDrivenEvaluatedFrame);
+        TickPoseWorld(World);
+        return ObserveDisplayedPose(*Source, TEXT("character"), BoneDrivenEvaluatedFrame);
     });
-    const FLiveLinkSkeletonStaticData* BoneDrivenStatic = bBoneDrivenFrameEvaluated
-        ? BoneDrivenEvaluatedFrame.StaticData.Cast<FLiveLinkSkeletonStaticData>()
+    const FObservedPose* BoneDrivenStatic = bBoneDrivenFrameEvaluated
+        ? &BoneDrivenEvaluatedFrame
         : nullptr;
-    const FLiveLinkAnimationFrameData* BoneDrivenAnimation = bBoneDrivenFrameEvaluated
-        ? BoneDrivenEvaluatedFrame.FrameData.Cast<FLiveLinkAnimationFrameData>()
+    const FObservedPose* BoneDrivenAnimation = bBoneDrivenFrameEvaluated
+        ? &BoneDrivenEvaluatedFrame
         : nullptr;
     TestTrue(TEXT("bone-driven session streams bones with no Morph properties"),
         BoneDrivenStatic
@@ -8031,13 +7500,12 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("tiny pupil scale survives socket publication"), BoneDrivenAnimation
         && BoneDrivenAnimation->Transforms.Num() == 2
         && FMath::Abs(BoneDrivenAnimation->Transforms[1].GetScale3D().X / 1.e-12 - 1.0) < 1.e-6);
-    const TArray<uint8> SingularFrame = Packet(
-        TEXT("{\"type\":\"frame\",\"transforms\":[[1,2,3,0,0,0,1,0,1,1],[0,0,0,0,0,0,1,1,1,1]],\"curves\":[]}"));
+    const TArray<uint8> SingularFrame = TwoBoneLive(*Source, FVector(1, 2, 3), {}, FVector(0, 1, 1), FVector(1));
     TestTrue(TEXT("singular-parent frame is sent"), BoneDrivenClient
         && SendBytes(*BoneDrivenClient, SingularFrame.GetData(), SingularFrame.Num()));
     Payload.Reset();
     const bool bSingularRejected = BoneDrivenClient && ReceivePacket(
-        *BoneDrivenClient, Payload, [&]() { Source->Update(); });
+        *BoneDrivenClient, Payload, [&]() { Source->Update(); TickPoseWorld(World); });
     TestTrue(TEXT("a singular source current transform is rejected before publication"),
         bSingularRejected
         && FromUtf8(Payload).Contains(TEXT("\"type\":\"error\""))
@@ -8048,7 +7516,7 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("source returns to listening after bone-driven disconnect"),
         WaitForStatus(Source, TEXT("Listening on")));
 
-    FSocket* BlendshapeClient = ConnectGreetedLoopback(*SocketSubsystem, Port);
+    FSocket* BlendshapeClient = ConnectForInit();
     TestNotNull(TEXT("BlendShape-enabled model client connects"), BlendshapeClient);
     const TArray<uint8> BlendshapeInit = DriverInitPacket(
         FMtoUWorkflows::Model, true, TEXT("[\"OtherOutfit\"]"));
@@ -8069,7 +7537,7 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("source returns to listening after BlendShape rejection"),
         WaitForStatus(Source, TEXT("Listening on")));
 
-    FSocket* PartialClient = ConnectGreetedLoopback(*SocketSubsystem, Port);
+    FSocket* PartialClient = ConnectForInit();
     TestNotNull(TEXT("partial Morph model client connects"), PartialClient);
     const TArray<uint8> PartialInit = DriverInitPacket(
         FMtoUWorkflows::Model,
@@ -8096,25 +7564,21 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
         && Actor->GetModelDiagnostics().Contains(TEXT("Accepted count: 3"))
         && Actor->GetModelDiagnostics().Contains(TEXT("Maya-only count: 1"))
         && Actor->GetModelDiagnostics().Contains(TEXT("UE-only count: 1")));
-    const TArray<uint8> PartialFrame = Packet(
-        TEXT("{\"type\":\"frame\",\"transforms\":[[1,2,3,0,0,0,1,1,1,1],[0,0,0,0,0,0,1,1,1,1]],\"curves\":[0.9,0.25,0.75,0.6]}"));
+    const TArray<uint8> PartialFrame = TwoBoneLive(*Source, FVector(1, 2, 3), {0.9f, 0.25f, 0.75f, 0.6f});
     TestTrue(TEXT("partial Model frame is sent"), PartialClient
         && SendBytes(*PartialClient, PartialFrame.GetData(), PartialFrame.Num()));
-    FLiveLinkSubjectFrameData PartialEvaluatedFrame;
+    FObservedPose PartialEvaluatedFrame;
     const bool bPartialFrameEvaluated = PollUntil([&]()
     {
         Source->Update();
-        LiveLinkClient.ForceTick();
-        return LiveLinkClient.EvaluateFrameFromSource_AnyThread(
-            ModelSubjectKey,
-            ULiveLinkAnimationRole::StaticClass(),
-            PartialEvaluatedFrame);
+        TickPoseWorld(World);
+        return ObserveDisplayedPose(*Source, TEXT("character"), PartialEvaluatedFrame);
     });
-    const FLiveLinkSkeletonStaticData* PartialStatic = bPartialFrameEvaluated
-        ? PartialEvaluatedFrame.StaticData.Cast<FLiveLinkSkeletonStaticData>()
+    const FObservedPose* PartialStatic = bPartialFrameEvaluated
+        ? &PartialEvaluatedFrame
         : nullptr;
-    const FLiveLinkAnimationFrameData* PartialAnimation = bPartialFrameEvaluated
-        ? PartialEvaluatedFrame.FrameData.Cast<FLiveLinkAnimationFrameData>()
+    const FObservedPose* PartialAnimation = bPartialFrameEvaluated
+        ? &PartialEvaluatedFrame
         : nullptr;
     TestTrue(TEXT("another-outfit value is excluded and only accepted values are published"),
         PartialStatic
@@ -8129,8 +7593,7 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
     const bool bPreviewValuesApplied = PollUntil([&]()
     {
         Source->Update();
-        LiveLinkClient.ForceTick();
-        World->Tick(LEVELTICK_All, 1.0f / 60.0f);
+        TickPoseWorld(World);
         return SkeletalMeshComponent->GetCurveValue(
                 FName(TEXT("Accepted")), 0.0f, PartialAcceptedValue)
             && FMath::IsNearlyEqual(PartialAcceptedValue, 0.25f)
@@ -8143,8 +7606,7 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
     const bool bDriverValueApplied = PollUntil([&]()
     {
         Source->Update();
-        LiveLinkClient.ForceTick();
-        World->Tick(LEVELTICK_All, 1.0f / 60.0f);
+        TickPoseWorld(World);
         return DriverDisplay
             && FMath::IsNearlyEqual(
                 DriverDisplay->GetMorphTarget(FName(TEXT("DriverOnly"))), 0.6f);
@@ -8163,14 +7625,13 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
         && !SkeletalMeshComponent->IsMaterialSectionShown(0, 0)
         && DriverDisplay && DriverDisplay->IsVisible()
         && DriverDisplay->IsMaterialSectionShown(0, 0));
-    const TArray<uint8> ComparedFrame = Packet(
-        TEXT("{\"type\":\"frame\",\"transforms\":[[2,3,4,0,0,0,1,1,1,1],[0,0,0,0,0,0,1,1,1,1]],\"curves\":[0.9,0.5,0.25,0.4]}"));
+    const TArray<uint8> ComparedFrame = TwoBoneLive(*Source, FVector(2, 3, 4), {0.9f, 0.5f, 0.25f, 0.4f});
     TestTrue(TEXT("new Morph frame is sent while the original garment is visible"),
         PartialClient && SendBytes(*PartialClient, ComparedFrame.GetData(), ComparedFrame.Num()));
     const bool bComparedDriverUpdated = PollUntil([&]()
         {
             Source->Update();
-            LiveLinkClient.ForceTick();
+            TickPoseWorld(World);
             World->Tick(LEVELTICK_All, 1.0f / 60.0f);
             Actor->Tick(0.0f); // Headless world has no editor viewport tick.
             return DriverDisplay
@@ -8201,7 +7662,7 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("source returns to listening after partial Model disconnect"),
         WaitForStatus(Source, TEXT("Listening on")));
 
-    FSocket* FullClient = ConnectGreetedLoopback(*SocketSubsystem, Port);
+    FSocket* FullClient = ConnectForInit();
     TestNotNull(TEXT("full Morph model client connects"), FullClient);
     const TArray<uint8> FullInit = DriverInitPacket(
         FMtoUWorkflows::Model,
@@ -8219,7 +7680,7 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("source returns to listening after full Model disconnect"),
         WaitForStatus(Source, TEXT("Listening on")));
 
-    FSocket* AnimationClient = ConnectGreetedLoopback(*SocketSubsystem, Port);
+    FSocket* AnimationClient = ConnectForInit();
     TestNotNull(TEXT("animation client connects"), AnimationClient);
     const TArray<uint8> AnimationInit = DriverInitPacket(
         FMtoUWorkflows::Animation, true, TEXT("[]"));
@@ -8241,30 +7702,24 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
         Actor && Actor->GetPreviewReadiness().State == EMtoUPreviewState::Ready
         && Actor->GetPreviewReadiness().IsUsable());
 
-    SkeletalMeshComponent->SetDisablePostProcessBlueprint(false);
     Actor->OnConstruction(Actor->GetActorTransform());
     TestTrue(TEXT("construction preserves the negotiated Animation Driver target"),
         Actor->GetDisplayTarget() == EMtoUDisplayTarget::Driver
-        && SkeletalMeshComponent->GetSkeletalMeshAsset() == VisibleTargetBefore
-        && SkeletalMeshComponent->GetDisablePostProcessBlueprint());
-    SkeletalMeshComponent->SetDisablePostProcessBlueprint(false);
+        && SkeletalMeshComponent->GetSkeletalMeshAsset() == VisibleTargetBefore);
     Actor->PostRegisterAllComponents();
     TestTrue(TEXT("registration preserves the negotiated Animation Driver target"),
         Actor->GetDisplayTarget() == EMtoUDisplayTarget::Driver
-        && SkeletalMeshComponent->GetSkeletalMeshAsset() == VisibleTargetBefore
-        && SkeletalMeshComponent->GetDisablePostProcessBlueprint());
+        && SkeletalMeshComponent->GetSkeletalMeshAsset() == VisibleTargetBefore);
 
     DestroySocket(*SocketSubsystem, AnimationClient);
     TestTrue(TEXT("source returns to listening after Animation disconnect"),
         WaitForStatus(Source, TEXT("Listening on")));
     TestTrue(TEXT("Animation disconnect preserves the Driver display target"),
         Actor->GetDisplayTarget() == EMtoUDisplayTarget::Driver
-        && SkeletalMeshComponent->GetSkeletalMeshAsset() == VisibleTargetBefore
-        && SkeletalMeshComponent->GetDisablePostProcessBlueprint());
+        && SkeletalMeshComponent->GetSkeletalMeshAsset() == VisibleTargetBefore);
     MtoUClearLinkageTarget(*Actor);
     MtoUSetActiveSource(PreviousSource);
     Source->StopListener();
-    LiveLinkClient.RemoveSource(Source);
     if (World)
     {
         World->DestroyWorld(false);
@@ -8635,7 +8090,8 @@ bool FMtoUSourceBindRecoveryTest::RunTest(const FString& Parameters)
         MakeShared<FMtoULiveLinkSource>(static_cast<uint16>(Port));
     TestTrue(TEXT("second source reports an actionable bind failure"), WaitForStatus(Second, TEXT("bind")));
     TestTrue(TEXT("first source retains exclusive ownership"), WaitForStatus(First, TEXT("Listening on")));
-    TestTrue(TEXT("bind-failed second source remains displayable"), Second->IsSourceStillValid());
+    TestTrue(TEXT("bind failure remains visible in the panel"),
+        Second->GetPanelSessionView().ListenerState == EMtoUListenerState::Failed);
     First->StopListener();
     TestTrue(TEXT("second source listens after the port is released"), WaitForStatus(Second, TEXT("Listening on")));
     Second->StopListener();
@@ -8655,15 +8111,6 @@ bool FMtoUSessionTerminationBoundaryTest::RunTest(const FString& Parameters)
     {
         return false;
     }
-    IModularFeatures& Features = IModularFeatures::Get();
-    TestTrue(TEXT("Live Link client feature is available"),
-        Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName));
-    if (!Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName))
-    {
-        return false;
-    }
-    ILiveLinkClient& LiveLinkClient =
-        Features.GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
 
     FSocket* Reservation = BindLoopback(*SocketSubsystem, 0, true);
     TestNotNull(TEXT("test port can be reserved"), Reservation);
@@ -8724,10 +8171,8 @@ bool FMtoUSessionTerminationBoundaryTest::RunTest(const FString& Parameters)
     CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    const FGuid SourceGuid = LiveLinkClient.AddSource(Source);
     // The v9 workflows negotiate without a linkage pairing.
     const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
-    TestTrue(TEXT("Live Link source receives a guid"), SourceGuid.IsValid());
     TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
 
     const FReferenceSkeleton* TestSkeleton = Driver ? &Driver->GetRefSkeleton() : nullptr;
@@ -8736,14 +8181,17 @@ bool FMtoUSessionTerminationBoundaryTest::RunTest(const FString& Parameters)
         TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"model\",\"blendshapes_enabled\":true,\"bones\":[%s],\"curves\":[\"Accepted\"]}"),
         *ReferenceSkeletonBonesJson(*TestSkeleton)));
 
-    auto NegotiateModelReady = [&](FSocket* Client) -> FString
+    auto NegotiateModelReady = [&](FSocket* Client, bool bInit = true) -> FString
     {
         if (!Client)
         {
             return FString();
         }
-        TestTrue(TEXT("model init is sent"),
-            SendBytes(*Client, ModelInit.GetData(), ModelInit.Num()));
+        if (bInit)
+        {
+            TestTrue(TEXT("the greeting is acknowledged before Model init"), FinishGreeting(*Client, *Source));
+            TestTrue(TEXT("model init is sent"), SendBytes(*Client, ModelInit.GetData(), ModelInit.Num()));
+        }
         TArray<uint8> Payload;
         if (!ReceivePacket(*Client, Payload, [&]() { Source->Update(); }))
         {
@@ -8807,20 +8255,18 @@ bool FMtoUSessionTerminationBoundaryTest::RunTest(const FString& Parameters)
         NegotiateModelReady(Second).Contains(TEXT("\"type\":\"ready\"")));
     TestTrue(TEXT("a new session replaces the ended one"),
         Actor && Actor->GetLinkSessionState() == EMtoULinkSessionState::Streaming);
-    const FLiveLinkSubjectKey SubjectKey(SourceGuid, FName(TEXT("MtoU_Character")));
     Actor->Destroy();
     TestTrue(TEXT("actor destruction ends the live session on the wire"),
         Second && WaitForClose(*Second));
     const bool bDestroyedCleanup = PollUntil([&]()
     {
         Source->Update();
-        LiveLinkClient.ForceTick();
-        FLiveLinkSubjectFrameData StaleFrame;
+        TickPoseWorld(World);
+        FObservedPose StaleFrame;
         return (Source->GetSourceStatus().ToString().Contains(TEXT("Listening on"))
             || Source->GetSourceStatus().ToString().Contains(TEXT("RESTART_"))
             || Source->GetSourceStatus().ToString().Contains(TEXT("SUBJECT_CHANGED")))
-            && !LiveLinkClient.EvaluateFrameFromSource_AnyThread(
-                SubjectKey, ULiveLinkAnimationRole::StaticClass(), StaleFrame);
+            && !ObserveDisplayedPose(*Source, TEXT("character"), StaleFrame);
     });
     TestTrue(TEXT("actor destruction leaves no active subject"), bDestroyedCleanup);
     DestroySocket(*SocketSubsystem, Second);
@@ -8834,7 +8280,7 @@ bool FMtoUSessionTerminationBoundaryTest::RunTest(const FString& Parameters)
     // handshake refuses an unpaired or unresolvable object before it looks for
     // a placed actor, so the diagnostic is one of those codes rather than the
     // v9 NO_BINDING_ACTOR alone.
-    const FString DeletedReply = NegotiateModelReady(AfterDestroyClient);
+    const FString DeletedReply = NegotiateModelReady(AfterDestroyClient, false);
     TestTrue(TEXT("a deleted Binding actor leaves no streaming target"),
         DeletedReply.Contains(TEXT("NO_BINDING_ACTOR"))
         || DeletedReply.Contains(TEXT("PAIRING_REQUIRED"))
@@ -8844,7 +8290,6 @@ bool FMtoUSessionTerminationBoundaryTest::RunTest(const FString& Parameters)
     MtoUClearLinkageTarget(*Actor);
     MtoUSetActiveSource(PreviousSource);
     Source->StopListener();
-    LiveLinkClient.RemoveSource(Source);
     if (World)
     {
         World->DestroyWorld(false);
@@ -8869,15 +8314,6 @@ bool FMtoUPieTargetPolicyTest::RunTest(const FString& Parameters)
     {
         return false;
     }
-    IModularFeatures& Features = IModularFeatures::Get();
-    TestTrue(TEXT("Live Link client feature is available"),
-        Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName));
-    if (!Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName))
-    {
-        return false;
-    }
-    ILiveLinkClient& LiveLinkClient =
-        Features.GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
 
     FSocket* Reservation = BindLoopback(*SocketSubsystem, 0, true);
     TestNotNull(TEXT("test port can be reserved"), Reservation);
@@ -8909,8 +8345,6 @@ bool FMtoUPieTargetPolicyTest::RunTest(const FString& Parameters)
     CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    const FGuid SourceGuid = LiveLinkClient.AddSource(Source);
-    TestTrue(TEXT("Live Link source receives a guid"), SourceGuid.IsValid());
     TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
 
     USkeletalMesh* Driver = EditorActor
@@ -8926,7 +8360,7 @@ bool FMtoUPieTargetPolicyTest::RunTest(const FString& Parameters)
     // as an additional editor target.
     FSocket* Client = ConnectGreetedLoopback(*SocketSubsystem, Port);
     TestNotNull(TEXT("PIE-era client connects"), Client);
-    TestTrue(TEXT("init is sent"), Client && SendBytes(*Client, Init.GetData(), Init.Num()));
+    TestTrue(TEXT("init is sent"), Client && FinishGreeting(*Client, *Source) && SendBytes(*Client, Init.GetData(), Init.Num()));
     TArray<uint8> Payload;
     TestTrue(TEXT("PIE-era validation client receives a reply"),
         Client && ReceivePacket(*Client, Payload, [&]() { Source->Update(); }));
@@ -8953,8 +8387,6 @@ bool FMtoUPieTargetPolicyTest::RunTest(const FString& Parameters)
     TestNotNull(TEXT("second editor binding actor is created"), ExtraEditorActor);
     FSocket* DuplicateClient = ConnectGreetedLoopback(*SocketSubsystem, Port);
     TestNotNull(TEXT("duplicate-target client connects"), DuplicateClient);
-    TestTrue(TEXT("duplicate init is sent"), DuplicateClient
-        && SendBytes(*DuplicateClient, Init.GetData(), Init.Num()));
     Payload.Reset();
     TestTrue(TEXT("duplicate-target client receives a reply"),
         DuplicateClient && ReceivePacket(
@@ -8968,7 +8400,6 @@ bool FMtoUPieTargetPolicyTest::RunTest(const FString& Parameters)
         ExtraEditorActor->Destroy();
     }
     Source->StopListener();
-    LiveLinkClient.RemoveSource(Source);
     if (PieWorld)
     {
         PieWorld->DestroyWorld(false);
@@ -8997,15 +8428,6 @@ bool FMtoUWorldUnloadTerminationTest::RunTest(const FString& Parameters)
     {
         return false;
     }
-    IModularFeatures& Features = IModularFeatures::Get();
-    TestTrue(TEXT("Live Link client feature is available"),
-        Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName));
-    if (!Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName))
-    {
-        return false;
-    }
-    ILiveLinkClient& LiveLinkClient =
-        Features.GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
 
     FSocket* Reservation = BindLoopback(*SocketSubsystem, 0, true);
     TestNotNull(TEXT("test port can be reserved"), Reservation);
@@ -9064,10 +8486,8 @@ bool FMtoUWorldUnloadTerminationTest::RunTest(const FString& Parameters)
     CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    const FGuid SourceGuid = LiveLinkClient.AddSource(Source);
     // The v9 workflows negotiate without a linkage pairing.
     const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
-    TestTrue(TEXT("Live Link source receives a guid"), SourceGuid.IsValid());
     TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
 
     const FReferenceSkeleton* TestSkeleton = Driver ? &Driver->GetRefSkeleton() : nullptr;
@@ -9076,14 +8496,17 @@ bool FMtoUWorldUnloadTerminationTest::RunTest(const FString& Parameters)
         TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"model\",\"blendshapes_enabled\":true,\"bones\":[%s],\"curves\":[\"Accepted\"]}"),
         *ReferenceSkeletonBonesJson(*TestSkeleton)));
 
-    auto NegotiateModelReady = [&](FSocket* Client) -> FString
+    auto NegotiateModelReady = [&](FSocket* Client, bool bInit = true) -> FString
     {
         if (!Client)
         {
             return FString();
         }
-        TestTrue(TEXT("model init is sent"),
-            SendBytes(*Client, ModelInit.GetData(), ModelInit.Num()));
+        if (bInit)
+        {
+            TestTrue(TEXT("the greeting is acknowledged before Model init"), FinishGreeting(*Client, *Source));
+            TestTrue(TEXT("model init is sent"), SendBytes(*Client, ModelInit.GetData(), ModelInit.Num()));
+        }
         TArray<uint8> Payload;
         if (!ReceivePacket(*Client, Payload, [&]() { Source->Update(); }))
         {
@@ -9102,32 +8525,24 @@ bool FMtoUWorldUnloadTerminationTest::RunTest(const FString& Parameters)
     // One streamed reference-pose frame proves the session owns a live
     // Live Link subject, not merely a negotiated socket.
     const int32 BoneCount = TestSkeleton ? TestSkeleton->GetNum() : 0;
-    FString Transforms;
-    for (int32 Index = 0; Index < BoneCount; ++Index)
-    {
-        Transforms += (Index > 0 ? TEXT(",") : TEXT(""));
-        Transforms += TransformJson(TestSkeleton->GetRefBonePose()[Index]);
-    }
-    const TArray<uint8> RefPoseFrame = Packet(FString::Printf(
-        TEXT("{\"type\":\"frame\",\"transforms\":[%s],\"curves\":[0]}"), *Transforms));
-    const FLiveLinkSubjectKey SubjectKey(SourceGuid, FName(TEXT("MtoU_Character")));
+    const FRow Row{0, 9, MayaWorlds(TestSkeleton->GetRefBonePose(), ReferenceParents(*TestSkeleton)), {0.0f}};
+    const TArray<uint8> RefPoseFrame = LivePacket(*Source, Row);
     TestTrue(TEXT("live frame is sent"),
         Primary && SendBytes(*Primary, RefPoseFrame.GetData(), RefPoseFrame.Num()));
     const bool bSubjectLive = PollUntil([&]()
     {
         Source->Update();
-        LiveLinkClient.ForceTick();
-        FLiveLinkSubjectFrameData LiveFrame;
-        if (!LiveLinkClient.EvaluateFrameFromSource_AnyThread(
-                SubjectKey, ULiveLinkAnimationRole::StaticClass(), LiveFrame))
+        TickPoseWorld(World);
+        FObservedPose LiveFrame;
+        if (!ObserveDisplayedPose(*Source, TEXT("character"), LiveFrame))
         {
             return false;
         }
-        const FLiveLinkAnimationFrameData* Animation =
-            LiveFrame.FrameData.Cast<FLiveLinkAnimationFrameData>();
+        const FObservedPose* Animation =
+            &LiveFrame;
         return Animation && Animation->Transforms.Num() == BoneCount;
     });
-    TestTrue(TEXT("the active session publishes its Live Link subject"), bSubjectLive);
+    TestTrue(TEXT("the active session commits a pose"), bSubjectLive);
 
     // Distinguishes a real peer close from a would-block read: a graceful
     // close signals readable and then reports zero bytes.
@@ -9136,7 +8551,7 @@ bool FMtoUWorldUnloadTerminationTest::RunTest(const FString& Parameters)
         return Client && WaitForClose(*Client);
     };
 
-    FLiveLinkSubjectFrameData KeptFrame;
+    FObservedPose KeptFrame;
     // An unrelated editor world cleanup must never end the active session.
     UWorld* UnrelatedWorld = UWorld::CreateWorld(EWorldType::Editor, false);
     TestNotNull(TEXT("unrelated editor world is created"), UnrelatedWorld);
@@ -9144,8 +8559,7 @@ bool FMtoUWorldUnloadTerminationTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("an unrelated editor world cleanup keeps the live session"),
         !IsSocketClosed(Primary));
     TestTrue(TEXT("the unrelated cleanup leaves the subject in place"),
-        LiveLinkClient.EvaluateFrameFromSource_AnyThread(
-            SubjectKey, ULiveLinkAnimationRole::StaticClass(), KeptFrame));
+        ObserveDisplayedPose(*Source, TEXT("character"), KeptFrame));
 
     // The real unload boundary: destroying the Editor world that owns the
     // Binding Actor routes through FWorldDelegates::OnWorldCleanup into the
@@ -9157,13 +8571,12 @@ bool FMtoUWorldUnloadTerminationTest::RunTest(const FString& Parameters)
     const bool bUnloadCleanup = PollUntil([&]()
     {
         Source->Update();
-        LiveLinkClient.ForceTick();
-        FLiveLinkSubjectFrameData StaleFrame;
+        TickPoseWorld(World);
+        FObservedPose StaleFrame;
         return (Source->GetSourceStatus().ToString().Contains(TEXT("Listening on"))
             || Source->GetSourceStatus().ToString().Contains(TEXT("RESTART_"))
             || Source->GetSourceStatus().ToString().Contains(TEXT("SUBJECT_CHANGED")))
-            && !LiveLinkClient.EvaluateFrameFromSource_AnyThread(
-                SubjectKey, ULiveLinkAnimationRole::StaticClass(), StaleFrame);
+            && !ObserveDisplayedPose(*Source, TEXT("character"), StaleFrame);
     });
     TestTrue(TEXT("the world unload leaves no active subject"), bUnloadCleanup);
     TestTrue(TEXT("the unloaded actor shows the true disconnected state"),
@@ -9183,7 +8596,7 @@ bool FMtoUWorldUnloadTerminationTest::RunTest(const FString& Parameters)
     TestNotNull(TEXT("post-unload client connects"), AfterUnloadClient);
     // Same v10 refusal order as the deleted-actor case: an unresolvable or
     // unpaired object is refused before actor discovery.
-    const FString UnloadedReply = NegotiateModelReady(AfterUnloadClient);
+    const FString UnloadedReply = NegotiateModelReady(AfterUnloadClient, false);
     TestTrue(TEXT("an unloaded world leaves no stale streaming target"),
         UnloadedReply.Contains(TEXT("NO_BINDING_ACTOR"))
         || UnloadedReply.Contains(TEXT("PAIRING_REQUIRED"))
@@ -9193,7 +8606,6 @@ bool FMtoUWorldUnloadTerminationTest::RunTest(const FString& Parameters)
     MtoUClearLinkageTarget(*Actor);
     MtoUSetActiveSource(PreviousSource);
     Source->StopListener();
-    LiveLinkClient.RemoveSource(Source);
     return true;
 }
 
@@ -9293,15 +8705,6 @@ bool FMtoUCharacterPartsWorkflowTest::RunTest(const FString& Parameters)
     {
         return false;
     }
-    IModularFeatures& Features = IModularFeatures::Get();
-    TestTrue(TEXT("Live Link client feature is available"),
-        Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName));
-    if (!Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName))
-    {
-        return false;
-    }
-    ILiveLinkClient& LiveLinkClient =
-        Features.GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
 
     FSocket* Reservation = BindLoopback(*SocketSubsystem, 0, true);
     TestNotNull(TEXT("test port can be reserved"), Reservation);
@@ -9383,28 +8786,21 @@ bool FMtoUCharacterPartsWorkflowTest::RunTest(const FString& Parameters)
         Actor->GetDisplayTarget() == EMtoUDisplayTarget::Driver
         && SkeletalMeshComponent->GetSkeletalMeshAsset() == Primary
         && PartComponents[0]->GetSkeletalMeshAsset() == Head);
-    // The part is a Live Link display of the actor's one subject; it evaluates
-    // only once a session negotiated the actor.
-    TestTrue(TEXT("the part is a Live Link display of the character"),
-        Cast<ULiveLinkInstance>(PartComponents[0]->GetAnimInstance()) != nullptr
-        && PartComponents[0]->GetUpdateAnimationInEditor()
-        && PartComponents[0]->GetDisablePostProcessBlueprint());
-    TestFalse(TEXT("an unconnected part evaluates no subject"),
-        Cast<ULiveLinkInstance>(PartComponents[0]->GetAnimInstance())
-        && Cast<ULiveLinkInstance>(PartComponents[0]->GetAnimInstance())->GetEnableLiveLinkEvaluation());
+    TestTrue(TEXT("a placed part is registered and suppresses the asset post-process"),
+        PartComponents[0]->IsRegistered() && PartComponents[0]->GetDisablePostProcessBlueprint());
+    TestFalse(TEXT("a placed part has no active pose display before connection"), Actor->IsPoseDisplayActive());
 
     CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    const FGuid SourceGuid = LiveLinkClient.AddSource(Source);
     // The v9 workflows negotiate without a linkage pairing.
     const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
-    TestTrue(TEXT("Live Link source receives a guid"), SourceGuid.IsValid());
     TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
-    const FLiveLinkSubjectKey SubjectKey(SourceGuid, FName(TEXT("MtoU_Character")));
 
     FSocket* Client = ConnectGreetedLoopback(*SocketSubsystem, Port);
     TestNotNull(TEXT("character part client connects"), Client);
+    TestTrue(TEXT("the greeting is acknowledged before character part init"),
+        Client && FinishGreeting(*Client, *Source));
     const FString Bones = ReferenceSkeletonBonesJson(MayaSkeleton);
     const FString Init = FString::Printf(
         TEXT("{\"type\":\"init\",\"revision\":11," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[%s],\"curves\":[\"HeadOnly\",\"Shared\",\"Missing\"]}"),
@@ -9422,21 +8818,24 @@ bool FMtoUCharacterPartsWorkflowTest::RunTest(const FString& Parameters)
         && Reply.Contains(TEXT("\"accepted_morph_count\":2")));
     TestTrue(TEXT("a Head-only Morph is not reported as missing in Unreal"),
         Reply.Contains(TEXT("\"missing_in_unreal\":[\"Missing\"]")));
-    TestTrue(TEXT("the part evaluates the one character subject"), PollUntil([&]()
+    // A frame carries one value per declared name. Only accepted names drive the displays.
+    const auto PoseRowAt = [](double RootX, double TipY, TArray<float> Curves)
     {
-        Source->Update();
-        const TArray<TObjectPtr<UMtoUCharacterPartComponent>>& Parts = Actor->GetCharacterPartComponents();
-        ULiveLinkInstance* Instance = Parts.Num() == 1 && Parts[0]
-            ? Cast<ULiveLinkInstance>(Parts[0]->GetAnimInstance()) : nullptr;
-        return Instance && Instance->GetEnableLiveLinkEvaluation();
-    }, 5.0));
-
-    // A frame carries one value per manifest name, in manifest order; only the
-    // accepted names are published to the subject.
-    const TArray<uint8> Frame = Packet(
-        TEXT("{\"type\":\"frame\",\"transforms\":[[5,0,0,0,0,0,1,1,1,1],[1,0,0,0,0,0,1,1,1,1],[999,0,0,0,0,0,1,1,1,1],[0,8,0,0,0,0,1,1,1,1]],\"curves\":[0.25,0.5,0.0]}"));
+        const TArray<FTransform> Locals{FTransform(FVector(RootX, 0, 0)), FTransform(FVector(1, 0, 0)),
+            FTransform(FVector(999, 0, 0)), FTransform(FVector(0, TipY, 0))};
+        return FRow{0, 11, MayaWorlds(Locals, {INDEX_NONE, 0, 0, 0}), MoveTemp(Curves)};
+    };
+    const TArray<uint8> Frame = LivePacket(*Source, PoseRowAt(5, 8, {0.25f, 0.5f, 0.0f}));
     TestTrue(TEXT("composed character frame is sent"), Client
         && SendBytes(*Client, Frame.GetData(), Frame.Num()));
+    TestTrue(TEXT("the complete character pose takes over the part's display"), PollUntil([&]()
+    {
+        Source->Update();
+        TickPoseWorld(World);
+        const TArray<TObjectPtr<UMtoUCharacterPartComponent>>& Parts = Actor->GetCharacterPartComponents();
+        return Actor->IsPoseDisplayActive() && Parts.Num() == 1 && Parts[0]
+            && Parts[0]->GetAnimInstance() && !Parts[0]->IsComponentTickEnabled();
+    }, 5.0));
 
     const FReferenceSkeleton& Skeleton = Primary->GetRefSkeleton();
     const FName RootBoneName = Skeleton.GetBoneName(0);
@@ -9446,20 +8845,12 @@ bool FMtoUCharacterPartsWorkflowTest::RunTest(const FString& Parameters)
     const bool bPartFollowsTheStreamedPose = PollUntil([&]()
     {
         Source->Update();
-        LiveLinkClient.ForceTick();
-        World->Tick(LEVELTICK_All, 1.0f / 60.0f);
+        TickPoseWorld(World);
         USkeletalMeshComponent* Part = PartComponents[0];
         if (!Part || !Part->IsRegistered())
         {
             return false;
         }
-        // The transient test world tick does not drive skeletal animation; the
-        // explicit component animation tick is the per-frame editor path that
-        // evaluates the part's own Live Link instance into bone transforms.
-        Part->TickAnimation(1.0f / 60.0f, false);
-        Part->RefreshBoneTransforms();
-        SkeletalMeshComponent->TickAnimation(1.0f / 60.0f, false);
-        SkeletalMeshComponent->RefreshBoneTransforms();
         const FVector PartRoot =
             Part->GetBoneTransform(RootBoneName, RTS_World).GetLocation();
         const FVector PrimaryRoot =
@@ -9473,25 +8864,10 @@ bool FMtoUCharacterPartsWorkflowTest::RunTest(const FString& Parameters)
     });
     TestTrue(TEXT("part-only ClothTip moves independently while the common root agrees"), bPartFollowsTheStreamedPose);
 
-    // The transient test world tick does not drive skeletal animation, so each
-    // component is animated explicitly. Live Link curves are the observable
-    // Morph value a mesh drives its Morph Targets from, so a part must reach
-    // the same accepted value through its own evaluation of the subject.
-    auto PumpCharacter = [&]()
+    const auto PumpCharacter = [&]()
     {
         Source->Update();
-        LiveLinkClient.ForceTick();
-        World->Tick(LEVELTICK_All, 1.0f / 60.0f);
-        for (USkeletalMeshComponent* Component : { SkeletalMeshComponent,
-                 static_cast<USkeletalMeshComponent*>(PartComponents.IsEmpty()
-                     ? nullptr : PartComponents[0].Get()) })
-        {
-            if (Component && Component->IsRegistered())
-            {
-                Component->TickAnimation(1.0f / 60.0f, false);
-                Component->RefreshBoneTransforms();
-            }
-        }
+        TickPoseWorld(World);
     };
     int32 SkinVertexIndex = INDEX_NONE;
     float ClothWeight = 0;
@@ -9550,18 +8926,17 @@ bool FMtoUCharacterPartsWorkflowTest::RunTest(const FString& Parameters)
                 FName(TEXT("HeadOnly")), 0.0f, PrimaryPartOnlyValue)
             || FMath::IsNearlyEqual(PrimaryPartOnlyValue, 0.25f)));
 
-    FLiveLinkSubjectFrameData EvaluatedFrame;
-    const FLiveLinkSkeletonStaticData* StaticData = nullptr;
+    FObservedPose EvaluatedFrame;
+    const FObservedPose* StaticData = nullptr;
     const bool bSubjectPublished = PollUntil([&]()
     {
         Source->Update();
-        LiveLinkClient.ForceTick();
-        if (!LiveLinkClient.EvaluateFrameFromSource_AnyThread(
-                SubjectKey, ULiveLinkAnimationRole::StaticClass(), EvaluatedFrame))
+        TickPoseWorld(World);
+        if (!ObserveDisplayedPose(*Source, TEXT("character"), EvaluatedFrame))
         {
             return false;
         }
-        StaticData = EvaluatedFrame.StaticData.Cast<FLiveLinkSkeletonStaticData>();
+        StaticData = &EvaluatedFrame;
         return StaticData != nullptr;
     });
     if (bSubjectPublished && StaticData
@@ -9585,10 +8960,12 @@ bool FMtoUCharacterPartsWorkflowTest::RunTest(const FString& Parameters)
         const TArray<uint8> Bytes = Packet(Text);
         return Client && SendBytes(*Client, Bytes.GetData(), Bytes.Num());
     };
+    const TArray<uint8> Cached = Cache(CurrentSample(*Source, 1, 30),
+        PoseRowAt(7, 12, {0.5f, 0.25f, 0.0f}), 1, 0);
     TestTrue(TEXT("cached playback entry, upload, and end are sent"),
         SendText(TEXT("{\"type\":\"cache_enter\"}"))
-        && SendText(TEXT("{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":11,\"fps\":30,\"start_frame\":1,\"end_frame\":1,\"frame_count\":1,\"payload_size\":512}"))
-        && SendText(TEXT("{\"type\":\"cache_frame\",\"index\":0,\"transforms\":[[7,0,0,0,0,0,1,1,1,1],[1,0,0,0,0,0,1,1,1,1],[999,0,0,0,0,0,1,1,1,1],[0,12,0,0,0,0,1,1,1,1]],\"curves\":[0.5,0.25,0.0]}"))
+        && SendText(TEXT("{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":11,\"fps\":30,\"start_frame\":1,\"end_frame\":1,\"frame_count\":1,\"payload_size\":588}"))
+        && SendBytes(*Client, Cached.GetData(), Cached.Num())
         && SendText(TEXT("{\"type\":\"cache_end\"}")));
     Payload.Reset();
     TestTrue(TEXT("cached upload reaches ready"), Client && ReceivePacket(
@@ -9633,8 +9010,7 @@ bool FMtoUCharacterPartsWorkflowTest::RunTest(const FString& Parameters)
         *Client, Payload, [&]() { Source->Update(); }));
     TestTrue(TEXT("cleared outcome received"),
         FromUtf8(Payload).Contains(TEXT("\"type\":\"cache_cleared\"")));
-    const TArray<uint8> ResumedFrame = Packet(
-        TEXT("{\"type\":\"frame\",\"transforms\":[[13,0,0,0,0,0,1,1,1,1],[1,0,0,0,0,0,1,1,1,1],[999,0,0,0,0,0,1,1,1,1],[0,16,0,0,0,0,1,1,1,1]],\"curves\":[0.25,0.5,0.0]}"));
+    const TArray<uint8> ResumedFrame = LivePacket(*Source, PoseRowAt(13, 16, {0.25f, 0.5f, 0.0f}));
     TestTrue(TEXT("resumed live frame is sent"), Client
         && SendBytes(*Client, ResumedFrame.GetData(), ResumedFrame.Num()));
     const bool bPartFollowsLivePreviewAgain = PollUntil([&]()
@@ -9660,10 +9036,12 @@ bool FMtoUCharacterPartsWorkflowTest::RunTest(const FString& Parameters)
     Client = ConnectGreetedLoopback(*SocketSubsystem, Port);
     const auto ModelInit = Packet(Init.Replace(TEXT("animation"), TEXT("model")));
     TestTrue(TEXT("extended character reconnects in Model workflow"), Client
-        && SendBytes(*Client, ModelInit.GetData(), ModelInit.Num())
+        && FinishGreeting(*Client, *Source) && SendBytes(*Client, ModelInit.GetData(), ModelInit.Num())
         && ReceivePacket(*Client, Payload, [&]() { Source->Update(); })
         && FromUtf8(Payload).Contains(TEXT("\"type\":\"ready\"")));
-    TestTrue(TEXT("model pose is sent"), Client && SendBytes(*Client, Frame.GetData(), Frame.Num()));
+    const TArray<uint8> ModelFrame = LivePacket(*Source, PoseRowAt(5, 8, {0.25f, 0.5f, 0.0f}));
+    TestTrue(TEXT("model pose is sent for the new session"), Client
+        && SendBytes(*Client, ModelFrame.GetData(), ModelFrame.Num()));
     TestTrue(TEXT("Model part-only bone animates beside the generated garment"), PollUntil([&]()
     {
         PumpCharacter();
@@ -9713,7 +9091,6 @@ bool FMtoUCharacterPartsWorkflowTest::RunTest(const FString& Parameters)
     MtoUClearLinkageTarget(*Actor);
     MtoUSetActiveSource(PreviousSource);
     Source->StopListener();
-    LiveLinkClient.RemoveSource(Source);
     if (World)
     {
         World->DestroyWorld(false);
@@ -9738,14 +9115,6 @@ bool FMtoUCharacterPartSourceMappingTest::RunTest(const FString& Parameters)
     {
         return false;
     }
-    IModularFeatures& Features = IModularFeatures::Get();
-    if (!Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName))
-    {
-        TestTrue(TEXT("Live Link client feature is available"), false);
-        return false;
-    }
-    ILiveLinkClient& LiveLinkClient =
-        Features.GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
 
     FSocket* Reservation = BindLoopback(*SocketSubsystem, 0, true);
     TestNotNull(TEXT("test port can be reserved"), Reservation);
@@ -9813,22 +9182,23 @@ bool FMtoUCharacterPartSourceMappingTest::RunTest(const FString& Parameters)
     CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    const FGuid SourceGuid = LiveLinkClient.AddSource(Source);
-    TestTrue(TEXT("Live Link source receives a guid"), SourceGuid.IsValid());
     TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
 
     const FReferenceSkeleton& PrimarySkeleton = Primary->GetRefSkeleton();
     const FTransform ClothBind = PartSkeleton.GetRefBonePose()[1];
     const FString PrimaryBones = ReferenceSkeletonBonesJson(PrimarySkeleton);
+    const FMatrix RootBind = PrimarySkeleton.GetRefBonePose()[0].ToMatrixWithScale();
+    const FString SpareBind = BindJson(MayaAxes(RootBind * RootBind));
+    const FString ClothRawBind = BindJson(MayaAxes(ClothBind.ToMatrixWithScale() * RootBind));
     // A split export carries the whole Primary branch, the duplicated `Cloth`
     // short name one import generated an `Cloth1` target from, and the exact
     // `Cloth1` itself. The rename candidate is captured first on purpose.
     const FString MayaBones = FString::Printf(
         TEXT("%s,[\"Cloth\",0,%s],[\"Cloth\",2,%s],[\"Cloth1\",0,%s]"),
         *PrimaryBones,
-        *TransformJson(PrimarySkeleton.GetRefBonePose()[0]),
-        *TransformJson(FTransform::Identity),
-        *TransformJson(ClothBind));
+        *SpareBind,
+        *SpareBind,
+        *ClothRawBind);
     const FString Init = FString::Printf(
         TEXT("{\"type\":\"init\",\"revision\":21," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[%s],\"curves\":[]}"),
         *MayaBones);
@@ -9837,7 +9207,7 @@ bool FMtoUCharacterPartSourceMappingTest::RunTest(const FString& Parameters)
     TestNotNull(TEXT("source-mapping client connects"), Client);
     const TArray<uint8> InitPacket = Packet(Init);
     TestTrue(TEXT("source-mapping init is sent"),
-        Client && SendBytes(*Client, InitPacket.GetData(), InitPacket.Num()));
+        Client && FinishGreeting(*Client, *Source) && SendBytes(*Client, InitPacket.GetData(), InitPacket.Num()));
     TArray<uint8> Payload;
     TestTrue(TEXT("the composed character negotiates ready"), Client && ReceivePacket(
         *Client, Payload, [&]() { Source->Update(); }));
@@ -9853,7 +9223,6 @@ bool FMtoUCharacterPartSourceMappingTest::RunTest(const FString& Parameters)
         AddError(FString::Printf(TEXT("negotiation reply: %s"), *ReadyReply));
         DestroySocket(*SocketSubsystem, Client);
         Source->StopListener();
-        LiveLinkClient.RemoveSource(Source);
         if (World)
         {
             World->DestroyWorld(false);
@@ -9874,28 +9243,16 @@ bool FMtoUCharacterPartSourceMappingTest::RunTest(const FString& Parameters)
     {
         return false;
     }
-    // The transient test world does not drive skeletal animation, so every
-    // component is evaluated explicitly, exactly as the character parts
-    // workflow fixture does.
-    auto Pump = [&]()
-    {
-        Source->Update();
-        LiveLinkClient.ForceTick();
-        World->Tick(LEVELTICK_All, 1.0f / 60.0f);
-        for (USkeletalMeshComponent* Component : { SkeletalMeshComponent, PartComponent })
-        {
-            if (Component && Component->IsRegistered())
-            {
-                Component->TickAnimation(1.0f / 60.0f, false);
-                Component->RefreshBoneTransforms();
-            }
-        }
-    };
+    const auto Pump = [&]() { Source->Update(); TickPoseWorld(World); };
     const FName RootBoneName = PrimarySkeleton.GetBoneName(0);
-    const FString LiveFrame = FString::Printf(
-        TEXT("{\"type\":\"frame\",\"transforms\":[[5,0,0,0,0,0,1,1,1,1],%s,[11,0,0,0,0,0,1,1,1,1],[12,0,0,0,0,0,1,1,1,1],[20,8,0,0,0,0,1,1,1,1]],\"curves\":[]}"),
-        *TransformJson(PrimarySkeleton.GetRefBonePose()[1]));
-    const TArray<uint8> Frame = Packet(LiveFrame);
+    const auto PoseAt = [&](double RootX, double SpareX, double SpareChildX, double RequiredX)
+    {
+        const TArray<FTransform> Locals{FTransform(FVector(RootX, 0, 0)), PrimarySkeleton.GetRefBonePose()[1],
+            FTransform(FVector(SpareX, 0, 0)), FTransform(FVector(SpareChildX, 0, 0)),
+            FTransform(FVector(RequiredX, 8, 0))};
+        return FRow{0, 21, MayaWorlds(Locals, {INDEX_NONE, 0, 0, 2, 0}), {}};
+    };
+    const TArray<uint8> Frame = LivePacket(*Source, PoseAt(5, 11, 12, 20));
     TestTrue(TEXT("source-mapping live frame is sent"),
         Client && SendBytes(*Client, Frame.GetData(), Frame.Num()));
     TestTrue(TEXT("the required branch follows the exact source, not the earlier rename candidate"),
@@ -9920,13 +9277,11 @@ bool FMtoUCharacterPartSourceMappingTest::RunTest(const FString& Parameters)
         const TArray<uint8> Bytes = Packet(Text);
         return Client && SendBytes(*Client, Bytes.GetData(), Bytes.Num());
     };
-    const FString CachedFrame = FString::Printf(
-        TEXT("{\"type\":\"cache_frame\",\"index\":0,\"transforms\":[[7,0,0,0,0,0,1,1,1,1],%s,[13,0,0,0,0,0,1,1,1,1],[14,0,0,0,0,0,1,1,1,1],[30,8,0,0,0,0,1,1,1,1]],\"curves\":[]}"),
-        *TransformJson(PrimarySkeleton.GetRefBonePose()[1]));
+    const TArray<uint8> CachedFrame = Cache(CurrentSample(*Source, 1, 30), PoseAt(7, 13, 14, 30), 1, 0);
     TestTrue(TEXT("cached playback entry, upload, and end are sent"),
         SendText(TEXT("{\"type\":\"cache_enter\"}"))
-        && SendText(TEXT("{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":21,\"fps\":30,\"start_frame\":1,\"end_frame\":1,\"frame_count\":1,\"payload_size\":512}"))
-        && SendText(*CachedFrame)
+        && SendText(TEXT("{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":21,\"fps\":30,\"start_frame\":1,\"end_frame\":1,\"frame_count\":1,\"payload_size\":704}"))
+        && SendBytes(*Client, CachedFrame.GetData(), CachedFrame.Num())
         && SendText(TEXT("{\"type\":\"cache_end\"}")));
     Payload.Reset();
     TestTrue(TEXT("cached upload reaches ready"), Client && ReceivePacket(
@@ -9969,13 +9324,13 @@ bool FMtoUCharacterPartSourceMappingTest::RunTest(const FString& Parameters)
     const FString AmbiguousInit = FString::Printf(
         TEXT("{\"type\":\"init\",\"revision\":22," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[%s,[\"Cloth\",0,%s],[\"Cloth1\",0,%s],[\"Cloth1\",0,%s]],\"curves\":[]}"),
         *PrimaryBones,
-        *TransformJson(PrimarySkeleton.GetRefBonePose()[0]),
-        *TransformJson(ClothBind),
-        *TransformJson(ClothBind));
+        *SpareBind,
+        *ClothRawBind,
+        *ClothRawBind);
     const TArray<uint8> AmbiguousPacket = Packet(AmbiguousInit);
     Payload.Reset();
     TestTrue(TEXT("the ambiguous init is sent"),
-        Client && SendBytes(*Client, AmbiguousPacket.GetData(), AmbiguousPacket.Num()));
+        Client && FinishGreeting(*Client, *Source) && SendBytes(*Client, AmbiguousPacket.GetData(), AmbiguousPacket.Num()));
     TestTrue(TEXT("a second source for one required target is refused"), Client && ReceivePacket(
         *Client, Payload, [&]() { Source->Update(); }));
     const FString AmbiguousReply = FromUtf8(Payload);
@@ -10020,10 +9375,10 @@ bool FMtoUCharacterPartSourceMappingTest::RunTest(const FString& Parameters)
         Client = ConnectGreetedLoopback(*SocketSubsystem, Port);
         const FString TwoTargetInit = FString::Printf(
             TEXT("{\"type\":\"init\",\"revision\":23," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[%s,[\"Cloth\",0,%s],[\"Cloth\",0,%s]],\"curves\":[]}"),
-            *PrimaryBones, *TransformJson(ClothBind), *TransformJson(ClothBind));
+            *PrimaryBones, *ClothRawBind, *ClothRawBind);
         const TArray<uint8> TwoTargetPacket = Packet(TwoTargetInit);
         TestTrue(TEXT("two-target init is sent"),
-            Client && SendBytes(*Client, TwoTargetPacket.GetData(), TwoTargetPacket.Num()));
+            Client && FinishGreeting(*Client, *Source) && SendBytes(*Client, TwoTargetPacket.GetData(), TwoTargetPacket.Num()));
         Payload.Reset();
         TestTrue(TEXT("two-target handshake replies"), Client && ReceivePacket(
             *Client, Payload, [&]() { Source->Update(); }));
@@ -10037,16 +9392,13 @@ bool FMtoUCharacterPartSourceMappingTest::RunTest(const FString& Parameters)
         DestroySocket(*SocketSubsystem, Client);
         TestTrue(TEXT("two-target refusal resumes listening"), WaitForStatus(Source, TEXT("Listening on")));
         Source->Update();
-        LiveLinkClient.ForceTick();
-        FLiveLinkSubjectFrameData RejectedFrame;
+        TickPoseWorld(World);
+        FObservedPose RejectedFrame;
         TestFalse(TEXT("two-target refusal leaves no published subject"),
-            LiveLinkClient.EvaluateFrameFromSource_AnyThread(
-                FLiveLinkSubjectKey(SourceGuid, FName(TEXT("MtoU_Character"))),
-                ULiveLinkAnimationRole::StaticClass(), RejectedFrame));
+            ObserveDisplayedPose(*Source, TEXT("character"), RejectedFrame));
     }
 
     Source->StopListener();
-    LiveLinkClient.RemoveSource(Source);
     if (World)
     {
         World->DestroyWorld(false);
@@ -10070,14 +9422,6 @@ bool FMtoUCharacterPartRenameProjectionTest::RunTest(const FString& Parameters)
     {
         return false;
     }
-    IModularFeatures& Features = IModularFeatures::Get();
-    if (!Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName))
-    {
-        TestTrue(TEXT("Live Link client feature is available"), false);
-        return false;
-    }
-    ILiveLinkClient& LiveLinkClient =
-        Features.GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
 
     FSocket* Reservation = BindLoopback(*SocketSubsystem, 0, true);
     TestNotNull(TEXT("test port can be reserved"), Reservation);
@@ -10180,41 +9524,41 @@ bool FMtoUCharacterPartRenameProjectionTest::RunTest(const FString& Parameters)
     }
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    const FGuid SourceGuid = LiveLinkClient.AddSource(Source);
-    TestTrue(TEXT("Live Link source receives a guid"), SourceGuid.IsValid());
     TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
 
     // Maya carries both short names twice: once on an unused spare branch that
     // only makes them duplicates, and once below the mapped root. The two body
     // siblings are captured in either order.
     const FString PrimaryBones = ReferenceSkeletonBonesJson(PrimarySkeleton);
+    const FMatrix RootBind = PrimarySkeleton.GetRefBonePose()[0].ToMatrixWithScale();
+    const FString SpareBind = BindJson(MayaAxes(RootBind * RootBind));
+    const FString BodyBind = BindJson(MayaAxes(RootBind));
     const auto InitText = [&](bool bNarrowFirst, int32 Revision)
     {
         return FString::Printf(
             TEXT("{\"type\":\"init\",\"revision\":%d," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[%s,[\"spare\",0,%s],[\"Cloth\",2,%s],[\"Cloth1\",2,%s],[\"%s\",0,%s],[\"%s\",0,%s]],\"curves\":[]}"),
             Revision,
             *PrimaryBones,
-            *TransformJson(PrimarySkeleton.GetRefBonePose()[0]),
-            *TransformJson(FTransform::Identity),
-            *TransformJson(FTransform::Identity),
+            *SpareBind,
+            *SpareBind,
+            *SpareBind,
             bNarrowFirst ? TEXT("Cloth1") : TEXT("Cloth"),
-            *TransformJson(FTransform::Identity),
+            *BodyBind,
             bNarrowFirst ? TEXT("Cloth") : TEXT("Cloth1"),
-            *TransformJson(FTransform::Identity));
+            *BodyBind);
     };
     // Maya bone order: root, child, spare, Cloth(spare), Cloth1(spare), then the
     // two body siblings in capture order. Both branch bones are published with
     // an identity bind pose, so a frame's translation reaches the target's own
     // reference pose, five units below the root's offset.
-    const auto TransformsJson = [&](bool bNarrowFirst, double BroadX, double NarrowX)
+    const auto PoseAt = [&](bool bNarrowFirst, double BroadX, double NarrowX)
     {
-        const FString Broad = TransformJson(FTransform(FVector(BroadX, 0.0, 0.0)));
-        const FString Narrow = TransformJson(FTransform(FVector(NarrowX, 0.0, 0.0)));
-        return FString::Printf(
-            TEXT("[[5,0,0,0,0,0,1,1,1,1],%s,[0,0,0,0,0,0,1,1,1,1],[0,0,0,0,0,0,1,1,1,1],[0,0,0,0,0,0,1,1,1,1],%s,%s]"),
-            *TransformJson(PrimarySkeleton.GetRefBonePose()[1]),
-            bNarrowFirst ? *Narrow : *Broad,
-            bNarrowFirst ? *Broad : *Narrow);
+        const FTransform Broad(FVector(BroadX, 0, 0));
+        const FTransform Narrow(FVector(NarrowX, 0, 0));
+        const TArray<FTransform> Locals{FTransform(FVector(5, 0, 0)), PrimarySkeleton.GetRefBonePose()[1],
+            FTransform::Identity, FTransform::Identity, FTransform::Identity,
+            bNarrowFirst ? Narrow : Broad, bNarrowFirst ? Broad : Narrow};
+        return FRow{0, bNarrowFirst ? 32u : 31u, MayaWorlds(Locals, {INDEX_NONE, 0, 0, 2, 2, 0, 0}), {}};
     };
 
     FSocket* Client = ConnectGreetedLoopback(*SocketSubsystem, Port);
@@ -10222,7 +9566,6 @@ bool FMtoUCharacterPartRenameProjectionTest::RunTest(const FString& Parameters)
     if (!Client)
     {
         Source->StopListener();
-        LiveLinkClient.RemoveSource(Source);
         if (World)
         {
             World->DestroyWorld(false);
@@ -10237,7 +9580,6 @@ bool FMtoUCharacterPartRenameProjectionTest::RunTest(const FString& Parameters)
     {
         DestroySocket(*SocketSubsystem, InOutClient);
         Source->StopListener();
-        LiveLinkClient.RemoveSource(Source);
         if (World)
         {
             World->DestroyWorld(false);
@@ -10250,7 +9592,7 @@ bool FMtoUCharacterPartRenameProjectionTest::RunTest(const FString& Parameters)
 
     const TArray<uint8> InitBytes = Packet(InitText(false, 31));
     TestTrue(TEXT("rename-projection init is sent"),
-        SendBytes(*Client, InitBytes.GetData(), InitBytes.Num()));
+        FinishGreeting(*Client, *Source) && SendBytes(*Client, InitBytes.GetData(), InitBytes.Num()));
     TArray<uint8> Payload;
     TestTrue(TEXT("the composed character negotiates ready"), ReceivePacket(
         *Client, Payload, [&]() { Source->Update(); }));
@@ -10270,8 +9612,7 @@ bool FMtoUCharacterPartRenameProjectionTest::RunTest(const FString& Parameters)
     auto Pump = [&]()
     {
         Source->Update();
-        LiveLinkClient.ForceTick();
-        World->Tick(LEVELTICK_All, 1.0f / 60.0f);
+        TickPoseWorld(World);
         for (USkeletalMeshComponent* Component : { NarrowComponent, BroadComponent })
         {
             if (Component && Component->IsRegistered())
@@ -10286,10 +9627,7 @@ bool FMtoUCharacterPartRenameProjectionTest::RunTest(const FString& Parameters)
         return Component.GetBoneTransform(Bone, RTS_World).GetLocation();
     };
 
-    const FString LiveFrame = FString::Printf(
-        TEXT("{\"type\":\"frame\",\"transforms\":%s,\"curves\":[]}"),
-        *TransformsJson(false, 10.0, 20.0));
-    const TArray<uint8> LiveBytes = Packet(LiveFrame);
+    const TArray<uint8> LiveBytes = LivePacket(*Source, PoseAt(false, 10, 20));
     TestTrue(TEXT("rename-projection live frame is sent"),
         SendBytes(*Client, LiveBytes.GetData(), LiveBytes.Num()));
     TestTrue(TEXT("each renamed target follows its own Maya source"),
@@ -10307,13 +9645,11 @@ bool FMtoUCharacterPartRenameProjectionTest::RunTest(const FString& Parameters)
         const TArray<uint8> Bytes = Packet(Text);
         return SendBytes(*Client, Bytes.GetData(), Bytes.Num());
     };
-    const FString CachedFrame = FString::Printf(
-        TEXT("{\"type\":\"cache_frame\",\"index\":0,\"transforms\":%s,\"curves\":[]}"),
-        *TransformsJson(false, 30.0, 40.0));
+    const TArray<uint8> CachedFrame = Cache(CurrentSample(*Source, 1, 30), PoseAt(false, 30, 40), 1, 0);
     TestTrue(TEXT("cached playback entry, upload, and end are sent"),
         SendText(TEXT("{\"type\":\"cache_enter\"}"))
-        && SendText(TEXT("{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":31,\"fps\":30,\"start_frame\":1,\"end_frame\":1,\"frame_count\":1,\"payload_size\":512}"))
-        && SendText(*CachedFrame)
+        && SendText(TEXT("{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":31,\"fps\":30,\"start_frame\":1,\"end_frame\":1,\"frame_count\":1,\"payload_size\":960}"))
+        && SendBytes(*Client, CachedFrame.GetData(), CachedFrame.Num())
         && SendText(TEXT("{\"type\":\"cache_end\"}")));
     Payload.Reset();
     TestTrue(TEXT("cached upload reaches ready"), ReceivePacket(
@@ -10361,7 +9697,7 @@ bool FMtoUCharacterPartRenameProjectionTest::RunTest(const FString& Parameters)
     const TArray<uint8> ReversedInitBytes = Packet(InitText(true, 32));
     Payload.Reset();
     TestTrue(TEXT("the reversed-order init is sent"),
-        SendBytes(*Client, ReversedInitBytes.GetData(), ReversedInitBytes.Num()));
+        FinishGreeting(*Client, *Source) && SendBytes(*Client, ReversedInitBytes.GetData(), ReversedInitBytes.Num()));
     TestTrue(TEXT("the reversed-order handshake replies"), ReceivePacket(
         *Client, Payload, [&]() { Source->Update(); }));
     const FString ReversedReply = FromUtf8(Payload);
@@ -10370,10 +9706,7 @@ bool FMtoUCharacterPartRenameProjectionTest::RunTest(const FString& Parameters)
         ReversedReply.Contains(TEXT("\"type\":\"ready\""))
         && ReversedReply.Contains(TEXT("Cloth -> Cloth2"))
         && ReversedReply.Contains(TEXT("Cloth1 -> Cloth11")));
-    const FString ReversedFrame = FString::Printf(
-        TEXT("{\"type\":\"frame\",\"transforms\":%s,\"curves\":[]}"),
-        *TransformsJson(true, 10.0, 20.0));
-    const TArray<uint8> ReversedFrameBytes = Packet(ReversedFrame);
+    const TArray<uint8> ReversedFrameBytes = LivePacket(*Source, PoseAt(true, 10, 20));
     TestTrue(TEXT("the reversed-order frame is sent"),
         SendBytes(*Client, ReversedFrameBytes.GetData(), ReversedFrameBytes.Num()));
     TestTrue(TEXT("reversing the capture keeps every renamed target on its own source"),
@@ -10767,14 +10100,6 @@ bool FMtoUPreviewInputRestoreTest::RunTest(const FString& Parameters)
     {
         return false;
     }
-    IModularFeatures& Features = IModularFeatures::Get();
-    if (!Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName))
-    {
-        TestTrue(TEXT("Live Link client feature is available"), false);
-        return false;
-    }
-    ILiveLinkClient& LiveLinkClient =
-        Features.GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
 
     FSocket* Reservation = BindLoopback(*SocketSubsystem, 0, true);
     TestNotNull(TEXT("test port can be reserved"), Reservation);
@@ -10820,7 +10145,6 @@ bool FMtoUPreviewInputRestoreTest::RunTest(const FString& Parameters)
     CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    const FGuid SourceGuid = LiveLinkClient.AddSource(Source);
     // The Binding actors ask the active source to end the connection.
     const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
     TestTrue(TEXT("source reaches listening state"),
@@ -10837,7 +10161,8 @@ bool FMtoUPreviewInputRestoreTest::RunTest(const FString& Parameters)
         }
         const TArray<uint8> InitPacket = Packet(Init);
         TArray<uint8> Payload;
-        const bool bSent = SendBytes(*OutClient, InitPacket.GetData(), InitPacket.Num())
+        const bool bSent = FinishGreeting(*OutClient, *Source)
+            && SendBytes(*OutClient, InitPacket.GetData(), InitPacket.Num())
             && ReceivePacket(*OutClient, Payload, [&]() { Source->Update(); });
         return bSent && FromUtf8(Payload).Contains(TEXT("\"type\":\"ready\""));
     };
@@ -10926,7 +10251,6 @@ bool FMtoUPreviewInputRestoreTest::RunTest(const FString& Parameters)
 
     MtoUSetActiveSource(PreviousSource);
     Source->StopListener();
-    LiveLinkClient.RemoveSource(Source);
     World->DestroyWorld(false);
     // The editor world context must go too: a registered context would keep
     // this test's world as the editor world for the next socket fixture.
@@ -11304,7 +10628,7 @@ bool FMtoUStructuralRootCorrectionTest::RunTest(const FString& Parameters)
     const auto FindWithImport = [&](const TArray<FTransform>& Reference,
         const TArray<FMtoUWeightedBoneReference>& Weighted, const FMtoUStructuralRootImportEvidence* Original)
     {
-        return FMtoUProtocol::FindStructuralRootCorrection(
+        return FindStructuralRootFixture(
             SourceBind, Reference[0], Parents, Weighted, [Original](FMtoUStructuralRootImportEvidence& Out)
             {
                 if (Original)
@@ -11367,35 +10691,32 @@ bool FMtoUStructuralRootCorrectionTest::RunTest(const FString& Parameters)
     }
     const FQuat AnimatedTurn(FVector::UpVector, PI / 6);
     const FTransform SampledRoot(AnimatedTurn * SourceBasis, FVector(415, 600, 500), FVector(3));
-    const FMtoUFrameMessage Sample = FrameFromPose({SampledRoot, SourceBind[1], SourceBind[2]});
+    const TArray<FTransform> Sample{SampledRoot, SourceBind[1], SourceBind[2]};
     const FTransform ExpectedRoot(AnimatedTurn, SampledRoot.GetTranslation(), FVector(1.5));
-    FLiveLinkFrameDataStruct Frame;
+    FMtoUTargetPose Pose;
     FString Error;
-    if (!TestTrue(TEXT("the calibrated world sample builds"), FMtoUProtocol::MakeRetargetedFrameData(
-        Sample, {}, SourceBind, MixedReference, Parents, Frame, Error, EMtoUCharacterSpace::LevelWorld, Corrected)))
+    if (!TestTrue(TEXT("the calibrated world sample builds"), EvaluateRetargetedPose(
+        Sample, SourceBind, MixedReference, Parents, Pose, Error, EMtoUCharacterSpace::LevelWorld, Corrected)))
     {
         return false;
     }
-    const FLiveLinkAnimationFrameData* Animation = Frame.Cast<FLiveLinkAnimationFrameData>();
-    TestTrue(TEXT("the published root keeps Maya placement and the shared axes and relative scale"),
-        Animation->Transforms[0].Equals(ExpectedRoot, 1.e-4));
+    TestTrue(TEXT("the displayed root keeps Maya placement and the shared axes and relative scale"),
+        Pose.Locals[0].Equals(ExpectedRoot, 1.e-4));
     for (int32 Bone : {1, 2})
     {
         const FTransform ExpectedChild = ProperReference[Bone] * ExpectedRoot;
         TestTrue(*FString::Printf(TEXT("bone %d keeps its reference-relative world pose"), Bone),
-            (Animation->Transforms[Bone] * Animation->Transforms[0]).Equals(ExpectedChild, 1.e-4));
+            (Pose.Locals[Bone] * Pose.Locals[0]).Equals(ExpectedChild, 1.e-4));
     }
 
-    const TArray<FTransform> Legacy = RetargetPose({SampledRoot, SourceBind[1], SourceBind[2]},
-        SourceBind, MixedReference, Parents);
+    const TArray<FTransform> ExpectedBindingPose = RetargetPose(Sample, SourceBind, MixedReference, Parents);
     TestTrue(TEXT("Binding Origin still builds with the original reference"),
-        FMtoUProtocol::MakeRetargetedFrameData(Sample, {}, SourceBind, MixedReference, Parents,
-            Frame, Error, EMtoUCharacterSpace::BindingOrigin, Corrected));
-    Animation = Frame.Cast<FLiveLinkAnimationFrameData>();
+        EvaluateRetargetedPose(Sample, SourceBind, MixedReference, Parents,
+            Pose, Error, EMtoUCharacterSpace::BindingOrigin, Corrected));
     for (int32 Bone : {0, 1, 2})
     {
-        TestTrue(*FString::Printf(TEXT("Binding Origin leaves legacy bone %d unchanged"), Bone),
-            Animation->Transforms[Bone].Equals(Legacy[Bone], 1.e-6));
+        TestTrue(*FString::Printf(TEXT("Binding Origin leaves reference-relative bone %d unchanged"), Bone),
+            Pose.Locals[Bone].Equals(ExpectedBindingPose[Bone], 1.e-6));
     }
     return true;
 }
@@ -11540,13 +10861,13 @@ bool FMtoUStructuralRootPerMeshEvidenceTest::RunTest(const FString& Parameters)
         Composition.CollectStructuralRootEvidence(nullptr, Evidence));
     TestEqual(TEXT("the shared bone keeps both reference entries"), Evidence.Num(), 3);
     TestFalse(TEXT("the tighter correction consensus sees the additional mesh's discrepancy"),
-        FMtoUProtocol::FindStructuralRootCorrection(SourceBind, TargetBind[0], Parents, Evidence, ReadImport).IsSet());
+        FindStructuralRootFixture(SourceBind, TargetBind[0], Parents, Evidence, ReadImport).IsSet());
 
     Binding->AdditionalParts[0].bEnabled = false;
     Composition = FMtoUCharacterComposition::Resolve(Binding);
     TestTrue(TEXT("the primary has enough skinning evidence without the conflicting part"),
         Composition.CollectStructuralRootEvidence(nullptr, Evidence)
-        && FMtoUProtocol::FindStructuralRootCorrection(SourceBind, Reference.GetRefBonePose()[0],
+        && FindStructuralRootFixture(SourceBind, Reference.GetRefBonePose()[0],
             Parents, Evidence, ReadImport).IsSet());
 
     Part->SetRefSkeleton(Reference);
@@ -11572,14 +10893,6 @@ bool FMtoUCharacterPartCompatibilityTest::RunTest(const FString& Parameters)
     {
         return false;
     }
-    IModularFeatures& Features = IModularFeatures::Get();
-    if (!Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName))
-    {
-        TestTrue(TEXT("Live Link client feature is available"), false);
-        return false;
-    }
-    ILiveLinkClient& LiveLinkClient =
-        Features.GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
 
     FSocket* Reservation = BindLoopback(*SocketSubsystem, 0, true);
     TestNotNull(TEXT("test port can be reserved"), Reservation);
@@ -11618,8 +10931,6 @@ bool FMtoUCharacterPartCompatibilityTest::RunTest(const FString& Parameters)
     CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    const FGuid SourceGuid = LiveLinkClient.AddSource(Source);
-    TestTrue(TEXT("Live Link source receives a guid"), SourceGuid.IsValid());
     TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
 
     // The Maya description matches the required Primary bones, so a part-only
@@ -11636,7 +10947,7 @@ bool FMtoUCharacterPartCompatibilityTest::RunTest(const FString& Parameters)
             return false;
         }
         const TArray<uint8> InitPacket = Packet(Init);
-        bool bOk = SendBytes(*Client, InitPacket.GetData(), InitPacket.Num());
+        bool bOk = FinishGreeting(*Client, *Source) && SendBytes(*Client, InitPacket.GetData(), InitPacket.Num());
         TArray<uint8> Payload;
         bOk = bOk && ReceivePacket(*Client, Payload, [&]() { Source->Update(); });
         if (bOk)
@@ -11837,7 +11148,6 @@ bool FMtoUCharacterPartCompatibilityTest::RunTest(const FString& Parameters)
         && Reply.Contains(TEXT("Primary Driver")));
 
     Source->StopListener();
-    LiveLinkClient.RemoveSource(Source);
     if (World)
     {
         World->DestroyWorld(false);
@@ -12034,7 +11344,7 @@ bool FMtoULoadedCharacterPartsTest::RunTest(const FString& Parameters)
                 Part && Part->IsRegistered() && Part->IsVisible() && Part->GetSkeletalMeshAsset());
             if (Part)
             {
-                TestNotNull(TEXT("loaded part evaluates native Live Link"), Cast<ULiveLinkInstance>(Part->GetAnimInstance()));
+                TestFalse(TEXT("loaded parts await a fresh negotiated pose"), Actor->IsPoseDisplayActive());
                 TestTrue(TEXT("asset Post Process evaluation is disabled on loaded parts"),
                     Part->GetDisablePostProcessBlueprint());
             }
@@ -12084,6 +11394,31 @@ void WriteMtoUEvidence(const FString& Path, const TSharedRef<FJsonObject>& Value
     FJsonSerializer::Serialize(Value, TJsonWriterFactory<>::Create(&Text));
     FFileHelper::SaveStringToFile(Text, *Path, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
 }
+}
+
+// These Maya test scenes use local Unreal transforms to construct disposable joints.
+// The installed Maya controller then reads and sends their evaluated world matrices.
+TArray<TSharedPtr<FJsonValue>> MayaPeerFixtureBones(const FReferenceSkeleton& Skeleton)
+{
+    TArray<TSharedPtr<FJsonValue>> Bones;
+    for (int32 Index = 0; Index < Skeleton.GetNum(); ++Index)
+    {
+        const FTransform& Bone = Skeleton.GetRefBonePose()[Index];
+        const FVector Position = Bone.GetLocation();
+        const FQuat Rotation = Bone.GetRotation();
+        const FVector Scale = Bone.GetScale3D();
+        TArray<TSharedPtr<FJsonValue>> Values;
+        for (const double Value : {Position.X, Position.Y, Position.Z, Rotation.X, Rotation.Y,
+                 Rotation.Z, Rotation.W, Scale.X, Scale.Y, Scale.Z})
+        {
+            Values.Add(MakeShared<FJsonValueNumber>(Value));
+        }
+        Bones.Add(MakeShared<FJsonValueArray>(TArray<TSharedPtr<FJsonValue>>{
+            MakeShared<FJsonValueString>(Skeleton.GetBoneName(Index).ToString()),
+            MakeShared<FJsonValueNumber>(Skeleton.GetParentIndex(Index)),
+            MakeShared<FJsonValueArray>(MoveTemp(Values))}));
+    }
+    return Bones;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUMayaCharacterPartsHostTest,
@@ -12163,10 +11498,7 @@ bool FMtoUMayaCharacterPartsHostTest::RunTest(const FString& Parameters)
         AddCharacterPart(*Original, TEXT("Coat"), Coat);
         const auto Composition = FMtoUCharacterComposition::Resolve(Original);
         TestTrue(TEXT("synthetic composition resolves"), Composition.IsUsable());
-        TArray<TSharedPtr<FJsonValue>> Bones;
-        auto Reader = TJsonReaderFactory<>::Create(TEXT("[") + ReferenceSkeletonBonesJson(Composition.RequiredSkeleton) + TEXT("]"));
-        FJsonSerializer::Deserialize(Reader, Bones);
-        FixtureObject->SetArrayField(TEXT("synthetic_bones"), Bones);
+        FixtureObject->SetArrayField(TEXT("synthetic_bones"), MayaPeerFixtureBones(Composition.RequiredSkeleton));
         FixtureObject->SetStringField(TEXT("root"), TEXT("|Group|") + Composition.RequiredSkeleton.GetBoneName(0).ToString());
     }
     else
@@ -12258,11 +11590,7 @@ bool FMtoUMayaCharacterPartsHostTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("every enabled part has a display component"),
         Actor->GetCharacterPartComponents().Num(), EnabledParts);
 
-    ILiveLinkClient& LiveLinkClient = IModularFeatures::Get().GetModularFeature<ILiveLinkClient>(
-        ILiveLinkClient::ModularFeatureName);
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    const FGuid SourceGuid = LiveLinkClient.AddSource(Source);
-    const FLiveLinkSubjectKey SubjectKey(SourceGuid, FName(TEXT("MtoU_Character")));
     TestTrue(TEXT("source reaches listening state"),
         WaitForStatus(Source, TEXT("Listening on")));
 
@@ -12283,7 +11611,6 @@ bool FMtoUMayaCharacterPartsHostTest::RunTest(const FString& Parameters)
     if (!Process.IsValid())
     {
         Source->StopListener();
-        LiveLinkClient.RemoveSource(Source);
         World->DestroyWorld(false);
         GEngine->DestroyWorldContext(World);
         return false;
@@ -12322,8 +11649,7 @@ bool FMtoUMayaCharacterPartsHostTest::RunTest(const FString& Parameters)
     const auto PumpAll = [&]()
     {
         Source->Update();
-        LiveLinkClient.ForceTick();
-        World->Tick(LEVELTICK_All, 1.0f / 60.0f);
+        TickPoseWorld(World);
         for (const TObjectPtr<UMtoUCharacterPartComponent>& Part : Actor->GetCharacterPartComponents())
         {
             if (Part && Part->IsRegistered() && Part->GetSkeletalMeshAsset())
@@ -12353,7 +11679,6 @@ bool FMtoUMayaCharacterPartsHostTest::RunTest(const FString& Parameters)
         FPlatformProcess::TerminateProc(Process, true);
         FPlatformProcess::CloseProc(Process);
         Source->StopListener();
-        LiveLinkClient.RemoveSource(Source);
         World->DestroyWorld(false);
         GEngine->DestroyWorldContext(World);
         return false;
@@ -12383,15 +11708,14 @@ bool FMtoUMayaCharacterPartsHostTest::RunTest(const FString& Parameters)
     const auto VerifyComposedPose = [&](const TCHAR* Stage)
     {
         PumpAll();
-        FLiveLinkSubjectFrameData Frame;
+        FObservedPose Frame;
         if (!TestTrue(FString::Printf(TEXT("%s: streamed frame is evaluable"), Stage),
-                LiveLinkClient.EvaluateFrameFromSource_AnyThread(
-                    SubjectKey, ULiveLinkAnimationRole::StaticClass(), Frame)))
+                ObserveDisplayedPose(*Source, TEXT("character"), Frame)))
         {
             return false;
         }
-        const FLiveLinkSkeletonStaticData* Static = Frame.StaticData.Cast<FLiveLinkSkeletonStaticData>();
-        const FLiveLinkAnimationFrameData* Animation = Frame.FrameData.Cast<FLiveLinkAnimationFrameData>();
+        const FObservedPose* Static = &Frame;
+        const FObservedPose* Animation = &Frame;
         if (!Static || !Animation)
         {
             AddError(FString::Printf(TEXT("%s: streamed frame is incomplete"), Stage));
@@ -12567,11 +11891,10 @@ bool FMtoUMayaCharacterPartsHostTest::RunTest(const FString& Parameters)
     USkeletalMeshComponent* const PrimaryComponent = Actor->GetSkeletalMeshComponent();
     TMap<FName, float> Candidates;
     {
-        FLiveLinkSubjectFrameData PreFrame;
-        LiveLinkClient.EvaluateFrameFromSource_AnyThread(
-            SubjectKey, ULiveLinkAnimationRole::StaticClass(), PreFrame);
-        const FLiveLinkSkeletonStaticData* PreStatic =
-            PreFrame.StaticData.Cast<FLiveLinkSkeletonStaticData>();
+        FObservedPose PreFrame;
+        ObserveDisplayedPose(*Source, TEXT("character"), PreFrame);
+        const FObservedPose* PreStatic =
+            &PreFrame;
         FName PartOnly;
         FName Shared;
         if (PreStatic)
@@ -12647,16 +11970,15 @@ bool FMtoUMayaCharacterPartsHostTest::RunTest(const FString& Parameters)
         const bool bDriven = PollUntil([&]()
         {
             PumpAll();
-            FLiveLinkSubjectFrameData DrivenFrame;
-            if (!LiveLinkClient.EvaluateFrameFromSource_AnyThread(
-                    SubjectKey, ULiveLinkAnimationRole::StaticClass(), DrivenFrame))
+            FObservedPose DrivenFrame;
+            if (!ObserveDisplayedPose(*Source, TEXT("character"), DrivenFrame))
             {
                 return false;
             }
-            const FLiveLinkSkeletonStaticData* DrivenStatic =
-                DrivenFrame.StaticData.Cast<FLiveLinkSkeletonStaticData>();
-            const FLiveLinkAnimationFrameData* DrivenAnimation =
-                DrivenFrame.FrameData.Cast<FLiveLinkAnimationFrameData>();
+            const FObservedPose* DrivenStatic =
+                &DrivenFrame;
+            const FObservedPose* DrivenAnimation =
+                &DrivenFrame;
             if (!DrivenStatic || !DrivenAnimation)
             {
                 return false;
@@ -12699,13 +12021,10 @@ bool FMtoUMayaCharacterPartsHostTest::RunTest(const FString& Parameters)
     TArray<double> CachedFrameSeconds;
     TArray<FVector> CachedRoots;
     FMtoUSessionIsolationTestAccess::ObserveApplied(*Source,
-        [&](uint64, const FMtoUFrameMessage& Frame)
+        [&](uint64, TConstArrayView<uint8> Frame)
         {
             CachedFrameSeconds.Add(FPlatformTime::Seconds());
-            if (!Frame.Transforms.IsEmpty())
-            {
-                CachedRoots.Add(Frame.Transforms[0].Translation);
-            }
+            CachedRoots.Add(ReadCacheRoot(Frame));
         });
     SendCommand(TEXT("cache_upload"));
     const bool bCacheUploaded = PollUntil([&]()
@@ -12862,7 +12181,6 @@ bool FMtoUMayaCharacterPartsHostTest::RunTest(const FString& Parameters)
         + FPaths::Combine(Evidence, TEXT("parts-host-report.json")));
 
     Source->StopListener();
-    LiveLinkClient.RemoveSource(Source);
     World->DestroyWorld(false);
     GEngine->DestroyWorldContext(World);
     return true;
@@ -12874,62 +12192,29 @@ bool FMtoUMayaCharacterPartsHostTest::RunTest(const FString& Parameters)
 
 namespace
 {
-/** One complete pose group answering one target. */
-FString LinkageGroupJson(
-    const FString& EvalId,
-    int32 SampleSerial,
-    int32 SessionId,
-    int32 SetRevision,
-    int32 ModeRevision,
-    int32 SpaceRevision,
-    double DisplayFrame,
-    const FString& PoseTransforms,
-    int32 CurveCount,
-    double CurveValue = 0.5)
+FString LinkageMetadata(const FString& EvalId, int32 SampleSerial,
+    int32 ModeRevision, double DisplayFrame)
 {
-    FString Curves = TEXT("[");
-    for (int32 Index = 0; Index < CurveCount; ++Index)
-    {
-        if (Index > 0)
-        {
-            Curves += TEXT(",");
-        }
-        Curves += FString::Printf(TEXT("%.3f"), CurveValue);
-    }
-    Curves += TEXT("]");
     return FString::Printf(
-        TEXT("{\"type\":\"group\",\"session_id\":%d,\"set_revision\":%d,"
-             "\"mode_revision\":%d,\"space_revision\":%d,\"eval_id\":\"%s\","
-             "\"transport_serial\":%d,\"sample_serial\":%d,"
-             "\"objects\":[{\"object_id\":\"character\",\"transforms\":[%s],\"curves\":%s}],"
+        TEXT("{\"mode_revision\":%d,\"eval_id\":\"%s\",\"transport_serial\":%d,\"sample_serial\":%d,"
              "\"camera\":{\"focal_length_mm\":35.0},"
-             "\"time\":{\"maya_frame\":%.3f,\"ue_display_frame\":%.3f}}"),
-        SessionId,
-        SetRevision,
-        ModeRevision,
-        SpaceRevision,
-        *EvalId,
-        SampleSerial,
-        SampleSerial,
-        *PoseTransforms,
-        *Curves,
-        DisplayFrame,
-        DisplayFrame);
+             "\"time\":{\"maya_frame\":%.17g,\"ue_display_frame\":%.17g}}"),
+        ModeRevision, *EvalId, SampleSerial, SampleSerial, DisplayFrame, DisplayFrame);
 }
 
-/** Pose rows (ten numbers each) of a reference skeleton. */
-FString PoseTransformsJson(const FReferenceSkeleton& Skeleton)
+TArray<uint8> LinkageGroupPacket(const FString& EvalId, int32 SampleSerial, uint32 SessionId,
+    uint32 SetRevision, int32 ModeRevision, uint32 SpaceRevision, double DisplayFrame,
+    const TArray<FMatrix>& Worlds, int32 CurveCount, double CurveValue = 0.5)
 {
-    FString Text;
-    for (int32 Index = 0; Index < Skeleton.GetNum(); ++Index)
-    {
-        if (Index > 0)
-        {
-            Text += TEXT(",");
-        }
-        Text += TransformJson(Skeleton.GetRefBonePose()[Index]);
-    }
-    return Text;
+    FRow Row{0, 9, Worlds, {}};
+    Row.Curves.Init(static_cast<float>(CurveValue), CurveCount);
+    return Linkage({SessionId, SetRevision, SpaceRevision, DisplayFrame, 24},
+        MakeArrayView(&Row, 1), LinkageMetadata(EvalId, SampleSerial, ModeRevision, DisplayFrame));
+}
+
+TArray<FMatrix> ReferenceWorlds(const FReferenceSkeleton& Skeleton)
+{
+    return MayaWorlds(Skeleton.GetRefBonePose(), ReferenceParents(Skeleton));
 }
 
 /** The greeting the Maya client opens a connection with. */
@@ -12938,7 +12223,7 @@ TArray<uint8> LinkageHelloPacket(const FString& Permit = FString())
     const FString RestartField = Permit.IsEmpty() ? FString()
         : FString::Printf(TEXT(",\"restart_token\":\"%s\""), *Permit);
     return Packet(FString::Printf(
-        TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD ",\"maya_subject_id\":\"automation-subject\",\"host\":\"maya\",\"maya_version\":\"2024\","
+        TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_POSE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD ",\"maya_subject_id\":\"automation-subject\",\"host\":\"maya\",\"maya_version\":\"2024\","
              "\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1.0,\"fps\":24.0},"
              "\"capabilities\":{\"linkage\":true,\"cache\":true,\"model\":true}%s}"), *RestartField));
 }
@@ -13030,14 +12315,6 @@ bool FMtoULinkagePairingTest::RunTest(const FString& Parameters)
     {
         return false;
     }
-    IModularFeatures& Features = IModularFeatures::Get();
-    if (!Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName))
-    {
-        AddError(TEXT("Live Link client feature is unavailable."));
-        return false;
-    }
-    ILiveLinkClient& LiveLinkClient =
-        Features.GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
 
     FSocket* Reservation = BindLoopback(*SocketSubsystem, 0, true);
     TestNotNull(TEXT("test port can be reserved"), Reservation);
@@ -13069,8 +12346,6 @@ bool FMtoULinkagePairingTest::RunTest(const FString& Parameters)
     CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    const FGuid SourceGuid = LiveLinkClient.AddSource(Source);
-    TestTrue(TEXT("Live Link source receives a guid"), SourceGuid.IsValid());
     TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
 
     const USkeletalMesh* TestMesh = Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset();
@@ -13079,7 +12354,6 @@ bool FMtoULinkagePairingTest::RunTest(const FString& Parameters)
     if (!TestSkeleton)
     {
         Source->StopListener();
-        LiveLinkClient.RemoveSource(Source);
         World->DestroyWorld(false);
         GEngine->DestroyWorldContext(World);
         return false;
@@ -13095,12 +12369,8 @@ bool FMtoULinkagePairingTest::RunTest(const FString& Parameters)
             *Bones));
     };
 
-    // Pairing is the consent for linkage, not for the v9 workflows: an object
-    // the user never paired negotiates exactly as before, and only the
-    // linkage entry asks for the pairing. The public boundary resolves
-    // through this source, so it becomes the active one for the whole fixture
-    // and is restored before the fixture is destroyed.
-    TSharedPtr<FMtoULiveLinkSource> PreviousSource;
+    // An unpaired single Binding may negotiate Animation. Linkage requires explicit pairing.
+    const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
     FSocket* Unpaired = ConnectLoopback(*SocketSubsystem, Port);
     TestNotNull(TEXT("unpaired client connects"), Unpaired);
     // One reader per client: a decoder that outlives a single reply keeps the
@@ -13112,18 +12382,17 @@ bool FMtoULinkagePairingTest::RunTest(const FString& Parameters)
         const TArray<uint8> Init = InitPacket(TEXT("character"));
         TestTrue(TEXT("unpaired greeting is sent"),
             SendBytes(*Unpaired, Hello.GetData(), Hello.Num()));
-        TestTrue(TEXT("unpaired init is sent"),
-            SendBytes(*Unpaired, Init.GetData(), Init.Num()));
         TArray<uint8> Payload;
-        PreviousSource = MtoUSetActiveSource(Source);
         TestTrue(TEXT("the greeting is answered first"),
             UnpairedReader.Next(*Unpaired, TEXT("hello_ack"), Payload,
                 [&]() { Source->Update(); }));
         // No pairing exists yet, so the greeting names no selected target.
         TestTrue(TEXT("the greeting answer names no target before pairing"),
             FromUtf8(Payload).Contains(TEXT("\"targets\":[]")));
+        TestTrue(TEXT("unpaired init follows the greeting acknowledgement"),
+            SendBytes(*Unpaired, Init.GetData(), Init.Num()));
         Payload.Reset();
-        TestTrue(TEXT("an unpaired object still negotiates the v9 workflow"),
+        TestTrue(TEXT("an unpaired single object still negotiates Animation"),
             UnpairedReader.Next(*Unpaired, TEXT("ready"), Payload,
                 [&]() { Source->Update(); }));
         // Linkage takes over a target, so it is where the pairing is required.
@@ -13154,7 +12423,6 @@ bool FMtoULinkagePairingTest::RunTest(const FString& Parameters)
     if (!Client)
     {
         Source->StopListener();
-        LiveLinkClient.RemoveSource(Source);
         World->DestroyWorld(false);
         GEngine->DestroyWorldContext(World);
         return false;
@@ -13220,7 +12488,6 @@ bool FMtoULinkagePairingTest::RunTest(const FString& Parameters)
     MtoUClearLinkageTarget(*Actor);
     MtoUSetActiveSource(PreviousSource);
     Source->StopListener();
-    LiveLinkClient.RemoveSource(Source);
     World->DestroyWorld(false);
     GEngine->DestroyWorldContext(World);
     return true;
@@ -13241,14 +12508,6 @@ bool FMtoULinkageMixedVersionTest::RunTest(const FString& Parameters)
     {
         return false;
     }
-    IModularFeatures& Features = IModularFeatures::Get();
-    if (!Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName))
-    {
-        AddError(TEXT("Live Link client feature is unavailable."));
-        return false;
-    }
-    ILiveLinkClient& LiveLinkClient =
-        Features.GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
 
     FSocket* Reservation = BindLoopback(*SocketSubsystem, 0, true);
     TestNotNull(TEXT("test port can be reserved"), Reservation);
@@ -13277,8 +12536,6 @@ bool FMtoULinkageMixedVersionTest::RunTest(const FString& Parameters)
     // answer to the init, no NO_BINDING_ACTOR) and that the connection is then
     // closed, so the init was never read.
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    const FGuid SourceGuid = LiveLinkClient.AddSource(Source);
-    TestTrue(TEXT("Live Link source receives a guid"), SourceGuid.IsValid());
     TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
 
     const auto Pump = [&]() { Source->Update(); };
@@ -13378,7 +12635,7 @@ bool FMtoULinkageMixedVersionTest::RunTest(const FString& Parameters)
     AddInfo(TEXT("versioned frame before init"));
     ExpectRefusal(Packet(
         TEXT("{\"type\":\"frame\",\"version\":9,\"transforms\":[],\"curves\":[]}")),
-        TEXT("PROTOCOL_VERSION_MISMATCH"));
+        TEXT("INVALID_MESSAGE"));
     ExpectRefusal(Packet(
         TEXT("{\"type\":\"frame\",\"transforms\":[[0,0,0,0,0,0,1,1,1,1]],\"curves\":[]}")), TEXT("INVALID_MESSAGE"));
     ExpectRefusal(Packet(
@@ -13392,7 +12649,6 @@ bool FMtoULinkageMixedVersionTest::RunTest(const FString& Parameters)
     if (!TestNotNull(TEXT("editor world is created"), World) || !GEngine)
     {
         Source->StopListener();
-        LiveLinkClient.RemoveSource(Source);
         return false;
     }
     FWorldContext& WorldContext = GEngine->CreateNewWorldContext(EWorldType::Editor);
@@ -13421,7 +12677,7 @@ bool FMtoULinkageMixedVersionTest::RunTest(const FString& Parameters)
         TArray<uint8> Opening = LinkageHelloPacket();
         Opening.Append(Init);
         Opening.Append(MismatchedFrame);
-        ExpectRefusal(Opening, TEXT("PROTOCOL_VERSION_MISMATCH"));
+        ExpectRefusal(Opening, TEXT("INVALID_MESSAGE"));
         Pump();
 
         const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
@@ -13430,7 +12686,7 @@ bool FMtoULinkageMixedVersionTest::RunTest(const FString& Parameters)
         Hooks.Install();
         MtoUSetLinkageHooks(Hooks.Hooks);
         const TArray<uint8> Hello = Packet(
-            TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD ",\"maya_subject_id\":\"automation-subject\",\"host\":\"maya\","
+            TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_POSE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD ",\"maya_subject_id\":\"automation-subject\",\"host\":\"maya\","
                  "\"maya_version\":\"2024\",\"plugin_version\":\"1.1.0\","
                  "\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1.0,\"fps\":24.0},"
                  "\"capabilities\":{\"linkage\":true,\"cache\":true,\"model\":true}}"));
@@ -13458,31 +12714,28 @@ bool FMtoULinkageMixedVersionTest::RunTest(const FString& Parameters)
             {
                 if (Scenario == TEXT("realtime"))
                 {
-                    const TArray<uint8> MatchingFrame = Packet(FString::Printf(
-                        TEXT("{\"type\":\"frame\"," MTOU_PROTOCOL_VERSION_FIELD
-                             ",\"transforms\":[%s],\"curves\":[]}"),
-                        *PoseTransformsJson(Mesh->GetRefSkeleton())));
+                    const FRow Row{0, 9, ReferenceWorlds(Mesh->GetRefSkeleton()), {}};
+                    const TArray<uint8> MatchingFrame = LivePacket(*Source, Row);
                     TestTrue(TEXT("the same-version realtime frame is sent"),
                         SendBytes(*Client, MatchingFrame.GetData(), MatchingFrame.Num()));
-                    TestTrue(TEXT("the same-version realtime frame reaches Live Link"), PollUntil([&]()
+                    TestTrue(TEXT("the same-version realtime frame reaches the display"), PollUntil([&]()
                     {
                         Pump();
-                        LiveLinkClient.ForceTick();
-                        FLiveLinkSubjectFrameData Evaluated;
-                        if (!LiveLinkClient.EvaluateFrameFromSource_AnyThread(
-                                FLiveLinkSubjectKey(SourceGuid, FName(TEXT("MtoU_Character"))),
-                                ULiveLinkAnimationRole::StaticClass(), Evaluated))
+                        TickPoseWorld(World);
+                        FObservedPose Evaluated;
+                        if (!ObserveDisplayedPose(*Source, TEXT("character"), Evaluated))
                         {
                             return false;
                         }
-                        const FLiveLinkAnimationFrameData* Animation =
-                            Evaluated.FrameData.Cast<FLiveLinkAnimationFrameData>();
+                        const FObservedPose* Animation =
+                            &Evaluated;
                         return Animation && Animation->Transforms.Num() == Mesh->GetRefSkeleton().GetNum();
                     }));
                 }
-                const TArray<uint8> MalformedFrame = Packet(
-                    TEXT("{\"type\":\"frame\"," MTOU_PROTOCOL_VERSION_FIELD
-                         ",\"transforms\":\"malformed\",\"curves\":[]}"));
+                const FRow Row{0, 9, ReferenceWorlds(Mesh->GetRefSkeleton()), {}};
+                const TArray<uint8> ValidBinary = LivePacket(*Source, Row);
+                // Complete framing, truncated matrix contents.
+                const TArray<uint8> MalformedFrame = Frame(MakeArrayView(ValidBinary).RightChop(8).LeftChop(1));
                 const bool bLinkage = Scenario.StartsWith(TEXT("linkage"));
                 if (bLinkage)
                 {
@@ -13511,7 +12764,7 @@ bool FMtoULinkageMixedVersionTest::RunTest(const FString& Parameters)
                         // The same-version malformed frame is still refused
                         // by mode ownership, keeping the connection alive.
                         TestTrue(TEXT("same-version frame is sent during active linkage"),
-                            SendBytes(*Client, MalformedFrame.GetData(), MalformedFrame.Num()));
+                            SendBytes(*Client, ValidBinary.GetData(), ValidBinary.Num()));
                         TestTrue(TEXT("active linkage refuses that frame"),
                             Reader.Next(*Client, TEXT("error"), Payload, Pump));
                         TSharedPtr<FJsonObject> Conflict;
@@ -13536,11 +12789,11 @@ bool FMtoULinkageMixedVersionTest::RunTest(const FString& Parameters)
                     // During entry the same-version malformed frame is still
                     // dropped; it must not answer before the version refusal.
                     TArray<uint8> Frames = Scenario == TEXT("linkage transition")
-                        ? MalformedFrame : TArray<uint8>();
+                        ? ValidBinary : TArray<uint8>();
                     Frames.Append(MismatchedFrame);
                     TestTrue(TEXT("the mismatched frame is sent"),
                         SendBytes(*Client, Frames.GetData(), Frames.Num()));
-                    ExpectErrorAndClose(*Client, TEXT("PROTOCOL_VERSION_MISMATCH"));
+                    ExpectErrorAndClose(*Client, TEXT("INVALID_MESSAGE"));
                 }
             }
             DestroySocket(*SocketSubsystem, Client);
@@ -13557,7 +12810,6 @@ bool FMtoULinkageMixedVersionTest::RunTest(const FString& Parameters)
     }
 
     Source->StopListener();
-    LiveLinkClient.RemoveSource(Source);
     World->DestroyWorld(false);
     GEngine->DestroyWorldContext(World);
     return true;
@@ -13569,7 +12821,6 @@ namespace
 struct FMtoUControlBudgetFixture
 {
     ISocketSubsystem* SocketSubsystem = nullptr;
-    ILiveLinkClient* LiveLinkClient = nullptr;
     uint16 Port = 0;
     TSharedPtr<FMtoULiveLinkSource> Source;
     UWorld* World = nullptr;
@@ -13579,12 +12830,10 @@ struct FMtoUControlBudgetFixture
         CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
         SocketSubsystem = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
         Test.TestNotNull(TEXT("platform socket subsystem is available"), SocketSubsystem);
-        IModularFeatures& Features = IModularFeatures::Get();
-        if (!SocketSubsystem || !Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName))
+        if (!SocketSubsystem)
         {
             return false;
         }
-        LiveLinkClient = &Features.GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
         FSocket* Reservation = BindLoopback(*SocketSubsystem, 0, true);
         Test.TestNotNull(TEXT("test port can be reserved"), Reservation);
         if (!Reservation)
@@ -13603,8 +12852,6 @@ struct FMtoUControlBudgetFixture
             return false;
         }
         Source = MakeShared<FMtoULiveLinkSource>(Port);
-        Test.TestTrue(TEXT("Live Link source receives a guid"),
-            LiveLinkClient->AddSource(Source.ToSharedRef()).IsValid());
         return Test.TestTrue(TEXT("source reaches listening state"),
             WaitForStatus(Source.ToSharedRef(), TEXT("Listening on")));
     }
@@ -13614,7 +12861,6 @@ struct FMtoUControlBudgetFixture
         if (Source.IsValid())
         {
             Source->StopListener();
-            LiveLinkClient->RemoveSource(Source.ToSharedRef());
             Source.Reset();
         }
         if (World)
@@ -13933,6 +13179,174 @@ bool FMtoUControlBudgetConcurrencyTest::RunTest(const FString& Parameters)
 
 namespace
 {
+class FMtoULinkageGateFixture
+{
+public:
+    FMtoULinkageGateFixture() = default;
+    FMtoULinkageGateFixture(const FMtoULinkageGateFixture&) = delete;
+    FMtoULinkageGateFixture& operator=(const FMtoULinkageGateFixture&) = delete;
+    ~FMtoULinkageGateFixture() { Finish(); }
+
+    /** Who starts the linkage entry the case runs against. */
+    enum class EEntry : uint8
+    {
+        /** Maya's `mode` statement: the pose gate is open at once. */
+        MayaStarted,
+        /** The editor's request: the gate stays closed until Maya confirms. */
+        EditorStarted
+    };
+
+    bool Begin(FAutomationTestBase& Test, const FString& CaseId, int32 SessionId,
+        int32 ModeRevision, const TArray<FString>& InSetObjects, const FString& EvalId,
+        EEntry Entry = EEntry::MayaStarted)
+    {
+        SetObjects = InSetObjects;
+        World = UWorld::CreateWorld(EWorldType::Editor, false);
+        if (!World || !GEngine)
+        {
+            Test.AddError(FString::Printf(TEXT("%s editor world is not created"), *CaseId));
+            return false;
+        }
+        FWorldContext& WorldContext = GEngine->CreateNewWorldContext(EWorldType::Editor);
+        WorldContext.SetCurrentWorld(World);
+        World->InitializeActorsForPlay(FURL());
+        for (const FString& ObjectId : SetObjects)
+        {
+            AMtoULiveLinkActor* Actor = AddBoundActor(*World);
+            if (!Actor)
+            {
+                Test.AddError(FString::Printf(TEXT("%s binding actor for '%s' is not created"),
+                    *CaseId, *ObjectId));
+                return false;
+            }
+            Actor->PostRegisterAllComponents();
+            Actors.Add(Actor);
+        }
+        Session.SendReply = [this](TArray<uint8>&& Packet, bool)
+        {
+            FMtoUFrameDecoder Decoder;
+            Decoder.Append(Packet.GetData(), Packet.Num());
+            TArray<uint8> Payload;
+            FString DecodeError;
+            TSharedPtr<FJsonObject> Reply;
+            if (Decoder.Pop(Payload, DecodeError) == EMtoUDecodeResult::Message
+                && JsonObjectFromBytes(Payload, Reply))
+            {
+                Replies.Add(Reply);
+            }
+        };
+        Hooks.PlannedTargets = 1;
+        Hooks.Install();
+        // The editor offers the evaluation the case answers.
+        const TFunction<bool(FMtoUCameraTimeTarget&)> Synthetic = Hooks.Hooks.EvaluateCameraTime;
+        Hooks.Hooks.EvaluateCameraTime = [Synthetic, EvalId](FMtoUCameraTimeTarget& OutTarget)
+        {
+            if (!Synthetic(OutTarget))
+            {
+                return false;
+            }
+            OutTarget.EvalId = EvalId;
+            return true;
+        };
+        Session.SetHooks(Hooks.Hooks);
+        for (int32 Index = 0; Index < SetObjects.Num(); ++Index)
+        {
+            FString PairError;
+            FString PairCode;
+            if (!Session.PairTarget(*Actors[Index], SetObjects[Index], PairError, PairCode))
+            {
+                Test.AddError(FString::Printf(TEXT("%s pairing '%s' failed: %s"),
+                    *CaseId, *SetObjects[Index], *PairError));
+                return false;
+            }
+        }
+        Session.BeginSession(SessionId);
+        Session.SetCharacterSpace({EMtoUCharacterSpace::LevelWorld, SpaceRevision});
+        Session.NegotiateIdentity(SetObjects[0], SetRevision);
+        for (int32 Index = 1; Index < SetObjects.Num(); ++Index)
+        {
+            Session.NegotiateObject(SetObjects[Index]);
+        }
+        bool bEntered = false;
+        if (Entry == EEntry::MayaStarted)
+        {
+            FMtoUModeMessage Statement;
+            Statement.SessionId = SessionId;
+            Statement.ModeRevision = ModeRevision;
+            Statement.Mode = TEXT("linkage");
+            Statement.Control = TEXT("unreal");
+            Statement.Transition = TEXT("ready");
+            Session.NoteMode(Statement, 0.0);
+            Session.Tick(FPlatformTime::Seconds(), true);
+            const FMtoULinkageView View = Session.GetView();
+            bEntered = View.Mode == TEXT("linkage") && !View.bTransitioning
+                && View.TargetEvalId == EvalId;
+            Test.TestTrue(*FString::Printf(
+                TEXT("%s enters linkage and issues its own evaluation"), *CaseId), bEntered);
+        }
+        else
+        {
+            FString EnterError;
+            FString EnterCode;
+            bEntered = Session.RequestEnter(ModeRevision, EnterError, EnterCode)
+                && Session.GetView().bTransitioning;
+            Test.TestTrue(*FString::Printf(
+                TEXT("%s enters linkage and waits for Maya"), *CaseId), bEntered);
+        }
+        // The entry statements are not under judgement; the group replies are.
+        Replies.Reset();
+        return bEntered;
+    }
+
+    /** The last error the session sent, or null. */
+    TSharedPtr<FJsonObject> LastError() const
+    {
+        for (int32 Index = Replies.Num() - 1; Index >= 0; --Index)
+        {
+            if (Replies[Index]->GetStringField(TEXT("type")) == TEXT("error"))
+            {
+                return Replies[Index];
+            }
+        }
+        return nullptr;
+    }
+
+    void Finish()
+    {
+        if (!World)
+        {
+            return;
+        }
+        Session.EndSession();
+        Session.SetHooks(FMtoULinkageHooks());
+        Session.SendReply = nullptr;
+        for (const TWeakObjectPtr<AMtoULiveLinkActor>& Actor : Actors)
+        {
+            if (Actor.IsValid())
+            {
+                Session.ClearTarget(*Actor);
+            }
+        }
+        Actors.Reset();
+        World->DestroyWorld(false);
+        GEngine->DestroyWorldContext(World);
+        World = nullptr;
+        CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
+    }
+
+    FMtoULinkageSession Session;
+    FMtoULinkageTestHooks Hooks;
+    TArray<TSharedPtr<FJsonObject>> Replies;
+    /** The revisions the connection negotiates; set before Begin. */
+    int32 SetRevision = 1;
+    int32 SpaceRevision = 1;
+
+private:
+    UWorld* World = nullptr;
+    TArray<TWeakObjectPtr<AMtoULiveLinkActor>> Actors;
+    TArray<FString> SetObjects;
+};
+
 /**
  * Every gate a staged group can be refused at, one at a time, over a real
  * session: the five scheduling gates, the same codes where the group is
@@ -13958,43 +13372,36 @@ void CheckGroupRefusalGates(FAutomationTestBase& Test)
     };
     const auto MakeGroup = [](const FIdentity& Identity)
     {
-        FMtoUPoseGroupMessage Group;
-        Group.SessionId = Identity.Session;
-        Group.SetRevision = Identity.Set;
-        Group.ModeRevision = Identity.Mode;
-        Group.SpaceRevision = Identity.Space;
-        Group.EvalId = Identity.Eval;
-        Group.TransportSerial = 1;
-        Group.SampleSerial = Identity.Sample;
+        TArray<FRow> Rows;
         for (const FString& ObjectId : Identity.Objects)
         {
-            FMtoUPoseGroup& Row = Group.Objects.AddDefaulted_GetRef();
-            Row.ObjectId = ObjectId;
-            Row.EvalId = Identity.Eval;
+            Rows.Add({ObjectId == TEXT("character") ? 0u : 1u, 9, {FMatrix::Identity}, {0.0f}});
         }
-        return Group;
+        return Linkage({static_cast<uint32>(Identity.Session), static_cast<uint32>(Identity.Set),
+                static_cast<uint32>(Identity.Space), 1, 24}, Rows,
+            LinkageMetadata(Identity.Eval, Identity.Sample, Identity.Mode, 1));
     };
 
     struct FGate
     {
         const TCHAR* Name;
-        FMtoUCorpusGroupHarness::EEntry Entry;
+        FMtoULinkageGateFixture::EEntry Entry;
         // What differs from the connection's identity.
         TFunction<void(FIdentity&)> Change;
         // Mid-case change of the session, e.g. Maya leaving linkage.
-        TFunction<void(FMtoUCorpusGroupHarness&)> Prepare;
+        TFunction<void(FMtoULinkageGateFixture&)> Prepare;
         const TCHAR* Code;
         const TCHAR* Kind;
     };
-    using EEntry = FMtoUCorpusGroupHarness::EEntry;
+    using EEntry = FMtoULinkageGateFixture::EEntry;
     const auto NoChange = [](FIdentity&) {};
-    const auto NoPrepare = [](FMtoUCorpusGroupHarness&) {};
+    const auto NoPrepare = [](FMtoULinkageGateFixture&) {};
     const TArray<FGate> Gates = {
         // The five scheduling gates.
         {TEXT("a group during the transition"), EEntry::EditorStarted, NoChange, NoPrepare,
             TEXT("MODE_CONFLICT"), TEXT("scheduling")},
         {TEXT("a group while Maya owns time"), EEntry::MayaStarted, NoChange,
-            [](FMtoUCorpusGroupHarness& Harness)
+            [](FMtoULinkageGateFixture& Harness)
             {
                 FMtoUModeMessage Back;
                 Back.SessionId = SessionId;
@@ -14034,7 +13441,7 @@ void CheckGroupRefusalGates(FAutomationTestBase& Test)
     };
     for (const FGate& Gate : Gates)
     {
-        FMtoUCorpusGroupHarness Harness;
+        FMtoULinkageGateFixture Harness;
         Harness.SetRevision = 3;
         Harness.SpaceRevision = 2;
         const FIdentity Current;
@@ -14046,12 +13453,31 @@ void CheckGroupRefusalGates(FAutomationTestBase& Test)
         Gate.Prepare(Harness);
         FIdentity Refused;
         Gate.Change(Refused);
-        const FMtoUPoseGroupMessage Group = MakeGroup(Refused);
+        const TArray<uint8> Wire = MakeGroup(Refused);
+        FMtoUPosePacket Group;
+        FString InspectError;
+        if (!Test.TestTrue(TEXT("the rejected group has valid binary structure"),
+            MtoUPoseWire::Inspect(MakeArrayView(Wire).RightChop(8), Group, InspectError)))
+        {
+            continue;
+        }
         Harness.Replies.Reset();
-        Harness.Session.StagePoseGroup(Group, FPlatformTime::Seconds());
-        FMtoUPoseGroupMessage Taken;
+        const FMtoULinkageView CurrentView = Harness.Session.GetView();
+        const FMtoUPoseRowIdentity Row{0, 9, 1, 1};
+        FMtoUPoseIntake Intake;
+        Intake.SessionId = CurrentView.Identity.SessionId;
+        Intake.SetRevision = Harness.SetRevision;
+        Intake.SpaceRevision = Harness.SpaceRevision;
+        Intake.Objects = MakeArrayView(&Row, 1);
+        Intake.bLinkageNegotiated = true;
+        Intake.bLinkageActive = CurrentView.Mode == TEXT("linkage");
+        Intake.bModeTransitioning = CurrentView.bTransitioning;
+        Intake.ModeRevision = CurrentView.Identity.ModeRevision;
+        Intake.IssuedEvalId = Harness.Session.GetIssuedEvalId();
+        FMtoUPoseRejection Rejection;
         Test.TestFalse(*FString::Printf(TEXT("%s is refused"), Gate.Name),
-            Harness.Session.TakeNextStagedGroup(Taken));
+            MtoUPoseWire::ValidateIdentity(Group, Intake, Rejection));
+        Harness.Session.RejectPose(Rejection);
         const TSharedPtr<FJsonObject> Error = Harness.LastError();
         Test.TestTrue(*FString::Printf(TEXT("%s is answered with an error"), Gate.Name), Error.IsValid());
         if (!Error.IsValid())
@@ -14079,7 +13505,7 @@ void CheckGroupRefusalGates(FAutomationTestBase& Test)
     // A refused group that was never parsed into a session names no group, and
     // is a failure like every error that is not scheduling.
     {
-        FMtoUCorpusGroupHarness Harness;
+        FMtoULinkageGateFixture Harness;
         if (Harness.Begin(Test, TEXT("a removal"), SessionId, 5, {TEXT("character")}, TEXT("seq@1")))
         {
             FMtoURemoveObjectMessage Removal;
@@ -14117,14 +13543,6 @@ bool FMtoULinkageSessionTest::RunTest(const FString& Parameters)
     {
         return false;
     }
-    IModularFeatures& Features = IModularFeatures::Get();
-    if (!Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName))
-    {
-        AddError(TEXT("Live Link client feature is unavailable."));
-        return false;
-    }
-    ILiveLinkClient& LiveLinkClient =
-        Features.GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
 
     FSocket* Reservation = BindLoopback(*SocketSubsystem, 0, true);
     TestNotNull(TEXT("test port can be reserved"), Reservation);
@@ -14198,20 +13616,17 @@ bool FMtoULinkageSessionTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("the actor is paired with the Maya object"), PairLinkageTarget(Actor));
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    const FGuid SourceGuid = LiveLinkClient.AddSource(Source);
-    TestTrue(TEXT("Live Link source receives a guid"), SourceGuid.IsValid());
     TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
 
     const FReferenceSkeleton& Skeleton = Mesh->GetRefSkeleton();
     const FString Bones = ReferenceSkeletonBonesJson(Skeleton);
-    const FString Pose = PoseTransformsJson(Skeleton);
+    const TArray<FMatrix> Pose = ReferenceWorlds(Skeleton);
 
     FSocket* Client = ConnectLoopback(*SocketSubsystem, Port);
     TestNotNull(TEXT("Maya client connects"), Client);
     if (!Client)
     {
         Source->StopListener();
-        LiveLinkClient.RemoveSource(Source);
         World->DestroyWorld(false);
         GEngine->DestroyWorldContext(World);
         return false;
@@ -14219,7 +13634,7 @@ bool FMtoULinkageSessionTest::RunTest(const FString& Parameters)
     FMtoULinkageReplyReader Reader;
     // The editor ticks the Live Link client every frame; the applied barrier
     // waits for the subject to hold the published group, so the pump ticks it.
-    const auto Pump = [&]() { Source->Update(); LiveLinkClient.ForceTick(); };
+    const auto Pump = [&]() { Source->Update(); TickPoseWorld(World); };
 
     SetActorCharacterSpace(*Actor, EMtoUCharacterSpace::BindingOrigin);
     Actor->SetActorTransform(FTransform(FRotator(-4.0, 37.0, 3.0),
@@ -14233,7 +13648,6 @@ bool FMtoULinkageSessionTest::RunTest(const FString& Parameters)
     {
         DestroySocket(*SocketSubsystem, Client);
         Source->StopListener();
-        LiveLinkClient.RemoveSource(Source);
         World->DestroyWorld(false);
         GEngine->DestroyWorldContext(World);
         return false;
@@ -14364,8 +13778,8 @@ bool FMtoULinkageSessionTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("the view names the issued target"), IssuedView.TargetEvalId, FirstEvalId);
 
     // ---- one staged group, applied and read back -------------------------
-    const TArray<uint8> GroupOne = Packet(LinkageGroupJson(
-        FirstEvalId, 1, 1, 1, 1, 1, 1.0, Pose, 1));
+    const TArray<uint8> GroupOne = LinkageGroupPacket(
+        FirstEvalId, 1, 1, 1, 1, 1, 1.0, Pose, 1);
     TestTrue(TEXT("the first group is sent"),
         SendBytes(*Client, GroupOne.GetData(), GroupOne.Num()));
     TestTrue(TEXT("the applied evidence answers the group"),
@@ -14423,8 +13837,8 @@ bool FMtoULinkageSessionTest::RunTest(const FString& Parameters)
     }
     TestTrue(TEXT("an advancing target replaced the waiting one only"),
         !SecondEvalId.IsEmpty() && SecondEvalId != FirstEvalId);
-    const TArray<uint8> GroupTwo = Packet(LinkageGroupJson(
-        SecondEvalId, 1, 1, 1, 1, 1, 2.0, Pose, 1));
+    const TArray<uint8> GroupTwo = LinkageGroupPacket(
+        SecondEvalId, 1, 1, 1, 1, 1, 2.0, Pose, 1);
     TestTrue(TEXT("the second group is sent"),
         SendBytes(*Client, GroupTwo.GetData(), GroupTwo.Num()));
     TestTrue(TEXT("the second applied evidence answers the group"),
@@ -14440,8 +13854,8 @@ bool FMtoULinkageSessionTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("the pump asked the editor for exactly two targets"), Hooks.SentTargets, 2);
 
     // ---- a stale group keeps the last complete display -------------------
-    const TArray<uint8> StaleGroup = Packet(LinkageGroupJson(
-        TEXT("seq@9+0"), 1, 1, 1, 1, 1, 9.0, Pose, 1));
+    const TArray<uint8> StaleGroup = LinkageGroupPacket(
+        TEXT("seq@9+0"), 1, 1, 1, 1, 1, 9.0, Pose, 1);
     TestTrue(TEXT("the stale group is sent"),
         SendBytes(*Client, StaleGroup.GetData(), StaleGroup.Num()));
     TestTrue(TEXT("the stale group is refused"),
@@ -14469,18 +13883,10 @@ bool FMtoULinkageSessionTest::RunTest(const FString& Parameters)
     // ---- the failure paths of the whole-group barrier --------------------
     // Every group so far carried Smile = 0.5; the groups below carry 0.9, so
     // the displays tell which group they show.
-    const FLiveLinkSubjectKey CharacterKey(SourceGuid, FName(TEXT("MtoU_Character")));
-    const auto SubjectGeneration = [&]() -> FString
+    const auto DisplayGeneration = [&]()
     {
-        FLiveLinkSubjectFrameData SubjectFrame;
-        if (LiveLinkClient.EvaluateFrameFromSource_AnyThread(
-                CharacterKey, ULiveLinkAnimationRole::StaticClass(), SubjectFrame)
-            && SubjectFrame.FrameData.GetBaseData())
-        {
-            return SubjectFrame.FrameData.GetBaseData()->MetaData.StringMetaData
-                .FindRef(FName(TEXT("MtoU.LinkageGeneration")));
-        }
-        return FString();
+        const FMtoUAppliedDisplayGroup* Applied = Source->GetLastDisplayedSampleForTest(TEXT("character"));
+        return Applied ? Applied->Group.Generation : 0;
     };
     const auto ShownSmile = [&](const USkeletalMeshComponent* Display) -> float
     {
@@ -14573,210 +13979,100 @@ bool FMtoULinkageSessionTest::RunTest(const FString& Parameters)
         }, 3.0);
         return Found;
     };
-    // Sends one 0.9 group, lets one update publish it and the client's own
-    // tick hand it to the subject; true once the subject holds it while no
-    // display was allowed to evaluate it yet.
-    const auto PublishToSubject = [&](const FString& EvalId, int32 SampleSerial) -> bool
+    const auto SendGroup = [&](const FString& EvalId, int32 SampleSerial)
     {
-        const TArray<uint8> Group = Packet(LinkageGroupJson(
-            EvalId, SampleSerial, 1, 1, 1, 1, 5.0, Pose, 1, 0.9));
-        if (!SendBytes(*Client, Group.GetData(), Group.Num()))
-        {
-            return false;
-        }
-        const FString Generation = FString::Printf(TEXT("%s#%d"), *EvalId, SampleSerial);
-        return PollUntil([&]()
-        {
-            Source->Update();
-            LiveLinkClient.ForceTick();
-            return SubjectGeneration().EndsWith(Generation);
-        }, 3.0);
+        const TArray<uint8> Group = LinkageGroupPacket(EvalId, SampleSerial,
+            CurrentSample(*Source, 1).SessionId, 1, 1, 1, 5.0, Pose, 1, 0.9);
+        return SendBytes(*Client, Group.GetData(), Group.Num());
     };
-    TestTrue(TEXT("the subject holds the last applied group"),
-        SubjectGeneration().Contains(SecondEvalId));
+    const uint64 PreviousGeneration = DisplayGeneration();
+    TestTrue(TEXT("the last complete displayed group has a generation"), PreviousGeneration > 0);
     AssertPreviousGroupShown(TEXT("before the failure cases"));
-    TestNearlyEqual(TEXT("before the failure cases: the part shows the last group"),
-        ShownSmile(HatDisplay), 0.5f, 1.0e-3f);
+    TestNearlyEqual(TEXT("the part shows the last complete group"), ShownSmile(HatDisplay), 0.5f, 1.0e-3f);
 
-    // 1. Published, then cancelled by a pause in a later, separate update.
     Hooks.PlannedTargets = 3;
-    TestTrue(TEXT("a target to cancel is issued"),
-        Reader.Next(*Client, TEXT("camera_time"), Payload, Pump));
+    TestTrue(TEXT("a target to cancel is issued"), Reader.Next(*Client, TEXT("camera_time"), Payload, Pump));
     FString CancelledEvalId;
     if (JsonObjectFromBytes(Payload, CameraTime))
     {
         CancelledEvalId = CameraTime->GetStringField(TEXT("eval_id"));
     }
-    TestTrue(TEXT("the group to cancel reaches the subject before the event"),
-        PublishToSubject(CancelledEvalId, 1));
-    // The event happens in the editor only now, after the publication.
+    TestTrue(TEXT("the group's binary packet is queued before the editor event"), SendGroup(CancelledEvalId, 1)
+        && PollUntil([&]() { return FMtoUSessionIsolationTestAccess::QueuedLinkagePoses(*Source) == 1; }));
     Hooks.PlannedTargets = 4;
     Hooks.bNextDiscontinuous = true;
     Source->Update();
     const TArray<TSharedPtr<FJsonObject>> CancelAnswers = CollectApplied(4);
-    TestFalse(TEXT("a group cancelled after its publication is never confirmed"),
+    TestFalse(TEXT("a group cancelled before its world tick is never confirmed"),
         AnswerFor(CancelAnswers, CancelledEvalId, 1).IsValid());
-    TestFalse(TEXT("the subject does not keep the cancelled group"),
-        SubjectGeneration().EndsWith(CancelledEvalId + TEXT("#1")));
-    AssertPreviousGroupShown(TEXT("after a cancel in a later update"));
+    TestEqual(TEXT("cancellation keeps the generation"), DisplayGeneration(), PreviousGeneration);
+    AssertPreviousGroupShown(TEXT("after the cancelled group"));
 
-    // The event's target is issued; its first answer meets a part that
-    // evaluates another subject, so half of the character would show it.
-    TestTrue(TEXT("the event's target is issued"),
-        Reader.Next(*Client, TEXT("camera_time"), Payload, Pump));
+    TestTrue(TEXT("the replacement target is issued"), Reader.Next(*Client, TEXT("camera_time"), Payload, Pump));
     FString EventEvalId;
     if (JsonObjectFromBytes(Payload, CameraTime))
     {
         EventEvalId = CameraTime->GetStringField(TEXT("eval_id"));
     }
-    ULiveLinkInstance* HatInstance = HatDisplay
-        ? Cast<ULiveLinkInstance>(HatDisplay->GetAnimInstance())
-        : nullptr;
-    TestNotNull(TEXT("the part evaluates Live Link"), HatInstance);
-
-    // 2. Half the character evaluates the group: nothing is shown.
-    if (HatInstance)
+    if (!TestNotNull(TEXT("the participating part is present"), HatDisplay))
     {
-        HatInstance->SetSubject(FLiveLinkSubjectName(FName(TEXT("MtoU_Elsewhere"))));
-    }
-    TestTrue(TEXT("the half-evaluated group reaches the subject"),
-        PublishToSubject(EventEvalId, 1));
-    const TSharedPtr<FJsonObject> Half = AwaitAnswer(EventEvalId, 1);
-    // A refused group's fallback reaches the displays in the following updates.
-    CollectApplied(2);
-    TestTrue(TEXT("the half-evaluated group is answered"), Half.IsValid());
-    if (Half.IsValid())
-    {
-        TestFalse(TEXT("the half-evaluated group is not confirmed"),
-            Half->GetBoolField(TEXT("applied")));
-        TestTrue(TEXT("the refusal names the display that disagrees"),
-            Half->GetStringField(TEXT("reason")).Contains(HatDisplay->GetName()));
-    }
-    AssertPreviousGroupShown(TEXT("after a half-evaluated group"));
-    if (HatInstance)
-    {
-        HatInstance->SetSubject(FLiveLinkSubjectName(FName(TEXT("MtoU_Character"))));
+        return false;
     }
 
-    // 3. A part goes missing after the publication: refused, no crash.
-    TestTrue(TEXT("the group whose part goes missing reaches the subject"),
-        PublishToSubject(EventEvalId, 2));
-    USkeletalMesh* HatMesh = HatDisplay ? HatDisplay->GetSkeletalMeshAsset() : nullptr;
-    if (HatDisplay)
+    // A missing participant during preparation holds the entire previous
+    // display. Also exercise removal after preparation but before submission.
+    bool bPreparingBlocked = false;
+    MtoUSetLinkageApplyProbe([&](EMtoULinkageApplyStage Stage, const FString&, const FString& Serial)
     {
-        HatDisplay->SetSkeletalMeshAsset(nullptr);
-    }
-    const TSharedPtr<FJsonObject> Missing = AwaitAnswer(EventEvalId, 2);
-    // A refused group's fallback reaches the displays in the following updates.
-    CollectApplied(2);
-    TestTrue(TEXT("the group with a part missing after publication is answered"),
-        Missing.IsValid());
-    if (Missing.IsValid())
-    {
-        TestFalse(TEXT("the group with a missing part is not confirmed"),
-            Missing->GetBoolField(TEXT("applied")));
-        TestTrue(TEXT("the refusal names the missing part"),
-            Missing->GetStringField(TEXT("reason")).Contains(TEXT("part 'Hat'")));
-    }
-    TestNearlyEqual(TEXT("after a missing part: the primary display keeps the last group"),
-        ShownSmile(PrimaryDisplay), 0.5f, 1.0e-3f);
-    TestEqual(TEXT("after a missing part: the latest complete application stays"),
-        MtoUGetLinkageView().AppliedEvalId, SecondEvalId);
-    if (HatDisplay)
-    {
-        HatDisplay->SetSkeletalMeshAsset(HatMesh);
-    }
-    // The restored part shows the last complete group once it evaluates.
-    CollectApplied(2);
-    AssertPreviousGroupShown(TEXT("after the part returns"));
-
-    // 4. A part missing before the publication refuses the group at once.
-    if (HatDisplay)
-    {
-        HatDisplay->SetSkeletalMeshAsset(nullptr);
-    }
-    const TArray<uint8> Unshown = Packet(LinkageGroupJson(
-        EventEvalId, 3, 1, 1, 1, 1, 5.0, Pose, 1, 0.9));
-    TestTrue(TEXT("the group meeting a missing part is sent"),
-        SendBytes(*Client, Unshown.GetData(), Unshown.Num()));
-    TSharedPtr<FJsonObject> Refused;
-    PollUntil([&]()
-    {
-        Refused = AnswerFor(CollectApplied(1), EventEvalId, 3);
-        return Refused.IsValid();
-    }, 3.0);
-    TestTrue(TEXT("the group meeting a missing part is answered"), Refused.IsValid());
-    AssertPreviousGroupShown(TEXT("after a part missing before publication"));
-    if (Refused.IsValid())
-    {
-        TestFalse(TEXT("the group meeting a missing part is not confirmed"),
-            Refused->GetBoolField(TEXT("applied")));
-        TestTrue(TEXT("the refusal before publication names the part"),
-            Refused->GetStringField(TEXT("reason")).Contains(TEXT("part 'Hat'")));
-    }
-    if (HatDisplay)
-    {
-        HatDisplay->SetSkeletalMeshAsset(HatMesh);
-    }
-    CollectApplied(2);
-
-    // 5. The subject never receives the group: another frame always takes
-    //    its place before the subject snapshot, so it is refused after the
-    //    window.
-    const auto PushForeign = [&]()
-    {
-        FLiveLinkSubjectFrameData Current;
-        if (LiveLinkClient.EvaluateFrameFromSource_AnyThread(
-                CharacterKey, ULiveLinkAnimationRole::StaticClass(), Current))
+        if (Stage == EMtoULinkageApplyStage::Preparing && Serial == TEXT("1"))
         {
-            FLiveLinkFrameDataStruct Foreign;
-            Foreign.InitializeWith(Current.FrameData);
-            if (FLiveLinkBaseFrameData* Base = Foreign.GetBaseData())
-            {
-                Base->WorldTime = FLiveLinkWorldTime();
-                Base->MetaData.StringMetaData.Add(
-                    FName(TEXT("MtoU.LinkageGeneration")), TEXT("foreign"));
-            }
-            LiveLinkClient.PushSubjectFrameData_AnyThread(CharacterKey, MoveTemp(Foreign));
+            bPreparingBlocked = true;
+            return false;
         }
-    };
-    const auto ForeignPump = [&]()
+        return true;
+    });
+    ON_SCOPE_EXIT { MtoUSetLinkageApplyProbe(nullptr); };
+    TestTrue(TEXT("the group waiting for preparation is sent"), SendGroup(EventEvalId, 1));
+    TestTrue(TEXT("the group actually waits for preparation"), PollUntil([&]()
     {
-        Source->Update();
-        PushForeign();
-        LiveLinkClient.ForceTick();
-    };
-    const TArray<uint8> LostGroup = Packet(LinkageGroupJson(
-        EventEvalId, 4, 1, 1, 1, 1, 5.0, Pose, 1, 0.9));
-    TestTrue(TEXT("the group the subject loses is sent"),
-        SendBytes(*Client, LostGroup.GetData(), LostGroup.Num()));
-    TSharedPtr<FJsonObject> Lost;
-    PollUntil([&]()
-    {
-        TArray<uint8> Reply;
-        TSharedPtr<FJsonObject> Object;
-        if (Reader.Next(*Client, TEXT("applied"), Reply, ForeignPump)
-            && JsonObjectFromBytes(Reply, Object) && Object.IsValid()
-            && Object->GetStringField(TEXT("eval_id")) == EventEvalId
-            && static_cast<int32>(Object->GetNumberField(TEXT("sample_serial"))) == 4)
-        {
-            Lost = Object;
-        }
-        return Lost.IsValid();
-    }, FMtoUProtocol::LinkageConvergenceSeconds + 4.0);
-    TestTrue(TEXT("the group the subject lost is answered"), Lost.IsValid());
-    if (Lost.IsValid())
-    {
-        TestFalse(TEXT("the group the subject lost is not confirmed"),
-            Lost->GetBoolField(TEXT("applied")));
-        TestTrue(TEXT("the refusal names the lost subject frame"),
-            Lost->GetStringField(TEXT("reason")).Contains(TEXT("never received")));
-    }
-    CollectApplied(2);
-    AssertPreviousGroupShown(TEXT("after the subject lost a group"));
+        Pump();
+        return bPreparingBlocked;
+    }));
+    TestEqual(TEXT("a waiting group keeps the generation"), DisplayGeneration(), PreviousGeneration);
+    AssertPreviousGroupShown(TEXT("while preparation waits"));
+    TestNearlyEqual(TEXT("while preparation waits the part keeps its weight"), ShownSmile(HatDisplay), 0.5f, 1.e-3f);
 
-    // 6. A complete group switches every display together.
-    TestTrue(TEXT("a complete group reaches the subject"), PublishToSubject(EventEvalId, 5));
+    bool bRemovedAfterPreparation = false;
+    MtoUSetLinkageApplyProbe([&](EMtoULinkageApplyStage Stage, const FString&, const FString& Serial)
+    {
+        if (Stage == EMtoULinkageApplyStage::Staged && Serial == TEXT("1") && !bRemovedAfterPreparation)
+        {
+            bRemovedAfterPreparation = true;
+            HatDisplay->UnregisterComponent();
+        }
+        return true;
+    });
+    const TSharedPtr<FJsonObject> Missing = AwaitAnswer(EventEvalId, 1);
+    TestTrue(TEXT("a part actually unregisters after preparation"), bRemovedAfterPreparation);
+    TestTrue(TEXT("the group is refused before a partial display is possible"),
+        Missing.IsValid() && !Missing->GetBoolField(TEXT("applied"))
+        && Missing->GetStringField(TEXT("reason")).Contains(TEXT("before submission")));
+    TestEqual(TEXT("a rejected group keeps the generation"), DisplayGeneration(), PreviousGeneration);
+    AssertPreviousGroupShown(TEXT("after the part disappears during submission"));
+    MtoUSetLinkageApplyProbe(nullptr);
+    HatDisplay->RegisterComponent();
+    Pump();
+    TestNearlyEqual(TEXT("the restored part shows the preceding group"), ShownSmile(HatDisplay), 0.5f, 1.e-3f);
+
+    HatDisplay->UnregisterComponent();
+    TestTrue(TEXT("a group with an already missing part is sent"), SendGroup(EventEvalId, 5));
+    const TArray<TSharedPtr<FJsonObject>> WhileMissing = CollectApplied(2);
+    TestFalse(TEXT("no acknowledgement is sent for the incomplete display"),
+        AnswerFor(WhileMissing, EventEvalId, 5).IsValid());
+    TestEqual(TEXT("an incomplete display keeps the previous generation"), DisplayGeneration(), PreviousGeneration);
+    AssertPreviousGroupShown(TEXT("while a part is unavailable"));
+    HatDisplay->RegisterComponent();
+    // The complete group must apply from the pending sample without a resend.
     const TSharedPtr<FJsonObject> Complete = AwaitAnswer(EventEvalId, 5);
     TestTrue(TEXT("the complete group is answered"), Complete.IsValid());
     if (Complete.IsValid())
@@ -14796,27 +14092,13 @@ bool FMtoULinkageSessionTest::RunTest(const FString& Parameters)
     TestFalse(TEXT("linkage holds the part's own tick"),
         HatDisplay && HatDisplay->IsComponentTickEnabled());
 
-    // ---- a display whose Live Link evaluation was stopped from outside ----
-    // A Sequencer restoring what a muted track saved before the takeover puts
-    // an anim instance back with its evaluation stopped; the set's display
-    // must evaluate its subject again instead of freezing on an old frame.
-    if (ULiveLinkInstance* Stopped = Cast<ULiveLinkInstance>(PrimaryDisplay->GetAnimInstance()))
-    {
-        Stopped->EnableLiveLinkEvaluation(false);
-        Source->Update();
-        TestTrue(TEXT("the display of the set evaluates its subject again"),
-            Stopped->GetEnableLiveLinkEvaluation());
-    }
-    if (HatDisplay)
-    {
-        if (ULiveLinkInstance* Stopped = Cast<ULiveLinkInstance>(HatDisplay->GetAnimInstance()))
-        {
-            Stopped->EnableLiveLinkEvaluation(false);
-            Source->Update();
-            TestTrue(TEXT("the part of the set evaluates its subject again"),
-                Stopped->GetEnableLiveLinkEvaluation());
-        }
-    }
+    PrimaryDisplay->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+    HatDisplay->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+    Pump();
+    TestTrue(TEXT("an outside animation writer does not displace the primary pose display"),
+        PrimaryDisplay->GetAnimInstance() && !PrimaryDisplay->IsComponentTickEnabled());
+    TestNearlyEqual(TEXT("a writer replacement cannot clear the held part Morph"),
+        ShownSmile(HatDisplay), 0.9f, 1.0e-3f);
 
     // ---- the scheduling measurement --------------------------------------
     {
@@ -14869,14 +14151,17 @@ bool FMtoULinkageSessionTest::RunTest(const FString& Parameters)
     }
     TestEqual(TEXT("Maya restores its own state, so Unreal keeps the takeover"),
         Hooks.RestoreCalls, 0);
-    // Realtime under the kept takeover still streams into the set's displays.
-    if (ULiveLinkInstance* Stopped = Cast<ULiveLinkInstance>(PrimaryDisplay->GetAnimInstance()))
-    {
-        Stopped->EnableLiveLinkEvaluation(false);
-        Source->Update();
-        TestTrue(TEXT("the kept takeover evaluates the subject again in realtime"),
-            Stopped->GetEnableLiveLinkEvaluation());
-    }
+    const FRow Live{0, 9, Pose, {0.25f}};
+    const TArray<uint8> RealtimeBytes = LivePacket(*Source, Live);
+    TestTrue(TEXT("realtime accepts a new pose while the writers are still held"),
+        SendBytes(*Client, RealtimeBytes.GetData(), RealtimeBytes.Num()) && PollUntil([&]()
+        {
+            Pump();
+            return FMath::IsNearlyEqual(ShownSmile(PrimaryDisplay), 0.25f, 1.e-3f)
+                && FMath::IsNearlyEqual(ShownSmile(HatDisplay), 0.25f, 1.e-3f);
+        }));
+    TestTrue(TEXT("returning to realtime keeps both displays under the streaming session"),
+        HatDisplay && !HatDisplay->IsComponentTickEnabled() && !PrimaryDisplay->IsComponentTickEnabled());
 
     TestTrue(TEXT("entering linkage again is accepted"), MtoURequestLinkageEnter(3, EnterError));
     const TArray<uint8> ModeConfirm = Packet(
@@ -14896,11 +14181,13 @@ bool FMtoULinkageSessionTest::RunTest(const FString& Parameters)
         Source->Update();
         return !MtoUGetLinkageView().bTransitioning;
     });
-    // The restored writer takes the display back from Live Link, as a
-    // restored Level Sequence or animation does.
+    // A restored Level Sequence must be able to animate both components on its first evaluation.
+    bool bComponentsReturnedBeforeRestore = false;
     FMtoULinkageHooks HandBackHooks = Hooks.Hooks;
-    HandBackHooks.RestoreTarget = [&Hooks, PrimaryDisplay](FString& OutError, FString& OutErrorCode)
+    HandBackHooks.RestoreTarget = [&](FString& OutError, FString& OutErrorCode)
     {
+        bComponentsReturnedBeforeRestore = PrimaryDisplay->IsComponentTickEnabled()
+            && HatDisplay && HatDisplay->IsComponentTickEnabled();
         const bool bRestored = Hooks.Hooks.RestoreTarget(OutError, OutErrorCode);
         PrimaryDisplay->SetAnimationMode(EAnimationMode::AnimationSingleNode);
         return bRestored;
@@ -14910,6 +14197,8 @@ bool FMtoULinkageSessionTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("ending the preview is accepted"),
         MtoURequestLinkageLeave(TEXT("end"), 4, EndError));
     TestEqual(TEXT("ending the preview restores every borrowed writer"), Hooks.RestoreCalls, 1);
+    TestTrue(TEXT("both components tick again before the original writer evaluates"),
+        bComponentsReturnedBeforeRestore);
     const FMtoULinkageView EndedView = MtoUGetLinkageView();
     TestEqual(TEXT("the ended linkage reports realtime"), EndedView.Mode, FString(TEXT("realtime")));
     Pump();
@@ -14926,13 +14215,22 @@ bool FMtoULinkageSessionTest::RunTest(const FString& Parameters)
         HatDisplay && HatDisplay->IsComponentTickEnabled());
     TestTrue(TEXT("no control message stayed undelivered"),
         Source->GetQueuedControlMessageCount() == 0);
+    TestTrue(TEXT("ending preview keeps the same connection"), Source->GetTimeControlView().bConnected);
+    const FRow NewLive{0, 9, Pose, {0.375f}};
+    const TArray<uint8> NewRealtime = LivePacket(*Source, NewLive, 8);
+    TestTrue(TEXT("a new Maya pose can take over the same components after ending preview"),
+        SendBytes(*Client, NewRealtime.GetData(), NewRealtime.Num()) && PollUntil([&]()
+        {
+            Pump();
+            return FMath::IsNearlyEqual(ShownSmile(PrimaryDisplay), 0.375f, 1.e-3f)
+                && FMath::IsNearlyEqual(ShownSmile(HatDisplay), 0.375f, 1.e-3f);
+        }));
 
     MtoUSetLinkageHooks(FMtoULinkageHooks());
     MtoUSetActiveSource(PreviousSource);
     MtoUClearLinkageTarget(*Actor);
     DestroySocket(*SocketSubsystem, Client);
     Source->StopListener();
-    LiveLinkClient.RemoveSource(Source);
     World->DestroyWorld(false);
     GEngine->DestroyWorldContext(World);
     return true;
@@ -15024,7 +14322,7 @@ bool FMtoUModeControlPairTest::RunTest(const FString& Parameters)
 
     // The session no longer adopts the control a statement carries: even a
     // contradictory realtime statement leaves Maya in control.
-    FMtoUCorpusGroupHarness Harness;
+    FMtoULinkageGateFixture Harness;
     if (!Harness.Begin(*this, TEXT("mode-control"), 1, 4, {TEXT("character")}, TEXT("seq@1")))
     {
         return false;
@@ -15122,15 +14420,17 @@ bool FMtoUErrorKindEncodingTest::RunTest(const FString& Parameters)
         FString(TEXT("scheduling")));
 
     // The types Maya may send; a retired one is not among them.
-    for (const TCHAR* Defined : {TEXT("hello"), TEXT("init"), TEXT("frame"), TEXT("cache_enter"),
-            TEXT("cache_begin"), TEXT("cache_frame"), TEXT("cache_end"), TEXT("cache_clear"),
-            TEXT("mode"), TEXT("group"), TEXT("leave_linkage"), TEXT("remove_object")})
+    for (const TCHAR* Defined : {TEXT("hello"), TEXT("init"), TEXT("extension"), TEXT("error"),
+            TEXT("restart_request"), TEXT("restart_prepared"), TEXT("restart_cancel"),
+            TEXT("cache_enter"), TEXT("cache_begin"), TEXT("cache_end"), TEXT("cache_clear"),
+            TEXT("mode"), TEXT("leave_linkage"), TEXT("remove_object")})
     {
         TestTrue(*FString::Printf(TEXT("%s is a defined type"), Defined),
             FMtoUProtocol::IsDefinedMessageType(Defined));
     }
     for (const TCHAR* Undefined : {TEXT("cache_play"), TEXT("cache_stop"), TEXT("reference_query"),
-            TEXT("cache_other"), TEXT("cache_"), TEXT("error"), TEXT("mode_state"), TEXT("")})
+            TEXT("cache_other"), TEXT("cache_"), TEXT("frame"), TEXT("cache_frame"), TEXT("group"),
+            TEXT("mode_state"), TEXT("")})
     {
         TestFalse(*FString::Printf(TEXT("'%s' is not a defined type"), Undefined),
             FMtoUProtocol::IsDefinedMessageType(Undefined));
@@ -15180,14 +14480,6 @@ bool FMtoULinkageModeTransitionTest::RunTest(const FString& Parameters)
     {
         return false;
     }
-    IModularFeatures& Features = IModularFeatures::Get();
-    if (!Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName))
-    {
-        AddError(TEXT("Live Link client feature is unavailable."));
-        return false;
-    }
-    ILiveLinkClient& LiveLinkClient =
-        Features.GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
 
     FSocket* Reservation = BindLoopback(*SocketSubsystem, 0, true);
     TestNotNull(TEXT("test port can be reserved"), Reservation);
@@ -15220,8 +14512,6 @@ bool FMtoULinkageModeTransitionTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("the actor is paired with the Maya object"), PairLinkageTarget(Actor));
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    const FGuid SourceGuid = LiveLinkClient.AddSource(Source);
-    TestTrue(TEXT("Live Link source receives a guid"), SourceGuid.IsValid());
     TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
 
     const USkeletalMesh* Mesh = Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset();
@@ -15229,7 +14519,6 @@ bool FMtoULinkageModeTransitionTest::RunTest(const FString& Parameters)
     if (!Skeleton)
     {
         Source->StopListener();
-        LiveLinkClient.RemoveSource(Source);
         World->DestroyWorld(false);
         GEngine->DestroyWorldContext(World);
         return false;
@@ -15240,7 +14529,6 @@ bool FMtoULinkageModeTransitionTest::RunTest(const FString& Parameters)
     if (!Client)
     {
         Source->StopListener();
-        LiveLinkClient.RemoveSource(Source);
         World->DestroyWorld(false);
         GEngine->DestroyWorldContext(World);
         return false;
@@ -15248,7 +14536,7 @@ bool FMtoULinkageModeTransitionTest::RunTest(const FString& Parameters)
     FMtoULinkageReplyReader Reader;
     // The editor ticks the Live Link client every frame; the applied barrier
     // waits for the subject to hold the published group, so the pump ticks it.
-    const auto Pump = [&]() { Source->Update(); LiveLinkClient.ForceTick(); };
+    const auto Pump = [&]() { Source->Update(); TickPoseWorld(World); };
 
     const TArray<uint8> Hello = LinkageHelloPacket();
     TestTrue(TEXT("greeting is sent"), SendBytes(*Client, Hello.GetData(), Hello.Num()));
@@ -15309,9 +14597,9 @@ bool FMtoULinkageModeTransitionTest::RunTest(const FString& Parameters)
     // previous revision is refused with MODE_CONFLICT and nothing is applied.
     Hooks.bTakeOverSucceeds = true;
     TestTrue(TEXT("linkage entry is accepted"), MtoURequestLinkageEnter(2, Error));
-    const FString Pose = PoseTransformsJson(*Skeleton);
-    const TArray<uint8> EarlyGroup = Packet(LinkageGroupJson(
-        TEXT("seq@1+0"), 1, 1, 1, 2, 1, 1.0, Pose, 0));
+    const TArray<FMatrix> Pose = ReferenceWorlds(*Skeleton);
+    const TArray<uint8> EarlyGroup = LinkageGroupPacket(
+        TEXT("seq@1+0"), 1, 1, 1, 2, 1, 1.0, Pose, 0);
     TestTrue(TEXT("a group during the transition is sent"),
         SendBytes(*Client, EarlyGroup.GetData(), EarlyGroup.Num()));
     TestTrue(TEXT("the group during the transition is refused"),
@@ -15364,8 +14652,8 @@ bool FMtoULinkageModeTransitionTest::RunTest(const FString& Parameters)
         AfterEnd.bWritersRestored && AfterEnd.RecoveryResidual.IsEmpty());
 
     // A group that arrives while another host owns time is refused.
-    const TArray<uint8> LateGroup = Packet(LinkageGroupJson(
-        TEXT("seq@1+0"), 1, 1, 1, 3, 1, 1.0, Pose, 0));
+    const TArray<uint8> LateGroup = LinkageGroupPacket(
+        TEXT("seq@1+0"), 1, 1, 1, 3, 1, 1.0, Pose, 0);
     TestTrue(TEXT("the late group is sent"),
         SendBytes(*Client, LateGroup.GetData(), LateGroup.Num()));
     TestTrue(TEXT("the late group is refused"), Reader.Next(*Client, TEXT("error"), Payload, Pump));
@@ -15451,8 +14739,8 @@ bool FMtoULinkageModeTransitionTest::RunTest(const FString& Parameters)
             JumpTarget->GetStringField(TEXT("eval_id")), FirstEval);
     }
     // A late answer to the cancelled target is refused and changes nothing.
-    const TArray<uint8> CancelledAnswer = Packet(LinkageGroupJson(
-        FirstEval, 1, 1, 1, 6, 1, 1.0, Pose, 0));
+    const TArray<uint8> CancelledAnswer = LinkageGroupPacket(
+        FirstEval, 1, 1, 1, 6, 1, 1.0, Pose, 0);
     TestTrue(TEXT("the cancelled answer is sent"),
         SendBytes(*Client, CancelledAnswer.GetData(), CancelledAnswer.Num()));
     TestTrue(TEXT("the cancelled answer is refused"),
@@ -15529,7 +14817,6 @@ bool FMtoULinkageModeTransitionTest::RunTest(const FString& Parameters)
     MtoUClearLinkageTarget(*Actor);
     DestroySocket(*SocketSubsystem, Client);
     Source->StopListener();
-    LiveLinkClient.RemoveSource(Source);
     World->DestroyWorld(false);
     GEngine->DestroyWorldContext(World);
 
@@ -15545,7 +14832,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoULinkageReentryAfterBothExitsTest,
 bool FMtoULinkageReentryAfterBothExitsTest::RunTest(const FString& Parameters)
 {
     (void)Parameters;
-    FMtoUCorpusGroupHarness Harness;
+    FMtoULinkageGateFixture Harness;
     if (!Harness.Begin(*this, TEXT("reentry"), 1, 1, {TEXT("character")}, TEXT("first")))
     {
         return false;
@@ -15630,14 +14917,6 @@ bool FMtoULinkageCacheEntryGuardTest::RunTest(const FString& Parameters)
     {
         return false;
     }
-    IModularFeatures& Features = IModularFeatures::Get();
-    if (!Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName))
-    {
-        AddError(TEXT("Live Link client feature is unavailable."));
-        return false;
-    }
-    ILiveLinkClient& LiveLinkClient =
-        Features.GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
 
     FSocket* Reservation = BindLoopback(*SocketSubsystem, 0, true);
     TestNotNull(TEXT("test port can be reserved"), Reservation);
@@ -15672,7 +14951,6 @@ bool FMtoULinkageCacheEntryGuardTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("the actor is paired with the Maya object"), PairLinkageTarget(Actor));
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    LiveLinkClient.AddSource(Source);
     TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
     const USkeletalMesh* Mesh = Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset();
     const FReferenceSkeleton* Skeleton = Mesh ? &Mesh->GetRefSkeleton() : nullptr;
@@ -15682,13 +14960,12 @@ bool FMtoULinkageCacheEntryGuardTest::RunTest(const FString& Parameters)
     {
         MtoUClearLinkageTarget(*Actor);
         Source->StopListener();
-        LiveLinkClient.RemoveSource(Source);
         World->DestroyWorld(false);
         GEngine->DestroyWorldContext(World);
         return false;
     }
     FMtoULinkageReplyReader Reader;
-    const auto Pump = [&]() { Source->Update(); LiveLinkClient.ForceTick(); };
+    const auto Pump = [&]() { Source->Update(); TickPoseWorld(World); };
     const auto Send = [&](const FString& Text)
     {
         const TArray<uint8> Bytes = Packet(Text);
@@ -15769,19 +15046,13 @@ bool FMtoULinkageCacheEntryGuardTest::RunTest(const FString& Parameters)
     // ---- an upload in flight ------------------------------------------------
     // The first of two frames has arrived and Unreal is receiving: an entry is
     // refused before any writer is borrowed and the same upload still ends Ready.
-    FString Transforms;
-    for (int32 Index = 0; Index < Skeleton->GetNum(); ++Index)
-    {
-        Transforms += Index > 0 ? TEXT(",[0,0,0,0,0,0,1,1,1,1]") : TEXT("[0,0,0,0,0,0,1,1,1,1]");
-    }
-    const FString UploadFrame = FString::Printf(
-        TEXT("{\"type\":\"cache_frame\",\"index\":@I@,\"transforms\":[%s],\"curves\":[]}"), *Transforms);
-    const FString FirstFrame = UploadFrame.Replace(TEXT("@I@"), TEXT("0"));
-    const FString SecondFrame = UploadFrame.Replace(TEXT("@I@"), TEXT("1"));
-    const int32 UploadBytes = Packet(FirstFrame).Num() + Packet(SecondFrame).Num();
+    const FRow Row{0, 9, ReferenceWorlds(*Skeleton), {}};
+    const TArray<uint8> FirstFrame = Cache(CurrentSample(*Source, 1, 30), Row, 1, 0);
+    const TArray<uint8> SecondFrame = Cache(CurrentSample(*Source, 2, 30), Row, 1, 1);
+    const int32 UploadBytes = FirstFrame.Num() + SecondFrame.Num() - 16;
     TestTrue(TEXT("the upload begins with its first frame"), Send(FString::Printf(
         TEXT("{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":9,\"fps\":30,\"start_frame\":1,"
-             "\"end_frame\":2,\"frame_count\":2,\"payload_size\":%d}"), UploadBytes)) && Send(FirstFrame));
+             "\"end_frame\":2,\"frame_count\":2,\"payload_size\":%d}"), UploadBytes)) && SendBytes(*Client, FirstFrame.GetData(), FirstFrame.Num()));
     TestTrue(TEXT("Unreal is receiving the upload"), PollUntil([&]()
     {
         Pump();
@@ -15794,7 +15065,7 @@ bool FMtoULinkageCacheEntryGuardTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("no writer was taken over during the upload"), Hooks.TakeOverCalls, 0);
     TestTrue(TEXT("the refused entry leaves the upload receiving"),
         Source->GetCacheSessionState() == EMtoUCacheState::Receiving);
-    TestTrue(TEXT("the rest of the upload is sent"), Send(SecondFrame) && Send(TEXT("{\"type\":\"cache_end\"}")));
+    TestTrue(TEXT("the rest of the upload is sent"), SendBytes(*Client, SecondFrame.GetData(), SecondFrame.Num()) && Send(TEXT("{\"type\":\"cache_end\"}")));
     TestTrue(TEXT("the upload that saw the refused entry still ends Ready"),
         Reader.Next(*Client, TEXT("cache_ready"), Payload, Pump));
     TSharedPtr<FJsonObject> Ready;
@@ -16003,7 +15274,6 @@ bool FMtoULinkageCacheEntryGuardTest::RunTest(const FString& Parameters)
     MtoUClearLinkageTarget(*Actor);
     DestroySocket(*SocketSubsystem, Client);
     Source->StopListener();
-    LiveLinkClient.RemoveSource(Source);
     World->DestroyWorld(false);
     GEngine->DestroyWorldContext(World);
     return true;
@@ -16019,14 +15289,11 @@ bool FMtoUUndefinedTypeSocketTest::RunTest(const FString& Parameters)
     CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
 
     ISocketSubsystem* SocketSubsystem = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
-    IModularFeatures& Features = IModularFeatures::Get();
-    if (!SocketSubsystem || !Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName))
+    if (!SocketSubsystem)
     {
-        AddError(TEXT("The socket subsystem or the Live Link client is unavailable."));
+        AddError(TEXT("The socket subsystem is unavailable."));
         return false;
     }
-    ILiveLinkClient& LiveLinkClient =
-        Features.GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
     FSocket* Reservation = BindLoopback(*SocketSubsystem, 0, true);
     if (!Reservation)
     {
@@ -16063,7 +15330,6 @@ bool FMtoUUndefinedTypeSocketTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("the second actor is paired"), PairLinkageTarget(Prop, TEXT("secondary")));
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    LiveLinkClient.AddSource(Source);
     TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
     const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
     FMtoULinkageTestHooks Hooks;
@@ -16073,7 +15339,7 @@ bool FMtoUUndefinedTypeSocketTest::RunTest(const FString& Parameters)
     const USkeletalMesh* Mesh = Hero->GetSkeletalMeshComponent()->GetSkeletalMeshAsset();
     const FString Bones = Mesh ? ReferenceSkeletonBonesJson(Mesh->GetRefSkeleton()) : FString();
     TestFalse(TEXT("the test mesh has bones"), Bones.IsEmpty());
-    const auto Pump = [&]() { Source->Update(); LiveLinkClient.ForceTick(); };
+    const auto Pump = [&]() { Source->Update(); TickPoseWorld(World); };
     const auto WaitListening = [&]()
     {
         return PollUntil([&]()
@@ -16115,14 +15381,9 @@ bool FMtoUUndefinedTypeSocketTest::RunTest(const FString& Parameters)
             return;
         }
         FMtoULinkageReplyReader Reader;
-        TArray<uint8> Bytes = LinkageHelloPacket();
-        Bytes.Append(InitPacket(TEXT("character"),
-            bTwo ? TEXT("[\"character\",\"secondary\"]") : TEXT("[\"character\"]")));
-        if (bTwo)
-        {
-            Bytes.Append(InitPacket(TEXT("secondary"), TEXT("[\"character\",\"secondary\"]")));
-        }
-        SendBytes(*Client, Bytes.GetData(), Bytes.Num());
+        const TArray<uint8> Greeting = LinkageHelloPacket();
+        TestTrue(*FString::Printf(TEXT("%s: the greeting is sent"), Label),
+            SendBytes(*Client, Greeting.GetData(), Greeting.Num()));
         TArray<uint8> Payload;
         TSharedPtr<FJsonObject> Ack;
         int32 SessionId = 0;
@@ -16131,6 +15392,14 @@ bool FMtoUUndefinedTypeSocketTest::RunTest(const FString& Parameters)
             SessionId = static_cast<int32>(Ack->GetNumberField(TEXT("session_id")));
         }
         TestTrue(*FString::Printf(TEXT("%s: the greeting is answered"), Label), SessionId > 0);
+        const TCHAR* Objects = bTwo ? TEXT("[\"character\",\"secondary\"]") : TEXT("[\"character\"]");
+        TArray<uint8> Inits = InitPacket(TEXT("character"), Objects);
+        if (bTwo)
+        {
+            Inits.Append(InitPacket(TEXT("secondary"), Objects));
+        }
+        TestTrue(*FString::Printf(TEXT("%s: init follows the acknowledgement"), Label),
+            SendBytes(*Client, Inits.GetData(), Inits.Num()));
         for (int32 Index = 0; Index < (bTwo ? 2 : 1); ++Index)
         {
             TestTrue(*FString::Printf(TEXT("%s: object %d is ready"), Label, Index),
@@ -16217,7 +15486,6 @@ bool FMtoUUndefinedTypeSocketTest::RunTest(const FString& Parameters)
     MtoUClearLinkageTarget(*Hero);
     MtoUClearLinkageTarget(*Prop);
     Source->StopListener();
-    LiveLinkClient.RemoveSource(Source);
     World->DestroyWorld(false);
     GEngine->DestroyWorldContext(World);
     return true;
@@ -16238,14 +15506,6 @@ bool FMtoULinkageMayaLeaveFramesTest::RunTest(const FString& Parameters)
     {
         return false;
     }
-    IModularFeatures& Features = IModularFeatures::Get();
-    if (!Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName))
-    {
-        AddError(TEXT("Live Link client feature is unavailable."));
-        return false;
-    }
-    ILiveLinkClient& LiveLinkClient =
-        Features.GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
 
     FSocket* Reservation = BindLoopback(*SocketSubsystem, 0, true);
     TestNotNull(TEXT("test port can be reserved"), Reservation);
@@ -16278,8 +15538,6 @@ bool FMtoULinkageMayaLeaveFramesTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("the actor is paired with the Maya object"), PairLinkageTarget(Actor));
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    const FGuid SourceGuid = LiveLinkClient.AddSource(Source);
-    TestTrue(TEXT("Live Link source receives a guid"), SourceGuid.IsValid());
     TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
 
     const USkeletalMesh* Mesh = Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset();
@@ -16288,7 +15546,7 @@ bool FMtoULinkageMayaLeaveFramesTest::RunTest(const FString& Parameters)
     FMtoULinkageReplyReader Reader;
     TArray<uint8> Payload;
     int32 SessionId = 0;
-    const auto Pump = [&]() { Source->Update(); LiveLinkClient.ForceTick(); };
+    const auto Pump = [&]() { Source->Update(); TickPoseWorld(World); };
     // The game thread is not pumped while the worker reads a burst: this is
     // the editor tick that has not processed Maya's exit yet.
     const auto Hold = []() {};
@@ -16325,7 +15583,6 @@ bool FMtoULinkageMayaLeaveFramesTest::RunTest(const FString& Parameters)
     if (!Connect(1))
     {
         Source->StopListener();
-        LiveLinkClient.RemoveSource(Source);
         World->DestroyWorld(false);
         GEngine->DestroyWorldContext(World);
         return false;
@@ -16339,9 +15596,13 @@ bool FMtoULinkageMayaLeaveFramesTest::RunTest(const FString& Parameters)
 
     // Every burst ends with a malformed mode message the worker refuses on its
     // own: its refusal proves the worker has read everything before it.
-    const TArray<uint8> Marker = Packet(TEXT("{\"type\":\"mode\",\"session_id\":1}"));
-    const TArray<uint8> LiveFrame = Packet(
-        TEXT("{\"type\":\"frame\",\"transforms\":[],\"curves\":[]}"));
+    const FRow Row{0, 9, ReferenceWorlds(*Skeleton), {}};
+    const auto LiveFrame = [&]() { return LivePacket(*Source, Row); };
+    const auto SendLiveFrame = [&]()
+    {
+        const TArray<uint8> Bytes = LiveFrame();
+        return SendBytes(*Client, Bytes.GetData(), Bytes.Num());
+    };
     const auto EnterLinkage = [&](int32 Revision)
     {
         FString EnterError;
@@ -16365,7 +15626,8 @@ bool FMtoULinkageMayaLeaveFramesTest::RunTest(const FString& Parameters)
         {
             Burst.Append(Message);
         }
-        Burst.Append(Marker);
+        Burst.Append(Packet(FString::Printf(
+            TEXT("{\"type\":\"mode\",\"session_id\":%d}"), SessionId)));
         return SendBytes(*Client, Burst.GetData(), Burst.Num());
     };
     const auto NextErrorCode = [&](TFunctionRef<void()> Driver, FString& OutMessage)
@@ -16389,7 +15651,7 @@ bool FMtoULinkageMayaLeaveFramesTest::RunTest(const FString& Parameters)
 
     // ---- Maya's exit followed at once by a live frame --------------------
     EnterLinkage(1);
-    TestTrue(TEXT("Maya's exit and its first live frame are sent"), SendBurst({LeavePacket(2), LiveFrame}));
+    TestTrue(TEXT("Maya's exit and its first live frame are sent"), SendBurst({LeavePacket(2), LiveFrame()}));
     TestEqual(TEXT("the frame behind the unapplied exit is dropped, not refused"),
         NextErrorCode(Hold, Message), FString(TEXT("INVALID_MESSAGE")));
     TestTrue(TEXT("the exit is confirmed"), Reader.Next(*Client, TEXT("mode_state"), Payload, Pump));
@@ -16405,14 +15667,14 @@ bool FMtoULinkageMayaLeaveFramesTest::RunTest(const FString& Parameters)
     // ---- a frame while linkage stays active is still refused -------------
     EnterLinkage(3);
     TestTrue(TEXT("a live frame during linkage is sent"),
-        SendBytes(*Client, LiveFrame.GetData(), LiveFrame.Num()));
+        SendLiveFrame());
     TestEqual(TEXT("a live frame during linkage is refused"),
         NextErrorCode(Pump, Message), FString(TEXT("MODE_CONFLICT")));
     TestTrue(TEXT("the refusal says Unreal owns time"), Message.Contains(TEXT("owns the sequence time")));
 
     // A refused exit keeps linkage, and frames are refused again once the
     // game thread has answered it.
-    TestTrue(TEXT("a stale exit and a live frame are sent"), SendBurst({LeavePacket(3), LiveFrame}));
+    TestTrue(TEXT("a stale exit and a live frame are sent"), SendBurst({LeavePacket(3), LiveFrame()}));
     TestEqual(TEXT("the frame behind the unanswered exit is dropped"),
         NextErrorCode(Hold, Message), FString(TEXT("INVALID_MESSAGE")));
     TestEqual(TEXT("the stale exit is refused"),
@@ -16420,7 +15682,7 @@ bool FMtoULinkageMayaLeaveFramesTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("the refusal names the exit"), Message.Contains(TEXT("leave_linkage")));
     TestEqual(TEXT("the refused exit keeps linkage"), MtoUGetLinkageView().Mode, FString(TEXT("linkage")));
     TestTrue(TEXT("a live frame after the refused exit is sent"),
-        SendBytes(*Client, LiveFrame.GetData(), LiveFrame.Num()));
+        SendLiveFrame());
     TestEqual(TEXT("a live frame after the refused exit is refused"),
         NextErrorCode(Pump, Message), FString(TEXT("MODE_CONFLICT")));
     TestTrue(TEXT("that refusal says Unreal owns time"), Message.Contains(TEXT("owns the sequence time")));
@@ -16448,7 +15710,7 @@ bool FMtoULinkageMayaLeaveFramesTest::RunTest(const FString& Parameters)
         }
         EnterLinkage(1);
         TestTrue(FString::Printf(TEXT("a live frame after the lost %s exit is sent"), Kind),
-            SendBurst({LiveFrame}));
+            SendBurst({LiveFrame()}));
         TestEqual(FString::Printf(TEXT("a live frame after the lost %s exit is still refused"), Kind),
             NextErrorCode(Hold, Message), FString(TEXT("MODE_CONFLICT")));
         TestTrue(FString::Printf(TEXT("the refusal after the lost %s exit says Unreal owns time"), Kind),
@@ -16505,13 +15767,13 @@ bool FMtoULinkageMayaLeaveFramesTest::RunTest(const FString& Parameters)
     if (Connect(SessionId + 1))
     {
         EnterLinkage(1);
-        TestTrue(TEXT("a live frame after the interleaved drop is sent"), SendBurst({LiveFrame}));
+        TestTrue(TEXT("a live frame after the interleaved drop is sent"), SendBurst({LiveFrame()}));
         TestEqual(TEXT("a live frame after the interleaved drop is still refused"),
             NextErrorCode(Hold, Message), FString(TEXT("MODE_CONFLICT")));
         TestEqual(TEXT("the marker follows that refusal"),
             NextErrorCode(Hold, Message), FString(TEXT("INVALID_MESSAGE")));
         // The count did not go below zero: a new exit still covers its frame.
-        TestTrue(TEXT("a new exit and its frame are sent"), SendBurst({LeavePacket(2), LiveFrame}));
+        TestTrue(TEXT("a new exit and its frame are sent"), SendBurst({LeavePacket(2), LiveFrame()}));
         TestEqual(TEXT("the frame behind the new exit is dropped"),
             NextErrorCode(Hold, Message), FString(TEXT("INVALID_MESSAGE")));
         TestEqual(TEXT("the new exit is counted once"), Source->GetPendingLeaveCount(), 1);
@@ -16533,7 +15795,6 @@ bool FMtoULinkageMayaLeaveFramesTest::RunTest(const FString& Parameters)
         DestroySocket(*SocketSubsystem, Client);
     }
     Source->StopListener();
-    LiveLinkClient.RemoveSource(Source);
     World->DestroyWorld(false);
     GEngine->DestroyWorldContext(World);
     return true;
@@ -16588,14 +15849,6 @@ bool FMtoUMayaLinkageHostTest::RunTest(const FString& Parameters)
     {
         return false;
     }
-    IModularFeatures& Features = IModularFeatures::Get();
-    if (!Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName))
-    {
-        AddError(TEXT("Live Link client feature is unavailable."));
-        return false;
-    }
-    ILiveLinkClient& LiveLinkClient =
-        Features.GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
 
     FSocket* Reservation = BindLoopback(*SocketSubsystem, 0, true);
     TestNotNull(TEXT("test port can be reserved"), Reservation);
@@ -16643,8 +15896,6 @@ bool FMtoUMayaLinkageHostTest::RunTest(const FString& Parameters)
         PairLinkageTarget(Actor, ObjectId));
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    const FGuid SourceGuid = LiveLinkClient.AddSource(Source);
-    TestTrue(TEXT("Live Link source receives a guid"), SourceGuid.IsValid());
     TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
 
     const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
@@ -16657,17 +15908,25 @@ bool FMtoUMayaLinkageHostTest::RunTest(const FString& Parameters)
     }
     Hooks.PlannedTargets = FMath::Max(1, WantedTargets);
     Hooks.Install();
-    MtoUSetLinkageHooks(Hooks.Hooks);
+    const USkeletalMeshComponent* Display = Actor->GetSkeletalMeshComponent();
+    bool bDisplayTickAtRestore = false;
+    bool bConnectedAtRestore = false;
+    FMtoULinkageHooks HostHooks = Hooks.Hooks;
+    HostHooks.RestoreTarget = [&](FString& OutError, FString& OutErrorCode)
+    {
+        bDisplayTickAtRestore = Display->IsComponentTickEnabled();
+        bConnectedAtRestore = Source->GetTimeControlView().bConnected;
+        return Hooks.Hooks.RestoreTarget(OutError, OutErrorCode);
+    };
+    MtoUSetLinkageHooks(HostHooks);
 
     IFileManager::Get().MakeDirectory(*Evidence, true);
     const FString ResultPath = FPaths::Combine(Evidence, TEXT("linkage-peer.json"));
     const FString RuntimeFixture = FPaths::Combine(Evidence, TEXT("linkage-fixture.json"));
     FixtureObject->SetNumberField(TEXT("port"), Port);
     FixtureObject->SetStringField(TEXT("object_id"), ObjectId);
-    TArray<TSharedPtr<FJsonValue>> Bones;
-    auto BoneReader = TJsonReaderFactory<>::Create(TEXT("[") + ReferenceSkeletonBonesJson(Mesh->GetRefSkeleton()) + TEXT("]"));
-    TestTrue(TEXT("the negotiated skeleton is sent to the peer"),
-        FJsonSerializer::Deserialize(BoneReader, Bones));
+    const TArray<TSharedPtr<FJsonValue>> Bones = MayaPeerFixtureBones(Mesh->GetRefSkeleton());
+    TestFalse(TEXT("the negotiated skeleton is sent to the peer"), Bones.IsEmpty());
     FixtureObject->SetArrayField(TEXT("synthetic_bones"), Bones);
     WriteMtoUEvidence(RuntimeFixture, FixtureObject.ToSharedRef());
     FFileHelper::SaveStringToFile(TEXT("{\"phase\":\"starting\"}"), *ResultPath);
@@ -16682,7 +15941,6 @@ bool FMtoUMayaLinkageHostTest::RunTest(const FString& Parameters)
         MtoUSetLinkageHooks(FMtoULinkageHooks());
         MtoUSetActiveSource(PreviousSource);
         Source->StopListener();
-        LiveLinkClient.RemoveSource(Source);
         World->DestroyWorld(false);
         GEngine->DestroyWorldContext(World);
         return false;
@@ -16698,17 +15956,34 @@ bool FMtoUMayaLinkageHostTest::RunTest(const FString& Parameters)
         }
         return Value;
     };
+    TArray<TSharedPtr<FJsonValue>> DisplayedSamples;
+    FString LastEvalId;
+    bool bHeldWhileRealtime = false;
+    const FName Tip = Mesh->GetRefSkeleton().GetBoneName(Mesh->GetRefSkeleton().GetNum() - 1);
     const bool bFinished = PollUntil([&]()
     {
-        // The runtime pump runs while the peer works, so the camera/time
-        // targets and the applied evidence keep flowing; the Live Link client
-        // ticks as the editor ticks it, which the applied barrier waits for.
+        // Keep ticking the editor world while Maya answers camera/time targets.
         Source->Update();
-        LiveLinkClient.ForceTick();
+        TickPoseWorld(World);
+        const FMtoULinkageView View = MtoUGetLinkageView();
+        bHeldWhileRealtime |= !DisplayedSamples.IsEmpty() && View.Mode == TEXT("realtime")
+            && View.bTakeoverHeld && Source->GetTimeControlView().bConnected;
+        if (View.Mode == TEXT("linkage") && !View.AppliedEvalId.IsEmpty() && View.AppliedEvalId != LastEvalId)
+        {
+            LastEvalId = View.AppliedEvalId;
+            const FVector TipPosition = Display->GetBoneTransform(Tip, RTS_Component).GetLocation();
+            auto Row = MakeShared<FJsonObject>();
+            Row->SetStringField(TEXT("eval_id"), LastEvalId);
+            Row->SetNumberField(TEXT("source_frame"), View.AppliedDisplayFrame);
+            Row->SetNumberField(TEXT("tip_x_cm"), TipPosition.X);
+            Row->SetNumberField(TEXT("tip_y_cm"), TipPosition.Y);
+            Row->SetNumberField(TEXT("tip_z_cm"), TipPosition.Z);
+            DisplayedSamples.Add(MakeShared<FJsonValueObject>(Row));
+        }
         const TSharedPtr<FJsonObject> Result = ReadResult();
         FString Phase;
         return Result.IsValid() && Result->TryGetStringField(TEXT("phase"), Phase)
-            && Phase == TEXT("done");
+            && (Phase == TEXT("done") || Phase == TEXT("failed") || Phase == TEXT("not-ready"));
     }, 240.0);
     if (FPlatformProcess::IsProcRunning(Process))
     {
@@ -16726,7 +16001,6 @@ bool FMtoUMayaLinkageHostTest::RunTest(const FString& Parameters)
         MtoUSetLinkageHooks(FMtoULinkageHooks());
         MtoUSetActiveSource(PreviousSource);
         Source->StopListener();
-        LiveLinkClient.RemoveSource(Source);
         return false;
     }
 
@@ -16748,6 +16022,8 @@ bool FMtoUMayaLinkageHostTest::RunTest(const FString& Parameters)
     }
     TestEqual(TEXT("every recorded application was accepted"),
         AppliedTrue, Applied.Num());
+    TestEqual(TEXT("Unreal read the actual component for each applied Maya sample"),
+        DisplayedSamples.Num(), AppliedTrue);
     TestTrue(TEXT("the peer reached a converged linkage"), Result->GetBoolField(TEXT("converged")));
     TestTrue(TEXT("Maya restored its own state with no residual"),
         Result->GetArrayField(TEXT("restore")).IsEmpty());
@@ -16764,11 +16040,28 @@ bool FMtoUMayaLinkageHostTest::RunTest(const FString& Parameters)
             ObjectId);
     }
 
+    TestTrue(TEXT("the runtime processes the peer's disconnect after Maya exits"), PollUntil([&]()
+    {
+        Source->Update();
+        TickPoseWorld(World);
+        return MtoUGetLinkageView().Identity.SessionId == 0;
+    }));
     const FMtoULinkageView View = MtoUGetLinkageView();
     TestEqual(TEXT("the runtime returned to realtime after the peer left"),
         View.Mode, FString(TEXT("realtime")));
     TestEqual(TEXT("Maya's leave restored every borrowed writer"),
         Hooks.RestoreCalls, 1);
+    TestTrue(TEXT("the component's tick is restored before its original writer"), bDisplayTickAtRestore);
+    FString ExitTarget;
+    if (FixtureObject->TryGetStringField(TEXT("exit"), ExitTarget) && ExitTarget == TEXT("end"))
+    {
+        TestTrue(TEXT("Maya ends the preview and returns the display while still connected"), bConnectedAtRestore);
+    }
+    else
+    {
+        TestTrue(TEXT("Maya returns to realtime while retaining the takeover"), bHeldWhileRealtime);
+        TestFalse(TEXT("the original writer returns after the realtime peer disconnects"), bConnectedAtRestore);
+    }
     TestEqual(TEXT("the pump evaluated exactly the planned targets"),
         Hooks.SentTargets, Hooks.PlannedTargets);
 
@@ -16781,6 +16074,10 @@ bool FMtoUMayaLinkageHostTest::RunTest(const FString& Parameters)
     Report->SetNumberField(TEXT("return_code"), ReturnCode);
     Report->SetNumberField(TEXT("take_over_calls"), Hooks.TakeOverCalls);
     Report->SetNumberField(TEXT("restore_calls"), Hooks.RestoreCalls);
+    Report->SetBoolField(TEXT("display_tick_at_restore"), bDisplayTickAtRestore);
+    Report->SetBoolField(TEXT("connected_at_restore"), bConnectedAtRestore);
+    Report->SetBoolField(TEXT("takeover_held_while_realtime"), bHeldWhileRealtime);
+    Report->SetArrayField(TEXT("displayed_samples"), DisplayedSamples);
     WriteMtoUEvidence(FPaths::Combine(Evidence, TEXT("linkage-host-report.json")),
         Report.ToSharedRef());
     AddInfo(TEXT("Cross-host linkage acceptance complete: ")
@@ -16789,31 +16086,20 @@ bool FMtoUMayaLinkageHostTest::RunTest(const FString& Parameters)
     MtoUSetLinkageHooks(FMtoULinkageHooks());
     MtoUSetActiveSource(PreviousSource);
     Source->StopListener();
-    LiveLinkClient.RemoveSource(Source);
     World->DestroyWorld(false);
     GEngine->DestroyWorldContext(World);
     return true;
 }
 
-/** One frame or group row of the second object. */
-FString ObjectRowJson(const FString& ObjectId, const FString& PoseTransforms, double CurveValue)
+FRow PoseRow(const FString& ObjectId, const TArray<FMatrix>& Worlds, double CurveValue)
 {
-    return FString::Printf(
-        TEXT("{\"object_id\":\"%s\",\"transforms\":[%s],\"curves\":[%.3f]}"),
-        *ObjectId, *PoseTransforms, CurveValue);
+    return {ObjectId == TEXT("character") ? 0u : 1u, 9, Worlds, {static_cast<float>(CurveValue)}};
 }
 
-/** One linkage group of an explicit object list. */
-FString ObjectSetGroupJson(int32 SessionId, const FString& EvalId, int32 SampleSerial,
-    int32 SetRevision, const TArray<FString>& Rows)
+TArray<uint8> ObjectSetGroupPacket(uint32 SessionId, const FString& EvalId, int32 SampleSerial,
+    uint32 SetRevision, const TArray<FRow>& Rows)
 {
-    return FString::Printf(
-        TEXT("{\"type\":\"group\",\"session_id\":%d,\"set_revision\":%d,"
-             "\"mode_revision\":1,\"space_revision\":1,\"eval_id\":\"%s\","
-             "\"transport_serial\":1,\"sample_serial\":%d,\"objects\":[%s],"
-             "\"camera\":{\"focal_length_mm\":35.0},"
-             "\"time\":{\"maya_frame\":1.0,\"ue_display_frame\":1.0}}"),
-        SessionId, SetRevision, *EvalId, SampleSerial, *FString::Join(Rows, TEXT(",")));
+    return Linkage({SessionId, SetRevision, 1, 1, 24}, Rows, LinkageMetadata(EvalId, SampleSerial, 1, 1));
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoULinkageObjectSetTest,
@@ -16826,14 +16112,11 @@ bool FMtoULinkageObjectSetTest::RunTest(const FString& Parameters)
     CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
 
     ISocketSubsystem* SocketSubsystem = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
-    IModularFeatures& Features = IModularFeatures::Get();
-    if (!SocketSubsystem || !Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName))
+    if (!SocketSubsystem)
     {
-        AddError(TEXT("The socket subsystem or the Live Link client is unavailable."));
+        AddError(TEXT("The socket subsystem is unavailable."));
         return false;
     }
-    ILiveLinkClient& LiveLinkClient =
-        Features.GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
     FSocket* Reservation = BindLoopback(*SocketSubsystem, 0, true);
     if (!Reservation)
     {
@@ -16913,13 +16196,12 @@ bool FMtoULinkageObjectSetTest::RunTest(const FString& Parameters)
         MtoUPairLinkageTarget(*Prop, TEXT("third"), PairError));
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    const FGuid SourceGuid = LiveLinkClient.AddSource(Source);
     TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
     const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
 
     const FReferenceSkeleton& Skeleton = HeroMesh->GetRefSkeleton();
     const FString Bones = ReferenceSkeletonBonesJson(Skeleton);
-    const FString Pose = PoseTransformsJson(Skeleton);
+    const TArray<FMatrix> Pose = ReferenceWorlds(Skeleton);
     const auto InitPacket = [&](const TCHAR* ObjectId)
     {
         return Packet(FString::Printf(
@@ -16937,12 +16219,14 @@ bool FMtoULinkageObjectSetTest::RunTest(const FString& Parameters)
         {
             return nullptr;
         }
-        TArray<uint8> Bytes = LinkageHelloPacket();
-        Bytes.Append(InitPacket(TEXT("character")));
-        Bytes.Append(InitPacket(TEXT("secondary")));
-        SendBytes(*Client, Bytes.GetData(), Bytes.Num());
+        const TArray<uint8> Hello = LinkageHelloPacket();
         TArray<uint8> Payload;
-        TestTrue(TEXT("the greeting is answered"), Reader.Next(*Client, TEXT("hello_ack"), Payload, Pump));
+        if (!SendBytes(*Client, Hello.GetData(), Hello.Num())
+            || !TestTrue(TEXT("the greeting is answered"), Reader.Next(*Client, TEXT("hello_ack"), Payload, Pump)))
+        {
+            DestroySocket(*SocketSubsystem, Client);
+            return nullptr;
+        }
         TSharedPtr<FJsonObject> Ack;
         if (JsonObjectFromBytes(Payload, Ack))
         {
@@ -16950,23 +16234,24 @@ bool FMtoULinkageObjectSetTest::RunTest(const FString& Parameters)
                 Ack->GetArrayField(TEXT("targets")).Num(), 2);
             SessionId = static_cast<int32>(Ack->GetNumberField(TEXT("session_id")));
         }
+        TArray<uint8> Inits = InitPacket(TEXT("character"));
+        Inits.Append(InitPacket(TEXT("secondary")));
+        TestTrue(TEXT("both init packets are sent after the greeting"), SendBytes(*Client, Inits.GetData(), Inits.Num()));
         return Client;
     };
     const auto SubjectCurve = [&](const TCHAR* Subject) -> float
     {
-        FLiveLinkSubjectFrameData Data;
-        if (!LiveLinkClient.EvaluateFrameFromSource_AnyThread(
-                FLiveLinkSubjectKey(SourceGuid, FName(Subject)),
-                ULiveLinkAnimationRole::StaticClass(), Data))
+        FObservedPose Data;
+        if (!ObserveDisplayedPose(*Source, Subject, Data))
         {
             return -1.0f;
         }
-        const FLiveLinkAnimationFrameData* Animation =
-            Data.FrameData.Cast<FLiveLinkAnimationFrameData>();
+        const FObservedPose* Animation =
+            &Data;
         return Animation && Animation->PropertyValues.Num() > 0
             ? Animation->PropertyValues[0] : -1.0f;
     };
-    const auto Pump = [&]() { Source->Update(); LiveLinkClient.ForceTick(); };
+    const auto Pump = [&]() { Source->Update(); TickPoseWorld(World); };
     TArray<uint8> Payload;
 
     // ---- a second target at another placement is refused ------------------
@@ -17001,7 +16286,6 @@ bool FMtoULinkageObjectSetTest::RunTest(const FString& Parameters)
     {
         MtoUSetActiveSource(PreviousSource);
         Source->StopListener();
-        LiveLinkClient.RemoveSource(Source);
         World->DestroyWorld(false);
         GEngine->DestroyWorldContext(World);
         return false;
@@ -17017,30 +16301,21 @@ bool FMtoULinkageObjectSetTest::RunTest(const FString& Parameters)
     }
     TestEqual(TEXT("one ready per object, primary first"),
         ReadyObjects, TArray<FString>({TEXT("character"), TEXT("secondary")}));
-    TestEqual(TEXT("the second actor evaluates its own subject"),
-        Prop->GetLiveLinkSubject(), FName(TEXT("MtoU_Secondary")));
-    TestEqual(TEXT("the primary actor keeps the character subject"),
-        Hero->GetLiveLinkSubject(), FName(TEXT("MtoU_Character")));
-    const auto Evaluates = [](const AMtoULiveLinkActor* Actor)
+    const auto Evaluates = [](const AMtoULiveLinkActor* BoundActor)
     {
-        ULiveLinkInstance* Instance = Actor
-            ? Cast<ULiveLinkInstance>(Actor->GetSkeletalMeshComponent()->GetAnimInstance()) : nullptr;
-        return Instance && Instance->GetEnableLiveLinkEvaluation();
+        return BoundActor && BoundActor->IsPoseDisplayActive();
     };
-    TestTrue(TEXT("both objects of the set evaluate their subjects"),
-        Hero->IsInLiveLinkSet() && Prop->IsInLiveLinkSet() && Evaluates(Hero) && Evaluates(Prop));
-    TestFalse(TEXT("an unpaired actor outside the set evaluates no subject"),
-        Idle->IsInLiveLinkSet() || Evaluates(Idle));
+    TestTrue(TEXT("both objects of the set own the pose display"), Evaluates(Hero) && Evaluates(Prop));
+    TestFalse(TEXT("an unpaired actor outside the set has no active display"), Evaluates(Idle));
 
-    const TArray<uint8> Frame = Packet(FString::Printf(
-        TEXT("{\"type\":\"frame\",\"transforms\":[%s],\"curves\":[0.250],\"objects\":[%s]}"),
-        *Pose, *ObjectRowJson(TEXT("secondary"), Pose, 0.75)));
+    const TArray<FRow> Rows{PoseRow(TEXT("character"), Pose, 0.25), PoseRow(TEXT("secondary"), Pose, 0.75)};
+    const TArray<uint8> Frame = Realtime(CurrentSample(*Source, 1), Rows);
     SendBytes(*Client, Frame.GetData(), Frame.Num());
     const bool bBothStreamed = PollUntil([&]()
     {
         Pump();
-        return FMath::IsNearlyEqual(SubjectCurve(TEXT("MtoU_Character")), 0.25f, 1.0e-3f)
-            && FMath::IsNearlyEqual(SubjectCurve(TEXT("MtoU_Secondary")), 0.75f, 1.0e-3f);
+        return FMath::IsNearlyEqual(SubjectCurve(TEXT("character")), 0.25f, 1.0e-3f)
+            && FMath::IsNearlyEqual(SubjectCurve(TEXT("secondary")), 0.75f, 1.0e-3f);
     }, 5.0);
     TestTrue(TEXT("one frame reaches both subjects with their own Morph values"), bBothStreamed);
 
@@ -17081,15 +16356,29 @@ bool FMtoULinkageObjectSetTest::RunTest(const FString& Parameters)
         EvalId = Target->GetStringField(TEXT("eval_id"));
     }
 
-    const TArray<uint8> Partial = Packet(ObjectSetGroupJson(SessionId, EvalId, 1, 1,
-        {ObjectRowJson(TEXT("character"), Pose, 0.1)}));
+    const TArray<uint8> Partial = ObjectSetGroupPacket(SessionId, EvalId, 1, 1,
+        {PoseRow(TEXT("character"), Pose, 0.1)});
     SendBytes(*Client, Partial.GetData(), Partial.Num());
     TestTrue(TEXT("a partial group is refused"), Reader.Next(*Client, TEXT("error"), Payload, Pump));
-    TestTrue(TEXT("the refusal names the missing object"),
-        FromUtf8(Payload).Contains(TEXT("secondary")));
+    TSharedPtr<FJsonObject> PartialError;
+    if (TestTrue(TEXT("the refusal is structured"), JsonObjectFromBytes(Payload, PartialError)))
+    {
+        TestEqual(TEXT("the refusal names an invalid group"), PartialError->GetStringField(TEXT("code")),
+            FString(TEXT("INVALID_MESSAGE")));
+        TestEqual(TEXT("the incomplete group is a failure"), PartialError->GetStringField(TEXT("kind")),
+            FString(TEXT("failure")));
+        TestEqual(TEXT("the refusal names the target"), PartialError->GetStringField(TEXT("eval_id")), EvalId);
+        TestEqual(TEXT("the refusal names the incomplete sample"),
+            static_cast<int32>(PartialError->GetNumberField(TEXT("sample_serial"))), 1);
+        const FString Diagnostic = PartialError->GetStringField(TEXT("message")) + TEXT(" ")
+            + PartialError->GetStringField(TEXT("details"));
+        TestTrue(TEXT("the refusal identifies the actual and required object counts"),
+            Diagnostic.Contains(TEXT("1 objects")) && Diagnostic.Contains(TEXT("current set has 2")));
+        AddInfo(TEXT("Refused partial object set: ") + FromUtf8(Payload));
+    }
 
-    const TArray<uint8> Whole = Packet(ObjectSetGroupJson(SessionId, EvalId, 2, 1,
-        {ObjectRowJson(TEXT("character"), Pose, 0.1), ObjectRowJson(TEXT("secondary"), Pose, 0.9)}));
+    const TArray<uint8> Whole = ObjectSetGroupPacket(SessionId, EvalId, 2, 1,
+        {PoseRow(TEXT("character"), Pose, 0.1), PoseRow(TEXT("secondary"), Pose, 0.9)});
     SendBytes(*Client, Whole.GetData(), Whole.Num());
     TestTrue(TEXT("the whole group is applied"), Reader.Next(*Client, TEXT("applied"), Payload, Pump, 5.0));
     TSharedPtr<FJsonObject> Applied;
@@ -17106,8 +16395,8 @@ bool FMtoULinkageObjectSetTest::RunTest(const FString& Parameters)
         }
     }
     TestTrue(TEXT("each subject holds its own group value"),
-        FMath::IsNearlyEqual(SubjectCurve(TEXT("MtoU_Character")), 0.1f, 1.0e-3f)
-        && FMath::IsNearlyEqual(SubjectCurve(TEXT("MtoU_Secondary")), 0.9f, 1.0e-3f));
+        FMath::IsNearlyEqual(SubjectCurve(TEXT("character")), 0.1f, 1.0e-3f)
+        && FMath::IsNearlyEqual(SubjectCurve(TEXT("secondary")), 0.9f, 1.0e-3f));
 
     // ---- a display failing after staging never shows a half set -----------
     // The second object's display leaves the world once every display staged
@@ -17160,8 +16449,8 @@ bool FMtoULinkageObjectSetTest::RunTest(const FString& Parameters)
         {
             EvalId = Target->GetStringField(TEXT("eval_id"));
         }
-        const TArray<uint8> Failing = Packet(ObjectSetGroupJson(SessionId, EvalId, 3, 1,
-            {ObjectRowJson(TEXT("character"), Pose, 0.6), ObjectRowJson(TEXT("secondary"), Pose, 0.4)}));
+        const TArray<uint8> Failing = ObjectSetGroupPacket(SessionId, EvalId, 3, 1,
+            {PoseRow(TEXT("character"), Pose, 0.6), PoseRow(TEXT("secondary"), Pose, 0.4)});
         SendBytes(*Client, Failing.GetData(), Failing.Num());
         TestTrue(TEXT("the group whose display failed is answered"),
             Reader.Next(*Client, TEXT("applied"), Payload, WatchedPump, 5.0));
@@ -17183,8 +16472,8 @@ bool FMtoULinkageObjectSetTest::RunTest(const FString& Parameters)
         TestTrue(TEXT("the first object keeps the last complete pose at every step"), MaxPoseChange < 1.0e-3);
 
         PropDisplay->RegisterComponent();
-        const TArray<uint8> Again = Packet(ObjectSetGroupJson(SessionId, EvalId, 4, 1,
-            {ObjectRowJson(TEXT("character"), Pose, 0.15), ObjectRowJson(TEXT("secondary"), Pose, 0.85)}));
+        const TArray<uint8> Again = ObjectSetGroupPacket(SessionId, EvalId, 4, 1,
+            {PoseRow(TEXT("character"), Pose, 0.15), PoseRow(TEXT("secondary"), Pose, 0.85)});
         SendBytes(*Client, Again.GetData(), Again.Num());
         TestTrue(TEXT("the next whole group is answered"), Reader.Next(*Client, TEXT("applied"), Payload, Pump, 5.0));
         TSharedPtr<FJsonObject> Recovered;
@@ -17226,11 +16515,11 @@ bool FMtoULinkageObjectSetTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("the set revision advanced"), RemovedView.Identity.SetRevision, 2);
     TestEqual(TEXT("linkage continues"), RemovedView.Mode, FString(TEXT("linkage")));
     Pump();
-    TestTrue(TEXT("the second subject left the stream"), SubjectCurve(TEXT("MtoU_Secondary")) < 0.0f);
+    TestTrue(TEXT("the second subject left the stream"), SubjectCurve(TEXT("secondary")) < 0.0f);
     TestTrue(TEXT("the second actor reports its removal"),
         Prop->GetConnectionState() == EMtoUConnectionState::RemovedFromSet);
     TestFalse(TEXT("the removed actor stops evaluating any subject"),
-        Prop->IsInLiveLinkSet() || Evaluates(Prop));
+        Prop->IsPoseDisplayActive() || Evaluates(Prop));
     TestTrue(TEXT("the primary keeps evaluating its subject"), Evaluates(Hero));
     // The same removal again changes nothing: the object is gone, so its
     // writers are not handed back a second time and the set stays as it is.
@@ -17269,14 +16558,14 @@ bool FMtoULinkageObjectSetTest::RunTest(const FString& Parameters)
         }
     }
     TestEqual(TEXT("the current target is issued again for the new set"), NewSetTargets, 1);
-    const TArray<uint8> Stale = Packet(ObjectSetGroupJson(SessionId, EvalId, 5, 1,
-        {ObjectRowJson(TEXT("character"), Pose, 0.2), ObjectRowJson(TEXT("secondary"), Pose, 0.8)}));
+    const TArray<uint8> Stale = ObjectSetGroupPacket(SessionId, EvalId, 5, 1,
+        {PoseRow(TEXT("character"), Pose, 0.2), PoseRow(TEXT("secondary"), Pose, 0.8)});
     SendBytes(*Client, Stale.GetData(), Stale.Num());
     TestTrue(TEXT("a group of the closed set is refused"), Reader.Next(*Client, TEXT("error"), Payload, Pump));
     TestTrue(TEXT("the refusal names the stale set"),
         FromUtf8(Payload).Contains(TEXT("SET_REVISION_STALE")));
-    const TArray<uint8> Primary = Packet(ObjectSetGroupJson(SessionId, EvalId, 6, 2,
-        {ObjectRowJson(TEXT("character"), Pose, 0.3)}));
+    const TArray<uint8> Primary = ObjectSetGroupPacket(SessionId, EvalId, 6, 2,
+        {PoseRow(TEXT("character"), Pose, 0.3)});
     SendBytes(*Client, Primary.GetData(), Primary.Num());
     TestTrue(TEXT("the primary continues alone"), Reader.Next(*Client, TEXT("applied"), Payload, Pump, 5.0));
     if (JsonObjectFromBytes(Payload, Applied))
@@ -17294,7 +16583,7 @@ bool FMtoULinkageObjectSetTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("every actor of the ended session stops evaluating"), PollUntil([&]()
     {
         Pump();
-        return !Hero->IsInLiveLinkSet() && !Evaluates(Hero);
+        return !Hero->IsPoseDisplayActive() && !Evaluates(Hero);
     }, 5.0));
 
     // ---- a changed pairing ends the connected set -------------------------
@@ -17327,7 +16616,7 @@ bool FMtoULinkageObjectSetTest::RunTest(const FString& Parameters)
             Pump();
             return Hooks.RestoreCalls > RestoresBefore && !MtoUGetLinkageView().bTakeoverHeld;
         }, 5.0));
-        TestFalse(TEXT("the newly paired actor never joined the stream"), Idle->IsInLiveLinkSet() || Evaluates(Idle));
+        TestFalse(TEXT("the newly paired actor never joined the stream"), Idle->IsPoseDisplayActive() || Evaluates(Idle));
         DestroySocket(*SocketSubsystem, Second);
     }
 
@@ -17337,7 +16626,6 @@ bool FMtoULinkageObjectSetTest::RunTest(const FString& Parameters)
     MtoUClearLinkageTarget(*Prop);
     MtoUClearLinkageTarget(*Idle);
     Source->StopListener();
-    LiveLinkClient.RemoveSource(Source);
     World->DestroyWorld(false);
     GEngine->DestroyWorldContext(World);
     return true;
@@ -17473,13 +16761,11 @@ namespace
 struct FMtoUSessionEndFixture
 {
     ISocketSubsystem* Sockets = nullptr;
-    ILiveLinkClient* LiveLink = nullptr;
     uint16 Port = 0;
     UWorld* World = nullptr;
     AMtoULiveLinkActor* Actor = nullptr;
     TArray<TWeakObjectPtr<AMtoULiveLinkActor>> Placed;
     TSharedPtr<FMtoULiveLinkSource> Source;
-    FGuid SourceGuid;
     TSharedPtr<FMtoULiveLinkSource> PreviousSource;
     bool bSourceActive = false;
     FMtoULinkageTestHooks Hooks;
@@ -17490,12 +16776,10 @@ struct FMtoUSessionEndFixture
         CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
         Sockets = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
         Test.TestNotNull(TEXT("platform socket subsystem is available"), Sockets);
-        IModularFeatures& Features = IModularFeatures::Get();
-        if (!Sockets || !Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName))
+        if (!Sockets)
         {
             return false;
         }
-        LiveLink = &Features.GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
         FSocket* Reservation = BindLoopback(*Sockets, 0, true);
         Test.TestNotNull(TEXT("test port can be reserved"), Reservation);
         if (!Reservation)
@@ -17528,10 +16812,8 @@ struct FMtoUSessionEndFixture
         CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
 
         Source = MakeShared<FMtoULiveLinkSource>(Port);
-        SourceGuid = LiveLink->AddSource(Source.ToSharedRef());
         PreviousSource = MtoUSetActiveSource(Source);
         bSourceActive = true;
-        Test.TestTrue(TEXT("Live Link source receives a guid"), SourceGuid.IsValid());
         if (bPairActor)
         {
             Test.TestTrue(TEXT("the actor is paired with the Maya object"), PairLinkageTarget(Actor));
@@ -17557,7 +16839,7 @@ struct FMtoUSessionEndFixture
     void Pump()
     {
         Source->Update();
-        LiveLink->ForceTick();
+        TickPoseWorld(World);
     }
 
     /** True once a session's end reached the game thread (its identity is gone). */
@@ -17581,16 +16863,12 @@ struct FMtoUSessionEndFixture
             ObjectId, SpaceRevision, SetObjects, *Bones));
     }
 
-    bool HasSubject() const
+    bool HasDisplay() const
     {
-        for (const FLiveLinkSubjectKey& Key : LiveLink->GetSubjects(true, false))
+        return Placed.ContainsByPredicate([](const TWeakObjectPtr<AMtoULiveLinkActor>& PlacedActor)
         {
-            if (Key.Source == SourceGuid)
-            {
-                return true;
-            }
-        }
-        return false;
+            return PlacedActor.IsValid() && PlacedActor->IsPoseDisplayActive();
+        });
     }
 
     void Close()
@@ -17611,10 +16889,6 @@ struct FMtoUSessionEndFixture
         if (Source.IsValid())
         {
             Source->StopListener();
-            if (LiveLink)
-            {
-                LiveLink->RemoveSource(Source.ToSharedRef());
-            }
             Source.Reset();
         }
         if (World)
@@ -17705,11 +16979,17 @@ struct FMtoUSessionEndMaya
             && JsonObjectFromBytes(Payload, Json);
     }
 
-    bool SendGreeting(FAutomationTestBase& Test, const FString& Permit = FString())
+    bool SendGreeting(FAutomationTestBase& Test, const FString& Permit = FString(), bool bLinkage = true)
     {
         Socket = ConnectLoopback(*Fixture.Sockets, Fixture.Port);
+        const TArray<uint8> Greeting = bLinkage ? LinkageHelloPacket(Permit) : Packet(
+            TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_POSE_CONTRACT_FIELD ","
+                 MTOU_PROTOCOL_VERSION_FIELD ",\"maya_subject_id\":\"automation-subject\","
+                 "\"host\":\"maya\",\"maya_version\":\"2024\","
+                 "\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1.0,\"fps\":24.0},"
+                 "\"capabilities\":{}}"));
         return Test.TestNotNull(TEXT("Maya connects"), Socket)
-            && Test.TestTrue(TEXT("the greeting is sent"), Send(LinkageHelloPacket(Permit)));
+            && Test.TestTrue(TEXT("the greeting is sent"), Send(Greeting));
     }
 
     bool ReceiveGreeting(FAutomationTestBase& Test)
@@ -17799,6 +17079,42 @@ struct FMtoUSessionEndMaya
                 const FMtoULinkageView View = MtoUGetLinkageView();
                 return View.Mode == TEXT("linkage") && !View.bTransitioning;
             }, 5.0));
+    }
+
+    bool DisplayLinkagePose(FAutomationTestBase& Test, int32 ModeRevision)
+    {
+        Fixture.Hooks.PlannedTargets = 1;
+        TSharedPtr<FJsonObject> Target;
+        if (!Test.TestTrue(TEXT("Maya receives a camera/time target"), ReadReply(TEXT("camera_time"), Target)))
+        {
+            return false;
+        }
+        const FString EvalId = Target->GetStringField(TEXT("eval_id"));
+        const double DisplayFrame = Target->GetObjectField(TEXT("time"))->GetNumberField(TEXT("display_frame"));
+        const USkeletalMeshComponent* Display = Fixture.Actor->GetSkeletalMeshComponent();
+        const FReferenceSkeleton& Skeleton = Display->GetSkeletalMeshAsset()->GetRefSkeleton();
+        TArray<FMatrix> Worlds = ReferenceWorlds(Skeleton);
+        for (FMatrix& World : Worlds)
+        {
+            World.M[3][0] += 7.0;
+        }
+        const FRow Row{0, 9, MoveTemp(Worlds), {}};
+        const TArray<uint8> Group = MtoUPoseTestPackets::Linkage(
+            CurrentSample(*Fixture.Source, DisplayFrame), MakeArrayView(&Row, 1),
+            LinkageMetadata(EvalId, 1, ModeRevision, DisplayFrame));
+        TSharedPtr<FJsonObject> Applied;
+        if (!Test.TestTrue(TEXT("Maya receives the applied sample"),
+            Send(Group) && ReadReply(TEXT("applied"), Applied) && Applied->GetBoolField(TEXT("applied"))))
+        {
+            return false;
+        }
+        const double RootX = Display->GetBoneTransform(Skeleton.GetBoneName(0), RTS_Component).GetLocation().X;
+        Test.AddInfo(FString::Printf(TEXT("Applied linkage target %s, frame %.3f, component root X %.6f cm"),
+            *EvalId, DisplayFrame, RootX));
+        return Test.TestEqual(TEXT("the applied evidence matches the target"),
+                   Applied->GetStringField(TEXT("eval_id")), EvalId)
+            && Test.TestTrue(TEXT("the actual display shows the sampled root"),
+                FMath::IsNearlyEqual(RootX, Skeleton.GetRefBonePose()[0].GetLocation().X + 7.0, 0.0001));
     }
 
     /** True once the worker closed this connection. */
@@ -17952,15 +17268,13 @@ bool FMtoUAuthoredStructuralRootSocketTest::RunTest(const FString& Parameters)
         return false;
     }
 
-    const FString Frame = FString::Printf(TEXT("{\"type\":\"frame\",\"transforms\":[%s,%s,%s],\"curves\":[]}"),
-        *TransformJson(MayaBind[0]), *TransformJson(MayaBind[1]), *TransformJson(MayaBind[2]));
+    const FRow ReferenceRow{0, 9, MayaWorlds(MayaBind, ReferenceParents(Reference)), {}};
+    const auto Frame = [&]() { return LivePacket(*Fixture.Source, ReferenceRow); };
     const auto CheckDisplayedReference = [&](USkeletalMeshComponent& Component)
     {
         TestTrue(TEXT("the connected display evaluates the binding frame"), PollUntil([&]()
         {
             Fixture.Pump();
-            Component.TickAnimation(1.0f / 60.0f, false);
-            Component.RefreshBoneTransforms();
             return Component.GetBoneTransform(RootBone, RTS_World).GetLocation()
                 .Equals(ExpectedRoot.GetLocation(), 1.0e-4);
         }, 3.0));
@@ -17974,7 +17288,7 @@ bool FMtoUAuthoredStructuralRootSocketTest::RunTest(const FString& Parameters)
     {
         FMtoUSessionEndMaya Maya(Fixture);
         if (!Maya.Connect(*this, true)
-            || !TestTrue(TEXT("Maya sends its binding pose without import evidence"), Maya.Send(Packet(Frame))))
+            || !TestTrue(TEXT("Maya sends its binding pose without import evidence"), Maya.Send(Frame())))
         {
             return false;
         }
@@ -17994,7 +17308,7 @@ bool FMtoUAuthoredStructuralRootSocketTest::RunTest(const FString& Parameters)
     {
         FMtoUSessionEndMaya Maya(Fixture);
         if (!Maya.Connect(*this, true)
-            || !TestTrue(TEXT("Maya sends its binding pose with a verified authored root"), Maya.Send(Packet(Frame))))
+            || !TestTrue(TEXT("Maya sends its binding pose with a verified authored root"), Maya.Send(Frame())))
         {
             return false;
         }
@@ -18014,10 +17328,9 @@ bool FMtoUAuthoredStructuralRootSocketTest::RunTest(const FString& Parameters)
         return false;
     }
     Secondary->SetBinding(Binding);
-    const FString Poses = TransformJson(MayaBind[0]) + TEXT(",") + TransformJson(MayaBind[1])
-        + TEXT(",") + TransformJson(MayaBind[2]);
-    const FString SetFrame = FString::Printf(TEXT("{\"type\":\"frame\",\"transforms\":[%s],\"curves\":[],"
-        "\"objects\":[{\"object_id\":\"secondary\",\"transforms\":[%s],\"curves\":[]}]}"), *Poses, *Poses);
+    FRow SecondRow = ReferenceRow;
+    SecondRow.Slot = 1;
+    const TArray<FRow> Rows{ReferenceRow, SecondRow};
     const TCHAR* Both = TEXT("[\"character\",\"secondary\"]");
     RootEvidenceReads = 0;
     bExhaustRootEvidenceDeadline = true;
@@ -18036,7 +17349,7 @@ bool FMtoUAuthoredStructuralRootSocketTest::RunTest(const FString& Parameters)
         FPlatformTime::Seconds() - Started < 4.5);
     TestEqual(TEXT("the second character does not start a new budget after the first expires"),
         RootEvidenceReads, 1);
-    if (TestTrue(TEXT("Maya sends one frame for both characters"), Maya.Send(Packet(SetFrame))))
+    if (TestTrue(TEXT("Maya sends one frame for both characters"), Maya.Send(Realtime(CurrentSample(*Fixture.Source, 1), Rows))))
     {
         CheckDisplayedReference(*Display);
         CheckDisplayedReference(*Secondary->GetSkeletalMeshComponent());
@@ -18154,22 +17467,12 @@ bool FMtoUCharacterWorldDisplayTest::RunTest(const FString& Parameters)
 
     const auto FramePacket = [&](const FTransform& Root, const FTransform& OtherRoot)
     {
-        const FString Pose = TransformJson(Root) + TEXT(",") + TransformJson(BindChild);
-        const FString OtherPose = TransformJson(OtherRoot) + TEXT(",") + TransformJson(BindChild);
-        return Packet(FString::Printf(
-            TEXT("{\"type\":\"frame\",\"transforms\":[%s],\"curves\":[],"
-                 "\"objects\":[{\"object_id\":\"secondary\",\"transforms\":[%s],\"curves\":[]}]}"),
-            *Pose, *OtherPose));
+        const TArray<FRow> Rows{
+            {0, 9, MayaWorlds({Root, BindChild}, {INDEX_NONE, 0}), {}},
+            {1, 9, MayaWorlds({OtherRoot, BindChild}, {INDEX_NONE, 0}), {}}};
+        return Realtime(CurrentSample(*Fixture.Source, 1), Rows);
     };
-    const auto ReadBones = [&]()
-    {
-        Fixture.Pump();
-        for (USkeletalMeshComponent* Component : {PrimaryDisplay, SecondaryDisplay})
-        {
-            Component->TickAnimation(1.0f / 60.0f, false);
-            Component->RefreshBoneTransforms();
-        }
-    };
+    const auto ReadBones = [&]() { Fixture.Pump(); };
     const auto MatchesBone = [](const FTransform& Actual, const FTransform& Expected)
     {
         return Actual.GetLocation().Equals(Expected.GetLocation(), 0.1)
@@ -18356,8 +17659,10 @@ bool FMtoUSessionEndDisconnectTest::RunTest(const FString& Parameters)
         Held.bTakeoverHeld && Held.Mode == TEXT("linkage")
         && Held.Identity.SessionId == Maya.SessionId);
     TestEqual(TEXT("the writers were taken over once"), F.Hooks.TakeOverCalls, 1);
+    TestTrue(TEXT("negotiation alone leaves the display tick enabled"), Display->IsComponentTickEnabled());
+    if (!Maya.DisplayLinkagePose(*this, 1)) { return false; }
     TestFalse(TEXT("linkage holds the display's own tick"), Display->IsComponentTickEnabled());
-    TestTrue(TEXT("the session publishes its Live Link subject"), F.HasSubject());
+    TestTrue(TEXT("the session owns the display"), F.HasDisplay());
     TestTrue(TEXT("the actor reports the live session"),
         F.Actor->GetConnectionState() == EMtoUConnectionState::Connected);
     const uint64 SessionId = static_cast<uint64>(Maya.SessionId);
@@ -18379,13 +17684,13 @@ bool FMtoUSessionEndDisconnectTest::RunTest(const FString& Parameters)
         Ended.RecoveryResidual.IsEmpty() && Ended.ErrorCode.IsEmpty()
         && Ended.Detail.Contains(TEXT("the linkage takeover was restored")));
     TestTrue(TEXT("the display's own tick is given back"), Display->IsComponentTickEnabled());
-    F.LiveLink->ForceTick();
-    TestFalse(TEXT("the session's Live Link subject is removed"), F.HasSubject());
+    TickPoseWorld(F.World);
+    TestFalse(TEXT("the session releases the display"), F.HasDisplay());
     TestTrue(TEXT("the actor shows the true disconnected state"),
         F.Actor->GetConnectionState() == EMtoUConnectionState::Disconnected);
     TestTrue(TEXT("the actor knows its session ended"),
         F.Actor->GetLinkSessionState() == EMtoULinkSessionState::Ended);
-    TestFalse(TEXT("the actor leaves the Live Link set"), F.Actor->IsInLiveLinkSet());
+    TestFalse(TEXT("the actor leaves the active display"), F.Actor->IsPoseDisplayActive());
 
     // A second end of the same session changes nothing: no state text, no
     // hook, no packet.
@@ -18539,13 +17844,14 @@ bool FMtoUSessionEndSourceRemovedTest::RunTest(const FString& Parameters)
     }
     F.Pump();
     TestTrue(TEXT("the takeover is held"), MtoUGetLinkageView().bTakeoverHeld);
+    TestTrue(TEXT("negotiation alone leaves the display tick enabled"), Display->IsComponentTickEnabled());
+    if (!Maya.DisplayLinkagePose(*this, 1)) { return false; }
     TestFalse(TEXT("linkage holds the display's own tick"), Display->IsComponentTickEnabled());
-    TestTrue(TEXT("the session publishes its Live Link subject"), F.HasSubject());
+    TestTrue(TEXT("the session owns the display"), F.HasDisplay());
 
-    // Removing the source in the Live Link window (or closing the editor)
-    // asks it to shut down.
+    // The editor module stops its listener on shutdown.
     const int32 QueuedBeforeShutdown = FMtoUControlBudgetTestAccess::OutgoingQueued(*F.Source);
-    TestTrue(TEXT("the source accepts the shutdown"), F.Source->RequestSourceShutdown());
+    F.Source->StopListener();
     TestFalse(TEXT("source shutdown releases background updates"), F.Source->GetTimeControlView().bConnected);
     // Nothing updates a removed source any more, so the shutdown itself must
     // have run the end contract: no Update runs before the checks below.
@@ -18564,7 +17870,7 @@ bool FMtoUSessionEndSourceRemovedTest::RunTest(const FString& Parameters)
             && F.Actor->GetConnectionDetail().Contains(TEXT("SUBJECT_CHANGED")));
     TestTrue(TEXT("the actor knows its session ended"),
         F.Actor->GetLinkSessionState() == EMtoULinkSessionState::Ended);
-    TestFalse(TEXT("the actor leaves the Live Link set"), F.Actor->IsInLiveLinkSet());
+    TestFalse(TEXT("the actor leaves the active display"), F.Actor->IsPoseDisplayActive());
     // The shutdown answers nobody: it queues nothing for the dead connection.
     TestTrue(TEXT("the shutdown queues no reply"),
         FMtoUControlBudgetTestAccess::OutgoingQueued(*F.Source) <= QueuedBeforeShutdown);
@@ -18573,12 +17879,12 @@ bool FMtoUSessionEndSourceRemovedTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("the worker's own notice restores nothing again"), F.Hooks.RestoreCalls, 1);
     TestEqual(TEXT("the worker's own notice leaves the session cleared"),
         MtoUGetLinkageView().Identity.SessionId, 0);
-    // The Live Link client removes the source's subjects itself.
-    F.LiveLink->RemoveSource(F.Source.ToSharedRef());
-    TestTrue(TEXT("removing the source removes its subject"), PollUntil([&F]()
+    // The listener's display teardown remains complete after a world tick.
+    F.Source->StopListener();
+    TestTrue(TEXT("stopping the listener leaves no driven display"), PollUntil([&F]()
     {
-        F.LiveLink->ForceTick();
-        return !F.HasSubject();
+        TickPoseWorld(F.World);
+        return !F.HasDisplay();
     }, 5.0));
 
     // The shutdown can come twice (the source is removed, then destroyed).
@@ -18612,7 +17918,7 @@ bool FMtoUSessionEndSourceRemovedTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("the takeover is held"), MtoUGetLinkageView().bTakeoverHeld);
     MtoUSetLinkageHooks(FMtoULinkageHooks());
     FMtoULinkageWarningCapture Warnings;
-    TestTrue(TEXT("the source accepts the shutdown"), Closing.Source->RequestSourceShutdown());
+    Closing.Source->StopListener();
     const FMtoULinkageView Closed = MtoUGetLinkageView();
     TestEqual(TEXT("the closed editor holds no session"), Closed.Identity.SessionId, 0);
     TestTrue(TEXT("the closed editor holds no takeover and no residual"),
@@ -18751,7 +18057,7 @@ bool FMtoUSessionEndResidualTest::RunTest(const FString& Parameters)
         && F.Actor->GetConnectionDetail() == F.Hooks.RestoreResidual);
     TestTrue(TEXT("the source status names the residual"),
         F.Source->GetSourceStatus().ToString().Contains(F.Hooks.RestoreResidual));
-    TestTrue(TEXT("the actor leaves the Live Link set"), !F.Actor->IsInLiveLinkSet());
+    TestTrue(TEXT("the actor leaves the active display"), !F.Actor->IsPoseDisplayActive());
 
     // The next session is told: its view keeps the residual instead of
     // starting as if nothing had been left behind.
@@ -19044,7 +18350,7 @@ bool FMtoURealtimeMetricsWireTest::RunTest(const FString& Parameters)
 
         TestTrue(TEXT("cache upload without a separate entry sent"), Maya.Send(Packet(
             TEXT("{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":9,\"fps\":24,"
-                 "\"start_frame\":1,\"end_frame\":1,\"frame_count\":1,\"payload_size\":256}"))));
+                 "\"start_frame\":1,\"end_frame\":1,\"frame_count\":1,\"payload_size\":320}"))));
         TestTrue(TEXT("cached playback holds the connection"), PollUntil([&]()
         {
             Maya.Pump();
@@ -19523,11 +18829,11 @@ bool FMtoURestartPermitTest::RunTest(const FString& Parameters)
         return Op.Phase == FMtoURestartOperation::EPhase::Permitted && !Permit.IsEmpty();
     }, 2.0));
     TestTrue(TEXT("old coordination TCP closes after permitting"), Maya.PeerClosed());
-    TestFalse(TEXT("old subject was released before new TCP"), F.Actor->IsInLiveLinkSet());
+    TestFalse(TEXT("old subject was released before new TCP"), F.Actor->IsPoseDisplayActive());
     Maya.Drop();
     FMtoUSessionEndMaya Next(F);
     Next.Socket = ConnectLoopback(*F.Sockets, F.Port);
-    const TArray<uint8> Hello = Packet(FString::Printf(TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD
+    const TArray<uint8> Hello = Packet(FString::Printf(TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_POSE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD
         ",\"host\":\"maya\",\"maya_version\":\"2024\",\"maya_subject_id\":\"automation-subject\",\"restart_token\":\"%s\","
         "\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1,\"fps\":24},"
         "\"capabilities\":{\"linkage\":true,\"cache\":true,\"model\":true}}"), *Permit));
@@ -19735,7 +19041,7 @@ bool FMtoURestartEditDuringPermitSendTest::RunTest(const FString& Parameters)
         {
             return Morph->AsString() == TEXT("LatestPartOnly");
         }));
-    TestTrue(TEXT("the latest part receives the new Live Link session"), F.Actor->IsInLiveLinkSet()
+    TestTrue(TEXT("the latest part receives the new Live Link session"), F.Actor->IsPoseDisplayActive()
         && F.Actor->GetCharacterPartComponents().Num() == 1
         && F.Actor->GetCharacterPartComponents()[0]->GetSkeletalMeshAsset() == LatestPart);
     return true;
@@ -19958,7 +19264,7 @@ bool FMtoURestartRefreshDuringPermitCloseTest::RunTest(const FString& Parameters
     TestFalse(TEXT("a revoked handoff never acknowledges the replacement hello"),
         Automatic.Reader.OtherTypes.Contains(TEXT("hello_ack")));
     if (bRefused) { TestTrue(TEXT("the rejected replacement TCP closes"), Automatic.PeerClosed()); }
-    TestFalse(TEXT("Refresh leaves no Live Link subject"), F.Actor->IsInLiveLinkSet());
+    TestFalse(TEXT("Refresh leaves no Live Link subject"), F.Actor->IsPoseDisplayActive());
     Automatic.Drop();
     TestTrue(TEXT("the listener has no TCP before manual connection"), PollUntil([&]()
     {
@@ -20103,7 +19409,7 @@ bool FMtoURestartStopBeforeGreetingTest::RunTest(const FString& Parameters)
         TestTrue(TEXT("the subject change consumes no reusable permission"),
             Stopped.Phase == FMtoURestartOperation::EPhase::Stopped && Stopped.Token.IsEmpty());
         TestFalse(TEXT("the replacement Binding never receives a Live Link subject"),
-            F.Actor->IsInLiveLinkSet());
+            F.Actor->IsPoseDisplayActive());
     }
     return true;
 }
@@ -20152,33 +19458,25 @@ bool FMtoURestartRemovedSecondaryTest::RunTest(const FString& Parameters)
             return false;
         }
         TestTrue(TEXT("the removed target was restored"), Removal->GetBoolField(TEXT("restored")));
-        TestFalse(TEXT("the secondary left the Live Link set"), Secondary->IsInLiveLinkSet());
+        TestFalse(TEXT("the secondary left the Live Link set"), Secondary->IsPoseDisplayActive());
 
         const FReferenceSkeleton& Skeleton = F.Actor->GetBinding()->SkeletalMesh->GetRefSkeleton();
         const auto PublishesFrame = [&](FMtoUSessionEndMaya& Connection, double Offset)
         {
-            TArray<FString> Transforms;
-            const double ExpectedX = Skeleton.GetRefBonePose()[0].GetTranslation().X + Offset;
-            for (int32 Index = 0; Index < Skeleton.GetNum(); ++Index)
-            {
-                FTransform Transform = Skeleton.GetRefBonePose()[Index];
-                if (Index == 0) { Transform.AddToTranslation(FVector(Offset, 0, 0)); }
-                Transforms.Add(TransformJson(Transform));
-            }
-            const TArray<uint8> Frame = Packet(FString::Printf(
-                TEXT("{\"type\":\"frame\",\"transforms\":[%s],\"curves\":[]}"),
-                *FString::Join(Transforms, TEXT(","))));
+            TArray<FTransform> Locals = Skeleton.GetRefBonePose();
+            Locals[0].AddToTranslation(FVector(Offset, 0, 0));
+            const double ExpectedX = Locals[0].GetTranslation().X;
+            const FRow Row{0, 9, MayaWorlds(Locals, ReferenceParents(Skeleton)), {}};
+            const TArray<uint8> Frame = LivePacket(*F.Source, Row);
             return Connection.Send(Frame) && PollUntil([&]()
             {
                 F.Pump();
-                FLiveLinkSubjectFrameData Data;
-                if (!F.LiveLink->EvaluateFrameFromSource_AnyThread(
-                    FLiveLinkSubjectKey(F.SourceGuid, FName(TEXT("MtoU_Character"))),
-                    ULiveLinkAnimationRole::StaticClass(), Data))
+                FObservedPose Data;
+                if (!ObserveDisplayedPose(*F.Source, TEXT("character"), Data))
                 {
                     return false;
                 }
-                const auto* FrameData = Data.FrameData.Cast<FLiveLinkAnimationFrameData>();
+                const auto* FrameData = &Data;
                 return FrameData && FrameData->Transforms.Num() == Skeleton.GetNum()
                     && FMath::IsNearlyEqual(FrameData->Transforms[0].GetTranslation().X, ExpectedX, 1.0e-3);
             }, 2.0);
@@ -20316,7 +19614,7 @@ bool FMtoURestartImplicitIdentityTest::RunTest(const FString& Parameters)
     F.Pump();
     const FMtoURestartOperation Op = FMtoURestartTestAccess::Operation(*F.Source);
     TestEqual(TEXT("the actual instance change is reported"), Op.Code, FString(TEXT("SUBJECT_CHANGED")));
-    TestTrue(TEXT("replacement receives no permission or subject"), Op.Token.IsEmpty() && !Replacement->IsInLiveLinkSet());
+    TestTrue(TEXT("replacement receives no permission or subject"), Op.Token.IsEmpty() && !Replacement->IsPoseDisplayActive());
     return true;
 }
 
@@ -20431,7 +19729,7 @@ bool FMtoURestartTransportDeadlineTest::RunTest(const FString& Parameters)
         }
         if (Scenario >= 2)
         {
-            const TArray<uint8> Hello = Packet(FString::Printf(TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD
+            const TArray<uint8> Hello = Packet(FString::Printf(TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_POSE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD
                 ",\"maya_subject_id\":\"automation-subject\",\"restart_token\":\"%s\",\"host\":\"maya\",\"maya_version\":\"2024\","
                 "\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1,\"fps\":24},\"capabilities\":{}}"), *Token));
             TArray<uint8> Payload;
@@ -20545,15 +19843,13 @@ bool FMtoURestartSourceInstanceTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("old coordination closed"), Maya.PeerClosed());
     Maya.Drop();
     F.Source->StopListener();
-    F.LiveLink->RemoveSource(F.Source.ToSharedRef());
     F.Source = MakeShared<FMtoULiveLinkSource>(0);
-    F.SourceGuid = F.LiveLink->AddSource(F.Source.ToSharedRef());
     MtoUSetActiveSource(F.Source);
     TestTrue(TEXT("the replacement Source listens independently"), WaitForStatus(F.Source.ToSharedRef(), TEXT("Listening on")));
     F.Port = static_cast<uint16>(ListeningPort(F.Source.ToSharedRef()));
     FMtoUSessionEndMaya Replay(F);
     Replay.Socket = ConnectLoopback(*F.Sockets, F.Port);
-    const TArray<uint8> Hello = Packet(FString::Printf(TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD
+    const TArray<uint8> Hello = Packet(FString::Printf(TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_POSE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD
         ",\"maya_subject_id\":\"automation-subject\",\"restart_token\":\"%s\",\"host\":\"maya\",\"maya_version\":\"2024\","
         "\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1,\"fps\":24},\"capabilities\":{}}"), *Token));
     TArray<uint8> Payload;
@@ -20561,7 +19857,7 @@ bool FMtoURestartSourceInstanceTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("new Source refuses the former instance's permit"), Replay.Socket && Replay.Reader.Next(*Replay.Socket,
         TEXT("error"), Payload, [&]() { F.Pump(); }, 2.0));
     TestTrue(TEXT("Source identity refusal uses the stable subject code"), FromUtf8(Payload).Contains(TEXT("SUBJECT_CHANGED")));
-    TestTrue(TEXT("the former token cannot initialize the replacement"), Replay.PeerClosed() && !F.Actor->IsInLiveLinkSet());
+    TestTrue(TEXT("the former token cannot initialize the replacement"), Replay.PeerClosed() && !F.Actor->IsPoseDisplayActive());
     return true;
 }
 
@@ -20698,7 +19994,7 @@ bool FMtoUPanelDiagnosticsTest::RunTest(const FString& Parameters)
     FMtoUSessionEndMaya Primary(F);
     Primary.Socket = ConnectLoopback(*F.Sockets, F.Port);
     if (!TestTrue(TEXT("a valid greeting names the new Maya release"), Primary.Send(Packet(TEXT(
-        "{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD ",\"maya_subject_id\":\"automation-subject\","
+        "{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_POSE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD ",\"maya_subject_id\":\"automation-subject\","
         "\"plugin_version\":\"test-current\",\"host\":\"maya\",\"maya_version\":\"2024\","
         "\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1,\"fps\":24},\"capabilities\":{}}"))))
         || !Primary.ReceiveGreeting(*this) || !Primary.Negotiate(*this)) { return false; }
@@ -20902,6 +20198,27 @@ bool FMtoUPanelLinkageTest::RunTest(const FString& Parameters)
     Refused(MtoURequestRemoveSecondaryObject(Error, Code), TEXT("NO_SECONDARY_OBJECT"));
     Refused(MtoURequestLinkageEnter(1, Error, Code), TEXT("LINKAGE_NOT_ACTIVE"));
     Refused(MtoURequestLinkageLeave(TEXT("realtime"), 1, Error, Code), TEXT("LINKAGE_NOT_ACTIVE"));
+    {
+        FMtoUSessionEndMaya CorePeer(F);
+        if (!CorePeer.SendGreeting(*this, FString(), false) || !CorePeer.ReceiveGreeting(*this)
+            || !CorePeer.Negotiate(*this)) { return false; }
+        Refused(MtoURequestLinkageEnter(1, Error, Code), TEXT("CAPABILITY_NOT_NEGOTIATED"));
+        TestEqual(TEXT("the core-only peer stays connected"), MtoUGetLinkageView().Identity.SessionId,
+            CorePeer.SessionId);
+        TestFalse(TEXT("the refusal borrows no writers"), MtoUGetLinkageView().bTakeoverHeld);
+        const FReferenceSkeleton& Skeleton = F.Actor->GetSkeletalMeshComponent()
+            ->GetSkeletalMeshAsset()->GetRefSkeleton();
+        const FRow Row{0, 9, ReferenceWorlds(Skeleton), {}};
+        TestTrue(TEXT("the same connection still displays its next realtime pose"),
+            CorePeer.Send(LivePacket(*F.Source, Row)) && PollUntil([&]()
+            {
+                F.Pump();
+                FObservedPose Observed;
+                return ObserveDisplayedPose(*F.Source, TEXT("character"), Observed);
+            }));
+        CorePeer.Drop();
+        if (!TestTrue(TEXT("the core-only peer disconnects"), F.WaitSessionOver())) { return false; }
+    }
     AMtoULiveLinkActor* Secondary = F.Place();
     if (!TestNotNull(TEXT("a secondary Binding actor is placed"), Secondary)) { return false; }
     Refused(MtoUPairLinkageTarget(*Secondary, TEXT("character"), Error, Code), TEXT("TARGET_ALREADY_PAIRED"));
@@ -20983,15 +20300,18 @@ bool FMtoUPanelCacheControlsTest::RunTest(const FString& Parameters)
 
     const USkeletalMesh* Mesh = F.Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset();
     if (!TestNotNull(TEXT("the negotiated skeletal mesh exists"), Mesh)) { return false; }
-    const FString Transforms = PoseTransformsJson(Mesh->GetRefSkeleton());
-    const TArray<uint8> First = Packet(FString::Printf(
-        TEXT("{\"type\":\"cache_frame\",\"index\":0,\"transforms\":[%s],\"curves\":[]}"), *Transforms));
-    const TArray<uint8> Second = Packet(FString::Printf(
-        TEXT("{\"type\":\"cache_frame\",\"index\":1,\"transforms\":[%s],\"curves\":[]}"), *Transforms));
+    const FRow Row{0, 9, ReferenceWorlds(Mesh->GetRefSkeleton()), {}};
+    const TArray<uint8> First = Cache(CurrentSample(*F.Source, 1), Row, 1, 0);
+    FRow SecondRow = Row;
+    for (FMatrix& World : SecondRow.Worlds)
+    {
+        World.M[3][0] += 10.0;
+    }
+    const TArray<uint8> Second = Cache(CurrentSample(*F.Source, 2), SecondRow, 1, 1);
     TArray<uint8> Upload = Packet(FString::Printf(
         TEXT("{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":9,\"fps\":24,"
              "\"start_frame\":1,\"end_frame\":2,\"frame_count\":2,\"payload_size\":%d}"),
-        First.Num() + Second.Num()));
+        First.Num() + Second.Num() - 16));
     Upload.Append(First);
     Upload.Append(Second);
     Upload.Append(Packet(TEXT("{\"type\":\"cache_end\"}")));
@@ -21015,11 +20335,19 @@ bool FMtoUPanelCacheControlsTest::RunTest(const FString& Parameters)
             && MtoUGetSessionCachePlaybackView().bHasAppliedSourceFrame;
     }));
     TestTrue(TEXT("cache pause is accepted"), MtoUPauseSessionCachedPlayback());
-    TestTrue(TEXT("cached seek is accepted"), MtoUSeekSessionCachedPlayback(1));
+    TestTrue(TEXT("cached seek is accepted"), MtoUSeekSessionCachedPlayback(2));
     TestTrue(TEXT("cached loop is accepted"), MtoUSetSessionCachedLoopEnabled(true));
-    const FMtoUCachePlaybackView Positioned = MtoUGetSessionCachePlaybackView();
-    TestTrue(TEXT("the cache snapshot reflects seek and loop"),
-        Positioned.bLoopEnabled && Positioned.bPositionedBySeek && Positioned.CurrentSourceFrame == 1);
+    const USkeletalMeshComponent* Display = F.Actor->GetSkeletalMeshComponent();
+    const double ExpectedRootX = Mesh->GetRefSkeleton().GetRefBonePose()[0].GetLocation().X + 10.0;
+    TestTrue(TEXT("the next editor tick displays the sought frame and reports the seek and loop"), PollUntil([&]()
+    {
+        F.Pump();
+        const FMtoUCachePlaybackView Positioned = MtoUGetSessionCachePlaybackView();
+        return Positioned.bLoopEnabled && Positioned.bPositionedBySeek && Positioned.CurrentSourceFrame == 2
+            && FMath::IsNearlyEqual(Display->GetBoneTransform(0).GetLocation().X, ExpectedRootX, 0.0001);
+    }));
+    AddInfo(FString::Printf(TEXT("Cache seek displayed frame %d, root X %.6f cm"),
+        MtoUGetSessionCachePlaybackView().CurrentSourceFrame, Display->GetBoneTransform(0).GetLocation().X));
     TestTrue(TEXT("cache resume is accepted"), MtoUResumeSessionCachedPlayback());
     TestTrue(TEXT("cache stop is accepted"), MtoUStopSessionCachedPlayback());
     TestTrue(TEXT("actor and panel see the same stopped cache"),

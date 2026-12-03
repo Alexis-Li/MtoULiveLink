@@ -3,6 +3,7 @@
 // Licensed under the GPL with additional terms; see NOTICE.
 #if WITH_DEV_AUTOMATION_TESTS
 #include "MtoUGuiAcceptance.h"
+#include "MtoUPoseEvidence.h"
 #include "MtoUCharacterSpaceMenu.h"
 #include "MtoULiveLinkActor.h"
 #include "MtoULiveLinkBinding.h"
@@ -14,8 +15,7 @@
 #include "Engine/SkeletalMesh.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
-#include "Features/IModularFeatures.h"
-#include "ILiveLinkClient.h"
+#include "MtoULiveLinkSource.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
 #include "ScopedTransaction.h"
@@ -230,6 +230,7 @@ private:
             return false;
         }
         EvidenceDir = Fixture->GetStringField(TEXT("evidence"));
+        bPoseEvidence = MtoUPoseEvidence::IsEnabled(*Fixture);
         IFileManager::Get().MakeDirectory(*EvidenceDir, true);
         Fixture->TryGetArrayField(TEXT("details_widths"), DetailsWidths);
         FString Space;
@@ -277,7 +278,9 @@ private:
         }
         Add(TEXT("start Maya through the public entry"), 30.0, [this]()
         {
-            return Driver.Start(*Test, Fixture->GetObjectField(TEXT("maya")), EvidenceDir)
+            const auto Maya = Fixture->GetObjectField(TEXT("maya"));
+            Maya->SetBoolField(TEXT("pose_evidence"), bPoseEvidence);
+            return Driver.Start(*Test, Maya, EvidenceDir)
                 || Abort(TEXT("Maya did not start"));
         });
         Add(TEXT("Maya connects in Animation real time"), 600.0, [this]() { return Connected(); });
@@ -441,6 +444,14 @@ private:
         if (bCheckCharacterSpace)
         {
             AddPoseCheck(TEXT("Model showing original garment"), Fixture->GetNumberField(TEXT("model_frame")) + 1.0);
+            if (bPoseEvidence)
+            {
+                AddPoseCheck(TEXT("model-original-same-frame"), Fixture->GetNumberField(TEXT("model_frame")));
+            }
+        }
+        else
+        {
+            AddPoseEvidence(TEXT("model-original-same-frame"), Fixture->GetNumberField(TEXT("model_frame")));
         }
         AddShots(TEXT("model-original"));
         Add(TEXT("显示生成服装"), 30.0, [this]()
@@ -679,19 +690,8 @@ private:
 
     FString SourceStatus() const
     {
-        IModularFeatures& Features = IModularFeatures::Get();
-        if (Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName))
-        {
-            const ILiveLinkClient& Client = Features.GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
-            for (const FGuid& Source : Client.GetSources())
-            {
-                if (Client.GetSourceType(Source).ToString() == TEXT("MtoU_LiveLink"))
-                {
-                    return Client.GetSourceStatus(Source).ToString();
-                }
-            }
-        }
-        return {};
+        const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveLinkageSource().Pin();
+        return Source ? Source->GetSourceStatus().ToString() : TEXT("Listener unavailable");
     }
 
     void ObserveUnreal()
@@ -1163,6 +1163,31 @@ private:
             ComparePose(Name);
             return true;
         });
+        AddPoseEvidence(Name, Frame);
+    }
+
+    void AddPoseEvidence(FString Label, double Frame)
+    {
+        if (!bPoseEvidence)
+        {
+            return;
+        }
+        Label.ReplaceInline(TEXT(" "), TEXT("-"));
+        Add(Label + TEXT(": export the settled components and source"), 60.0, [this, Label, Frame]()
+        {
+            if (!SendOnce(TEXT("pose_evidence"), Field(TEXT("name"), MakeShared<FJsonValueString>(Label))))
+            {
+                return false;
+            }
+            auto Row = MakeShared<FJsonObject>();
+            Row->SetNumberField(TEXT("frame"), Frame);
+            Row->SetStringField(TEXT("display_target"), UEnum::GetValueAsString(Actor->GetDisplayTarget()));
+            auto Objects = MakeShared<FJsonObject>();
+            Objects->SetObjectField(TEXT("character"), MtoUPoseEvidence::Actor(*Actor));
+            Row->SetObjectField(TEXT("objects"), Objects);
+            WriteJsonFile(FPaths::Combine(EvidenceDir, TEXT("ue-") + Label + TEXT(".json")), Row);
+            return true;
+        });
     }
 
     void AddDistinctOracle(const FString& Stage, bool bMorphs = true)
@@ -1183,6 +1208,7 @@ private:
             {
                 return SendOnce(TEXT("snapshot")) && ComparePose(Name, Pose, bMorphs);
             });
+            AddPoseEvidence(Name, Frame);
         }
     }
 
@@ -1550,6 +1576,7 @@ private:
     bool bAborted = false;
     bool bKeepMaya = false;
     bool bCheckCharacterSpace = false;
+    bool bPoseEvidence = false;
     int32 SpaceSession = 0;
     int32 PausedCacheFrame = 0;
     EMtoUCharacterSpace InitialSpace = EMtoUCharacterSpace::LevelWorld;

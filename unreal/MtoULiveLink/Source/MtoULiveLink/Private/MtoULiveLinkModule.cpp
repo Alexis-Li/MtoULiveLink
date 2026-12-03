@@ -5,8 +5,6 @@
 #include "MtoULiveLinkSource.h"
 
 #include "Engine/World.h"
-#include "Features/IModularFeatures.h"
-#include "ILiveLinkClient.h"
 #include "Interfaces/IPluginManager.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
@@ -30,22 +28,6 @@ public:
         {
             FMtoUProtocol::SetPluginVersionName(Plugin->GetDescriptor().VersionName);
         }
-        if (!ensureMsgf(
-                FModuleManager::Get().LoadModule(TEXT("LiveLink")),
-                TEXT("MtoULiveLink depends on the LiveLink module.")))
-        {
-            return;
-        }
-
-        IModularFeatures& Features = IModularFeatures::Get();
-        if (!ensureMsgf(
-                Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName),
-                TEXT("The Live Link client modular feature is unavailable.")))
-        {
-            return;
-        }
-        ILiveLinkClient& Client = Features.GetModularFeature<ILiveLinkClient>(
-            ILiveLinkClient::ModularFeatureName);
         // World unloads and editor shutdown reach the shared idempotent
         // termination boundary through the synchronous world-cleanup
         // broadcast, because Actor::Destroyed() never runs on the
@@ -59,7 +41,6 @@ public:
         Source = MakeShared<FMtoULiveLinkSource>(
             static_cast<uint16>(Port >= 1 && Port <= 65535 ? Port : 54321));
         MtoUSetActiveSource(Source);
-        Client.AddSource(Source);
     }
 
     virtual void ShutdownModule() override
@@ -75,12 +56,6 @@ public:
         }
         Source->StopListener();
         MtoUSetActiveSource(nullptr);
-        IModularFeatures& Features = IModularFeatures::Get();
-        if (Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName))
-        {
-            Features.GetModularFeature<ILiveLinkClient>(
-                ILiveLinkClient::ModularFeatureName).RemoveSource(Source);
-        }
         Source.Reset();
     }
 

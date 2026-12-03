@@ -4,10 +4,12 @@
 Reads a supplied scene without saving it. Fixture paths and pose edits are
 external data, never hard-coded character names. Edits affect this disposable
 Maya process only. Uses the production capture/controller/socket lifecycle.
+Set MTOU_MAYA_SCRIPTS to the packaged scripts directory when testing a release.
 """
 import argparse
 import importlib.util
 import json
+import os
 import pathlib
 import sys
 import time
@@ -15,19 +17,17 @@ import traceback
 from pathlib import Path
 from unittest import mock
 
-SCRIPTS = pathlib.Path(__file__).resolve().parents[1] / "scripts"
+SCRIPTS = Path(os.environ.get("MTOU_MAYA_SCRIPTS", pathlib.Path(__file__).resolve().parents[1] / "scripts")).resolve()
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+from mtou_livelink.pose_wire import PoseObject, pose_values
 from mtou_livelink import mayaapi as mtou_mayaapi  # noqa: E402
 from mtou_livelink import (  # noqa: E402
     config as mtou_config,
 )
 from mtou_livelink import (
     controller as mtou_controller,
-)
-from mtou_livelink import (
-    mayaapi as mtou_mayaapi,
 )
 from mtou_livelink import (
     scene as mtou_scene,
@@ -104,7 +104,7 @@ def main():
     controller = None
     try:
         import maya.cmds as cmds
-        script = Path(__file__).resolve().parents[1] / "scripts" / "MtoULiveLink.py"
+        script = SCRIPTS / "MtoULiveLink.py"
         spec = importlib.util.spec_from_file_location("MtoUCharacterPeer", str(script))
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
@@ -136,7 +136,7 @@ def main():
                       maya_api=cmds.about(apiVersion=True),
                       bones=list(snapshot.bones),
                       paths=[b["path"] for b in scene._subject["bones"]],
-                      bind=list(snapshot.bind_local_transforms))
+                      bind=list(snapshot.bind_world_inputs))
         frame_range = fixture.get("frame_range")
         if frame_range:
             cmds.playbackOptions(minTime=float(frame_range[0]),
@@ -295,8 +295,10 @@ def main():
                         result.update(id=last_id, phase="stopped", ok=True)
                         write_json(args.result, result)
                         break
-                    result.update(id=last_id, warning=controller._last_warning,
-                                  transforms=list(scene.sample().transforms), ok=True)
+                    snapshot = scene.snapshot()
+                    matrices, curves = pose_values(PoseObject.from_sample(0, scene.sample_world()))
+                    result.update(id=last_id, warning=controller._last_warning, world_matrices=matrices,
+                                  curve_names=snapshot.curve_names, curves=curves, ok=True)
                     write_json(args.result, result)
                 pump()
             else:

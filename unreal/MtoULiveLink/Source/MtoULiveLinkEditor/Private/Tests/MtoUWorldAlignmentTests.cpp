@@ -3,6 +3,8 @@
 // Licensed under the GPL with additional terms; see NOTICE.
 #if WITH_DEV_AUTOMATION_TESTS
 #include "MtoUGuiAcceptance.h"
+#include "MtoUPoseEvidence.h"
+#include "MtoUEditorPoseTest.h"
 #include "MtoULinkage.h"
 #include "MtoULiveLinkBinding.h"
 #include "MtoURealtimeMetrics.h"
@@ -217,6 +219,8 @@ private:
         }
         EvidenceDir = Fixture->GetStringField(TEXT("evidence"));
         const auto Maya = Fixture->GetObjectField(TEXT("maya"));
+        bPoseEvidence = MtoUPoseEvidence::IsEnabled(*Fixture);
+        Maya->SetBoolField(TEXT("pose_evidence"), bPoseEvidence);
         const auto& Frames = Fixture->GetArrayField(TEXT("frames"));
         const auto& Joints = Maya->GetArrayField(TEXT("oracle_joints"));
         if (!Test.TestTrue(TEXT("Use a new evidence directory with at least three frames and landmarks"),
@@ -302,6 +306,11 @@ private:
         {
             Add(FString::Printf(TEXT("Compare live display at Sequencer frame %d"), Samples[Index].SequenceFrame), 45,
                 [this, Index]() { return CompareLive(Index); });
+            if (bPoseEvidence)
+            {
+                Add(FString::Printf(TEXT("Export all pose rows at frame %d"), Samples[Index].SequenceFrame), 45,
+                    [this, Index]() { return ExportLive(Samples[Index]); });
+            }
             if (Samples[Index].bMoveBinding)
             {
                 Add(TEXT("Move and rotate the Binding while holding the same pose"), 15,
@@ -465,6 +474,14 @@ private:
         Test.TestTrue(TEXT("Native sequence holds the requested display frame"),
             FMath::IsNearlyEqual(ObservedFrame, static_cast<double>(Sample.SequenceFrame), 1e-4));
         Sample.Native.Record->SetNumberField(TEXT("observed_sequence_frame"), ObservedFrame);
+        if (bPoseEvidence)
+        {
+            auto Row = MakeShared<FJsonObject>();
+            Row->SetNumberField(TEXT("frame"), ObservedFrame);
+            Row->SetObjectField(TEXT("display"), MtoUPoseEvidence::Component(*Original));
+            WriteJsonFile(FPaths::Combine(EvidenceDir,
+                FString::Printf(TEXT("ue-native-%d.json"), Sample.SequenceFrame)), Row);
+        }
         NativeMesh = Original->GetSkeletalMeshAsset();
         if (Sample.bPicture)
         {
@@ -509,6 +526,13 @@ private:
             return Abort(TEXT("The transient Binding Actor did not pair: ") + Error);
         }
         return true;
+    }
+
+    const FMtoUAppliedDisplayGroup* DisplayedGroup() const
+    {
+        const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveLinkageSource().Pin();
+        return Source && LiveActor.IsValid() && MtoUEditorPoseTest::UsesMayaPose(*LiveActor->GetSkeletalMeshComponent())
+            ? Source->GetLastDisplayedSampleForTest(TEXT("character")) : nullptr;
     }
 
     uint64 Applied() const
@@ -561,7 +585,9 @@ private:
         {
             return false;
         }
-        if (bAwaitApply && Applied() <= AppliedBefore)
+        const FMtoUAppliedDisplayGroup* Displayed = DisplayedGroup();
+        if (!Displayed || (bAwaitApply && (Applied() <= AppliedBefore
+            || !FMath::IsNearlyEqual(Displayed->Group.SampleTime, Sample.MayaFrame, 1e-4))))
         {
             return false;
         }
@@ -600,6 +626,40 @@ private:
         Measure(Sample, Snapshot, *Record);
         EvidenceRows.Add(MakeShared<FJsonValueObject>(Record));
         return true;
+    }
+
+    bool ExportLive(const FSample& Sample)
+    {
+        const FString Label = FString::Printf(TEXT("world-%d"), Sample.SequenceFrame);
+        if (PoseEvidenceId < 0)
+        {
+            auto Fields = MakeShared<FJsonObject>();
+            Fields->SetStringField(TEXT("name"), Label);
+            PoseEvidenceId = Driver.Send(TEXT("pose_evidence"), Fields);
+            return false;
+        }
+        if (!Driver.Acked(PoseEvidenceId))
+        {
+            return false;
+        }
+        PoseEvidenceId = -1;
+        ExportLiveDisplay(Sample, Label);
+        return true;
+    }
+
+    void ExportLiveDisplay(const FSample& Sample, const FString& Label)
+    {
+        auto Row = MakeShared<FJsonObject>();
+        Row->SetNumberField(TEXT("frame"), Sample.MayaFrame);
+        if (const FMtoUAppliedDisplayGroup* Displayed = DisplayedGroup())
+        {
+            Row->SetNumberField(TEXT("applied_maya_frame"), Displayed->Group.SampleTime);
+            Row->SetNumberField(TEXT("display_engine_frame"), Displayed->EngineFrame);
+        }
+        auto Objects = MakeShared<FJsonObject>();
+        Objects->SetObjectField(TEXT("character"), MtoUPoseEvidence::Actor(*LiveActor));
+        Row->SetObjectField(TEXT("objects"), Objects);
+        WriteJsonFile(FPaths::Combine(EvidenceDir, TEXT("ue-") + Label + TEXT(".json")), Row);
     }
 
 
@@ -719,6 +779,10 @@ private:
         {
             Capture(*LiveActor->GetSkeletalMeshComponent(), Sample.SequenceFrame, TEXT("moved"));
         }
+        if (bPoseEvidence)
+        {
+            ExportLiveDisplay(Sample, FString::Printf(TEXT("world-moved-%d"), Sample.SequenceFrame));
+        }
         auto Record = MakeShared<FJsonObject>();
         Record->SetNumberField(TEXT("sequence_frame"), Sample.SequenceFrame);
         Record->SetObjectField(TEXT("binding_before"), TransformRecord(PoseBeforeMove));
@@ -773,10 +837,10 @@ private:
     TWeakObjectPtr<AMtoULiveLinkActor> LiveActor;
     TWeakObjectPtr<USkeletalMesh> NativeMesh;
     TStrongObjectPtr<UMtoULiveLinkBinding> Binding;
-    int32 Step = 0, CommandId = -1;
+    int32 Step = 0, CommandId = -1, PoseEvidenceId = -1;
     double StepStart = 0, WaitUntil = 0;
     uint64 AppliedBefore = 0;
-    bool bAbort = false, bSnapshotRequested = false, bAwaitApply = false;
+    bool bAbort = false, bSnapshotRequested = false, bAwaitApply = false, bPoseEvidence = false;
 };
 
 void FWorldAlignmentCommand::Capture(USkeletalMeshComponent& Display, int32 Frame, const TCHAR* Label)

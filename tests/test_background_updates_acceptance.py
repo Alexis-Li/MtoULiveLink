@@ -363,6 +363,22 @@ class BackgroundAcceptanceTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(RuntimeError):
                 acceptance.check_connected_cadence(dict(reference, **change), reference, baseline, limits)
 
+    def test_engine_preset_keeps_the_same_ready_connection_without_restart(self):
+        ready = {"open": True, "ready": True, "session_id": 17}
+        result = {"connections": [ready], "connection_attempts": [{}]}
+        before = acceptance.ready_connection(result)
+        next_stage = dict(result, connections=[ready, dict(ready, stage="clear_live_link_preset_connected")])
+        acceptance.check_preset_connection(before, acceptance.ready_connection(next_stage))
+        for changed in (
+            dict(result, connections=[dict(ready, session_id=18)]),
+            dict(result, connections=[ready, {"open": False}, ready]),
+            dict(result, connection_attempts=[{}, {}]),
+        ):
+            with self.subTest(changed=changed), self.assertRaisesRegex(RuntimeError, "connection changed"):
+                acceptance.check_preset_connection(before, acceptance.ready_connection(changed))
+        with self.assertRaisesRegex(RuntimeError, "open ready connection"):
+            acceptance.ready_connection(dict(result, connections=[dict(ready, ready=False)]))
+
     def test_startup_driver_errors_fail_immediately(self):
         process = mock.Mock()
         process.poll.return_value = None
@@ -481,7 +497,7 @@ class MayaDriverCommandTests(unittest.TestCase):
         state = driver_functions()
         state["run_command"]({"action": "fatal_protocol"})
         state["CONTROLLER"]._session._worker.submit_control.assert_called_once_with(
-            {"type": "frame", "transforms": None, "curves": []})
+            {"type": "invalid_pose_probe"})
 
     def test_start_disconnected_is_opt_in(self):
         for disconnected in (False, True):

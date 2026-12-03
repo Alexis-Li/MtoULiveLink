@@ -45,8 +45,6 @@ struct FMtoULevelBindingEntry
 
 struct FMtoUSetupCheckInput
 {
-    bool bLiveLinkPluginEnabled = false;
-    bool bLiveLinkClientAvailable = false;
     FMtoUPanelSessionView Session;
     TArray<FMtoULevelBindingEntry> BindingActors;
     FString PairedPrimaryPath;

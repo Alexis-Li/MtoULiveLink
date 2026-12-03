@@ -65,20 +65,15 @@
 #include "UObject/UnrealType.h"
 
 // Editor-private bridge for the Refresh-during-session integration test
-// (Issue #39): real Live Link source negotiation plus public RefreshActor.
+// (Issue #39): real listener negotiation plus public RefreshActor.
 // Only this test includes the Runtime Private source; production code
 // never does.
-#include "MtoULiveLinkSource.h"
+#include "MtoUEditorPoseTest.h"
 
 #include "Engine/Engine.h"
-#include "Features/IModularFeatures.h"
 #include "HAL/PlatformProcess.h"
-#include "ILiveLinkClient.h"
 #include "IPAddress.h"
 #include "LevelEditorViewport.h"
-#include "LiveLinkInstance.h"
-#include "Roles/LiveLinkAnimationRole.h"
-#include "Roles/LiveLinkAnimationTypes.h"
 #include "ReferenceSkeleton.h"
 #include "SocketSubsystem.h"
 #include "Sockets.h"
@@ -1271,14 +1266,16 @@ bool FMtoUPreviewLifecycleTest::RunTest(const FString& Parameters)
 
     Actor->GetSkeletalMeshComponent()->SetDisablePostProcessBlueprint(false);
     Actor->OnConstruction(Actor->GetActorTransform());
-    TestTrue(TEXT("construction preserves the Generated Preview target and isolation"),
+    TestTrue(TEXT("construction preserves the Generated Preview and the user's enabled post-process"),
         Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset() == FirstMesh
-        && Actor->GetSkeletalMeshComponent()->GetDisablePostProcessBlueprint());
+        && Actor->GetDisplayTarget() == EMtoUDisplayTarget::GeneratedPreview
+        && !Actor->GetSkeletalMeshComponent()->GetDisablePostProcessBlueprint());
     Actor->GetSkeletalMeshComponent()->SetDisablePostProcessBlueprint(false);
     Actor->PostRegisterAllComponents();
-    TestTrue(TEXT("registration preserves the Generated Preview target and isolation"),
+    TestTrue(TEXT("registration preserves the Generated Preview and the user's enabled post-process"),
         Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset() == FirstMesh
-        && Actor->GetSkeletalMeshComponent()->GetDisablePostProcessBlueprint());
+        && Actor->GetDisplayTarget() == EMtoUDisplayTarget::GeneratedPreview
+        && !Actor->GetSkeletalMeshComponent()->GetDisablePostProcessBlueprint());
 
     TWeakObjectPtr<USkeletalMesh> ReplacedMesh = FirstMesh;
     const FMtoUPreviewReadiness Second =
@@ -4015,85 +4012,12 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
         Bytes.Append(Payload);
         return Bytes;
     };
-    auto TransformJson = [](const FTransform& Transform)
-    {
-        const FVector Translation = Transform.GetTranslation();
-        const FQuat Rotation = Transform.GetRotation();
-        const FVector Scale = Transform.GetScale3D();
-        return FString::Printf(
-            TEXT("[%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g]"),
-            Translation.X, Translation.Y, Translation.Z,
-            Rotation.X, Rotation.Y, Rotation.Z, Rotation.W,
-            Scale.X, Scale.Y, Scale.Z);
-    };
-    auto BonesJsonFor = [&](const FReferenceSkeleton& Skeleton)
-    {
-        FString Bones;
-        for (int32 Index = 0; Index < Skeleton.GetNum(); ++Index)
-        {
-            if (Index > 0)
-            {
-                Bones += TEXT(",");
-            }
-            Bones += FString::Printf(
-                TEXT("[\"%s\",%d,%s]"),
-                *Skeleton.GetBoneName(Index).ToString(),
-                Skeleton.GetParentIndex(Index),
-                *TransformJson(Skeleton.GetRefBonePose()[Index]));
-        }
-        return Bones;
-    };
-    auto FrameJsonFor = [&](const FReferenceSkeleton& Skeleton, const FVector& RootTranslation, const FString& CurvesJson)
-    {
-        FString Transforms;
-        for (int32 Index = 0; Index < Skeleton.GetNum(); ++Index)
-        {
-            if (Index > 0)
-            {
-                Transforms += TEXT(",");
-            }
-            FTransform Pose = Skeleton.GetRefBonePose()[Index];
-            if (Index == 0)
-            {
-                Pose.SetTranslation(RootTranslation);
-            }
-            Transforms += TransformJson(Pose);
-        }
-        return FString::Printf(TEXT("{\"type\":\"frame\",\"transforms\":[%s],\"curves\":%s}"), *Transforms, *CurvesJson);
-    };
-    auto CacheFrameJsonFor = [&](const FReferenceSkeleton& Skeleton, int32 FrameIndex, const FVector& RootTranslation, const FString& CurvesJson)
-    {
-        FString Transforms;
-        for (int32 Index = 0; Index < Skeleton.GetNum(); ++Index)
-        {
-            if (Index > 0)
-            {
-                Transforms += TEXT(",");
-            }
-            FTransform Pose = Skeleton.GetRefBonePose()[Index];
-            if (Index == 0)
-            {
-                Pose.SetTranslation(RootTranslation);
-            }
-            Transforms += TransformJson(Pose);
-        }
-        return FString::Printf(TEXT("{\"type\":\"cache_frame\",\"index\":%d,\"transforms\":[%s],\"curves\":%s}"), FrameIndex, *Transforms, *CurvesJson);
-    };
     ISocketSubsystem* SocketSubsystem = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
     TestNotNull(TEXT("platform socket subsystem is available"), SocketSubsystem);
     if (!SocketSubsystem)
     {
         return false;
     }
-    IModularFeatures& Features = IModularFeatures::Get();
-    TestTrue(TEXT("Live Link client feature is available"),
-        Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName));
-    if (!Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName))
-    {
-        return false;
-    }
-    ILiveLinkClient& LiveLinkClient =
-        Features.GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
     UPackage* WorldPackage = CreatePackage(TEXT("/Temp/MtoURefreshEndsSessionWorld"));
     USkeletalMesh* Driver = MakeMorphDriver(*WorldPackage);
     UStaticMesh* Preview = Driver ? MakePreview(*Driver, *WorldPackage) : nullptr;
@@ -4138,7 +4062,7 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
         }
     }
     const FReferenceSkeleton* TestSkeleton = &Driver->GetRefSkeleton();
-    const FString BonesJson = BonesJsonFor(*TestSkeleton);
+    const FString BonesJson = MtoUEditorPoseTest::BonesJson(*TestSkeleton);
     const FMtoUPreviewReadiness DisconnectedFirst = FMtoUPreviewPreparation::RefreshActor(*Actor);
     USkeletalMesh* FirstMesh = DisconnectedFirst.GeneratedPreview;
     TestTrue(TEXT("disconnected Refresh shows Generated Preview immediately"),
@@ -4203,12 +4127,10 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
     DestroySocket(Reservation);
     TestTrue(TEXT("ephemeral listening port is reported"), Port > 0);
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    const FGuid SourceGuid = LiveLinkClient.AddSource(Source);
     // The Binding actors end a connection through the active source.
     const TSharedPtr<FMtoULiveLinkSource> PreviousActiveSource = MtoUSetActiveSource(Source);
-    ON_SCOPE_EXIT { MtoUSetActiveSource(PreviousActiveSource); };
-    TestTrue(TEXT("Live Link source receives a guid"), SourceGuid.IsValid());
-    const FLiveLinkSubjectKey LiveSubjectKey(SourceGuid, FName(TEXT("MtoU_Character")));
+    bool bLatentCleanup = false;
+    ON_SCOPE_EXIT { if (!bLatentCleanup) { MtoUSetActiveSource(PreviousActiveSource); } };
     TestTrue(TEXT("source reaches listening state"),
         PollUntil([&]() { return (Source->GetSourceStatus().ToString().Contains(TEXT("Listening on"))
             || Source->GetSourceStatus().ToString().Contains(TEXT("RESTART_CANCELLED"))); }));
@@ -4297,7 +4219,7 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
             return (FSocket*)nullptr;
         }
         Socket->SetNonBlocking(true);
-        const TArray<uint8> Hello = PacketFor(TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD
+        const TArray<uint8> Hello = PacketFor(TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_POSE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD
             ",\"maya_subject_id\":\"editor-automation-subject\",\"host\":\"maya\",\"maya_version\":\"2024\","
             "\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1,\"fps\":24},"
             "\"capabilities\":{\"linkage\":true,\"cache\":true,\"model\":true}}"));
@@ -4307,22 +4229,18 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
         { DestroySocket(Socket); }
         return Socket;
     };
-    auto EvaluateRoot = [&](FVector& OutRoot)
+    const auto Realtime = [&](const FVector& Root, TArray<float> Curves = {})
     {
-        FLiveLinkSubjectFrameData Evaluated;
-        if (!LiveLinkClient.EvaluateFrameFromSource_AnyThread(
-                LiveSubjectKey, ULiveLinkAnimationRole::StaticClass(), Evaluated))
-        {
-            return false;
-        }
-        const FLiveLinkAnimationFrameData* Animation =
-            Evaluated.FrameData.Cast<FLiveLinkAnimationFrameData>();
-        if (!Animation || !Animation->Transforms.IsValidIndex(0))
-        {
-            return false;
-        }
-        OutRoot = Animation->Transforms[0].GetTranslation();
-        return true;
+        const auto Row = MtoUEditorPoseTest::Row(*TestSkeleton, 9, Root, MoveTemp(Curves));
+        return MtoUPoseTestPackets::Realtime(MtoUEditorPoseTest::Sample(*Source), MakeArrayView(&Row, 1));
+    };
+    const auto CacheFrame = [&](int32 Start, int32 Index, const MtoUPoseTestPackets::FRow& Row)
+    {
+        return MtoUPoseTestPackets::Cache(MtoUEditorPoseTest::Sample(*Source, Start + Index, 30), Row, 1, Index);
+    };
+    const auto EvaluateRoot = [&](FVector& OutRoot)
+    {
+        return MtoUEditorPoseTest::DisplayedRoot(*Source, *Actor, OutRoot);
     };
     FSocket* AnimClient = ConnectClient();
     TestNotNull(TEXT("animation client connects"), AnimClient);
@@ -4339,14 +4257,14 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
         Actor->GetDisplayTarget() == EMtoUDisplayTarget::Driver
             && Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset() == Driver
             && Actor->GetConnectionState() == EMtoUConnectionState::Connected);
-    const TArray<uint8> AnimFrame = PacketFor(FrameJsonFor(*TestSkeleton, FVector(11.0, 12.0, 13.0), TEXT("[]")));
+    const TArray<uint8> AnimFrame = Realtime(FVector(11.0, 12.0, 13.0));
     TestTrue(TEXT("animation frame is sent"), AnimClient && SendBytes(*AnimClient, AnimFrame.GetData(), AnimFrame.Num()));
     FVector AnimRoot = FVector::ZeroVector;
-    TestTrue(TEXT("animation frame reaches Live Link"),
+    TestTrue(TEXT("animation pose reaches the displayed mesh"),
         PollUntil([&]()
         {
             Source->Update();
-            LiveLinkClient.ForceTick();
+            MtoUEditorPoseTest::Tick(*World);
             return EvaluateRoot(AnimRoot) && AnimRoot.Equals(FVector(11.0, 12.0, 13.0));
         }));
     // Critical window W1: queued old-session items must fail the synchronous
@@ -4357,8 +4275,10 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
     // Sleep sizes the window: intake is observed, not waited out.
     MtoUSetDeferStreamingSessionEndCleanup(true);
     const uint64 AnimSession = FMtoURefreshEndsSessionTestAccess::Session(*Source);
+    const FMtoUAppliedDisplayGroup* AnimApplied = Source->GetLastDisplayedSampleForTest(TEXT("character"));
+    const uint64 AnimGeneration = AnimApplied ? AnimApplied->Group.Generation : 0;
     TestTrue(TEXT("animation session is established on the Game Thread"), AnimSession != 0);
-    const TArray<uint8> StaleAnimFrame = PacketFor(FrameJsonFor(*TestSkeleton, FVector(21.0, 22.0, 23.0), TEXT("[]")));
+    const TArray<uint8> StaleAnimFrame = Realtime(FVector(21.0, 22.0, 23.0));
     TestTrue(TEXT("stale animation frame is sent before refresh"),
         AnimClient && SendBytes(*AnimClient, StaleAnimFrame.GetData(), StaleAnimFrame.Num()));
     // A real stale cached upload for the same old session, in wire order:
@@ -4366,11 +4286,13 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
     const TArray<uint8> StaleAnimCacheEnter = PacketFor(TEXT("{\"type\":\"cache_enter\"}"));
     TestTrue(TEXT("stale animation cache entry is sent before refresh"),
         AnimClient && SendBytes(*AnimClient, StaleAnimCacheEnter.GetData(), StaleAnimCacheEnter.Num()));
-    const TArray<uint8> StaleAnimCacheBegin = PacketFor(
-        TEXT("{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":9,\"fps\":30,\"start_frame\":1001,\"end_frame\":1001,\"frame_count\":1,\"payload_size\":512}"));
+    const auto StaleRow = MtoUEditorPoseTest::Row(*TestSkeleton, 9, FVector(61.0, 62.0, 63.0));
+    const TArray<uint8> StaleAnimCacheFrame = CacheFrame(1001, 0, StaleRow);
+    const TArray<uint8> StaleAnimCacheBegin = PacketFor(FString::Printf(
+        TEXT("{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":9,\"fps\":30,\"start_frame\":1001,\"end_frame\":1001,\"frame_count\":1,\"payload_size\":%d}"),
+        StaleAnimCacheFrame.Num() - 8));
     TestTrue(TEXT("stale animation cache begin is sent before refresh"),
         AnimClient && SendBytes(*AnimClient, StaleAnimCacheBegin.GetData(), StaleAnimCacheBegin.Num()));
-    const TArray<uint8> StaleAnimCacheFrame = PacketFor(CacheFrameJsonFor(*TestSkeleton, 0, FVector(61.0, 62.0, 63.0), TEXT("[]")));
     TestTrue(TEXT("stale animation cache frame is sent before refresh"),
         AnimClient && SendBytes(*AnimClient, StaleAnimCacheFrame.GetData(), StaleAnimCacheFrame.Num()));
     const TArray<uint8> StaleAnimCacheEnd = PacketFor(TEXT("{\"type\":\"cache_end\"}"));
@@ -4405,10 +4327,12 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
     // the stale live frame and the whole cached upload without publishing
     // anything.
     Source->Update();
-    LiveLinkClient.ForceTick();
-    FVector AnimHeldRoot = FVector::ZeroVector;
-    TestTrue(TEXT("pre-refresh pose is held, never replaced by the stale frame"),
-        EvaluateRoot(AnimHeldRoot) && AnimHeldRoot.Equals(FVector(11.0, 12.0, 13.0)));
+    MtoUEditorPoseTest::Tick(*World);
+    const FMtoUAppliedDisplayGroup* AfterRefresh = Source->GetLastDisplayedSampleForTest(TEXT("character"));
+    TestTrue(TEXT("refresh never applies a stale pose to the replacement"),
+        AnimGeneration != 0 && (!AfterRefresh || AfterRefresh->Group.Generation == AnimGeneration)
+        && !Actor->GetSkeletalMeshComponent()->GetBoneTransform(0, FTransform::Identity)
+            .GetLocation().Equals(FVector(21.0, 22.0, 23.0)));
     TestFalse(TEXT("stale live frame slot is consumed without publishing"),
         FMtoURefreshEndsSessionTestAccess::HasPendingLiveFrame(*Source));
     TestTrue(TEXT("stale cached upload gains no ownership and cache never enters"),
@@ -4432,16 +4356,15 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
         PollUntil([&]()
         {
             Source->Update();
-            LiveLinkClient.ForceTick();
-            FLiveLinkSubjectFrameData Stale;
-            return !LiveLinkClient.EvaluateFrameFromSource_AnyThread(
-                LiveSubjectKey, ULiveLinkAnimationRole::StaticClass(), Stale);
+            MtoUEditorPoseTest::Tick(*World);
+            return !Source->FindNegotiatedActorOnGameThread(TEXT("character"))
+                && !Source->GetLastDisplayedSampleForTest(TEXT("character"));
         }));
     TestTrue(TEXT("stale animation frame never publishes after refresh"),
         PollUntil([&]()
         {
             Source->Update();
-            LiveLinkClient.ForceTick();
+            MtoUEditorPoseTest::Tick(*World);
             FVector Root = FVector::ZeroVector;
             if (EvaluateRoot(Root))
             {
@@ -4463,7 +4386,7 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("reconnecting in Animation selects the Driver, never generated readiness"),
         Actor->GetDisplayTarget() == EMtoUDisplayTarget::Driver
             && Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset() == Driver);
-    const TArray<uint8> AnimFrameAfter = PacketFor(FrameJsonFor(*TestSkeleton, FVector(31.0, 32.0, 33.0), TEXT("[]")));
+    const TArray<uint8> AnimFrameAfter = Realtime(FVector(31.0, 32.0, 33.0));
     TestTrue(TEXT("post-refresh animation frame is sent"),
         AnimReconnect && SendBytes(*AnimReconnect, AnimFrameAfter.GetData(), AnimFrameAfter.Num()));
     FVector AnimAfterRoot = FVector::ZeroVector;
@@ -4471,7 +4394,7 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
         PollUntil([&]()
         {
             Source->Update();
-            LiveLinkClient.ForceTick();
+            MtoUEditorPoseTest::Tick(*World);
             return EvaluateRoot(AnimAfterRoot) && AnimAfterRoot.Equals(FVector(31.0, 32.0, 33.0));
         }));
     DestroySocket(AnimReconnect);
@@ -4500,15 +4423,14 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
             && Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset() == AnimRefreshedMesh
             && (Actor->GetModelDiagnosticLevel() == EMtoUModelDiagnosticLevel::Full
                 || Actor->GetModelDiagnosticLevel() == EMtoUModelDiagnosticLevel::Partial));
-    const FString ModelFrameText = FrameJsonFor(*TestSkeleton, FVector(41.0, 42.0, 43.0), TEXT("[0.5]"));
-    const TArray<uint8> ModelFramePacket = PacketFor(ModelFrameText);
+    const TArray<uint8> ModelFramePacket = Realtime(FVector(41.0, 42.0, 43.0), {0.5f});
     TestTrue(TEXT("model frame is sent"), ModelClient && SendBytes(*ModelClient, ModelFramePacket.GetData(), ModelFramePacket.Num()));
     FVector ModelRoot = FVector::ZeroVector;
-    TestTrue(TEXT("model frame reaches Live Link"),
+    TestTrue(TEXT("model pose reaches the displayed mesh"),
         PollUntil([&]()
         {
             Source->Update();
-            LiveLinkClient.ForceTick();
+            MtoUEditorPoseTest::Tick(*World);
             return EvaluateRoot(ModelRoot) && ModelRoot.Equals(FVector(41.0, 42.0, 43.0));
         }));
     TArray<USkeletalMeshComponent*> ModelDisplayMeshes;
@@ -4539,8 +4461,7 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
             && FMtoURefreshEndsSessionTestAccess::Session(*Source) == ComparisonSession);
     }
     FMtoULiveLinkActorDetails::HandleGarmentComparisonClicked(Actor);
-    const TArray<uint8> ComparedFrame = PacketFor(FrameJsonFor(
-        *TestSkeleton, FVector(44.0, 45.0, 46.0), TEXT("[0.75]")));
+    const TArray<uint8> ComparedFrame = Realtime(FVector(44.0, 45.0, 46.0), {0.75f});
     TestTrue(TEXT("model frame is sent while the original garment is displayed"),
         ModelClient && SendBytes(*ModelClient, ComparedFrame.GetData(), ComparedFrame.Num()));
     FVector ComparedRoot = FVector::ZeroVector;
@@ -4548,7 +4469,7 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
         PollUntil([&]()
         {
             Source->Update();
-            LiveLinkClient.ForceTick();
+            MtoUEditorPoseTest::Tick(*World);
             return EvaluateRoot(ComparedRoot)
                 && ComparedRoot.Equals(FVector(44.0, 45.0, 46.0))
                 && ModelDriverDisplay
@@ -4568,13 +4489,16 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
     // A three-frame upload: a one-frame replay would complete inside the
     // dispatch Update itself, so Playing would never survive to the refresh
     // boundary this window must freeze.
-    const TArray<uint8> ModelCacheBegin = PacketFor(
-        TEXT("{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":9,\"fps\":30,\"start_frame\":2001,\"end_frame\":2003,\"frame_count\":3,\"payload_size\":2048}"));
+    const auto ModelRow = MtoUEditorPoseTest::Row(*TestSkeleton, 9, FVector(61.0, 62.0, 63.0), {0.9f});
+    const int32 ModelCacheSize = 3 * (CacheFrame(2001, 0, ModelRow).Num() - 8);
+    const TArray<uint8> ModelCacheBegin = PacketFor(FString::Printf(
+        TEXT("{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":9,\"fps\":30,\"start_frame\":2001,\"end_frame\":2003,\"frame_count\":3,\"payload_size\":%d}"),
+        ModelCacheSize));
     TestTrue(TEXT("model cache begin is sent"),
         ModelClient && SendBytes(*ModelClient, ModelCacheBegin.GetData(), ModelCacheBegin.Num()));
     for (int32 CacheFrameIndex = 0; CacheFrameIndex < 3; ++CacheFrameIndex)
     {
-        const TArray<uint8> ModelCacheFrame = PacketFor(CacheFrameJsonFor(*TestSkeleton, CacheFrameIndex, FVector(61.0, 62.0, 63.0), TEXT("[0.9]")));
+        const TArray<uint8> ModelCacheFrame = CacheFrame(2001, CacheFrameIndex, ModelRow);
         TestTrue(TEXT("model cache frame is sent before refresh"),
             ModelClient && SendBytes(*ModelClient, ModelCacheFrame.GetData(), ModelCacheFrame.Num()));
     }
@@ -4597,8 +4521,10 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
         PollUntil([&]()
         {
             Source->Update();
-            LiveLinkClient.ForceTick();
-            return FMtoURefreshEndsSessionTestAccess::CacheState(*Source) == EMtoUCacheState::Playing;
+            MtoUEditorPoseTest::Tick(*World);
+            FVector Root;
+            return FMtoURefreshEndsSessionTestAccess::CacheState(*Source) == EMtoUCacheState::Playing
+                && EvaluateRoot(Root) && Root.Equals(FVector(61.0, 62.0, 63.0));
         }));
     // Drain pre-refresh progress so the window below observes only
     // post-boundary traffic.
@@ -4613,7 +4539,7 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
     MtoUSetDeferStreamingSessionEndCleanup(true);
     const uint64 ModelSession = FMtoURefreshEndsSessionTestAccess::Session(*Source);
     TestTrue(TEXT("model session is established on the Game Thread"), ModelSession != 0);
-    const TArray<uint8> StaleModelFrame = PacketFor(FrameJsonFor(*TestSkeleton, FVector(51.0, 52.0, 53.0), TEXT("[0.9]")));
+    const TArray<uint8> StaleModelFrame = Realtime(FVector(51.0, 52.0, 53.0), {0.9f});
     TestTrue(TEXT("stale model frame is sent before refresh"),
         ModelClient && SendBytes(*ModelClient, StaleModelFrame.GetData(), StaleModelFrame.Num()));
     TestTrue(TEXT("worker admits the stale model frame before refresh"),
@@ -4647,7 +4573,7 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
     do
     {
         Source->Update();
-        LiveLinkClient.ForceTick();
+        MtoUEditorPoseTest::Tick(*World);
         FVector WindowRoot = FVector::ZeroVector;
         if (EvaluateRoot(WindowRoot) && WindowRoot.Equals(FVector(51.0, 52.0, 53.0)))
         {
@@ -4688,7 +4614,7 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
         PollUntil([&]()
         {
             Source->Update();
-            LiveLinkClient.ForceTick();
+            MtoUEditorPoseTest::Tick(*World);
             FVector Root = FVector::ZeroVector;
             if (EvaluateRoot(Root))
             {
@@ -4799,8 +4725,86 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
             return (Source->GetSourceStatus().ToString().Contains(TEXT("Listening on"))
             || Source->GetSourceStatus().ToString().Contains(TEXT("RESTART_CANCELLED")));
         }));
+
+    FSocket* ReentrantClient = ConnectClient();
+    if (TestTrue(TEXT("the callback Refresh test negotiates a real Model connection"),
+        ReentrantClient && SendBytes(*ReentrantClient, ModelInit.GetData(), ModelInit.Num())
+        && ReceiveOne(*ReentrantClient, Payload, [&]() { Source->Update(); })
+        && FromUtf8(Payload).Contains(TEXT("\"type\":\"ready\""))))
+    {
+        USkeletalMeshComponent* Display = Actor->GetSkeletalMeshComponent();
+        USkeletalMesh* OldMesh = Display->GetSkeletalMeshAsset();
+        UAnimInstance* Original = NewObject<UAnimInstance>(Display);
+        Display->AnimScriptInstance = Original;
+        Original->InitializeAnimation();
+        Display->SetUpdateAnimationInEditor(true);
+        Display->SetComponentTickEnabled(true);
+        const TArray<uint8> First = Realtime(FVector(71.0, 72.0, 73.0), {0.35f});
+        FVector Root;
+        if (TestTrue(TEXT("the first Model group takes over the old mesh's native animation"),
+            SendBytes(*ReentrantClient, First.GetData(), First.Num()) && PollUntil([&]()
+            {
+                Source->Update();
+                MtoUEditorPoseTest::Tick(*World);
+                return EvaluateRoot(Root) && Root.Equals(FVector(71.0, 72.0, 73.0));
+            })))
+        {
+            bool bRequested = false;
+            const FDelegateHandle Handle = Display->RegisterOnBoneTransformsFinalizedDelegate(
+                FOnBoneTransformsFinalizedMultiCast::FDelegate::CreateLambda([&]()
+                {
+                    if (bRequested || !MtoUEditorPoseTest::UsesMayaPose(*Display))
+                    {
+                        return;
+                    }
+                    bRequested = true;
+                    FMtoULiveLinkActorDetails::HandleRefreshPreviewClicked(Actor);
+                    TestTrue(TEXT("callback Refresh leaves the old mesh in place until display evaluation returns"),
+                        Display->GetSkeletalMeshAsset() == OldMesh);
+                }));
+            const TArray<uint8> Second = Realtime(FVector(81.0, 82.0, 83.0), {0.55f});
+            TestTrue(TEXT("actual bone finalization requests Refresh through the Details control"),
+                SendBytes(*ReentrantClient, Second.GetData(), Second.Num()) && PollUntil([&]()
+                {
+                    Source->Update();
+                    MtoUEditorPoseTest::Tick(*World);
+                    return bRequested;
+                }));
+            Display->UnregisterOnBoneTransformsFinalizedDelegate(Handle);
+            TestTrue(TEXT("the old mesh has its exact native graph and tick settings before being replaced"),
+                Display->GetSkeletalMeshAsset() == OldMesh && Display->GetAnimInstance() == Original
+                && Display->GetUpdateAnimationInEditor() && Display->IsComponentTickEnabled()
+                && !Actor->IsPoseDisplayActive());
+
+            bLatentCleanup = true;
+            ADD_LATENT_AUTOMATION_COMMAND(FFunctionLatentCommand(
+                [this, Actor, OldMesh = TWeakObjectPtr<USkeletalMesh>(OldMesh), Source, PreviousActiveSource,
+                    World, ReentrantClient, SocketSubsystem, Deadline = FPlatformTime::Seconds() + 5.0]()
+                {
+                    const FMtoUPreviewReadiness Ready = Actor->GetPreviewReadiness();
+                    const bool bRebuilt = Ready.IsUsable() && Ready.GeneratedPreview != OldMesh.Get()
+                        && Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset() == Ready.GeneratedPreview;
+                    if (!bRebuilt && FPlatformTime::Seconds() < Deadline)
+                    {
+                        return false;
+                    }
+                    TestTrue(TEXT("the callback's Refresh completes without a second user request"), bRebuilt);
+                    ReentrantClient->Close();
+                    SocketSubsystem->DestroySocket(ReentrantClient);
+                    Source->StopListener();
+                    MtoUSetActiveSource(PreviousActiveSource);
+                    World->DestroyWorld(false);
+                    if (GEngine)
+                    {
+                        GEngine->DestroyWorldContext(World);
+                    }
+                    return true;
+                }));
+            return true;
+        }
+    }
+    DestroySocket(ReentrantClient);
     Source->StopListener();
-    LiveLinkClient.RemoveSource(Source);
     if (World)
     {
         World->DestroyWorld(false);
@@ -4845,15 +4849,6 @@ bool FMtoUMayaRefreshPeerTest::RunTest(const FString& Parameters)
     {
         return false;
     }
-    IModularFeatures& Features = IModularFeatures::Get();
-    TestTrue(TEXT("Live Link client feature is available"),
-        Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName));
-    if (!Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName))
-    {
-        return false;
-    }
-    ILiveLinkClient& LiveLinkClient =
-        Features.GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
     // Issue #39 re-review: this host test must not leak its world, source,
     // or Maya process into later tests in the same UE process. The guard
     // covers normal completion and every early return below.
@@ -4873,7 +4868,6 @@ bool FMtoUMayaRefreshPeerTest::RunTest(const FString& Parameters)
         if (PeerSource.IsValid())
         {
             PeerSource->StopListener();
-            LiveLinkClient.RemoveSource(PeerSource.ToSharedRef());
         }
         if (PeerWorld)
         {
@@ -4956,13 +4950,10 @@ bool FMtoUMayaRefreshPeerTest::RunTest(const FString& Parameters)
     SocketSubsystem->DestroySocket(Reservation);
     TestTrue(TEXT("ephemeral listening port is reported"), Port > 0);
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    const FGuid SourceGuid = LiveLinkClient.AddSource(Source);
     PeerSource = Source;
     // The Binding actors end a connection through the active source.
     const TSharedPtr<FMtoULiveLinkSource> PreviousActiveSource = MtoUSetActiveSource(Source);
     ON_SCOPE_EXIT { MtoUSetActiveSource(PreviousActiveSource); };
-    TestTrue(TEXT("Live Link source receives a guid"), SourceGuid.IsValid());
-    const FLiveLinkSubjectKey LiveSubjectKey(SourceGuid, FName(TEXT("MtoU_Character")));
     auto WriteCommand = [&](const FString& Action, int32 Time)
     {
         return FFileHelper::SaveStringToFile(
@@ -4985,19 +4976,12 @@ bool FMtoUMayaRefreshPeerTest::RunTest(const FString& Parameters)
     };
     auto EvaluateRootX = [&](double& OutX)
     {
-        FLiveLinkSubjectFrameData Evaluated;
-        if (!LiveLinkClient.EvaluateFrameFromSource_AnyThread(
-                LiveSubjectKey, ULiveLinkAnimationRole::StaticClass(), Evaluated))
+        FVector Root;
+        if (!MtoUEditorPoseTest::DisplayedRoot(*Source, *Actor, Root))
         {
             return false;
         }
-        const FLiveLinkAnimationFrameData* Animation =
-            Evaluated.FrameData.Cast<FLiveLinkAnimationFrameData>();
-        if (!Animation || !Animation->Transforms.IsValidIndex(0))
-        {
-            return false;
-        }
-        OutX = Animation->Transforms[0].GetTranslation().X;
+        OutX = Root.X;
         return true;
     };
     TestTrue(TEXT("peer fixture is written"),
@@ -5026,7 +5010,7 @@ bool FMtoUMayaRefreshPeerTest::RunTest(const FString& Parameters)
         && FPlatformTime::Seconds() < Deadline && Stage < 5)
     {
         Source->Update();
-        LiveLinkClient.ForceTick();
+        MtoUEditorPoseTest::Tick(*World);
         double RootX = 0.0;
         const bool bEvaluated = EvaluateRootX(RootX);
         TSharedPtr<FJsonObject> ResultObject = ReadResult();
@@ -5069,7 +5053,7 @@ bool FMtoUMayaRefreshPeerTest::RunTest(const FString& Parameters)
                     // The actor's Disconnected status lands on the Update that
                     // drains the ended session, after the refresh itself.
                     Source->Update();
-                    LiveLinkClient.ForceTick();
+                    MtoUEditorPoseTest::Tick(*World);
                     bPeerDisconnected = Actor->GetConnectionState() == EMtoUConnectionState::Disconnected;
                     WriteCommand(TEXT("reconnect"), 0);
                     bReconnectCommanded = true;
@@ -5208,67 +5192,12 @@ bool FMtoUDetailsRefreshClickTest::RunTest(const FString& Parameters)
         Bytes.Append(Payload);
         return Bytes;
     };
-    auto TransformJson = [](const FTransform& Transform)
-    {
-        const FVector Translation = Transform.GetTranslation();
-        const FQuat Rotation = Transform.GetRotation();
-        const FVector Scale = Transform.GetScale3D();
-        return FString::Printf(
-            TEXT("[%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g]"),
-            Translation.X, Translation.Y, Translation.Z,
-            Rotation.X, Rotation.Y, Rotation.Z, Rotation.W,
-            Scale.X, Scale.Y, Scale.Z);
-    };
-    auto BonesJsonFor = [&](const FReferenceSkeleton& Skeleton)
-    {
-        FString Bones;
-        for (int32 Index = 0; Index < Skeleton.GetNum(); ++Index)
-        {
-            if (Index > 0)
-            {
-                Bones += TEXT(",");
-            }
-            Bones += FString::Printf(
-                TEXT("[\"%s\",%d,%s]"),
-                *Skeleton.GetBoneName(Index).ToString(),
-                Skeleton.GetParentIndex(Index),
-                *TransformJson(Skeleton.GetRefBonePose()[Index]));
-        }
-        return Bones;
-    };
-    auto FrameJsonFor = [&](const FReferenceSkeleton& Skeleton, const FVector& RootTranslation)
-    {
-        FString Transforms;
-        for (int32 Index = 0; Index < Skeleton.GetNum(); ++Index)
-        {
-            if (Index > 0)
-            {
-                Transforms += TEXT(",");
-            }
-            FTransform Pose = Skeleton.GetRefBonePose()[Index];
-            if (Index == 0)
-            {
-                Pose.SetTranslation(RootTranslation);
-            }
-            Transforms += TransformJson(Pose);
-        }
-        return FString::Printf(TEXT("{\"type\":\"frame\",\"transforms\":[%s],\"curves\":[]}"), *Transforms);
-    };
     ISocketSubsystem* SocketSubsystem = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
     TestNotNull(TEXT("platform socket subsystem is available"), SocketSubsystem);
     if (!SocketSubsystem)
     {
         return false;
     }
-    IModularFeatures& Features = IModularFeatures::Get();
-    TestTrue(TEXT("Live Link client feature is available"),
-        Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName));
-    if (!Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName))
-    {
-        return false;
-    }
-    ILiveLinkClient& LiveLinkClient =
-        Features.GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
     TSharedPtr<FMtoULiveLinkSource> GuardSource;
     UWorld* GuardWorld = nullptr;
     ON_SCOPE_EXIT
@@ -5276,7 +5205,6 @@ bool FMtoUDetailsRefreshClickTest::RunTest(const FString& Parameters)
         if (GuardSource.IsValid())
         {
             GuardSource->StopListener();
-            LiveLinkClient.RemoveSource(GuardSource.ToSharedRef());
         }
         if (GuardWorld)
         {
@@ -5337,7 +5265,7 @@ bool FMtoUDetailsRefreshClickTest::RunTest(const FString& Parameters)
         FMtoULiveLinkActorDetails::MakeStatusView(Actor).Connection.ToString(),
         FString(TEXT("未连接")));
     const FReferenceSkeleton* TestSkeleton = &Driver->GetRefSkeleton();
-    const FString BonesJson = BonesJsonFor(*TestSkeleton);
+    const FString BonesJson = MtoUEditorPoseTest::BonesJson(*TestSkeleton);
     auto Loopback = [&](uint16 Port)
     {
         TSharedRef<FInternetAddr> Address = SocketSubsystem->CreateInternetAddr();
@@ -5388,13 +5316,10 @@ bool FMtoUDetailsRefreshClickTest::RunTest(const FString& Parameters)
     DestroySocket(Reservation);
     TestTrue(TEXT("ephemeral listening port is reported"), Port > 0);
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    const FGuid SourceGuid = LiveLinkClient.AddSource(Source);
     GuardSource = Source;
     // The Binding actors end a connection through the active source.
     const TSharedPtr<FMtoULiveLinkSource> PreviousActiveSource = MtoUSetActiveSource(Source);
     ON_SCOPE_EXIT { MtoUSetActiveSource(PreviousActiveSource); };
-    TestTrue(TEXT("Live Link source receives a guid"), SourceGuid.IsValid());
-    const FLiveLinkSubjectKey LiveSubjectKey(SourceGuid, FName(TEXT("MtoU_Character")));
     TestTrue(TEXT("source reaches listening state"),
         PollUntil([&]() { return (Source->GetSourceStatus().ToString().Contains(TEXT("Listening on"))
             || Source->GetSourceStatus().ToString().Contains(TEXT("RESTART_CANCELLED"))); }));
@@ -5449,7 +5374,7 @@ bool FMtoUDetailsRefreshClickTest::RunTest(const FString& Parameters)
             return (FSocket*)nullptr;
         }
         Socket->SetNonBlocking(true);
-        const TArray<uint8> Hello = PacketFor(TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD
+        const TArray<uint8> Hello = PacketFor(TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_POSE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD
             ",\"maya_subject_id\":\"editor-automation-subject\",\"host\":\"maya\",\"maya_version\":\"2024\","
             "\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1,\"fps\":24},"
             "\"capabilities\":{\"linkage\":true,\"cache\":true,\"model\":true}}"));
@@ -5461,19 +5386,12 @@ bool FMtoUDetailsRefreshClickTest::RunTest(const FString& Parameters)
     };
     auto EvaluateRootX = [&](double& OutX)
     {
-        FLiveLinkSubjectFrameData Evaluated;
-        if (!LiveLinkClient.EvaluateFrameFromSource_AnyThread(
-                LiveSubjectKey, ULiveLinkAnimationRole::StaticClass(), Evaluated))
+        FVector Root;
+        if (!MtoUEditorPoseTest::DisplayedRoot(*Source, *Actor, Root))
         {
             return false;
         }
-        const FLiveLinkAnimationFrameData* Animation =
-            Evaluated.FrameData.Cast<FLiveLinkAnimationFrameData>();
-        if (!Animation || !Animation->Transforms.IsValidIndex(0))
-        {
-            return false;
-        }
-        OutX = Animation->Transforms[0].GetTranslation().X;
+        OutX = Root.X;
         return true;
     };
     FSocket* AnimClient = ConnectClient();
@@ -5491,13 +5409,15 @@ bool FMtoUDetailsRefreshClickTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("a negotiated session reads as connected"),
         FMtoULiveLinkActorDetails::MakeStatusView(Actor).Connection.ToString(),
         FString(TEXT("已连接\n连接期间 UE 在后台保持更新")));
-    const TArray<uint8> AnimFrame = PacketFor(FrameJsonFor(*TestSkeleton, FVector(11.0, 12.0, 13.0)));
+    const auto Row = MtoUEditorPoseTest::Row(*TestSkeleton, 9, FVector(11.0, 12.0, 13.0));
+    const TArray<uint8> AnimFrame = MtoUPoseTestPackets::Realtime(
+        MtoUEditorPoseTest::Sample(*Source), MakeArrayView(&Row, 1));
     TestTrue(TEXT("animation frame is sent"), AnimClient && SendBytes(*AnimClient, AnimFrame.GetData(), AnimFrame.Num()));
-    TestTrue(TEXT("animation frame reaches Live Link"),
+    TestTrue(TEXT("animation pose reaches the displayed mesh"),
         PollUntil([&]()
         {
             Source->Update();
-            LiveLinkClient.ForceTick();
+            MtoUEditorPoseTest::Tick(*World);
             double RootX = 0.0;
             return EvaluateRootX(RootX) && FMath::IsNearlyEqual(RootX, 11.0, 0.1);
         }));
@@ -5731,7 +5651,7 @@ bool FMtoUCharacterPartsPreviewTest::RunTest(const FString& Parameters)
 // observation below reads the components after the editor advanced them. No
 // command here calls Actor::Tick, TickAnimation, RefreshBoneTransforms, or
 // World::Tick; between a socket send and its observation only the editor main
-// loop (the Live Link client tick that updates the source, plus the natural
+// loop (the listener control ticker and the natural
 // component and actor tick behind the plugin's realtime override) may advance
 // the display. Control-plane steps (negotiation, Details clicks, invalidation)
 // still pump Source->Update for determinism and draw no display conclusion.
@@ -5742,40 +5662,12 @@ const TCHAR* const ComparisonGarmentMorph = TEXT("GarmentFlare");
 const TCHAR* const ComparisonDriverOnlyMorph = TEXT("FaceBlink");
 const TCHAR* const ComparisonPartOnlyMorph = TEXT("HeadSway");
 
-FString ComparisonTransformJson(const FTransform& Transform)
+/** One Model sample in manifest order: garment, Driver-only, and part-only values. */
+TArray<uint8> ComparisonPosePacket(const FMtoULiveLinkSource& Source, const FReferenceSkeleton& Skeleton,
+    const FVector& RootTranslation, float GarmentFlare, float FaceBlink, float HeadSway)
 {
-    const FVector Translation = Transform.GetTranslation();
-    const FQuat Rotation = Transform.GetRotation();
-    const FVector Scale = Transform.GetScale3D();
-    return FString::Printf(
-        TEXT("[%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g]"),
-        Translation.X, Translation.Y, Translation.Z,
-        Rotation.X, Rotation.Y, Rotation.Z, Rotation.W,
-        Scale.X, Scale.Y, Scale.Z);
-}
-
-/** One Model frame in manifest order: garment, Driver-only, and part-only values. */
-FString ComparisonFrameJson(const FReferenceSkeleton& Skeleton,
-    const FVector& RootTranslation, const float GarmentFlare, const float FaceBlink,
-    const float HeadSway)
-{
-    FString Transforms;
-    for (int32 Index = 0; Index < Skeleton.GetNum(); ++Index)
-    {
-        if (Index > 0)
-        {
-            Transforms += TEXT(",");
-        }
-        FTransform Pose = Skeleton.GetRefBonePose()[Index];
-        if (Index == 0)
-        {
-            Pose.SetTranslation(RootTranslation);
-        }
-        Transforms += ComparisonTransformJson(Pose);
-    }
-    return FString::Printf(
-        TEXT("{\"type\":\"frame\",\"transforms\":[%s],\"curves\":[%.17g,%.17g,%.17g]}"),
-        *Transforms, GarmentFlare, FaceBlink, HeadSway);
+    const auto Row = MtoUEditorPoseTest::Row(Skeleton, 12, RootTranslation, {GarmentFlare, FaceBlink, HeadSway});
+    return MtoUPoseTestPackets::Realtime(MtoUEditorPoseTest::Sample(Source), MakeArrayView(&Row, 1));
 }
 
 /**
@@ -5892,13 +5784,13 @@ bool ComparisonReceive(FSocket& Socket, TArray<uint8>& OutPayload,
                 static_cast<int32>(Length));
         }
         Pending.RemoveAt(0, static_cast<int32>(8 + Length), EAllowShrinking::No);
-        if (!ComparisonFromUtf8(OutPayload).Contains(TEXT("\"type\":\"hello_ack\""))) { return true; }
+        return true;
         }
         return false;
     }, Timeout);
 }
 
-FSocket* ComparisonConnect(ISocketSubsystem& SocketSubsystem, const uint16 Port)
+FSocket* ComparisonConnect(ISocketSubsystem& SocketSubsystem, const uint16 Port, FMtoULiveLinkSource& Source)
 {
     TSharedRef<FInternetAddr> Address = SocketSubsystem.CreateInternetAddr();
     bool bValid = false;
@@ -5915,11 +5807,18 @@ FSocket* ComparisonConnect(ISocketSubsystem& SocketSubsystem, const uint16 Port)
         return nullptr;
     }
     Socket->SetNonBlocking(true);
-    const TArray<uint8> Hello = ComparisonPacket(TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD
+    const TArray<uint8> Hello = ComparisonPacket(TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_POSE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD
         ",\"maya_subject_id\":\"editor-comparison-subject\",\"host\":\"maya\",\"maya_version\":\"2024\","
         "\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1,\"fps\":24},"
         "\"capabilities\":{\"linkage\":true,\"cache\":true,\"model\":true}}"));
-    ComparisonSend(*Socket, Hello.GetData(), Hello.Num());
+    TArray<uint8> Reply;
+    if (!ComparisonSend(*Socket, Hello.GetData(), Hello.Num())
+        || !ComparisonReceive(*Socket, Reply, [&Source]() { Source.Update(); })
+        || !ComparisonFromUtf8(Reply).Contains(TEXT("\"type\":\"hello_ack\"")))
+    {
+        SocketSubsystem.DestroySocket(Socket);
+        return nullptr;
+    }
     return Socket;
 }
 
@@ -6097,11 +5996,11 @@ bool FMtoUPreviewComparisonNaturalTickTest::RunTest(const FString& Parameters)
     {
         ISocketSubsystem* SocketSubsystem = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
         Self->TestNotNull(TEXT("platform socket subsystem is available"), SocketSubsystem);
-        IModularFeatures& Features = IModularFeatures::Get();
-        const bool bLiveLinkClient =
-            Features.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName);
-        Self->TestTrue(TEXT("Live Link client feature is available"), bLiveLinkClient);
         UWorld* EditorWorld = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
+        if (EditorWorld && EditorWorld->GetOutermost()->GetName().StartsWith(TEXT("/Engine/")))
+        {
+            EditorWorld = GEditor->NewMap();
+        }
         Self->TestNotNull(TEXT("real editor world is available"), EditorWorld);
         Self->TestTrue(TEXT("real editor world is an editor world"),
             EditorWorld && EditorWorld->WorldType == EWorldType::Editor);
@@ -6148,7 +6047,7 @@ bool FMtoUPreviewComparisonNaturalTickTest::RunTest(const FString& Parameters)
         }
         Self->TestEqual(TEXT("no other placed editor-world binding actor survives collection"),
             ExistingPlacedElsewhere, 0);
-        if (!SocketSubsystem || !bLiveLinkClient || !EditorWorld
+        if (!SocketSubsystem || !EditorWorld
             || EditorWorld->WorldType != EWorldType::Editor || ViewportCount == 0
             || ExistingPlaced != 0 || ExistingPlacedElsewhere != 0)
         {
@@ -6165,8 +6064,6 @@ bool FMtoUPreviewComparisonNaturalTickTest::RunTest(const FString& Parameters)
                     ViewportClient, ViewportClient->IsRealtime()));
             }
         }
-        ILiveLinkClient& LiveLinkClient =
-            Features.GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
 
         UPackage* WorldPackage = CreatePackage(TEXT("/Temp/MtoUComparisonNaturalTickWorld"));
         FMtoUFullCharacterFixtures Fixtures;
@@ -6295,11 +6192,11 @@ bool FMtoUPreviewComparisonNaturalTickTest::RunTest(const FString& Parameters)
             State->bSetupFailed = true;
             return true;
         }
-        Self->TestTrue(TEXT("the editor world drives this actor's component animation"),
+        Self->TestTrue(TEXT("all three Model displays belong to the real editor world"),
             Actor->GetSkeletalMeshComponent()->IsRegistered()
-            && Actor->GetSkeletalMeshComponent()->IsComponentTickEnabled()
-            && Actor->GetSkeletalMeshComponent()->GetUpdateAnimationInEditor()
-            && State->PartComponent->GetUpdateAnimationInEditor());
+            && State->DriverDisplay->IsRegistered() && State->PartComponent->IsRegistered()
+            && Actor->GetSkeletalMeshComponent()->GetWorld() == EditorWorld
+            && State->DriverDisplay->GetWorld() == EditorWorld && State->PartComponent->GetWorld() == EditorWorld);
         State->PreviewMesh = Refresh.GeneratedPreview;
         State->ReadinessState = Refresh.State;
         State->Skeleton = &Refresh.GeneratedPreview->GetRefSkeleton();
@@ -6331,13 +6228,11 @@ bool FMtoUPreviewComparisonNaturalTickTest::RunTest(const FString& Parameters)
         // The Binding actor ends a connection through the active source.
         State->PreviousActiveSource = MtoUSetActiveSource(Source);
         State->bActiveSourceSet = true;
-        const FGuid SourceGuid = LiveLinkClient.AddSource(Source);
-        Self->TestTrue(TEXT("Live Link source receives a guid"), SourceGuid.IsValid());
         Self->TestTrue(TEXT("source reaches listening state"), ComparisonPollUntil(
             [Source]() { return (Source->GetSourceStatus().ToString().Contains(TEXT("Listening on"))
             || Source->GetSourceStatus().ToString().Contains(TEXT("RESTART_CANCELLED"))); }));
 
-        FSocket* Client = ComparisonConnect(*SocketSubsystem, Port);
+        FSocket* Client = ComparisonConnect(*SocketSubsystem, Port, *Source);
         Self->TestNotNull(TEXT("Maya Model client connects"), Client);
         if (!Client)
         {
@@ -6345,18 +6240,7 @@ bool FMtoUPreviewComparisonNaturalTickTest::RunTest(const FString& Parameters)
             return true;
         }
         State->Client = Client;
-        FString BonesJson;
-        for (int32 Index = 0; Index < State->Skeleton->GetNum(); ++Index)
-        {
-            if (Index > 0)
-            {
-                BonesJson += TEXT(",");
-            }
-            BonesJson += FString::Printf(TEXT("[\"%s\",%d,%s]"),
-                *State->Skeleton->GetBoneName(Index).ToString(),
-                State->Skeleton->GetParentIndex(Index),
-                *ComparisonTransformJson(State->Skeleton->GetRefBonePose()[Index]));
-        }
+        const FString BonesJson = MtoUEditorPoseTest::BonesJson(*State->Skeleton);
         const FString Init = FString::Printf(
             TEXT("{\"type\":\"init\",\"revision\":12," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"model\",\"blendshapes_enabled\":true,\"bones\":[%s],\"curves\":[\"%s\",\"%s\",\"%s\"]}"),
             *BonesJson, ComparisonGarmentMorph, ComparisonDriverOnlyMorph,
@@ -6394,9 +6278,9 @@ bool FMtoUPreviewComparisonNaturalTickTest::RunTest(const FString& Parameters)
         {
             return true;
         }
-        const TArray<uint8> Bytes = ComparisonPacket(ComparisonFrameJson(
+        const TArray<uint8> Bytes = ComparisonPosePacket(*State->Source,
             *State->Skeleton, GeneratedPose.Pose, GeneratedPose.GarmentFlare,
-            GeneratedPose.FaceBlink, GeneratedPose.HeadSway));
+            GeneratedPose.FaceBlink, GeneratedPose.HeadSway);
         Self->TestTrue(TEXT("the first Model frame is sent"),
             ComparisonSend(*State->Client, Bytes.GetData(), Bytes.Num()));
         return true;
@@ -6448,8 +6332,11 @@ bool FMtoUPreviewComparisonNaturalTickTest::RunTest(const FString& Parameters)
             && State->DriverDisplay->IsMaterialSectionShown(6, 0)
             && State->PartComponent
             && State->PartComponent->IsMaterialSectionShown(0, 0));
-        Self->TestTrue(TEXT("the actor asks the editor viewport to tick while the original garment is displayed"),
-            Actor->ShouldTickIfViewportsOnly());
+        Self->TestTrue(TEXT("the connected Model session keeps the original garment and part updating"),
+            MtoUGetTimeControlView().bConnected
+            && State->Source->GetLastDisplayedSampleForTest(TEXT("character"))
+            && MtoUEditorPoseTest::UsesMayaPose(*Actor->GetSkeletalMeshComponent())
+            && MtoUEditorPoseTest::UsesMayaPose(*State->PartComponent));
         CheckComparisonInvariants(*Self, *State, TEXT("Details switch to the original garment"));
         return true;
     }));
@@ -6462,9 +6349,9 @@ bool FMtoUPreviewComparisonNaturalTickTest::RunTest(const FString& Parameters)
         {
             return true;
         }
-        const TArray<uint8> Bytes = ComparisonPacket(ComparisonFrameJson(
+        const TArray<uint8> Bytes = ComparisonPosePacket(*State->Source,
             *State->Skeleton, OriginalPose.Pose, OriginalPose.GarmentFlare,
-            OriginalPose.FaceBlink, OriginalPose.HeadSway));
+            OriginalPose.FaceBlink, OriginalPose.HeadSway);
         Self->TestTrue(TEXT("the first original-garment Model frame is sent"),
             ComparisonSend(*State->Client, Bytes.GetData(), Bytes.Num()));
         return true;
@@ -6501,9 +6388,9 @@ bool FMtoUPreviewComparisonNaturalTickTest::RunTest(const FString& Parameters)
         {
             return true;
         }
-        const TArray<uint8> Bytes = ComparisonPacket(ComparisonFrameJson(
+        const TArray<uint8> Bytes = ComparisonPosePacket(*State->Source,
             *State->Skeleton, OriginalPoseAgain.Pose, OriginalPoseAgain.GarmentFlare,
-            OriginalPoseAgain.FaceBlink, OriginalPoseAgain.HeadSway));
+            OriginalPoseAgain.FaceBlink, OriginalPoseAgain.HeadSway);
         Self->TestTrue(TEXT("the second original-garment Model frame is sent"),
             ComparisonSend(*State->Client, Bytes.GetData(), Bytes.Num()));
         return true;
@@ -6565,9 +6452,9 @@ bool FMtoUPreviewComparisonNaturalTickTest::RunTest(const FString& Parameters)
         {
             return true;
         }
-        const TArray<uint8> Bytes = ComparisonPacket(ComparisonFrameJson(
+        const TArray<uint8> Bytes = ComparisonPosePacket(*State->Source,
             *State->Skeleton, RestoredPose.Pose, RestoredPose.GarmentFlare,
-            RestoredPose.FaceBlink, RestoredPose.HeadSway));
+            RestoredPose.FaceBlink, RestoredPose.HeadSway);
         Self->TestTrue(TEXT("the restored Model frame is sent"),
             ComparisonSend(*State->Client, Bytes.GetData(), Bytes.Num()));
         return true;
@@ -6626,8 +6513,7 @@ bool FMtoUPreviewComparisonNaturalTickTest::RunTest(const FString& Parameters)
             && !Actor->GetPreviewReadiness().IsUsable()
             && !Actor->CanCompareGarments()
             && Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset() == nullptr
-            && State->DriverDisplay && State->DriverDisplay->GetSkeletalMeshAsset() == nullptr
-            && !Actor->ShouldTickIfViewportsOnly());
+            && State->DriverDisplay && State->DriverDisplay->GetSkeletalMeshAsset() == nullptr);
         return true;
     }));
 
@@ -6644,12 +6530,6 @@ bool FMtoUPreviewComparisonNaturalTickTest::RunTest(const FString& Parameters)
         if (State->Source.IsValid())
         {
             State->Source->StopListener();
-            if (IModularFeatures::Get().IsModularFeatureAvailable(
-                    ILiveLinkClient::ModularFeatureName))
-            {
-                IModularFeatures::Get().GetModularFeature<ILiveLinkClient>(
-                    ILiveLinkClient::ModularFeatureName).RemoveSource(State->Source.ToSharedRef());
-            }
         }
         Self->TestTrue(TEXT("shutdown releases background update demand"),
             !State->Source.IsValid() || !State->Source->GetTimeControlView().bConnected);
@@ -7481,8 +7361,6 @@ bool FMtoUBackgroundUpdatesTest::RunTest(const FString& Parameters)
     }
     CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
     ISocketSubsystem* Sockets = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
-    ILiveLinkClient& Client = IModularFeatures::Get().GetModularFeature<ILiveLinkClient>(
-        ILiveLinkClient::ModularFeatureName);
     auto Address = Sockets->CreateInternetAddr();
     Address->SetIp(0x7f000001);
     Address->SetPort(0);
@@ -7500,7 +7378,6 @@ bool FMtoUBackgroundUpdatesTest::RunTest(const FString& Parameters)
     Owner.Stop();
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
     const TSharedPtr<FMtoULiveLinkSource> Previous = MtoUSetActiveSource(Source);
-    Client.AddSource(Source);
     UWorld* World = UWorld::CreateWorld(EWorldType::Editor, false);
     FWorldContext& Context = GEngine->CreateNewWorldContext(EWorldType::Editor);
     Context.SetCurrentWorld(World);
@@ -7536,7 +7413,6 @@ bool FMtoUBackgroundUpdatesTest::RunTest(const FString& Parameters)
             Sockets->DestroySocket(Peer);
         }
         Source->StopListener();
-        Client.RemoveSource(Source);
         MtoUSetActiveSource(Previous);
         World->DestroyWorld(false);
         GEngine->DestroyWorldContext(World);
@@ -7555,23 +7431,13 @@ bool FMtoUBackgroundUpdatesTest::RunTest(const FString& Parameters)
     {
         return false;
     }
-    Peer = ComparisonConnect(*Sockets, Port);
+    Peer = ComparisonConnect(*Sockets, Port, *Source);
     if (!TestNotNull(TEXT("Maya socket connects"), Peer) || !Binding->SkeletalMesh)
     {
         return false;
     }
     const FReferenceSkeleton& Skeleton = Binding->SkeletalMesh->GetRefSkeleton();
-    FString Bones;
-    for (int32 Index = 0; Index < Skeleton.GetNum(); ++Index)
-    {
-        if (!Bones.IsEmpty())
-        {
-            Bones += TEXT(",");
-        }
-        Bones += FString::Printf(TEXT("[\"%s\",%d,%s]"),
-            *Skeleton.GetBoneName(Index).ToString(), Skeleton.GetParentIndex(Index),
-            *ComparisonTransformJson(Skeleton.GetRefBonePose()[Index]));
-    }
+    const FString Bones = MtoUEditorPoseTest::BonesJson(Skeleton);
     const TArray<uint8> Init = ComparisonPacket(FString::Printf(
         TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\","
              "\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],"
@@ -7642,24 +7508,19 @@ bool FMtoUBackgroundUpdatesTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("cache entry is sent"), SendCache(TEXT("{\"type\":\"cache_enter\"}")));
     TestTrue(TEXT("cache entry is applied"), WaitCache(EMtoUCacheState::Entered));
     TestTrue(TEXT("cache entry retains background updates"), Source->GetTimeControlView().bConnected);
-    TestTrue(TEXT("cache begin is sent"), SendCache(TEXT(
+    const auto CacheRow = MtoUEditorPoseTest::Row(Skeleton, 9);
+    const auto First = MtoUEditorPoseTest::Sample(*Source, 1.0, 1.0);
+    const int32 PayloadSize = 2 * MtoUPoseTestPackets::CachePayload(First, CacheRow, 1, 0).Num();
+    TestTrue(TEXT("cache begin is sent"), SendCache(FString::Printf(TEXT(
         "{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":9,\"fps\":1,\"start_frame\":1,"
-        "\"end_frame\":2,\"frame_count\":2,\"payload_size\":8192}")));
+        "\"end_frame\":2,\"frame_count\":2,\"payload_size\":%d}"), PayloadSize)));
     TestTrue(TEXT("upload begins"), WaitCache(EMtoUCacheState::Receiving));
     TestTrue(TEXT("cache receiving retains background updates"), Source->GetTimeControlView().bConnected);
-    FString Transforms;
-    for (const FTransform& Transform : Skeleton.GetRefBonePose())
-    {
-        if (!Transforms.IsEmpty())
-        {
-            Transforms += TEXT(",");
-        }
-        Transforms += ComparisonTransformJson(Transform);
-    }
     for (int32 Index = 0; Index < 2; ++Index)
     {
-        TestTrue(TEXT("cached pose is sent"), SendCache(FString::Printf(
-            TEXT("{\"type\":\"cache_frame\",\"index\":%d,\"transforms\":[%s],\"curves\":[]}"), Index, *Transforms)));
+        const auto Sample = MtoUEditorPoseTest::Sample(*Source, Index + 1.0, 1.0);
+        const TArray<uint8> Bytes = MtoUPoseTestPackets::Cache(Sample, CacheRow, 1, Index);
+        TestTrue(TEXT("cached pose is sent"), ComparisonSend(*Peer, Bytes.GetData(), Bytes.Num()));
     }
     TestTrue(TEXT("cache end is sent"), SendCache(TEXT("{\"type\":\"cache_end\"}")));
     TestTrue(TEXT("cache is ready"), WaitCache(EMtoUCacheState::Ready));

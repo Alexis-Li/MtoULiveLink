@@ -12,9 +12,6 @@
 #include "Engine/SkeletalMesh.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
-#include "Features/IModularFeatures.h"
-#include "ILiveLinkClient.h"
-#include "Interfaces/IPluginManager.h"
 
 #define LOCTEXT_NAMESPACE "MtoUSetupCheck"
 
@@ -129,38 +126,28 @@ FMtoUSetupCheckResult MtoUEvaluateSetupChecks(const FMtoUSetupCheckInput& Input)
     {
         Result.Items.Add({Id, Title, Status, State, Step});
     };
-    const FName LiveLinkId(TEXT("LiveLinkPlugin"));
-    const FText LiveLinkTitle = LOCTEXT("LiveLinkTitle", "Live Link 插件与监听");
-    if (!Input.bLiveLinkPluginEnabled)
-    {
-        Add(LiveLinkId, LiveLinkTitle, EStatus::Missing, LOCTEXT("PluginDisabled", "插件未启用"),
-            LOCTEXT("EnablePlugin", "在“编辑 > 插件”中启用 Live Link 和 MtoU_LiveLink，然后重启编辑器。"));
-    }
-    else if (Session.ListenerState == EMtoUListenerState::Failed)
+    const FName ListenerId(TEXT("MtoUListener"));
+    const FText ListenerTitle = LOCTEXT("ListenerTitle", "MtoU 监听");
+    if (Session.ListenerState == EMtoUListenerState::Failed)
     {
         const FMtoUFormattedDiagnostic Error = MtoUFormatDiagnostic(
             {0, TEXT("LISTENER_START_FAILED"), Session.ListenerRawError, {}, EMtoUDiagnosticSeverity::Error, {}});
-        Add(LiveLinkId, LiveLinkTitle, EStatus::Warning, Error.FormatCodeAndTitle(), Error.NextStep);
-    }
-    else if (!Input.bLiveLinkClientAvailable)
-    {
-        Add(LiveLinkId, LiveLinkTitle, EStatus::Missing, LOCTEXT("ClientUnavailable", "Live Link 未就绪"),
-            LOCTEXT("StartClient", "确认 Live Link 和 MtoU_LiveLink 均已启用，然后重启编辑器。"));
+        Add(ListenerId, ListenerTitle, EStatus::Warning, Error.FormatCodeAndTitle(), Error.NextStep);
     }
     else if (Session.bSourceActive && Session.ListenerState == EMtoUListenerState::Listening)
     {
-        Add(LiveLinkId, LiveLinkTitle, EStatus::Ready,
+        Add(ListenerId, ListenerTitle, EStatus::Ready,
             FText::Format(LOCTEXT("ListeningPort", "正在监听端口 {0}"),
                 FText::FromString(FString::FromInt(Session.Port))));
     }
     else if (Session.bSourceActive && Session.ListenerState == EMtoUListenerState::Starting)
     {
-        Add(LiveLinkId, LiveLinkTitle, EStatus::InProgress, LOCTEXT("Starting", "正在启动监听"),
+        Add(ListenerId, ListenerTitle, EStatus::InProgress, LOCTEXT("Starting", "正在启动监听"),
             LOCTEXT("WaitListener", "请等待监听启动。"));
     }
     else
     {
-        Add(LiveLinkId, LiveLinkTitle, EStatus::Missing, LOCTEXT("SourceUnavailable", "MtoU 来源未在监听"),
+        Add(ListenerId, ListenerTitle, EStatus::Missing, LOCTEXT("SourceUnavailable", "MtoU 未在监听"),
             LOCTEXT("StartSource", "确认 MtoU_LiveLink 已启用，然后重启编辑器并检查监听端口。"));
     }
 
@@ -243,10 +230,6 @@ TArray<FMtoULevelBindingEntry> MtoUCollectLevelBindingActors(UWorld* World)
 FMtoUSetupCheckInput MtoUCollectSetupCheckInput(UWorld* World)
 {
     FMtoUSetupCheckInput Input;
-    const TSharedPtr<IPlugin> LiveLink = IPluginManager::Get().FindPlugin(TEXT("LiveLink"));
-    Input.bLiveLinkPluginEnabled = LiveLink && LiveLink->IsEnabled();
-    Input.bLiveLinkClientAvailable =
-        IModularFeatures::Get().IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName);
     Input.Session = MtoUGetPanelSessionView();
     Input.BindingActors = CollectBindings(World, Input.Session);
 

@@ -6,12 +6,11 @@
 #include "MtoUCharacterComposition.h"
 #include "MtoULiveLinkBinding.h"
 #include "MtoULiveLinkSource.h"
+#include "MtoUPoseDisplay.h"
 
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/StaticMesh.h"
-#include "LiveLinkInstance.h"
-#include "MtoUPreviewRemapAsset.h"
 #include "Serialization/CustomVersion.h"
 #include "UObject/UObjectThreadContext.h"
 #if WITH_EDITOR
@@ -55,7 +54,8 @@ void AMtoULiveLinkActor::Tick(float DeltaSeconds)
 
 bool AMtoULiveLinkActor::ShouldTickIfViewportsOnly() const
 {
-    return DisplayTarget == EMtoUDisplayTarget::OriginalGarment;
+    return DisplayTarget == EMtoUDisplayTarget::OriginalGarment
+        && (!PoseDisplayOwner || !PoseDisplayOwner->OwnsPrimaryWriter(*this));
 }
 
 FMtoUCachePlaybackView AMtoULiveLinkActor::GetCachePlaybackView() const
@@ -142,6 +142,7 @@ void AMtoULiveLinkActor::PostLoad()
         SkeletalMeshComponent->SetUsingAbsoluteScale(false);
         SkeletalMeshComponent->SetRelativeTransform_Direct(FTransform::Identity);
         SkeletalMeshComponent->SetupAttachment(CharacterDisplayRoot);
+    SkeletalMeshComponent->SetDisablePostProcessBlueprint(true);
     }
     GeneratedPreviewMesh = nullptr;
     EnterUnrefreshedReadiness(TEXT("Level loaded. Run Refresh Preview."));
@@ -364,6 +365,18 @@ bool AMtoULiveLinkActor::BeginPreviewBuild()
     // commands fail closed from here, without waiting for the worker to
     // close the socket. A rejected reentrant start above never terminates.
     MtoURequestStreamingSessionEnd(*this, EMtoUSessionEndReason::Refresh);
+    if (PoseDisplayOwner)
+    {
+        // Return the original animation instances while they still belong to
+        // the old meshes. The transport closes independently of this rebuild.
+        PoseDisplayOwner->End();
+        if (PoseDisplayOwner)
+        {
+            // A bone-finalization callback can ask for Refresh while the
+            // current display operation still has the meshes on its stack.
+            return false;
+        }
+    }
     ReleaseGeneratedPreview();
     HideDisplay();
     PreviewState = EMtoUPreviewState::Building;
@@ -526,7 +539,6 @@ void AMtoULiveLinkActor::ShowGeneratedPreview(bool bBoneOnlyDiagnostic)
     }
     DisplayTarget = EMtoUDisplayTarget::GeneratedPreview;
     ReapplyDisplayTarget();
-    SkeletalMeshComponent->ClearMorphTargets();
     if (bBoneOnlyDiagnostic)
     {
         SetConnectionState(EMtoUConnectionState::ConnectedBoneOnly);
@@ -649,34 +661,45 @@ void AMtoULiveLinkActor::ReapplyDisplayTarget()
         return;
     }
 
-    DriverMeshComponent->SetLeaderPoseComponent(nullptr);
-    DriverMeshComponent->SetForcedLOD(0);
-    DriverMeshComponent->ShowAllMaterialSections(0);
-    DriverMeshComponent->SetSkeletalMeshAsset(nullptr);
-    DriverMeshComponent->ClearMorphTargets();
-    InheritPrimaryDisplaySettings(*DriverMeshComponent);
-
+    USkeletalMesh* PrimaryMesh = nullptr;
+    USkeletalMesh* FollowerMesh = nullptr;
     switch (DisplayTarget)
     {
     case EMtoUDisplayTarget::Driver:
-        SkeletalMeshComponent->SetSkeletalMeshAsset(Binding ? Binding->SkeletalMesh : nullptr);
+        PrimaryMesh = Binding ? Binding->SkeletalMesh.Get() : nullptr;
         break;
     case EMtoUDisplayTarget::GeneratedPreview:
     case EMtoUDisplayTarget::OriginalGarment:
-        SkeletalMeshComponent->SetSkeletalMeshAsset(GeneratedPreviewMesh);
-        if (Binding && Binding->SkeletalMesh && !DriverGarmentMaterialSlots.IsEmpty())
+        PrimaryMesh = GeneratedPreviewMesh.Get();
+        if (Binding && !DriverGarmentMaterialSlots.IsEmpty())
         {
-            DriverMeshComponent->SetSkeletalMeshAsset(Binding->SkeletalMesh);
-            DriverMeshComponent->SetForcedLOD(1);
-            DriverMeshComponent->SetLeaderPoseComponent(SkeletalMeshComponent);
+            FollowerMesh = Binding->SkeletalMesh.Get();
         }
         break;
     case EMtoUDisplayTarget::Hidden:
     default:
-        SkeletalMeshComponent->SetSkeletalMeshAsset(nullptr);
         break;
     }
-    ConfigureLiveLinkInstance(*SkeletalMeshComponent);
+    if (SkeletalMeshComponent->GetSkeletalMeshAsset() != PrimaryMesh)
+    {
+        SkeletalMeshComponent->SetSkeletalMeshAsset(PrimaryMesh);
+    }
+    if (DriverMeshComponent->GetSkeletalMeshAsset() != FollowerMesh)
+    {
+        DriverMeshComponent->ClearMorphTargets();
+        DriverMeshComponent->SetSkeletalMeshAsset(FollowerMesh);
+    }
+    USkeletalMeshComponent* Leader = FollowerMesh ? SkeletalMeshComponent.Get() : nullptr;
+    if (DriverMeshComponent->LeaderPoseComponent.Get() != Leader)
+    {
+        DriverMeshComponent->SetLeaderPoseComponent(Leader);
+    }
+    const int32 FollowerLOD = FollowerMesh ? 1 : 0;
+    if (DriverMeshComponent->GetForcedLOD() != FollowerLOD)
+    {
+        DriverMeshComponent->SetForcedLOD(FollowerLOD);
+    }
+    InheritPrimaryDisplaySettings(*DriverMeshComponent);
     ApplyGarmentVisibility();
     ApplyCharacterPartDisplay();
 }
@@ -705,7 +728,8 @@ void AMtoULiveLinkActor::ApplyGarmentVisibility()
 
 void AMtoULiveLinkActor::RefreshComparisonPose()
 {
-    if (!SkeletalMeshComponent || !GeneratedPreviewMesh)
+    if (!SkeletalMeshComponent || !GeneratedPreviewMesh
+        || (PoseDisplayOwner && PoseDisplayOwner->OwnsPrimaryWriter(*this)))
     {
         return;
     }
@@ -721,93 +745,6 @@ void AMtoULiveLinkActor::RefreshComparisonPose()
             Part->TickAnimation(0.0f, false);
             Part->RefreshBoneTransforms();
         }
-    }
-}
-
-void AMtoULiveLinkActor::ConfigureLiveLinkInstance(USkeletalMeshComponent& Component)
-{
-    Component.SetDisablePostProcessBlueprint(true);
-    Component.SetUpdateAnimationInEditor(true);
-    Component.SetAnimationMode(EAnimationMode::AnimationBlueprint);
-    Component.SetAnimInstanceClass(ULiveLinkInstance::StaticClass());
-    ApplyLiveLinkSubject(&Component);
-}
-
-void AMtoULiveLinkActor::ApplyLiveLinkSubject(USkeletalMeshComponent* Component) const
-{
-    if (!Component)
-    {
-        return;
-    }
-    if (ULiveLinkInstance* Instance = Cast<ULiveLinkInstance>(Component->GetAnimInstance()))
-    {
-        // Every part evaluates this actor's one object subject, so the whole
-        // composed character poses from the same session and the second object
-        // of a set never reads the primary's values. An actor outside the
-        // negotiated set evaluates nothing, so it never shows another
-        // actor's object.
-        Instance->SetRetargetAsset(UMtoUPreviewRemapAsset::StaticClass());
-        Instance->SetSubject(FLiveLinkSubjectName(LiveLinkSubjectName));
-        Instance->EnableLiveLinkEvaluation(bInLiveLinkSet);
-    }
-}
-
-void AMtoULiveLinkActor::SetLiveLinkSubject(FName Subject)
-{
-    if (Subject.IsNone())
-    {
-        return;
-    }
-    LiveLinkSubjectName = Subject;
-    bInLiveLinkSet = true;
-    ApplyLiveLinkSubject(SkeletalMeshComponent);
-    for (const TObjectPtr<UMtoUCharacterPartComponent>& Part : CharacterPartComponents)
-    {
-        ApplyLiveLinkSubject(Part.Get());
-    }
-}
-
-int32 AMtoULiveLinkActor::RestoreLiveLinkEvaluation()
-{
-    if (!bInLiveLinkSet)
-    {
-        return 0;
-    }
-    int32 Restored = 0;
-    const auto Restore = [this, &Restored](USkeletalMeshComponent* Component)
-    {
-        if (!Component || !Component->GetSkeletalMeshAsset())
-        {
-            return;
-        }
-        ULiveLinkInstance* Instance = Cast<ULiveLinkInstance>(Component->GetAnimInstance());
-        if (!Instance)
-        {
-            ConfigureLiveLinkInstance(*Component);
-            ++Restored;
-        }
-        else if (!Instance->GetEnableLiveLinkEvaluation())
-        {
-            ApplyLiveLinkSubject(Component);
-            ++Restored;
-        }
-    };
-    Restore(SkeletalMeshComponent);
-    for (const TObjectPtr<UMtoUCharacterPartComponent>& Part : CharacterPartComponents)
-    {
-        Restore(Part.Get());
-    }
-    return Restored;
-}
-
-void AMtoULiveLinkActor::ReleaseLiveLinkSubject()
-{
-    bInLiveLinkSet = false;
-    SetDisplayCharacterSpace(EMtoUCharacterSpace::BindingOrigin);
-    ApplyLiveLinkSubject(SkeletalMeshComponent);
-    for (const TObjectPtr<UMtoUCharacterPartComponent>& Part : CharacterPartComponents)
-    {
-        ApplyLiveLinkSubject(Part.Get());
     }
 }
 
@@ -987,34 +924,8 @@ void AMtoULiveLinkActor::ApplyCharacterPartDisplay()
         // Generated Preview both show the whole composed character, while the
         // hidden state leaves no visible attachment behind.
         InheritPrimaryDisplaySettings(*Component);
-        // Disable Post Process evaluation before assigning the mesh. UE may
-        // still initialize its instance; this runs only after PostLoad.
-        Component->SetDisablePostProcessBlueprint(true);
         Component->SetSkeletalMeshAsset(
             DisplayTarget == EMtoUDisplayTarget::Hidden ? nullptr : Component->PartMesh);
-        ConfigureLiveLinkInstance(*Component);
-    }
-}
-
-void AMtoULiveLinkActor::ApplyModelMorphCurves(
-    const TArray<FName>& CurveNames,
-    const TArray<float>& CurveValues)
-{
-    USkeletalMesh* DriverMesh = DriverMeshComponent
-        ? DriverMeshComponent->GetSkeletalMeshAsset()
-        : nullptr;
-    if ((DisplayTarget != EMtoUDisplayTarget::GeneratedPreview
-            && DisplayTarget != EMtoUDisplayTarget::OriginalGarment) || !DriverMesh)
-    {
-        return;
-    }
-    const int32 CurveCount = FMath::Min(CurveNames.Num(), CurveValues.Num());
-    for (int32 Index = 0; Index < CurveCount; ++Index)
-    {
-        if (DriverMesh->FindMorphTarget(CurveNames[Index]))
-        {
-            DriverMeshComponent->SetMorphTarget(CurveNames[Index], CurveValues[Index]);
-        }
     }
 }
 

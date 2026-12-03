@@ -12,7 +12,7 @@ public class MtoULiveLinkEditor : ModuleRules
         PrivateDependencyModuleNames.AddRange(new[]
         {
             "ApplicationCore", "AssetRegistry", "CinematicCamera", "DesktopPlatform", "DynamicMesh", "EditorFramework", "Engine", "GeometryCore", "GeometryFramework",
-            "GeometryScriptingCore", "ImageCore", "InputCore", "Json", "Landscape", "LevelSequence", "LevelSequenceEditor", "LiveLinkAnimationCore", "LiveLinkInterface", "MainFrame", "MeshDescription",
+            "GeometryScriptingCore", "ImageCore", "InputCore", "Json", "Landscape", "LevelSequence", "LevelSequenceEditor", "MainFrame", "MeshDescription",
             "MovieScene", "MovieSceneTracks", "Projects", "PropertyEditor", "RenderCore", "Sequencer", "SkeletalMeshDescription", "Slate", "SlateCore", "Sockets",
             "StaticMeshDescription", "ToolMenus", "TypedElementFramework", "TypedElementRuntime", "UMG", "UniversalObjectLocator", "UnrealEd", "WorkspaceMenuStructure"
         });

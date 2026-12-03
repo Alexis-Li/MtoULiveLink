@@ -9,6 +9,8 @@ restored. It never opens or saves a production scene.
 
     <mayapy> maya_linkage_peer.py --fixture fixture.json --result result.json
 
+Set MTOU_MAYA_SCRIPTS to the packaged scripts directory when testing a release.
+
 Fixture keys: `port`, optional `object_id` (default `character`), `targets`
 (number of applied groups to wait for), `timeout_seconds`, `fps`, optional
 `delay_seconds` (pause before the first answer), `synthetic_bones`.
@@ -19,13 +21,14 @@ Result keys: `ok`, `phase`, `targets`, `groups`, `applied`, `converged`,
 import argparse
 import importlib.util
 import json
+import os
 import sys
 import time
 import traceback
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-SCRIPTS = HERE.parent / "scripts"
+SCRIPTS = Path(os.environ.get("MTOU_MAYA_SCRIPTS", HERE.parent / "scripts")).resolve()
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
@@ -193,7 +196,7 @@ def main():
         result["session_id"] = (session.hello_reply or {}).get("session_id")
         time_before = float(cmds.currentTime(query=True))
         result["time_before"] = time_before
-        host = mtou_link_host.MayaLinkageHost(scene, [object_id], fps)
+        host = mtou_link_host.MayaLinkageHost(scene, [object_id])
 
         class RecordingLinkage(mtou_linkage.LinkageSession):
             def receive(self, reply):

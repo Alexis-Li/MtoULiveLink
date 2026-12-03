@@ -11,6 +11,7 @@ from collections import Counter
 import ctypes
 from ctypes import wintypes
 import hashlib
+from itertools import groupby
 import json
 import math
 import os
@@ -232,9 +233,8 @@ def editor_main():
                         raise RuntimeError("World replacement failed because new_blank_map(False) did not install a different editor World. "
                                            "actor reference retained. Inspect the editor log before retrying in the disposable host.")
                     actor = None
-                elif action == "remove_source":
-                    # An empty preset's public Apply operation removes the
-                    # isolated editor's sources through the regular client.
+                elif action == "clear_live_link_preset":
+                    # This applies to the engine client. MtoU owns its connection.
                     preset = unreal.LiveLinkPreset()
                     if not preset.apply_to_client():
                         raise RuntimeError("Empty Live Link preset failed to apply")
@@ -297,6 +297,23 @@ def required_display_meshes(fixture):
     # Every configured part is enabled by editor_main. Count repeated meshes.
     return Counter(mesh.split(".")[0] for mesh in
                    [fixture["primary_mesh"]] + [part["mesh"] for part in fixture.get("parts", [])])
+
+
+def ready_connection(result):
+    history = result.get("connections", [])
+    state = history[-1] if history else {}
+    if not (state.get("ready") and state.get("open") and state.get("session_id")):
+        raise RuntimeError("Maya did not report an open ready connection")
+    # The Maya driver also records stage and diagnostic changes on the same connection.
+    transitions = sum(1 for _ in groupby(
+        history, lambda row: (row.get("session_id"), row.get("open"), row.get("ready"), row.get("reconnecting"))))
+    return {"session_id": state["session_id"], "transitions": transitions,
+            "attempts": len(result.get("connection_attempts", []))}
+
+
+def check_preset_connection(before, after):
+    if before != after:
+        raise RuntimeError("MtoU connection changed while applying the engine Live Link preset")
 
 
 def check_displays(shown, required_meshes):
@@ -507,7 +524,7 @@ def run(args):
                 raise RuntimeError("Maya driver failed " + str(result.get("errors")))
             for row in result["dialogs"]:
                 allowed = ["BLENDSHAPE_MISMATCH"]
-                if row["stage"] in ("destroy_actor", "close_world", "remove_source", "fatal_protocol", "editor_exit"):
+                if row["stage"] in ("destroy_actor", "close_world", "fatal_protocol", "editor_exit"):
                     allowed.append("INVALID_MESSAGE" if row["stage"] == "fatal_protocol" else "STREAM_INTERRUPTED")
                 code = (row.get("diagnostic") or {}).get("code")
                 if code not in allowed:
@@ -622,7 +639,7 @@ def run(args):
             maya_box.send("stage", name="editor_exit")
             editor_box.send("quit")
         else:
-            for action in ("disconnect", "fatal_protocol", "destroy_actor", "close_world", "peer_exit", "remove_source"):
+            for action in ("disconnect", "fatal_protocol", "destroy_actor", "close_world", "peer_exit"):
                 maya_box.send("stage", name=action)
                 if action == "peer_exit":
                     maya_box.send("quit", allow_exit=True)
@@ -643,14 +660,21 @@ def run(args):
                 recovered = stage(action + "_recovered", False, maya.pid)
                 if recovered["frame_hz"] > max(limits["baseline_max_hz"], baseline["frame_hz"] * limits["recovery_ratio_max"]):
                     raise RuntimeError(action + " failed background cadence recovery")
-                if action == "remove_source":
-                    break
                 if action in ("destroy_actor", "close_world"):
                     editor_box.send("place")
                 maya_box.send("connect")
                 wait_for(lambda: read_json(maya_box.result).get("connected"), "reconnect after " + action)
                 reconnected = stage(action + "_reconnected", True, maya.pid, True)
                 check_connected_cadence(reconnected, reference, baseline, limits)
+            maya_box.send("stage", name="clear_live_link_preset")
+            before_preset = ready_connection(dialogs(maya_box))
+            editor_box.send("clear_live_link_preset")
+            cleared = stage("clear_live_link_preset_connected", True, maya.pid, True)
+            check_connected_cadence(cleared, reference, baseline, limits)
+            oracle("clear_live_link_preset_connected")
+            after_preset = ready_connection(dialogs(maya_box))
+            summary["live_link_preset_connection"] = {"before": before_preset, "after": after_preset}
+            check_preset_connection(before_preset, after_preset)
             editor_box.send("quit")
         summary["editor_exit_code"] = editor.wait(timeout=90)
         if summary["editor_exit_code"] != 0:

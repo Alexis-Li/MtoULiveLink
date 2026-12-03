@@ -478,9 +478,10 @@ playback-segment semantics are in
    attempt's progress, pause, seek, loop, completion or stop, and every later
    outcome carries the same `play_id`.
 5. `cache_clear` with a new `clear_id` releases the cache; Unreal echoes the
-   identities it dropped in `cache_cleared`. Maya resumes realtime frames right
-   after the clear, which precede them on the socket, and samples a new
-   capture or enters linkage only once it received that exact acknowledgement.
+   identities it dropped in `cache_cleared`. Maya waits for the matching
+   acknowledgement before resuming realtime, starting another capture or
+   entering linkage. If the clear cannot be queued or the acknowledgement
+   times out, Maya ends the connection so Unreal releases its cache.
 
 Cache errors are routed by identity like the other outcomes. Only a
 recoverable cache error that belongs to an existing upload or play attempt
