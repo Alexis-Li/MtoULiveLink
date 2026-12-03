@@ -3,6 +3,7 @@
 // Licensed under the GPL with additional terms; see NOTICE.
 #if WITH_DEV_AUTOMATION_TESTS
 #include "MtoUGuiAcceptance.h"
+#include "MtoUCharacterSpaceMenu.h"
 #include "MtoULiveLinkActor.h"
 #include "MtoULiveLinkBinding.h"
 #include "MtoULiveLinkPreview.h"
@@ -231,6 +232,18 @@ private:
         EvidenceDir = Fixture->GetStringField(TEXT("evidence"));
         IFileManager::Get().MakeDirectory(*EvidenceDir, true);
         Fixture->TryGetArrayField(TEXT("details_widths"), DetailsWidths);
+        FString Space;
+        bCheckCharacterSpace = Fixture->TryGetStringField(TEXT("character_space"), Space);
+        if (bCheckCharacterSpace)
+        {
+            if (!FApp::CanEverRender() || (Space != TEXT("level_world") && Space != TEXT("binding_origin")))
+            {
+                Test->AddError(TEXT("Character-space workflows require -RenderOffscreen and level_world or binding_origin"));
+                return false;
+            }
+            InitialSpace = Space == TEXT("binding_origin")
+                ? EMtoUCharacterSpace::BindingOrigin : EMtoUCharacterSpace::LevelWorld;
+        }
         const TSharedPtr<FJsonObject>* ReconnectObject = nullptr;
         if (Fixture->TryGetObjectField(TEXT("reconnect"), ReconnectObject))
         {
@@ -299,31 +312,41 @@ private:
         const int32 First = static_cast<int32>(Range[0]->AsNumber());
         const int32 Last = static_cast<int32>(Range[1]->AsNumber());
         const int32 Seek = static_cast<int32>(Fixture->GetNumberField(TEXT("cache_seek")));
-        Add(TEXT("Maya selects 缓存播放"), 30.0, [this]()
-        {
-            return SendOnce(TEXT("mode"), Field(TEXT("target"), MakeShared<FJsonValueString>(TEXT("cached"))))
-                && PanelField(TEXT("mode")) == TEXT("cached");
-        });
-        Add(TEXT("捕获并上传 a custom range"), 30.0, [this, First, Last]()
-        {
-            return SendOnce(TEXT("capture"), Field(TEXT("range"), MakeShared<FJsonValueArray>(
-                TArray<TSharedPtr<FJsonValue>>{MakeShared<FJsonValueNumber>(First), MakeShared<FJsonValueNumber>(Last)})));
-        });
-        Add(TEXT("Unreal holds the complete cache"), 300.0, [this, First, Last]()
-        {
-            const FMtoUCachePlaybackView Cache = Actor->GetCachePlaybackView();
-            if (Cache.State != EMtoUCacheState::Ready)
-            {
-                return false;
-            }
-            Log(FString::Printf(TEXT("cache ready: source %d-%d, %d frames at %.2f fps; Maya: %s"),
-                Cache.StartFrame, Cache.EndFrame, Cache.FrameCount, Cache.Fps, *MayaPanel()));
-            Test->TestEqual(TEXT("the cache starts at the captured range"), Cache.StartFrame, First);
-            Test->TestEqual(TEXT("the cache ends at the captured range"), Cache.EndFrame, Last);
-            Test->TestEqual(TEXT("the cache holds every captured frame"), Cache.FrameCount, Last - First + 1);
-            return true;
-        });
+        AddCacheCapture(First, Last);
         AddShots(TEXT("cache-ready"));
+        if (bCheckCharacterSpace)
+        {
+            Add(TEXT("pause a playing cache and hold the displayed frame"), 30.0, [this, First]()
+            {
+                if (!bStarted)
+                {
+                    bStarted = Actor->StartCachedPlayback();
+                    return !bStarted && Abort(TEXT("The ready cache could not start for the pause check"));
+                }
+                const FMtoUCachePlaybackView Cache = Actor->GetCachePlaybackView();
+                if (Cache.State == EMtoUCacheState::Playing && Cache.CurrentSourceFrame > First)
+                {
+                    bStarted = false;
+                    return Actor->PauseCachedPlayback() || Abort(TEXT("The running cache could not pause"));
+                }
+                return Cache.State == EMtoUCacheState::Completed
+                    && Abort(TEXT("The cache completed before the pause was observed"));
+            });
+            Add(TEXT("paused cache retains the applied frame across editor ticks"), 30.0, [this]()
+            {
+                const FMtoUCachePlaybackView Cache = Actor->GetCachePlaybackView();
+                if (SettleUntil == 0)
+                {
+                    PausedCacheFrame = Cache.CurrentSourceFrame;
+                }
+                if (!Settled(0.2))
+                {
+                    return false;
+                }
+                Test->TestEqual(TEXT("the paused source frame stays held"), Cache.CurrentSourceFrame, PausedCacheFrame);
+                return Actor->StopCachedPlayback() || Abort(TEXT("The paused cache could not stop"));
+            });
+        }
         Add(TEXT("UE 播放 completes the cache"), 120.0, [this, First, Last]()
         {
             if (!bStarted)
@@ -415,6 +438,10 @@ private:
             Test->TestTrue(TEXT("the comparison keeps the Model session"), Connected());
             return Settled(0.5);
         });
+        if (bCheckCharacterSpace)
+        {
+            AddPoseCheck(TEXT("Model showing original garment"), Fixture->GetNumberField(TEXT("model_frame")) + 1.0);
+        }
         AddShots(TEXT("model-original"));
         Add(TEXT("显示生成服装"), 30.0, [this]()
         {
@@ -423,6 +450,11 @@ private:
                 static_cast<int32>(Actor->GetDisplayTarget()), static_cast<int32>(EMtoUDisplayTarget::GeneratedPreview));
             return Test->TestTrue(TEXT("the comparison keeps the Model session"), Connected());
         });
+
+        if (bCheckCharacterSpace)
+        {
+            AddPoseCheck(TEXT("Model showing restored generated garment"), Fixture->GetNumberField(TEXT("model_frame")));
+        }
 
         // ---- Animation again ------------------------------------------------
         if (Reconnect)
@@ -458,6 +490,10 @@ private:
         }
         AddPoseCheck(TEXT("animation after Model"), Fixture->GetArrayField(TEXT("realtime_frames"))[0]->AsNumber());
         AddShots(TEXT("animation-again"));
+        if (bCheckCharacterSpace)
+        {
+            AddCharacterSpaceSwitch(First, Last, Seek);
+        }
         if (Reconnect)
         {
             AddMayaSceneExit();
@@ -471,6 +507,110 @@ private:
             return !Driver.IsRunning();
         });
         return true;
+    }
+
+    void AddCacheCapture(int32 First, int32 Last)
+    {
+        Add(TEXT("Maya selects 缓存播放"), 30.0, [this]()
+        {
+            return SendOnce(TEXT("mode"), Field(TEXT("target"), MakeShared<FJsonValueString>(TEXT("cached"))))
+                && PanelField(TEXT("mode")) == TEXT("cached");
+        });
+        Add(TEXT("捕获并上传 a custom range"), 30.0, [this, First, Last]()
+        {
+            return SendOnce(TEXT("capture"), Field(TEXT("range"), MakeShared<FJsonValueArray>(
+                TArray<TSharedPtr<FJsonValue>>{MakeShared<FJsonValueNumber>(First), MakeShared<FJsonValueNumber>(Last)})));
+        });
+        Add(TEXT("Unreal holds the complete cache"), 300.0, [this, First, Last]()
+        {
+            const FMtoUCachePlaybackView Cache = Actor->GetCachePlaybackView();
+            if (Cache.State != EMtoUCacheState::Ready)
+            {
+                return false;
+            }
+            Log(FString::Printf(TEXT("cache ready: source %d-%d, %d frames at %.2f fps; Maya: %s"),
+                Cache.StartFrame, Cache.EndFrame, Cache.FrameCount, Cache.Fps, *MayaPanel()));
+            Test->TestEqual(TEXT("the cache starts at the captured range"), Cache.StartFrame, First);
+            Test->TestEqual(TEXT("the cache ends at the captured range"), Cache.EndFrame, Last);
+            Test->TestEqual(TEXT("the cache holds every captured frame"), Cache.FrameCount, Last - First + 1);
+            return true;
+        });
+    }
+
+    void AddCharacterSpaceSwitch(int32 First, int32 Last, int32 Seek)
+    {
+        const EMtoUCharacterSpace Other = InitialSpace == EMtoUCharacterSpace::LevelWorld
+            ? EMtoUCharacterSpace::BindingOrigin : EMtoUCharacterSpace::LevelWorld;
+        AddStage(TEXT("character-space"));
+        AddCacheCapture(First, Last);
+        Add(TEXT("Select the other character space in Details while the old cache is Ready"), 60.0, [this, Other]()
+        {
+            if (SpaceSession == 0)
+            {
+                SpaceSession = MayaSessionId();
+                PreviewBeforeSpaceChange = Actor->GetPreviewReadiness().GeneratedPreview;
+                if (!PreviewBeforeSpaceChange.IsValid() || SpaceSession == 0)
+                {
+                    return Abort(TEXT("Switch requires a live Maya session and its previously generated Preview"));
+                }
+            }
+            const bool bSelected = SpaceMenu.Select(*Actor, Other);
+            LastPoseObservation = SpaceMenu.GetLastObservation();
+            return bSelected;
+        });
+        AddSpaceConnectionCheck(TEXT("space switched"), Other, Seek);
+        AddPoseCheck(TEXT("real time after changing space"), Seek + 1);
+        AddShots(TEXT("character-space-switched"));
+
+        Add(TEXT("Undo the character-space property transaction"), 30.0, [this]()
+        {
+            SpaceSession = MayaSessionId();
+            return GEditor->UndoTransaction()
+                || Abort(TEXT("Unreal could not undo the Details character-space selection"));
+        });
+        AddSpaceConnectionCheck(TEXT("space undone"), InitialSpace, Seek);
+        AddPoseCheck(TEXT("real time after Undo"), Seek + 2);
+        Add(TEXT("Redo the character-space property transaction"), 30.0, [this]()
+        {
+            SpaceSession = MayaSessionId();
+            return GEditor->RedoTransaction()
+                || Abort(TEXT("Unreal could not redo the Details character-space selection"));
+        });
+        AddSpaceConnectionCheck(TEXT("space redone"), Other, Seek);
+        AddPoseCheck(TEXT("real time after Redo"), Seek + 3);
+    }
+
+    void AddSpaceConnectionCheck(const FString& Stage, EMtoUCharacterSpace Space, int32 StaleCacheFrame)
+    {
+        Add(Stage + TEXT(": a new session has an empty cache and keeps the same generated asset"), 120.0,
+            [this, Stage, Space, StaleCacheFrame]()
+        {
+            const int32 NewSession = MayaSessionId();
+            const FMtoULinkageView View = MtoUGetLinkageView();
+            if (!Connected() || NewSession == 0 || NewSession == SpaceSession
+                || View.Identity.SessionId != NewSession || PanelField(TEXT("mode")) != TEXT("realtime"))
+            {
+                return false;
+            }
+            const FMtoUCachePlaybackView Cache = Actor->GetCachePlaybackView();
+            Test->TestTrue(TEXT("Details and the current session display the selected character space"),
+                Actor->GetCharacterSpace() == Space && Actor->GetDisplayedCharacterSpace() == Space);
+            Test->TestEqual(TEXT("The new session contains none of the old cached frames"), Cache.FrameCount, 0);
+            Test->TestFalse(TEXT("The old cache frame can no longer be displayed"), Actor->SeekCachedPlayback(StaleCacheFrame));
+            Test->TestTrue(TEXT("The generated asset survives the space edit and Undo/Redo"),
+                PreviewBeforeSpaceChange.IsValid() && Actor->GetPreviewReadiness().GeneratedPreview == PreviewBeforeSpaceChange.Get());
+            auto Evidence = MakeShared<FJsonObject>();
+            Evidence->SetNumberField(TEXT("old_session_id"), SpaceSession);
+            Evidence->SetNumberField(TEXT("new_session_id"), NewSession);
+            Evidence->SetNumberField(TEXT("cache_frames"), Cache.FrameCount);
+            Evidence->SetStringField(TEXT("space"), UEnum::GetValueAsString(Actor->GetDisplayedCharacterSpace()));
+            if (PreviewBeforeSpaceChange.IsValid())
+            {
+                Evidence->SetStringField(TEXT("generated_preview"), PreviewBeforeSpaceChange->GetPathName());
+            }
+            WriteJsonFile(FPaths::Combine(EvidenceDir, Stage + TEXT(".json")), Evidence);
+            return true;
+        });
     }
 
     bool WriteEditorMarker(const TCHAR* Filename) const
@@ -1000,6 +1140,10 @@ private:
             {TEXT("refresh"), TEXT("STREAM_INTERRUPTED")}};
         Allowed.Add({Reconnect ? TEXT("manual-connect") : TEXT("animation-again"),
             TEXT("BLENDSHAPE_MISMATCH")});
+        if (bCheckCharacterSpace)
+        {
+            Allowed.Add({TEXT("character-space"), TEXT("BLENDSHAPE_MISMATCH")});
+        }
         return Allowed;
     }
 
@@ -1052,7 +1196,8 @@ private:
     {
         const TSharedPtr<FJsonObject> Snapshot = MayaResult->GetObjectField(TEXT("snapshot"));
         USkeletalMeshComponent* Primary = Actor->GetSkeletalMeshComponent();
-        const FTransform Placement = Actor->GetActorTransform();
+        const FTransform Placement = Actor->GetCharacterSpace() == EMtoUCharacterSpace::BindingOrigin
+            ? Actor->GetActorTransform() : FTransform::Identity;
         double MaxWorld = 0.0;
         int32 Bones = 0;
         TMap<FName, FOracleRotation> DisplayedPose;
@@ -1064,7 +1209,7 @@ private:
                 continue;
             }
             const TArray<TSharedPtr<FJsonValue>>& World = Joint.Value->AsObject()->GetArrayField(TEXT("world"));
-            // Common space: Maya (x, y, z) is Unreal (x, z, y), placed by the actor.
+            // Maya (x, y, z) is Unreal (x, z, y); only Binding-origin uses placement.
             const FVector Expected = Placement.TransformPosition(
                 FVector(World[0]->AsNumber(), World[2]->AsNumber(), World[1]->AsNumber()));
             const FVector Shown = Primary->GetSocketLocation(Bone);
@@ -1183,6 +1328,11 @@ private:
         Record->SetNumberField(TEXT("max_morph"), MaxMorph);
         Record->SetNumberField(TEXT("morphs"), Morphs);
         Record->SetObjectField(TEXT("maya_snapshot"), Snapshot);
+        if (bCheckCharacterSpace && Primary)
+        {
+            Record->SetStringField(TEXT("character_space"), UEnum::GetValueAsString(Actor->GetDisplayedCharacterSpace()));
+            Record->SetArrayField(TEXT("component_oracle"), CompareDisplayComponents(*Snapshot, *Primary, Name, WorldTolerance));
+        }
         if (DistinctPose == 1)
         {
             Record->SetNumberField(TEXT("expected_rotation_deg"), ExpectedRotation);
@@ -1203,6 +1353,61 @@ private:
                 MaxMorph < MorphTolerance);
         }
         return true;
+    }
+
+    TArray<TSharedPtr<FJsonValue>> CompareDisplayComponents(const FJsonObject& Snapshot,
+        const USkeletalMeshComponent& Primary, const FString& Stage, double WorldTolerance)
+    {
+        TArray<const USkeletalMeshComponent*> Displays{&Primary};
+        for (const auto& Part : Actor->GetCharacterPartComponents())
+        {
+            Displays.Add(Part.Get());
+        }
+        const EMtoUDisplayTarget Target = Actor->GetDisplayTarget();
+        if (Target == EMtoUDisplayTarget::GeneratedPreview || Target == EMtoUDisplayTarget::OriginalGarment)
+        {
+            Displays.Add(Actor->GetModelFollowerComponent());
+        }
+        TArray<TSharedPtr<FJsonValue>> Rows;
+        const auto Joints = Snapshot.GetObjectField(TEXT("joints"));
+        for (const USkeletalMeshComponent* Display : Displays)
+        {
+            if (!Test->TestTrue(*(Stage + TEXT(": the expected display has its skeletal mesh")),
+                Display && Display->GetSkeletalMeshAsset()))
+            {
+                continue;
+            }
+            auto Row = MakeShared<FJsonObject>();
+            Row->SetStringField(TEXT("component"), Display->GetName());
+            Row->SetStringField(TEXT("asset"), Display->GetSkeletalMeshAsset()->GetPathName());
+            auto Bones = MakeShared<FJsonObject>();
+            double MaxWorld = 0, MaxDegrees = 0;
+            for (const auto& Joint : Joints->Values)
+            {
+                const FName Bone(*Joint.Key);
+                if (Primary.GetBoneIndex(Bone) == INDEX_NONE || Display->GetBoneIndex(Bone) == INDEX_NONE)
+                {
+                    continue;
+                }
+                const FTransform Pose = Display->GetSocketTransform(Bone, RTS_World);
+                const FTransform PrimaryPose = Primary.GetSocketTransform(Bone, RTS_World);
+                MaxWorld = FMath::Max(MaxWorld, FVector::Distance(Pose.GetLocation(), PrimaryPose.GetLocation()));
+                MaxDegrees = FMath::Max(MaxDegrees,
+                    FMath::RadiansToDegrees(Pose.GetRotation().AngularDistance(PrimaryPose.GetRotation())));
+                auto BoneRow = MakeShared<FJsonObject>();
+                BoneRow->SetStringField(TEXT("world_transform"), Pose.ToHumanReadableString());
+                Bones->SetObjectField(Joint.Key, BoneRow);
+            }
+            const FString DisplayStage = Stage + TEXT(" / ") + Display->GetName();
+            Test->TestTrue(*(DisplayStage + TEXT(": reads common display bones")), !Bones->Values.IsEmpty());
+            Test->TestTrue(*(DisplayStage + TEXT(": world positions agree with the primary display")), MaxWorld < WorldTolerance);
+            Test->TestTrue(*(DisplayStage + TEXT(": world rotations agree with the primary display")), MaxDegrees < 0.5);
+            Row->SetNumberField(TEXT("max_position_cm"), MaxWorld);
+            Row->SetNumberField(TEXT("max_rotation_deg"), MaxDegrees);
+            Row->SetObjectField(TEXT("bones"), Bones);
+            Rows.Add(MakeShared<FJsonValueObject>(Row));
+        }
+        return Rows;
     }
 
     /** The Details at the fixture widths and the Maya panel at one stage. */
@@ -1276,13 +1481,24 @@ private:
             return Abort(TEXT("The fixture's unsaved world did not open"));
         }
         FActorSpawnParameters Params;
-        Params.ObjectFlags |= RF_Transient;
-        Actor = World->SpawnActor<AMtoULiveLinkActor>(FVector::ZeroVector, FRotator::ZeroRotator, Params);
+        Params.ObjectFlags |= RF_Transient | RF_Transactional;
+        const FVector Location = bCheckCharacterSpace ? FVector(210, -170, 35) : FVector::ZeroVector;
+        const FRotator Rotation = bCheckCharacterSpace ? FRotator(0, 37, 0) : FRotator::ZeroRotator;
+        Actor = World->SpawnActor<AMtoULiveLinkActor>(Location, Rotation, Params);
         if (!Actor.IsValid())
         {
             return Abort(TEXT("The fixture Binding Actor did not spawn"));
         }
         Actor->SetActorLabel(TEXT("MtoU GUI Workflow (unsaved)"));
+        if (bCheckCharacterSpace)
+        {
+            FProperty* Space = FindFProperty<FProperty>(AMtoULiveLinkActor::StaticClass(), TEXT("CharacterSpace"));
+            if (!Space)
+            {
+                return Abort(TEXT("The Binding Actor has no character-space property"));
+            }
+            *Space->ContainerPtrToValuePtr<EMtoUCharacterSpace>(Actor.Get()) = InitialSpace;
+        }
         Actor->SetBinding(Binding.Get());
         return true;
     }
@@ -1333,6 +1549,12 @@ private:
     bool bStarted = false;
     bool bAborted = false;
     bool bKeepMaya = false;
+    bool bCheckCharacterSpace = false;
+    int32 SpaceSession = 0;
+    int32 PausedCacheFrame = 0;
+    EMtoUCharacterSpace InitialSpace = EMtoUCharacterSpace::LevelWorld;
+    TWeakObjectPtr<USkeletalMesh> PreviewBeforeSpaceChange;
+    MtoUGuiAcceptance::FCharacterSpaceMenu SpaceMenu;
     MtoUGuiAcceptance::FMayaGuiDriver Driver;
     TStrongObjectPtr<UMtoULiveLinkBinding> Binding;
     TWeakObjectPtr<AMtoULiveLinkActor> Actor;

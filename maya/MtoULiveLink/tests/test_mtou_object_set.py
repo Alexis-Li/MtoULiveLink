@@ -7,6 +7,7 @@ group of the whole set and the panel's pairing window and set limits.
 """
 
 import contextlib
+import io
 import pathlib
 import select
 import sys
@@ -18,6 +19,7 @@ SCRIPTS = pathlib.Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+from character_space_fixture import level_world
 from mtou_livelink import config as mtou_config
 from mtou_livelink import controller as mtou_controller
 from mtou_livelink import link_host as mtou_link_host
@@ -98,13 +100,11 @@ GREETING = {
         {"object_id": SECONDARY, "kind": "binding_actor",
          "binding_path": "/Game/Level.Level:PersistentLevel.Sword", "generation": "2"},
     ],
-    "space": {"space_revision": 1,
-              "anchor": {"translation": [0, 0, 0], "rotation": [0, 0, 0, 1],
-                         "scale": [1, 1, 1]}},
+    "space": level_world(),
 }
 
 
-def run_worker(init_messages, replies):
+def run_worker(init_messages, replies, on_send=None):
     """Run one sender worker against scripted Unreal replies; return its status."""
     worker = mtou_session.SenderWorker(
         init_messages, mtou_protocol.make_hello_message("2024", "cm", 1.0, 24.0, maya_subject_id="maya-subject"))
@@ -124,6 +124,8 @@ def run_worker(init_messages, replies):
             return chunk
 
         def send(self, packet):
+            if on_send is not None:
+                on_send(bytes(packet))
             return len(packet)
 
         def close(self):
@@ -138,7 +140,6 @@ def run_worker(init_messages, replies):
         return ([], [], [])
 
     with mock.patch.object(worker, "_connect", return_value=HandshakeSocket()), \
-            mock.patch.object(worker, "_send_initial", return_value=True), \
             mock.patch.object(select, "select", side_effect=selectable):
         worker.run()
     return worker, (observed[0] if observed else worker.status())
@@ -204,10 +205,31 @@ class ProtocolShapeTests(unittest.TestCase):
 
 class SetNegotiationTests(unittest.TestCase):
     def test_the_connection_streams_only_after_every_object_is_ready(self):
+        greeting = dict(GREETING, space=level_world(7))
+        sent = io.BytesIO()
         worker, status = run_worker(
-            init_pair(), [GREETING, ready(CHARACTER), ready(SECONDARY)])
+            init_pair(), [greeting, ready(CHARACTER, space_revision=7),
+                          ready(SECONDARY, space_revision=7)], sent.write)
         self.assertEqual("ready", status[0])
         self.assertEqual(2, len(worker.hello_reply()["targets"]))
+        self.assertEqual(7, worker.space_revision)
+        sent.seek(0)
+        outgoing = types.SimpleNamespace(recv=sent.read)
+        self.assertEqual("hello", mtou_protocol.recv_message(outgoing)["type"])
+        for object_id in (CHARACTER, SECONDARY):
+            packet = mtou_protocol.recv_message(outgoing)
+            self.assertEqual((object_id, 7), (packet["object_id"], packet["space_revision"]))
+
+    def test_a_ready_with_the_wrong_space_revision_ends_the_whole_set(self):
+        greeting = dict(GREETING, space=level_world(7))
+        for first, second in ((1, 7), (7, 1)):
+            with self.subTest(first=first, second=second):
+                _, status = run_worker(
+                    init_pair(), [greeting, ready(CHARACTER, space_revision=first),
+                                  ready(SECONDARY, space_revision=second)])
+                self.assertEqual("error", status[0])
+                self.assertEqual("INVALID_MESSAGE", status[3]["code"])
+                self.assertIn("space_revision", status[3]["details"])
 
     def test_a_refused_second_object_ends_the_whole_set(self):
         error = {"type": "error", "code": "ANCHOR_MISMATCH",
@@ -636,7 +658,7 @@ class PanelObjectTests(unittest.TestCase):
 
     def setUp(self):
         self.cmds = mock.MagicMock()
-        self.cmds.currentUnit.return_value = "film"
+        self.cmds.currentUnit.side_effect = lambda **kwargs: "cm" if kwargs.get("linear") else "film"
         stack = contextlib.ExitStack()
         for module in (mtou_controller, mtou_mayaapi, mtou_scene):
             if hasattr(module, "cmds"):

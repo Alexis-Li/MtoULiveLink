@@ -44,7 +44,31 @@ struct MTOULIVELINK_API FMtoUCharacterPartResolution
     bool bEnabled = true;
     /** Empty while this part is compatible; otherwise the named reason. */
     FString Problem;
+    /** Raw mesh bone indices with positive skin weights in any LOD. */
+    TSet<int32> DirectlyWeightedBones;
 };
+
+/** One enabled mesh's bind evidence, expressed for a mapped composition bone. */
+struct FMtoUWeightedBoneReference
+{
+    int32 BoneIndex = INDEX_NONE;
+    FMatrix ComponentPose = FMatrix::Identity;
+};
+
+/** Independent poses from the source used to import the formal mesh. */
+struct FMtoUStructuralRootImportEvidence
+{
+    TArray<FMatrix> SavedBindPoses;
+    FMatrix DefaultPose = FMatrix::Identity;
+    FMatrix AnimationStart = FMatrix::Identity;
+};
+
+using FMtoUStructuralRootEvidenceReader = bool (*)(TConstArrayView<const USkeletalMesh*> Meshes,
+    double Deadline, FMtoUStructuralRootImportEvidence& OutEvidence);
+
+/** Installs the game-thread-only editor reader and returns the previous reader. */
+MTOULIVELINK_API FMtoUStructuralRootEvidenceReader MtoUSetStructuralRootEvidenceReader(
+    FMtoUStructuralRootEvidenceReader Reader);
 
 /** Stable connection-failure categories a composition refusal reports. */
 struct MTOULIVELINK_API FMtoUCompositionFailures
@@ -97,6 +121,16 @@ struct MTOULIVELINK_API FMtoUCharacterComposition
      * stays in the library and simply drives the meshes that have it.
      */
     void AppendMorphNames(TArray<FName>& InOut) const;
+
+    /**
+     * Collects each display mesh's original component pose for its directly
+     * weighted bones. A positive root weight or incomplete evidence makes the
+     * root ineligible for correction, without affecting composition validity.
+     */
+    bool CollectStructuralRootEvidence(const USkeletalMesh* GeneratedPreview,
+        TArray<FMtoUWeightedBoneReference>& OutEvidence) const;
+
+    bool ReadStructuralRootImportEvidence(double Deadline, FMtoUStructuralRootImportEvidence& OutEvidence) const;
 
     /**
      * The one Primary Driver rule placement needs: a Binding may be placed

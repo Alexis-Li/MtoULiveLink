@@ -4937,7 +4937,8 @@
           "model": true,
           "realtime_metrics": true
         },
-        "maya_subject_id": "maya-subject"
+        "maya_subject_id": "maya-subject",
+        "space_contract": "character_space_v1"
       },
       "expected": {
         "accepted": true,
@@ -4945,10 +4946,11 @@
       }
     },
     {
-      "id": "hello-scene-unit-is-not-centimetres",
+      "id": "hello-metre-scene-is-accepted",
       "operation": "hello",
       "applies_to": [
-        "maya"
+        "maya",
+        "unreal"
       ],
       "payload": {
         "type": "hello",
@@ -4957,7 +4959,139 @@
         "maya_version": "2024",
         "scene": {
           "linear_unit": "m",
+          "unit_scale_cm": 100.0,
+          "fps": 30.0
+        },
+        "capabilities": {
+          "linkage": true,
+          "cache": true,
+          "model": true,
+          "realtime_metrics": true
+        },
+        "maya_subject_id": "maya-subject",
+        "space_contract": "character_space_v1"
+      },
+      "expected": {
+        "accepted": true,
+        "close": false
+      }
+    },
+    {
+      "id": "hello-space-contract-refused-missing",
+      "operation": "hello",
+      "applies_to": [
+        "unreal"
+      ],
+      "payload": {
+        "type": "hello",
+        "version": 12,
+        "host": "maya",
+        "maya_version": "2024",
+        "scene": {
+          "linear_unit": "cm",
           "unit_scale_cm": 1.0,
+          "fps": 30.0
+        },
+        "capabilities": {
+          "linkage": true,
+          "cache": true,
+          "model": true,
+          "realtime_metrics": true
+        },
+        "maya_subject_id": "maya-subject"
+      },
+      "expected": {
+        "accepted": false,
+        "error_code": "INVALID_MESSAGE",
+        "close": true,
+        "keywords": [
+          "space_contract"
+        ]
+      }
+    },
+    {
+      "id": "hello-space-contract-refused-wrong-type",
+      "operation": "hello",
+      "applies_to": [
+        "unreal"
+      ],
+      "payload": {
+        "type": "hello",
+        "version": 12,
+        "host": "maya",
+        "maya_version": "2024",
+        "scene": {
+          "linear_unit": "cm",
+          "unit_scale_cm": 1.0,
+          "fps": 30.0
+        },
+        "capabilities": {
+          "linkage": true,
+          "cache": true,
+          "model": true,
+          "realtime_metrics": true
+        },
+        "maya_subject_id": "maya-subject",
+        "space_contract": 100
+      },
+      "expected": {
+        "accepted": false,
+        "error_code": "INVALID_MESSAGE",
+        "close": true,
+        "keywords": [
+          "space_contract"
+        ]
+      }
+    },
+    {
+      "id": "hello-space-contract-refused-unknown",
+      "operation": "hello",
+      "applies_to": [
+        "unreal"
+      ],
+      "payload": {
+        "type": "hello",
+        "version": 12,
+        "host": "maya",
+        "maya_version": "2024",
+        "scene": {
+          "linear_unit": "cm",
+          "unit_scale_cm": 1.0,
+          "fps": 30.0
+        },
+        "capabilities": {
+          "linkage": true,
+          "cache": true,
+          "model": true,
+          "realtime_metrics": true
+        },
+        "maya_subject_id": "maya-subject",
+        "space_contract": "character_space_v2"
+      },
+      "expected": {
+        "accepted": false,
+        "error_code": "INVALID_MESSAGE",
+        "close": true,
+        "keywords": [
+          "space_contract"
+        ]
+      }
+    },
+    {
+      "id": "hello-scene-unit-scale-is-not-positive",
+      "operation": "hello",
+      "applies_to": [
+        "maya",
+        "unreal"
+      ],
+      "payload": {
+        "type": "hello",
+        "version": 12,
+        "host": "maya",
+        "maya_version": "2024",
+        "scene": {
+          "linear_unit": "m",
+          "unit_scale_cm": 0.0,
           "fps": 30.0
         },
         "capabilities": {
@@ -4965,7 +5099,8 @@
           "cache": true,
           "model": true
         },
-        "maya_subject_id": "maya-subject"
+        "maya_subject_id": "maya-subject",
+        "space_contract": "character_space_v1"
       },
       "expected": {
         "accepted": false,
@@ -4997,7 +5132,8 @@
           "cache": true,
           "model": true
         },
-        "maya_subject_id": "maya-subject"
+        "maya_subject_id": "maya-subject",
+        "space_contract": "character_space_v1"
       },
       "expected": {
         "accepted": false,
@@ -5030,7 +5166,8 @@
           "cache": true,
           "model": true
         },
-        "maya_subject_id": "maya-subject"
+        "maya_subject_id": "maya-subject",
+        "space_contract": "character_space_v1"
       },
       "expected": {
         "accepted": false,
@@ -5066,7 +5203,8 @@
           "realtime_metrics": true
         },
         "plugin_version": "0.0.0-example",
-        "maya_subject_id": "maya-subject"
+        "maya_subject_id": "maya-subject",
+        "space_contract": "character_space_v1"
       },
       "expected": {
         "accepted": true,
@@ -5095,7 +5233,8 @@
           "model": true
         },
         "plugin_version": 7,
-        "maya_subject_id": "maya-subject"
+        "maya_subject_id": "maya-subject",
+        "space_contract": "character_space_v1"
       },
       "expected": {
         "accepted": false,
@@ -5123,19 +5262,19 @@
           "model": true
         },
         "space": {
+          "mode": "level_world",
           "space_revision": 1,
           "anchor": {
-            "translation": [
+            "location_cm": [
               0,
               0,
               0
             ],
-            "rotation": [
-              0,
-              0,
-              0,
-              1
-            ],
+            "rotation_deg": {
+              "roll": 0,
+              "pitch": 0,
+              "yaw": 0
+            },
             "scale": [
               1,
               1,
@@ -5175,19 +5314,19 @@
           "model": true
         },
         "space": {
+          "mode": "level_world",
           "space_revision": 1,
           "anchor": {
-            "translation": [
+            "location_cm": [
               0,
               0,
               0
             ],
-            "rotation": [
-              0,
-              0,
-              0,
-              1
-            ],
+            "rotation_deg": {
+              "roll": 0,
+              "pitch": 0,
+              "yaw": 0
+            },
             "scale": [
               1,
               1,
@@ -5201,6 +5340,487 @@
       "expected": {
         "accepted": true,
         "close": false
+      }
+    },
+    {
+      "id": "hello-ack-binding-origin-with-placement-is-accepted",
+      "operation": "hello_ack",
+      "applies_to": [
+        "maya",
+        "unreal"
+      ],
+      "payload": {
+        "type": "hello_ack",
+        "version": 12,
+        "session_id": 4242,
+        "capabilities": {
+          "linkage": true,
+          "cache": true,
+          "model": true
+        },
+        "space": {
+          "mode": "binding_origin",
+          "space_revision": 7,
+          "anchor": {
+            "location_cm": [
+              42,
+              70,
+              15
+            ],
+            "rotation_deg": {
+              "roll": -3,
+              "pitch": 4,
+              "yaw": 47
+            },
+            "scale": [
+              1.5,
+              2,
+              3
+            ]
+          }
+        },
+        "targets": [],
+        "source_instance_id": "source-instance"
+      },
+      "expected": {
+        "accepted": true,
+        "close": false
+      }
+    },
+    {
+      "id": "hello-ack-character-space-missing",
+      "operation": "hello_ack",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "hello_ack",
+        "version": 12,
+        "session_id": 4242,
+        "capabilities": {
+          "linkage": true,
+          "cache": true,
+          "model": true
+        },
+        "targets": [],
+        "source_instance_id": "source-instance"
+      },
+      "expected": {
+        "accepted": false,
+        "error_code": "INVALID_MESSAGE",
+        "close": true,
+        "keywords": [
+          "space"
+        ]
+      }
+    },
+    {
+      "id": "hello-ack-character-space-old-anchor-without-mode",
+      "operation": "hello_ack",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "hello_ack",
+        "version": 12,
+        "session_id": 4242,
+        "capabilities": {
+          "linkage": true,
+          "cache": true,
+          "model": true
+        },
+        "space": {
+          "space_revision": 1,
+          "anchor": {}
+        },
+        "targets": [],
+        "source_instance_id": "source-instance"
+      },
+      "expected": {
+        "accepted": false,
+        "error_code": "INVALID_MESSAGE",
+        "close": true,
+        "keywords": [
+          "mode"
+        ]
+      }
+    },
+    {
+      "id": "hello-ack-character-space-unknown-mode",
+      "operation": "hello_ack",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "hello_ack",
+        "version": 12,
+        "session_id": 4242,
+        "capabilities": {
+          "linkage": true,
+          "cache": true,
+          "model": true
+        },
+        "space": {
+          "mode": "warp",
+          "space_revision": 1,
+          "anchor": {
+            "location_cm": [
+              0,
+              0,
+              0
+            ],
+            "rotation_deg": {
+              "roll": 0,
+              "pitch": 0,
+              "yaw": 0
+            },
+            "scale": [
+              1,
+              1,
+              1
+            ]
+          }
+        },
+        "targets": [],
+        "source_instance_id": "source-instance"
+      },
+      "expected": {
+        "accepted": false,
+        "error_code": "INVALID_MESSAGE",
+        "close": true,
+        "keywords": [
+          "mode"
+        ]
+      }
+    },
+    {
+      "id": "hello-ack-character-space-invalid-revision",
+      "operation": "hello_ack",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "hello_ack",
+        "version": 12,
+        "session_id": 4242,
+        "capabilities": {
+          "linkage": true,
+          "cache": true,
+          "model": true
+        },
+        "space": {
+          "mode": "level_world",
+          "space_revision": 0,
+          "anchor": {
+            "location_cm": [
+              0,
+              0,
+              0
+            ],
+            "rotation_deg": {
+              "roll": 0,
+              "pitch": 0,
+              "yaw": 0
+            },
+            "scale": [
+              1,
+              1,
+              1
+            ]
+          }
+        },
+        "targets": [],
+        "source_instance_id": "source-instance"
+      },
+      "expected": {
+        "accepted": false,
+        "error_code": "INVALID_MESSAGE",
+        "close": true,
+        "keywords": [
+          "space_revision"
+        ]
+      }
+    },
+    {
+      "id": "hello-ack-character-space-nonintegral-revision",
+      "operation": "hello_ack",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "hello_ack",
+        "version": 12,
+        "session_id": 4242,
+        "capabilities": {
+          "linkage": true,
+          "cache": true,
+          "model": true
+        },
+        "space": {
+          "mode": "level_world",
+          "space_revision": 1.0,
+          "anchor": {
+            "location_cm": [
+              0,
+              0,
+              0
+            ],
+            "rotation_deg": {
+              "roll": 0,
+              "pitch": 0,
+              "yaw": 0
+            },
+            "scale": [
+              1,
+              1,
+              1
+            ]
+          }
+        },
+        "targets": [],
+        "source_instance_id": "source-instance"
+      },
+      "expected": {
+        "accepted": false,
+        "error_code": "INVALID_MESSAGE",
+        "close": true,
+        "keywords": [
+          "space_revision"
+        ]
+      }
+    },
+    {
+      "id": "hello-ack-character-space-large-revision",
+      "operation": "hello_ack",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "hello_ack",
+        "version": 12,
+        "session_id": 4242,
+        "capabilities": {
+          "linkage": true,
+          "cache": true,
+          "model": true
+        },
+        "space": {
+          "mode": "level_world",
+          "space_revision": 2147483648,
+          "anchor": {
+            "location_cm": [
+              0,
+              0,
+              0
+            ],
+            "rotation_deg": {
+              "roll": 0,
+              "pitch": 0,
+              "yaw": 0
+            },
+            "scale": [
+              1,
+              1,
+              1
+            ]
+          }
+        },
+        "targets": [],
+        "source_instance_id": "source-instance"
+      },
+      "expected": {
+        "accepted": false,
+        "error_code": "INVALID_MESSAGE",
+        "close": true,
+        "keywords": [
+          "space_revision"
+        ]
+      }
+    },
+    {
+      "id": "hello-ack-character-space-missing-location-axis",
+      "operation": "hello_ack",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "hello_ack",
+        "version": 12,
+        "session_id": 4242,
+        "capabilities": {
+          "linkage": true,
+          "cache": true,
+          "model": true
+        },
+        "space": {
+          "mode": "level_world",
+          "space_revision": 1,
+          "anchor": {
+            "location_cm": [
+              0,
+              0
+            ],
+            "rotation_deg": {
+              "roll": 0,
+              "pitch": 0,
+              "yaw": 0
+            },
+            "scale": [
+              1,
+              1,
+              1
+            ]
+          }
+        },
+        "targets": [],
+        "source_instance_id": "source-instance"
+      },
+      "expected": {
+        "accepted": false,
+        "error_code": "INVALID_MESSAGE",
+        "close": true,
+        "keywords": [
+          "location_cm"
+        ]
+      }
+    },
+    {
+      "id": "hello-ack-character-space-nonnumber-rotation",
+      "operation": "hello_ack",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "hello_ack",
+        "version": 12,
+        "session_id": 4242,
+        "capabilities": {
+          "linkage": true,
+          "cache": true,
+          "model": true
+        },
+        "space": {
+          "mode": "level_world",
+          "space_revision": 1,
+          "anchor": {
+            "location_cm": [
+              0,
+              0,
+              0
+            ],
+            "rotation_deg": {
+              "roll": 0,
+              "pitch": true,
+              "yaw": 0
+            },
+            "scale": [
+              1,
+              1,
+              1
+            ]
+          }
+        },
+        "targets": [],
+        "source_instance_id": "source-instance"
+      },
+      "expected": {
+        "accepted": false,
+        "error_code": "INVALID_MESSAGE",
+        "close": true,
+        "keywords": [
+          "rotation_deg"
+        ]
+      }
+    },
+    {
+      "id": "hello-ack-character-space-missing-scale",
+      "operation": "hello_ack",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "hello_ack",
+        "version": 12,
+        "session_id": 4242,
+        "capabilities": {
+          "linkage": true,
+          "cache": true,
+          "model": true
+        },
+        "space": {
+          "mode": "level_world",
+          "space_revision": 1,
+          "anchor": {
+            "location_cm": [
+              0,
+              0,
+              0
+            ],
+            "rotation_deg": {
+              "roll": 0,
+              "pitch": 0,
+              "yaw": 0
+            }
+          }
+        },
+        "targets": [],
+        "source_instance_id": "source-instance"
+      },
+      "expected": {
+        "accepted": false,
+        "error_code": "INVALID_MESSAGE",
+        "close": true,
+        "keywords": [
+          "scale"
+        ]
+      }
+    },
+    {
+      "id": "hello-ack-character-space-nonunit-world-transform",
+      "operation": "hello_ack",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "hello_ack",
+        "version": 12,
+        "session_id": 4242,
+        "capabilities": {
+          "linkage": true,
+          "cache": true,
+          "model": true
+        },
+        "space": {
+          "mode": "level_world",
+          "space_revision": 1,
+          "anchor": {
+            "location_cm": [
+              0,
+              0,
+              0
+            ],
+            "rotation_deg": {
+              "roll": 0,
+              "pitch": 0,
+              "yaw": 0
+            },
+            "scale": [
+              1,
+              2,
+              1
+            ]
+          }
+        },
+        "targets": [],
+        "source_instance_id": "source-instance"
+      },
+      "expected": {
+        "accepted": false,
+        "error_code": "INVALID_MESSAGE",
+        "close": true,
+        "keywords": [
+          "identity"
+        ]
       }
     },
     {
@@ -5220,19 +5840,19 @@
           "model": true
         },
         "space": {
+          "mode": "level_world",
           "space_revision": 1,
           "anchor": {
-            "translation": [
+            "location_cm": [
               0,
               0,
               0
             ],
-            "rotation": [
-              0,
-              0,
-              0,
-              1
-            ],
+            "rotation_deg": {
+              "roll": 0,
+              "pitch": 0,
+              "yaw": 0
+            },
             "scale": [
               1,
               1,
@@ -5638,8 +6258,15 @@
             "roll": 3.0,
             "pitch": -4.0,
             "yaw": 37.0
-          }
-        }
+          },
+          "scale": [
+            1.5,
+            2,
+            3
+          ]
+        },
+        "space_mode": "binding_origin",
+        "space_revision": 1
       },
       "expected": {
         "accepted": false,
@@ -5681,12 +6308,67 @@
             "roll": 3.0,
             "pitch": -4.0,
             "yaw": 37.0
-          }
-        }
+          },
+          "scale": [
+            1.5,
+            2,
+            3
+          ]
+        },
+        "space_mode": "binding_origin",
+        "space_revision": 1
       },
       "expected": {
         "accepted": true,
         "close": false
+      },
+      "linkage": {
+        "session_id": 4242,
+        "mode_revision": 4,
+        "set_revision": 1,
+        "space_revision": 1,
+        "active": false
+      }
+    },
+    {
+      "id": "mode-state-linkage-without-space-revision-refused",
+      "operation": "mode_state",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "mode_state",
+        "session_id": 4242,
+        "mode_revision": 5,
+        "mode": "linkage",
+        "control": "unreal",
+        "detail": "Unreal owns the sequence time; Maya follows.",
+        "anchor": {
+          "location_cm": [
+            60.0,
+            40.0,
+            0.0
+          ],
+          "rotation_deg": {
+            "roll": 3.0,
+            "pitch": -4.0,
+            "yaw": 37.0
+          },
+          "scale": [
+            1.5,
+            2,
+            3
+          ]
+        },
+        "space_mode": "binding_origin"
+      },
+      "expected": {
+        "accepted": false,
+        "error_code": "INVALID_MESSAGE",
+        "close": true,
+        "keywords": [
+          "space_revision"
+        ]
       },
       "linkage": {
         "session_id": 4242,
@@ -5708,7 +6390,9 @@
         "mode_revision": 5,
         "mode": "linkage",
         "control": "unreal",
-        "detail": "Unreal owns the sequence time; Maya follows."
+        "detail": "Unreal owns the sequence time; Maya follows.",
+        "space_mode": "binding_origin",
+        "space_revision": 1
       },
       "expected": {
         "accepted": false,
@@ -7715,7 +8399,8 @@
           "cache": true,
           "model": true
         },
-        "plugin_version": "0.0.0-example"
+        "plugin_version": "0.0.0-example",
+        "space_contract": "character_space_v1"
       },
       "expected": {
         "accepted": false,
@@ -7749,7 +8434,8 @@
           "model": true
         },
         "plugin_version": "0.0.0-example",
-        "maya_subject_id": ""
+        "maya_subject_id": "",
+        "space_contract": "character_space_v1"
       },
       "expected": {
         "accepted": false,
@@ -7783,7 +8469,8 @@
           "model": true
         },
         "plugin_version": "0.0.0-example",
-        "maya_subject_id": 7
+        "maya_subject_id": 7,
+        "space_contract": "character_space_v1"
       },
       "expected": {
         "accepted": false,
@@ -7810,19 +8497,19 @@
           "model": true
         },
         "space": {
+          "mode": "level_world",
           "space_revision": 1,
           "anchor": {
-            "translation": [
+            "location_cm": [
               0,
               0,
               0
             ],
-            "rotation": [
-              0,
-              0,
-              0,
-              1
-            ],
+            "rotation_deg": {
+              "roll": 0,
+              "pitch": 0,
+              "yaw": 0
+            },
             "scale": [
               1,
               1,
@@ -7857,19 +8544,19 @@
           "model": true
         },
         "space": {
+          "mode": "level_world",
           "space_revision": 1,
           "anchor": {
-            "translation": [
+            "location_cm": [
               0,
               0,
               0
             ],
-            "rotation": [
-              0,
-              0,
-              0,
-              1
-            ],
+            "rotation_deg": {
+              "roll": 0,
+              "pitch": 0,
+              "yaw": 0
+            },
             "scale": [
               1,
               1,
@@ -7905,19 +8592,19 @@
           "model": true
         },
         "space": {
+          "mode": "level_world",
           "space_revision": 1,
           "anchor": {
-            "translation": [
+            "location_cm": [
               0,
               0,
               0
             ],
-            "rotation": [
-              0,
-              0,
-              0,
-              1
-            ],
+            "rotation_deg": {
+              "roll": 0,
+              "pitch": 0,
+              "yaw": 0
+            },
             "scale": [
               1,
               1,
@@ -8060,7 +8747,8 @@
         },
         "plugin_version": "0.0.0-example",
         "maya_subject_id": "maya-subject",
-        "restart_token": "one-use-permit"
+        "restart_token": "one-use-permit",
+        "space_contract": "character_space_v1"
       },
       "expected": {
         "accepted": true,
@@ -8091,7 +8779,8 @@
         },
         "plugin_version": "0.0.0-example",
         "maya_subject_id": "maya-subject",
-        "restart_token": ""
+        "restart_token": "",
+        "space_contract": "character_space_v1"
       },
       "expected": {
         "accepted": false,
@@ -8126,7 +8815,8 @@
         },
         "plugin_version": "0.0.0-example",
         "maya_subject_id": "maya-subject",
-        "restart_token": false
+        "restart_token": false,
+        "space_contract": "character_space_v1"
       },
       "expected": {
         "accepted": false,
@@ -8219,19 +8909,19 @@
           "model": true
         },
         "space": {
+          "mode": "level_world",
           "space_revision": 1,
           "anchor": {
-            "translation": [
+            "location_cm": [
               0,
               0,
               0
             ],
-            "rotation": [
-              0,
-              0,
-              0,
-              1
-            ],
+            "rotation_deg": {
+              "roll": 0,
+              "pitch": 0,
+              "yaw": 0
+            },
             "scale": [
               1,
               1,
@@ -8280,19 +8970,19 @@
           "model": true
         },
         "space": {
+          "mode": "level_world",
           "space_revision": 1,
           "anchor": {
-            "translation": [
+            "location_cm": [
               0,
               0,
               0
             ],
-            "rotation": [
-              0,
-              0,
-              0,
-              1
-            ],
+            "rotation_deg": {
+              "roll": 0,
+              "pitch": 0,
+              "yaw": 0
+            },
             "scale": [
               1,
               1,
@@ -10196,7 +10886,8 @@
           "cache": true,
           "model": true
         },
-        "maya_subject_id": "maya-subject"
+        "maya_subject_id": "maya-subject",
+        "space_contract": "character_space_v1"
       },
       "expected": {
         "accepted": true,
@@ -10226,7 +10917,8 @@
           "model": true,
           "realtime_metrics": false
         },
-        "maya_subject_id": "maya-subject"
+        "maya_subject_id": "maya-subject",
+        "space_contract": "character_space_v1"
       },
       "expected": {
         "accepted": true,
@@ -10255,7 +10947,8 @@
           "model": true,
           "realtime_metrics": 1
         },
-        "maya_subject_id": "maya-subject"
+        "maya_subject_id": "maya-subject",
+        "space_contract": "character_space_v1"
       },
       "expected": {
         "accepted": false,
@@ -10284,19 +10977,19 @@
           "realtime_metrics": true
         },
         "space": {
+          "mode": "level_world",
           "space_revision": 1,
           "anchor": {
-            "translation": [
+            "location_cm": [
               0,
               0,
               0
             ],
-            "rotation": [
-              0,
-              0,
-              0,
-              1
-            ],
+            "rotation_deg": {
+              "roll": 0,
+              "pitch": 0,
+              "yaw": 0
+            },
             "scale": [
               1,
               1,
@@ -10338,19 +11031,19 @@
           "realtime_metrics": true
         },
         "space": {
+          "mode": "level_world",
           "space_revision": 1,
           "anchor": {
-            "translation": [
+            "location_cm": [
               0,
               0,
               0
             ],
-            "rotation": [
-              0,
-              0,
-              0,
-              1
-            ],
+            "rotation_deg": {
+              "roll": 0,
+              "pitch": 0,
+              "yaw": 0
+            },
             "scale": [
               1,
               1,
@@ -10396,19 +11089,19 @@
           "realtime_metrics": true
         },
         "space": {
+          "mode": "level_world",
           "space_revision": 1,
           "anchor": {
-            "translation": [
+            "location_cm": [
               0,
               0,
               0
             ],
-            "rotation": [
-              0,
-              0,
-              0,
-              1
-            ],
+            "rotation_deg": {
+              "roll": 0,
+              "pitch": 0,
+              "yaw": 0
+            },
             "scale": [
               1,
               1,
@@ -10456,19 +11149,19 @@
           "realtime_metrics": "true"
         },
         "space": {
+          "mode": "level_world",
           "space_revision": 1,
           "anchor": {
-            "translation": [
+            "location_cm": [
               0,
               0,
               0
             ],
-            "rotation": [
-              0,
-              0,
-              0,
-              1
-            ],
+            "rotation_deg": {
+              "roll": 0,
+              "pitch": 0,
+              "yaw": 0
+            },
             "scale": [
               1,
               1,

@@ -4297,7 +4297,7 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
             return (FSocket*)nullptr;
         }
         Socket->SetNonBlocking(true);
-        const TArray<uint8> Hello = PacketFor(TEXT("{\"type\":\"hello\"," MTOU_PROTOCOL_VERSION_FIELD
+        const TArray<uint8> Hello = PacketFor(TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD
             ",\"maya_subject_id\":\"editor-automation-subject\",\"host\":\"maya\",\"maya_version\":\"2024\","
             "\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1,\"fps\":24},"
             "\"capabilities\":{\"linkage\":true,\"cache\":true,\"model\":true}}"));
@@ -5449,7 +5449,7 @@ bool FMtoUDetailsRefreshClickTest::RunTest(const FString& Parameters)
             return (FSocket*)nullptr;
         }
         Socket->SetNonBlocking(true);
-        const TArray<uint8> Hello = PacketFor(TEXT("{\"type\":\"hello\"," MTOU_PROTOCOL_VERSION_FIELD
+        const TArray<uint8> Hello = PacketFor(TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD
             ",\"maya_subject_id\":\"editor-automation-subject\",\"host\":\"maya\",\"maya_version\":\"2024\","
             "\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1,\"fps\":24},"
             "\"capabilities\":{\"linkage\":true,\"cache\":true,\"model\":true}}"));
@@ -5915,7 +5915,7 @@ FSocket* ComparisonConnect(ISocketSubsystem& SocketSubsystem, const uint16 Port)
         return nullptr;
     }
     Socket->SetNonBlocking(true);
-    const TArray<uint8> Hello = ComparisonPacket(TEXT("{\"type\":\"hello\"," MTOU_PROTOCOL_VERSION_FIELD
+    const TArray<uint8> Hello = ComparisonPacket(TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD
         ",\"maya_subject_id\":\"editor-comparison-subject\",\"host\":\"maya\",\"maya_version\":\"2024\","
         "\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1,\"fps\":24},"
         "\"capabilities\":{\"linkage\":true,\"cache\":true,\"model\":true}}"));

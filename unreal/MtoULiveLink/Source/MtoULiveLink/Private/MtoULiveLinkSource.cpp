@@ -39,6 +39,7 @@ const FName MtoULinkageGenerationKey(TEXT("MtoU.LinkageGeneration"));
 // Generations are game-thread-only and do not repeat across reconnects or sources.
 uint64 GNextRealtimeGeneration = 0;
 constexpr double RealtimeRateWindowSeconds = 1.0;
+constexpr double StructuralRootEvidenceBudgetSeconds = 1.5;
 
 void TrimRealtimeRateWindow(TRingBuffer<double>& Timestamps, double Now)
 {
@@ -135,18 +136,6 @@ bool SendPacket(
     }
     if (bTimedOut) { *bTimedOut = Offset < Packet.Num() && FPlatformTime::Seconds() >= SendDeadline; }
     return Offset == Packet.Num();
-}
-
-bool IsPlacedEditorActor(const AMtoULiveLinkActor& Actor)
-{
-    if (Actor.HasAnyFlags(RF_ClassDefaultObject) || !IsValid(&Actor))
-    {
-        return false;
-    }
-    const UWorld* World = Actor.GetWorld();
-    // PIE is not supported for this release: duplicated PIE-world actors are
-    // excluded so entering PIE can never present a second streaming target.
-    return World && World->WorldType == EWorldType::Editor;
 }
 
 TWeakPtr<FMtoULiveLinkSource> GActiveSource;
@@ -968,6 +957,36 @@ void FMtoULiveLinkSource::RequestStreamingSessionEnd(const AMtoULiveLinkActor& R
     RequestSessionEndOnGameThread(Target, Reason);
 }
 
+void FMtoULiveLinkSource::NotifyCharacterSpaceChanged(const AMtoULiveLinkActor& Actor)
+{
+    check(IsInGameThread());
+    if (GreetedSession != 0 && GreetedSession == static_cast<uint64>(LinkageSession.GetSessionId())
+        && !ProtectedSubjects.IsEmpty() && ProtectedSubjects[0].Actor.Get() == &Actor
+        && LinkageSession.GetCharacterSpace().Mode != Actor.GetCharacterSpace())
+    {
+        RequestStreamingSessionEnd(Actor, EMtoUSessionEndReason::InputChanged);
+    }
+}
+
+EMtoUCharacterSpace FMtoULiveLinkSource::GetDisplayedCharacterSpace(const AMtoULiveLinkActor& Actor) const
+{
+    const FMtoULinkagePairing* Secondary = LinkageSession.FindPairing(FMtoUObjectIds::Secondary);
+    if (Secondary && Secondary->Actor.Get() == &Actor)
+    {
+        if (LinkageSession.GetSessionId() != 0
+            && GreetedSession == static_cast<uint64>(LinkageSession.GetSessionId()))
+        {
+            return LinkageSession.GetCharacterSpace().Mode;
+        }
+        const FMtoULinkagePairing* Primary = LinkageSession.FindPairing(FMtoUObjectIds::Character);
+        if (Primary && Primary->Actor.IsValid())
+        {
+            return Primary->Actor->GetCharacterSpace();
+        }
+    }
+    return Actor.GetCharacterSpace();
+}
+
 bool FMtoULiveLinkSource::HandleProtectedRestartEndRequest(
     EMtoUSessionEndReason Reason, bool bPinnedParticipant)
 {
@@ -1138,7 +1157,6 @@ void FMtoULiveLinkSource::EndStreamingSessionOnGameThread(uint64 SessionId, bool
         ParticipatingActors.Reset();
         SetObjects.Reset();
         NegotiatedSetRevision = 0;
-        NegotiatedSpaceRevision = 1;
     }
 
     // Every borrowed writer is restored per resource and the linkage state
@@ -2319,6 +2337,16 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
         StopRestart(TEXT("SUBJECT_CHANGED"), TEXT("The greeted target instance changed before init."));
         return false;
     }
+    const FMtoUCharacterSpace& CharacterSpace = LinkageSession.GetCharacterSpace();
+    if (Message.SpaceRevision != CharacterSpace.Revision)
+    {
+        EnqueueErrorOnGameThread(TEXT("INVALID_MESSAGE"),
+            TEXT("Init must repeat the space revision declared by Unreal in hello_ack."),
+            FString::Printf(TEXT("init space revision %d, accepted %d"),
+                Message.SpaceRevision, CharacterSpace.Revision));
+        return false;
+    }
+
     const bool bPrimary = Message.ObjectId == FMtoUObjectIds::Character;
     if (bPrimary)
     {
@@ -2333,13 +2361,13 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
         PendingApplication.Reset();
         RestoreGeneration.Reset();
         SetObjects = Message.SetObjects;
+        StructuralRootEvidenceDeadline = FPlatformTime::Seconds() + StructuralRootEvidenceBudgetSeconds;
     }
     else if (SessionObjects.IsEmpty()
         || Message.SetObjects != SetObjects
         || !SetObjects.IsValidIndex(SessionObjects.Num())
         || SetObjects[SessionObjects.Num()] != Message.ObjectId
-        || Message.SetRevision != NegotiatedSetRevision
-        || Message.SpaceRevision != NegotiatedSpaceRevision)
+        || Message.SetRevision != NegotiatedSetRevision)
     {
         EnqueueErrorOnGameThread(
             TEXT("INVALID_MESSAGE"),
@@ -2350,82 +2378,23 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
         return false;
     }
 
-    // The v9 workflows (realtime, cached playback, Model) stream into the one
-    // placed Binding actor without a linkage pairing; the pairing is the
-    // consent to take over the actor's sequence writers and is required at the
-    // linkage entry instead. Several placed actors, or a second object, need
-    // the pairing to say which actor serves which object.
+    // Hello chose the actual primary and protected the paired targets. A
+    // single unpaired actor can preview, but an object set needs both pairings.
     const FMtoULinkagePairing* Pairing = LinkageSession.FindPairing(Message.ObjectId);
-    TArray<AMtoULiveLinkActor*> Actors;
-    // ponytail: one editor-world object scan per object; add actor registration only if profiling shows this scan matters.
-    for (TObjectIterator<AMtoULiveLinkActor> It; It; ++It)
-    {
-        if (IsPlacedEditorActor(**It))
-        {
-            Actors.Add(*It);
-        }
-    }
-    Actors.Sort([](const AMtoULiveLinkActor& Left, const AMtoULiveLinkActor& Right)
-    {
-        return Left.GetPathName() < Right.GetPathName();
-    });
-
-    if (Actors.IsEmpty())
-    {
-        EnqueueErrorOnGameThread(
-            TEXT("NO_BINDING_ACTOR"),
-            TEXT("Place an MtoU_LiveLink binding actor in the Editor world before connecting. PIE is not supported."));
-        return false;
-    }
-    AMtoULiveLinkActor* Actor = nullptr;
-    if (Pairing)
-    {
-        // The paired target must be a placed Binding actor this session can
-        // stream into; a pairing that points anywhere else is not consent.
-        Actor = Pairing->Actor.Get();
-        if (!Actor || !Actors.Contains(Actor))
-        {
-            EnqueueErrorOnGameThread(
-                TEXT("PAIRING_REQUIRED"),
-                TEXT("Pair this actor's Binding with the Maya object before connecting."),
-                FString::Printf(
-                    TEXT("Maya object '%s' is paired with %s, which is not a placed Binding actor."),
-                    *Message.ObjectId,
-                    Pairing->BindingPath.IsEmpty() ? TEXT("another target") : *Pairing->BindingPath));
-            return false;
-        }
-    }
-    else if (!bPrimary || SetObjects.Num() > 1)
+    const FProtectedSubject* Pinned = ProtectedSubjects.FindByPredicate(
+        [&Message](const FProtectedSubject& Subject) { return Subject.ObjectId == Message.ObjectId; });
+    if ((!bPrimary || SetObjects.Num() > 1) && (!Pairing || !Pinned))
     {
         EnqueueErrorOnGameThread(
             TEXT("PAIRING_REQUIRED"),
             TEXT("Pair both Binding actors with their Maya objects before connecting the set."),
             FString::Printf(
-                TEXT("Maya object '%s' has no paired Binding actor; a set of %d objects needs a pairing for each."),
+                TEXT("Maya object '%s' has no valid paired Binding actor; a set of %d objects needs a pairing for each."),
                 *Message.ObjectId, SetObjects.Num()));
         return false;
     }
-    else if (Actors.Num() > 1)
-    {
-        TArray<FString> Names;
-        Names.Reserve(Actors.Num());
-        for (const AMtoULiveLinkActor* Candidate : Actors)
-        {
-            Names.Add(Candidate->GetPathName());
-        }
-        EnqueueErrorOnGameThread(
-            TEXT("MULTIPLE_BINDING_ACTORS"),
-            TEXT("Exactly one MtoU_LiveLink binding actor is required."),
-            FString::Printf(TEXT("Found %d actors:\n%s"), Actors.Num(), *FString::Join(Names, TEXT("\n"))));
-        return false;
-    }
-    else
-    {
-        Actor = Actors[0];
-    }
-    const FProtectedSubject* Pinned = ProtectedSubjects.FindByPredicate(
-        [&Message](const FProtectedSubject& Subject) { return Subject.ObjectId == Message.ObjectId; });
-    if (!Pinned || Pinned->Actor.Get() != Actor)
+    AMtoULiveLinkActor* Actor = Pinned ? Pinned->Actor.Get() : nullptr;
+    if (!Actor)
     {
         EnqueueErrorOnGameThread(TEXT("SUBJECT_CHANGED"), TEXT("The target is not the greeted instance."));
         return false;
@@ -2441,27 +2410,33 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
                 FString::Printf(TEXT("%s already serves the primary character."), *Actor->GetName()));
             return false;
         }
-        // Every object of a set is published in the primary's anchor, so the
-        // second target must stand at the same placement; its own offset
-        // would otherwise move the object a second time.
         FString Difference;
-        if (PrimaryActor
+        if (CharacterSpace.Mode == EMtoUCharacterSpace::BindingOrigin && PrimaryActor
             && !MtoUSharesAnchor(PrimaryActor->GetActorTransform(), Actor->GetActorTransform(), Difference))
         {
             const FString Details = FString::Printf(
-                TEXT("%s stands %s %s; the targets of one set share one placement."),
+                TEXT("%s stands %s %s; align the two targets or choose Level World."),
                 *Actor->GetName(), *Difference, *PrimaryActor->GetName());
             Actor->SetConnectionState(EMtoUConnectionState::Error, Details, TEXT("ANCHOR_MISMATCH"));
             EnqueueErrorOnGameThread(
                 TEXT("ANCHOR_MISMATCH"),
-                TEXT("The second object's Binding actor does not share the primary placement."),
+                TEXT("Binding Origin requires the second Binding actor to share the primary placement."),
                 Details);
             return false;
         }
     }
 
     ParticipatingActors.Add(Actor);
-    Actor->SetConnectionState(EMtoUConnectionState::Validating);
+    bool bAutomaticNegotiation = false;
+    {
+        FScopeLock Lock(&RestartMutex);
+        bAutomaticNegotiation = Restart.Phase == FMtoURestartOperation::EPhase::Reconnecting
+            && Restart.ActiveSession == SessionId;
+    }
+    if (!bAutomaticNegotiation)
+    {
+        Actor->SetConnectionState(EMtoUConnectionState::Validating);
+    }
 
     // One user-facing text for every invalid-Binding refusal.
     const TCHAR* const InvalidBindingMessage =
@@ -2657,12 +2632,8 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
     Object.NegotiatedRevision = Message.Revision;
     if (bPrimary)
     {
-        // The identity of this session: the object set, its revision and
-        // the common space every later group or mode message must repeat.
         NegotiatedSetRevision = Message.SetRevision;
-        NegotiatedSpaceRevision = Message.SpaceRevision;
-        LinkageSession.NegotiateIdentity(
-            Message.ObjectId, NegotiatedSetRevision, NegotiatedSpaceRevision);
+        LinkageSession.NegotiateIdentity(Message.ObjectId, NegotiatedSetRevision);
         CacheSession.BeginSession(
             {Object.ExpectedBoneCount, Object.ExpectedCurveCount, Object.NegotiatedRevision});
     }
@@ -2683,6 +2654,19 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
     {
         Object.SourceBindLocalPose.Add(Message.SourceBindLocalPose[Object.SourceBoneIndices[Index]]);
         Object.BoneParents.Add(Required.GetParentIndex(Index));
+    }
+    if (CharacterSpace.Mode == EMtoUCharacterSpace::LevelWorld)
+    {
+        TArray<FMtoUWeightedBoneReference> Evidence;
+        if (Composition.CollectStructuralRootEvidence(bModelWorkflow ? Mesh : nullptr, Evidence))
+        {
+            Object.StructuralRootCorrection = FMtoUProtocol::FindStructuralRootCorrection(
+                Object.SourceBindLocalPose, Object.TargetRefLocalPose[0], Object.BoneParents, Evidence,
+                [this, &Composition](FMtoUStructuralRootImportEvidence& Import)
+                {
+                    return Composition.ReadStructuralRootImportEvidence(StructuralRootEvidenceDeadline, Import);
+                });
+        }
     }
     // A bone-only session streams no Morph values at all. StaticData, the
     // ready reply, and the per-frame accepted indices must all agree on the
@@ -2708,16 +2692,6 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
     for (const FMtoUDescriptionBone& Bone : Target.Bones)
     {
         Object.TargetBoneNames.Add(Bone.Name);
-    }
-    // Every display of this actor evaluates this object's own subject.
-    Actor->SetLiveLinkSubject(Object.SubjectKey.SubjectName);
-    if (bModelWorkflow)
-    {
-        Actor->ShowGeneratedPreview(bBoneOnlySession);
-    }
-    else
-    {
-        Actor->ShowDriverMesh();
     }
     Object.NegotiatedState = bBoneOnlySession
         ? EMtoUConnectionState::ConnectedBoneOnly
@@ -2758,17 +2732,6 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
             Warning.RawDetails += FString::Join(Outcome.BoneNameMappings, TEXT("\n"));
         }
     }
-    bool bAutomaticNegotiation = false;
-    { FScopeLock Lock(&RestartMutex);
-        bAutomaticNegotiation = Restart.Phase == FMtoURestartOperation::EPhase::Reconnecting
-            && Restart.ActiveSession == SessionId;
-    }
-    Actor->SetConnectionState(bAutomaticNegotiation ? EMtoUConnectionState::Reconnecting : Object.NegotiatedState,
-        bAutomaticNegotiation ? FString(TEXT("Waiting for the complete reconnected object set to become Ready."))
-            : (Warning.RawDetails.IsEmpty() ? Warning.RawMessage : Warning.RawMessage + TEXT("\n") + Warning.RawDetails),
-        bAutomaticNegotiation ? FString() : Warning.Code);
-    if (!bAutomaticNegotiation) { Actor->NoteSessionStreaming(); }
-
     Client->PushSubjectStaticData_AnyThread(
         Object.SubjectKey,
         ULiveLinkAnimationRole::StaticClass(),
@@ -2789,7 +2752,7 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
         static_cast<int32>(SessionId),
         Message.ObjectId,
         NegotiatedSetRevision,
-        NegotiatedSpaceRevision,
+        CharacterSpace.Revision,
         Pinned->InstanceId);
     Reply.ExpectedBoneCount = Object.ExpectedBoneCount;
     Reply.ExpectedCurveCount = Object.ExpectedCurveCount;
@@ -2825,6 +2788,38 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
         RequestSessionEndOnGameThread(SessionId, EMtoUSessionEndReason::SubjectChanged);
         return false;
     }
+    if (Reply.bSetComplete)
+    {
+        // Install the displays together after every object validated.
+        for (const FMtoUSessionObject& Negotiated : SessionObjects)
+        {
+            AMtoULiveLinkActor* TargetActor = Negotiated.Actor.Get();
+            TargetActor->SetDisplayCharacterSpace(CharacterSpace.Mode);
+            TargetActor->SetLiveLinkSubject(Negotiated.SubjectKey.SubjectName);
+            if (Negotiated.Workflow == FMtoUWorkflows::Model)
+            {
+                TargetActor->ShowGeneratedPreview(Negotiated.NegotiatedState == EMtoUConnectionState::ConnectedBoneOnly);
+            }
+            else
+            {
+                TargetActor->ShowDriverMesh();
+            }
+            const FMtoUDiagnosticRecord& ObjectWarning = Negotiated.NegotiationWarning;
+            if (bAutomaticNegotiation)
+            {
+                TargetActor->SetConnectionState(EMtoUConnectionState::Reconnecting,
+                    TEXT("Waiting for the complete reconnected object set to become Ready."));
+            }
+            else
+            {
+                TargetActor->SetConnectionState(Negotiated.NegotiatedState,
+                    ObjectWarning.RawDetails.IsEmpty() ? ObjectWarning.RawMessage
+                        : ObjectWarning.RawMessage + TEXT("\n") + ObjectWarning.RawDetails,
+                    ObjectWarning.Code);
+                TargetActor->NoteSessionStreaming();
+            }
+        }
+    }
     OutgoingReplies.Enqueue(MoveTemp(Reply));
     return true;
 }
@@ -2842,7 +2837,7 @@ void FMtoULiveLinkSource::DrainLinkageHellosOnGameThread()
         }
         bool bAllowed = true;
         const bool bAutomatic = !Hello.Message.RestartToken.IsEmpty();
-        if (!bAutomatic && GreetedSession == Hello.SessionId)
+        if (GreetedSession == Hello.SessionId)
         {
             if (Hello.Message.MayaSubjectId == MayaSubjectId)
             {
@@ -2904,11 +2899,54 @@ void FMtoULiveLinkSource::DrainLinkageHellosOnGameThread()
             OutgoingReplies.Enqueue(MoveTemp(Refusal));
             continue;
         }
-        if (!bAutomatic) { CaptureSubjectsOnGameThread(); MayaSubjectId = Hello.Message.MayaSubjectId; }
+        FMtoUDiagnosticRecord Refusal;
+        Refusal.SessionId = Hello.SessionId;
+        Refusal.Severity = EMtoUDiagnosticSeverity::Error;
+        Refusal.Source = TEXT("Connection");
+        if (!bAutomatic && CaptureSubjectsOnGameThread(Refusal))
+        {
+            MayaSubjectId = Hello.Message.MayaSubjectId;
+        }
+
+        FMtoUCharacterSpace CharacterSpace;
+        if (Refusal.IsEmpty())
+        {
+            const AMtoULiveLinkActor* Primary = ProtectedSubjects[0].Actor.Get();
+            check(ProtectedSubjects[0].ObjectId == FMtoUObjectIds::Character && Primary);
+            CharacterSpace.Mode = Primary->GetCharacterSpace();
+            if (CharacterSpace.Mode == EMtoUCharacterSpace::BindingOrigin)
+            {
+                CharacterSpace.Anchor = Primary->GetActorTransform();
+            }
+            if ((CharacterSpace.Mode != EMtoUCharacterSpace::LevelWorld
+                    && CharacterSpace.Mode != EMtoUCharacterSpace::BindingOrigin)
+                || !CharacterSpace.Anchor.IsValid() || CharacterSpace.Anchor.Rotator().ContainsNaN())
+            {
+                Refusal.Code = TEXT("INVALID_MESSAGE");
+                Refusal.RawMessage = TEXT("The primary Binding actor has an invalid character space or placement.");
+            }
+        }
+        if (!Refusal.IsEmpty())
+        {
+            if (bAutomatic)
+            {
+                StopRestart(Refusal.Code, Refusal.RawMessage);
+                continue;
+            }
+            RecordSessionEnd(Refusal);
+            FMtoUOutgoing Error;
+            Error.SessionId = Hello.SessionId;
+            Error.Packet = FMtoUProtocol::EncodeError(Refusal.Code, Refusal.RawMessage, Refusal.RawDetails);
+            Error.bCloseAfter = true;
+            OutgoingReplies.Enqueue(MoveTemp(Error));
+            continue;
+        }
+
         GreetedSession = Hello.SessionId;
         RealtimeMetricsSession = Hello.Message.bRealtimeMetrics ? Hello.SessionId : 0;
         if (LinkageSession.GetSessionId() != static_cast<int32>(Hello.SessionId))
         { LinkageSession.BeginSession(static_cast<int32>(Hello.SessionId)); }
+        LinkageSession.SetCharacterSpace(CharacterSpace);
         LinkageSession.NoteHello(Hello.Message, SourceInstanceId);
     }
 }
@@ -3279,7 +3317,9 @@ bool FMtoULiveLinkSource::MakeObjectFrameOnGameThread(
         Object.TargetRefLocalPose,
         Object.BoneParents,
         OutFrame,
-        OutError);
+        OutError,
+        LinkageSession.GetCharacterSpace().Mode,
+        Object.StructuralRootCorrection);
 }
 
 bool FMtoULiveLinkSource::ApplyPoseGroupOnGameThread(

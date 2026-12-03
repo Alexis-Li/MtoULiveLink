@@ -129,6 +129,8 @@ public:
 
     /** The greeting arrived; the answer names the current pairing and space. */
     void NoteHello(const FMtoUHelloMessage& Hello, const FString& SourceInstanceId = FString());
+    void SetCharacterSpace(const FMtoUCharacterSpace& Space) { CharacterSpace = Space; }
+    const FMtoUCharacterSpace& GetCharacterSpace() const { return CharacterSpace; }
     /** Maya's authority statement after one transition. */
     void NoteMode(const FMtoUModeMessage& Message, double NowSeconds);
     /** Maya confirms it restored its own timeline, view and gate. */
@@ -137,7 +139,7 @@ public:
     void StagePoseGroup(const FMtoUPoseGroupMessage& Message, double NowSeconds);
 
     /** The negotiated identity of the streaming session: its primary object. */
-    void NegotiateIdentity(const FString& ObjectId, int32 SetRevision, int32 SpaceRevision);
+    void NegotiateIdentity(const FString& ObjectId, int32 SetRevision);
     /** One more object of the set negotiated after the primary. */
     void NegotiateObject(const FString& ObjectId);
     /** The negotiated object ids, primary first. */
@@ -254,7 +256,7 @@ private:
 
     int32 SessionId = 0;
     int32 SetRevision = 0;
-    int32 SpaceRevision = 1;
+    FMtoUCharacterSpace CharacterSpace;
     FString SessionObjectId;
     // The negotiated objects, primary first.
     TArray<FString> SetObjectIds;
@@ -269,8 +271,6 @@ private:
     bool bTransitioning = false;
     double TransitionStartedSeconds = 0.0;
     bool bWritersBorrowed = false;
-    /** The takeover's common anchor, named by every linkage `mode_state`. */
-    FTransform TakeoverAnchor = FTransform::Identity;
     /** The last takeover's writers were handed back; the residual when they were not. */
     bool bWritersRestored = false;
     FString RecoveryResidual;

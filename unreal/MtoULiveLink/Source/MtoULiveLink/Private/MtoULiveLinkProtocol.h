@@ -5,8 +5,12 @@
 
 #include "CoreMinimal.h"
 #include "LiveLinkTypes.h"
+#include "MtoUCharacterSpace.h"
 #include "MtoUConnectionNegotiator.h"
 #include "MtoULinkageTypes.h"
+
+struct FMtoUWeightedBoneReference;
+struct FMtoUStructuralRootImportEvidence;
 
 /**
  * The wire protocol version. A hand-written test message names it through
@@ -17,6 +21,15 @@
 #define MTOU_PROTOCOL_VERSION_FIELD_TEXT(Number) MTOU_PROTOCOL_VERSION_FIELD_TEXT_(Number)
 /** `"version":<current>` as a string literal, for building a JSON message. */
 #define MTOU_PROTOCOL_VERSION_FIELD "\"version\":" MTOU_PROTOCOL_VERSION_FIELD_TEXT(MTOU_PROTOCOL_VERSION)
+#define MTOU_SPACE_CONTRACT_FIELD "\"space_contract\":\"character_space_v1\""
+
+/** The primary actor's character placement declaration, fixed for one session. */
+struct FMtoUCharacterSpace
+{
+    EMtoUCharacterSpace Mode = EMtoUCharacterSpace::LevelWorld;
+    int32 Revision = 1;
+    FTransform Anchor = FTransform::Identity;
+};
 
 /**
  * `error.kind`: whether an error answers scheduling noise (a group the
@@ -394,8 +407,7 @@ public:
         bool bCache,
         bool bModel,
         const TArray<FMtoUHelloTarget>& Targets,
-        int32 SpaceRevision,
-        const TSharedPtr<FJsonObject>& Anchor,
+        const FMtoUCharacterSpace& CharacterSpace,
         const FString& SourceInstanceId = FString(),
         bool bRealtimeMetrics = false);
     static TArray<uint8> EncodeRealtimeMetrics(
@@ -409,7 +421,7 @@ public:
         const FString& Detail);
     /**
      * Unreal's authority statement for the current time-control state. A
-     * linkage statement names the takeover's anchor (`MakeAnchorObject`).
+     * linkage statement repeats the character space accepted at hello.
      */
     static TArray<uint8> EncodeModeState(
         int32 SessionId,
@@ -417,12 +429,7 @@ public:
         const FString& Mode,
         const FString& Control,
         const FString& Detail,
-        const TSharedPtr<FJsonObject>& Anchor = nullptr);
-    /**
-     * A rigid placement in the wire shape of an anchor: `location_cm[3]` and
-     * `rotation_deg{roll, pitch, yaw}`.
-     */
-    static TSharedRef<FJsonObject> MakeAnchorObject(const FTransform& Placement);
+        const FMtoUCharacterSpace& CharacterSpace);
     /** The current linkage target the editor evaluated from its sequence. */
     static TArray<uint8> EncodeCameraTime(
         int32 SessionId,
@@ -487,6 +494,14 @@ public:
     static FLiveLinkFrameDataStruct MakeFrameData(
         const FMtoUFrameMessage& Frame,
         const TArray<int32>& AcceptedCurveIndices);
+    /** Requires both skinning consensus and independent evidence of the imported root. */
+    static TOptional<FMatrix> FindStructuralRootCorrection(
+        const TArray<FTransform>& SourceBindLocalPose,
+        const FTransform& TargetRefRoot,
+        const TArray<int32>& BoneParents,
+        TConstArrayView<FMtoUWeightedBoneReference> WeightedReferences,
+        TFunctionRef<bool(FMtoUStructuralRootImportEvidence&)> ReadImportEvidence);
+
     // Returns false and publishes nothing when any local transform needed by
     // retargeting is singular; OutError then names the offending bone.
     static bool MakeRetargetedFrameData(
@@ -496,5 +511,7 @@ public:
         const TArray<FTransform>& TargetRefLocalPose,
         const TArray<int32>& BoneParents,
         FLiveLinkFrameDataStruct& OutFrameData,
-        FString& OutError);
+        FString& OutError,
+        EMtoUCharacterSpace Mode,
+        const TOptional<FMatrix>& StructuralRootCorrection = {});
 };

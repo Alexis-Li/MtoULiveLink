@@ -21,6 +21,7 @@ SCRIPTS = pathlib.Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+from character_space_fixture import linkage_space
 from mtou_livelink import cache as mtou_cache  # noqa: E402
 from mtou_livelink import config as mtou_config  # noqa: E402
 from mtou_livelink import controller as mtou_controller
@@ -110,11 +111,6 @@ def applied_message(eval_id="seq@10+0/cam#c1", sample_serial=1, applied=True,
                         "parts": 0}],
         "reason": reason,
     }
-
-
-IDENTITY_ANCHOR = {"location_cm": [0.0, 0.0, 0.0],
-                   "rotation_deg": {"roll": 0.0, "pitch": 0.0, "yaw": 0.0}}
-
 
 class FakeLinkageHost(object):
     """The Maya host adapter's contract, without Maya."""
@@ -358,7 +354,7 @@ class LinkageOperationTests(unittest.TestCase):
         preferences = tempfile.TemporaryDirectory()
         self.addCleanup(preferences.cleanup)
         fake = mock.Mock()
-        fake.currentUnit.return_value = "film"
+        fake.currentUnit.side_effect = lambda **kwargs: "cm" if kwargs.get("linear") else "film"
         fake.file.return_value = ""
         fake.internalVar.return_value = preferences.name
         fake.evalDeferred.side_effect = self.deferred.append
@@ -629,7 +625,7 @@ class LinkageOperationTests(unittest.TestCase):
             self.session.route({
                 "type": "mode_state", "session_id": 7, "mode_revision": 1,
                 "mode": "linkage", "control": "unreal", "detail": "UE 已接管",
-                "anchor": IDENTITY_ANCHOR})
+                **linkage_space()})
             # Mode statements are followed on Maya's main thread.
             self.flush()
         self.assertEqual("UE 已接管", self.controller.linkage_status()["detail"])
@@ -780,7 +776,7 @@ class LinkageOperationTests(unittest.TestCase):
                    "mode": mode, "control": "unreal" if mode == "linkage" else "maya",
                    "detail": detail}
         if mode == "linkage":
-            message["anchor"] = IDENTITY_ANCHOR
+            message.update(linkage_space())
         return message
 
     def _route(self, reply):

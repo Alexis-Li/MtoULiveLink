@@ -4,7 +4,7 @@
 #include "MtoULiveLinkProtocol.h"
 
 #include "Misc/EngineVersion.h"
-
+#include "MtoUCharacterComposition.h"
 
 #include "Containers/StringConv.h"
 #include "Dom/JsonObject.h"
@@ -841,6 +841,14 @@ bool FMtoUProtocol::ParseHello(
         {
             *OutErrorCode = TEXT("PROTOCOL_VERSION_MISMATCH");
         }
+        return false;
+    }
+
+    FString SpaceContract;
+    if (!GetStringField(Object, TEXT("space_contract"), SpaceContract, OutError)
+        || SpaceContract != TEXT("character_space_v1"))
+    {
+        OutError = TEXT("Field 'space_contract' must be 'character_space_v1'; update both hosts together.");
         return false;
     }
 
@@ -2053,14 +2061,48 @@ TArray<uint8> FMtoUProtocol::EncodeReady(
     return EncodeObject(Object);
 }
 
+namespace
+{
+const TCHAR* CharacterSpaceName(EMtoUCharacterSpace Mode)
+{
+    switch (Mode)
+    {
+    case EMtoUCharacterSpace::LevelWorld:
+        return TEXT("level_world");
+    case EMtoUCharacterSpace::BindingOrigin:
+        return TEXT("binding_origin");
+    }
+    checkNoEntry();
+    return TEXT("");
+}
+
+TSharedRef<FJsonObject> MakeAnchorObject(const FTransform& Placement)
+{
+    const auto VectorValues = [](const FVector& Value) -> TArray<TSharedPtr<FJsonValue>>
+    {
+        return {MakeShared<FJsonValueNumber>(Value.X),
+            MakeShared<FJsonValueNumber>(Value.Y), MakeShared<FJsonValueNumber>(Value.Z)};
+    };
+    const TSharedRef<FJsonObject> Anchor = MakeShared<FJsonObject>();
+    Anchor->SetArrayField(TEXT("location_cm"), VectorValues(Placement.GetLocation()));
+    const FRotator Rotation = Placement.Rotator();
+    const TSharedRef<FJsonObject> Degrees = MakeShared<FJsonObject>();
+    Degrees->SetNumberField(TEXT("roll"), Rotation.Roll);
+    Degrees->SetNumberField(TEXT("pitch"), Rotation.Pitch);
+    Degrees->SetNumberField(TEXT("yaw"), Rotation.Yaw);
+    Anchor->SetObjectField(TEXT("rotation_deg"), Degrees);
+    Anchor->SetArrayField(TEXT("scale"), VectorValues(Placement.GetScale3D()));
+    return Anchor;
+}
+}
+
 TArray<uint8> FMtoUProtocol::EncodeHelloAck(
     int32 SessionId,
     bool bLinkage,
     bool bCache,
     bool bModel,
     const TArray<FMtoUHelloTarget>& Targets,
-    int32 SpaceRevision,
-    const TSharedPtr<FJsonObject>& Anchor,
+    const FMtoUCharacterSpace& CharacterSpace,
     const FString& SourceInstanceId,
     bool bRealtimeMetrics)
 {
@@ -2101,10 +2143,9 @@ TArray<uint8> FMtoUProtocol::EncodeHelloAck(
     Object->SetArrayField(TEXT("targets"), TargetValues);
 
     const TSharedRef<FJsonObject> Space = MakeShared<FJsonObject>();
-    Space->SetNumberField(TEXT("space_revision"), SpaceRevision);
-    Space->SetObjectField(TEXT("anchor"), Anchor.IsValid()
-        ? Anchor.ToSharedRef()
-        : MakeShared<FJsonObject>());
+    Space->SetStringField(TEXT("mode"), CharacterSpaceName(CharacterSpace.Mode));
+    Space->SetNumberField(TEXT("space_revision"), CharacterSpace.Revision);
+    Space->SetObjectField(TEXT("anchor"), MakeAnchorObject(CharacterSpace.Anchor));
     Object->SetObjectField(TEXT("space"), Space);
     return EncodeObject(Object);
 }
@@ -2147,7 +2188,7 @@ TArray<uint8> FMtoUProtocol::EncodeModeState(
     const FString& Mode,
     const FString& Control,
     const FString& Detail,
-    const TSharedPtr<FJsonObject>& Anchor)
+    const FMtoUCharacterSpace& CharacterSpace)
 {
     const TSharedRef<FJsonObject> Object = MakeShared<FJsonObject>();
     Object->SetStringField(TEXT("type"), TEXT("mode_state"));
@@ -2156,28 +2197,13 @@ TArray<uint8> FMtoUProtocol::EncodeModeState(
     Object->SetStringField(TEXT("mode"), Mode);
     Object->SetStringField(TEXT("control"), Control);
     Object->SetStringField(TEXT("detail"), Detail);
-    if (Anchor.IsValid())
+    if (Mode == TEXT("linkage"))
     {
-        Object->SetObjectField(TEXT("anchor"), Anchor);
+        Object->SetStringField(TEXT("space_mode"), CharacterSpaceName(CharacterSpace.Mode));
+        Object->SetNumberField(TEXT("space_revision"), CharacterSpace.Revision);
+        Object->SetObjectField(TEXT("anchor"), MakeAnchorObject(CharacterSpace.Anchor));
     }
     return EncodeObject(Object);
-}
-
-TSharedRef<FJsonObject> FMtoUProtocol::MakeAnchorObject(const FTransform& Placement)
-{
-    const FTransform Rigid(Placement.GetRotation(), Placement.GetLocation());
-    const FRotator Rotation = Rigid.Rotator();
-    const TSharedRef<FJsonObject> Anchor = MakeShared<FJsonObject>();
-    Anchor->SetArrayField(TEXT("location_cm"), {
-        MakeShared<FJsonValueNumber>(Rigid.GetLocation().X),
-        MakeShared<FJsonValueNumber>(Rigid.GetLocation().Y),
-        MakeShared<FJsonValueNumber>(Rigid.GetLocation().Z)});
-    const TSharedRef<FJsonObject> Degrees = MakeShared<FJsonObject>();
-    Degrees->SetNumberField(TEXT("roll"), Rotation.Roll);
-    Degrees->SetNumberField(TEXT("pitch"), Rotation.Pitch);
-    Degrees->SetNumberField(TEXT("yaw"), Rotation.Yaw);
-    Anchor->SetObjectField(TEXT("rotation_deg"), Degrees);
-    return Anchor;
 }
 
 TArray<uint8> FMtoUProtocol::EncodeCameraTime(
@@ -2483,6 +2509,170 @@ FLiveLinkFrameDataStruct FMtoUProtocol::MakeFrameData(
     return FrameData;
 }
 
+namespace
+{
+constexpr double StructuralRootTranslationToleranceCm = 0.01;
+constexpr double StructuralRootRotationToleranceDeg = 0.01;
+constexpr double StructuralRootRelativeScaleTolerance = 1.0e-4;
+constexpr double StructuralRootShearTolerance = 1.0e-4;
+
+bool DescribeBindCorrection(const FMatrix& Correction, FTransform& OutTransform)
+{
+    FMatrix CheckedInverse;
+    if (!TryInverse(Correction, CheckedInverse) || Correction.Determinant() <= 0.0)
+    {
+        return false;
+    }
+    FMatrix Rotation = Correction;
+    const FVector Scale = Rotation.ExtractScaling(0.0);
+    if (Scale.ContainsNaN() || Scale.GetMin() <= UE_DOUBLE_SMALL_NUMBER)
+    {
+        return false;
+    }
+    const FVector X = Rotation.GetScaledAxis(EAxis::X);
+    const FVector Y = Rotation.GetScaledAxis(EAxis::Y);
+    const FVector Z = Rotation.GetScaledAxis(EAxis::Z);
+    if (FMath::Abs(X | Y) > StructuralRootShearTolerance
+        || FMath::Abs(X | Z) > StructuralRootShearTolerance
+        || FMath::Abs(Y | Z) > StructuralRootShearTolerance)
+    {
+        return false;
+    }
+    OutTransform = FTransform(FQuat(Rotation).GetNormalized(), Correction.GetOrigin(), Scale);
+    return OutTransform.IsValid();
+}
+
+bool BindCorrectionsAgree(const FTransform& A, const FTransform& B)
+{
+    if (FVector::Distance(A.GetLocation(), B.GetLocation()) > StructuralRootTranslationToleranceCm
+        || FMath::RadiansToDegrees(A.GetRotation().AngularDistance(B.GetRotation()))
+            > StructuralRootRotationToleranceDeg)
+    {
+        return false;
+    }
+    const FVector ScaleA = A.GetScale3D();
+    const FVector ScaleB = B.GetScale3D();
+    for (int32 Axis = 0; Axis < 3; ++Axis)
+    {
+        if (FMath::Abs(ScaleA[Axis] - ScaleB[Axis])
+            > StructuralRootRelativeScaleTolerance * FMath::Max(ScaleA[Axis], ScaleB[Axis]))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+}
+
+TOptional<FMatrix> FMtoUProtocol::FindStructuralRootCorrection(
+    const TArray<FTransform>& SourceBindLocalPose,
+    const FTransform& TargetRefRoot,
+    const TArray<int32>& BoneParents,
+    TConstArrayView<FMtoUWeightedBoneReference> WeightedReferences,
+    TFunctionRef<bool(FMtoUStructuralRootImportEvidence&)> ReadImportEvidence)
+{
+    if (WeightedReferences.Num() < 2)
+    {
+        return {};
+    }
+    const FMtoUWeightedBoneReference* First = &WeightedReferences[0];
+    bool bDistinctBones = false;
+    for (const FMtoUWeightedBoneReference& Reference : WeightedReferences)
+    {
+        if (Reference.BoneIndex <= 0 || !SourceBindLocalPose.IsValidIndex(Reference.BoneIndex))
+        {
+            return {};
+        }
+        bDistinctBones |= Reference.BoneIndex != First->BoneIndex;
+        if (Reference.BoneIndex < First->BoneIndex)
+        {
+            First = &Reference;
+        }
+    }
+    if (!bDistinctBones)
+    {
+        return {};
+    }
+
+    check(BoneParents.Num() == SourceBindLocalPose.Num() && BoneParents[0] == INDEX_NONE);
+    TArray<FMatrix> SourceBindComponentPose;
+    SourceBindComponentPose.SetNumUninitialized(BoneParents.Num());
+    for (int32 Index = 0; Index < BoneParents.Num(); ++Index)
+    {
+        const FMatrix Local = SourceBindLocalPose[Index].ToMatrixWithScale();
+        const int32 Parent = BoneParents[Index];
+        SourceBindComponentPose[Index] = Parent == INDEX_NONE ? Local : Local * SourceBindComponentPose[Parent];
+    }
+    FMatrix FirstInverse;
+    FTransform CommonTransform;
+    if (!TryInverse(SourceBindComponentPose[First->BoneIndex], FirstInverse))
+    {
+        return {};
+    }
+    const FMatrix CommonCorrection = First->ComponentPose * FirstInverse;
+    if (!DescribeBindCorrection(CommonCorrection, CommonTransform))
+    {
+        return {};
+    }
+    FMatrix SourceRootInverse;
+    FTransform RootTransform;
+    if (!TryInverse(SourceBindComponentPose[0], SourceRootInverse)
+        || !DescribeBindCorrection(TargetRefRoot.ToMatrixWithScale() * SourceRootInverse, RootTransform)
+        || BindCorrectionsAgree(RootTransform, CommonTransform))
+    {
+        return {};
+    }
+
+    // A shared bone may have several reference poses, one from each mesh
+    // that weights it. Every one must corroborate the same correction.
+    for (const FMtoUWeightedBoneReference& Reference : WeightedReferences)
+    {
+        FMatrix BindInverse;
+        FTransform Transform;
+        if (!TryInverse(SourceBindComponentPose[Reference.BoneIndex], BindInverse)
+            || !DescribeBindCorrection(Reference.ComponentPose * BindInverse, Transform)
+            || !BindCorrectionsAgree(Transform, CommonTransform))
+        {
+            return {};
+        }
+    }
+
+    // The weighted bones support a candidate pose. Only the original import
+    // can show whether the unweighted root was actually saved in that pose.
+    FMtoUStructuralRootImportEvidence Import;
+    FTransform ProposedRoot;
+    FTransform DefaultRoot;
+    FTransform AnimationStart;
+    if (!DescribeBindCorrection(CommonCorrection * SourceBindComponentPose[0], ProposedRoot)
+        || !ReadImportEvidence(Import) || Import.SavedBindPoses.IsEmpty()
+        || !DescribeBindCorrection(Import.DefaultPose, DefaultRoot)
+        || !DescribeBindCorrection(Import.AnimationStart, AnimationStart)
+        || !BindCorrectionsAgree(DefaultRoot, AnimationStart)
+        || !BindCorrectionsAgree(DefaultRoot, TargetRefRoot)
+        || !BindCorrectionsAgree(AnimationStart, TargetRefRoot))
+    {
+        return {};
+    }
+    FTransform FirstSavedRoot;
+    if (!DescribeBindCorrection(Import.SavedBindPoses[0], FirstSavedRoot))
+    {
+        return {};
+    }
+    for (const FMatrix& SavedBind : Import.SavedBindPoses)
+    {
+        FTransform SavedRoot;
+        if (!DescribeBindCorrection(SavedBind, SavedRoot)
+            || !BindCorrectionsAgree(SavedRoot, FirstSavedRoot)
+            || !BindCorrectionsAgree(SavedRoot, ProposedRoot)
+            || BindCorrectionsAgree(SavedRoot, DefaultRoot)
+            || BindCorrectionsAgree(SavedRoot, AnimationStart))
+        {
+            return {};
+        }
+    }
+    return CommonCorrection;
+}
+
 bool FMtoUProtocol::MakeRetargetedFrameData(
     const FMtoUFrameMessage& Frame,
     const TArray<int32>& AcceptedCurveIndices,
@@ -2490,7 +2680,9 @@ bool FMtoUProtocol::MakeRetargetedFrameData(
     const TArray<FTransform>& TargetRefLocalPose,
     const TArray<int32>& BoneParents,
     FLiveLinkFrameDataStruct& OutFrameData,
-    FString& OutError)
+    FString& OutError,
+    EMtoUCharacterSpace Mode,
+    const TOptional<FMatrix>& StructuralRootCorrection)
 {
     OutFrameData = FLiveLinkFrameDataStruct();
     OutError.Reset();
@@ -2574,6 +2766,12 @@ bool FMtoUProtocol::MakeRetargetedFrameData(
         TargetCurrentComponentPose[Index] = TargetRefComponentPose[Index]
             * SourceBindInverse * SourceCurrentComponentPose[Index];
     }
+    if (Mode == EMtoUCharacterSpace::LevelWorld && StructuralRootCorrection.IsSet())
+    {
+        // Child component poses retain each bone's own bind correction.
+        // Their local poses below are measured against this corrected root.
+        TargetCurrentComponentPose[0] = *StructuralRootCorrection * SourceCurrentComponentPose[0];
+    }
 
     FMtoUFrameMessage RetargetedFrame;
     RetargetedFrame.Transforms.Reserve(BoneCount);
@@ -2608,9 +2806,12 @@ bool FMtoUProtocol::MakeRetargetedFrameData(
         // valid tiny axes to zero. Normalize axes before constructing rotation.
         FQuat Rotation(RotationMatrix);
         Rotation.Normalize();
-        const FTransform Transform(Rotation, TargetCurrentLocal.GetOrigin(), Scale);
+        // The world location comes from Maya. The target reference axes and
+        // scale still define the bone's basis and therefore its skinned children.
+        const FVector Translation = ParentIndex == INDEX_NONE && Mode == EMtoUCharacterSpace::LevelWorld
+            ? Frame.Transforms[Index].Translation : TargetCurrentLocal.GetOrigin();
         RetargetedFrame.Transforms.Add({
-            Transform.GetTranslation(), Transform.GetRotation(), Transform.GetScale3D()});
+            Translation, Rotation, Scale});
     }
     OutFrameData = MakeFrameData(RetargetedFrame, AcceptedCurveIndices);
     return true;

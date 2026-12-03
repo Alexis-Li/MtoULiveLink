@@ -217,6 +217,7 @@ struct FMtoUSessionObject
     int32 NegotiatedRevision = 0;
     TArray<FTransform> SourceBindLocalPose;
     TArray<FTransform> TargetRefLocalPose;
+    TOptional<FMatrix> StructuralRootCorrection;
     TArray<int32> BoneParents;
     TArray<int32> SourceBoneIndices;
     TArray<int32> AcceptedCurveIndices;
@@ -282,6 +283,8 @@ public:
      */
     void RequestStreamingSessionEnd(const AMtoULiveLinkActor& Requester,
         EMtoUSessionEndReason Reason = EMtoUSessionEndReason::InputChanged);
+    void NotifyCharacterSpaceChanged(const AMtoULiveLinkActor& Actor);
+    EMtoUCharacterSpace GetDisplayedCharacterSpace(const AMtoULiveLinkActor& Actor) const;
     FMtoUCachePlaybackView GetActorCachePlaybackView(const AMtoULiveLinkActor& Actor) const;
     bool StartActorCachedPlayback(const AMtoULiveLinkActor& Actor);
     bool StopActorCachedPlayback(const AMtoULiveLinkActor& Actor);
@@ -487,7 +490,7 @@ private:
     void StopRestart(const FString& Code, const FString& Detail);
     bool ExpireRestartLocked();
     bool ValidateSubjectsOnGameThread() const;
-    void CaptureSubjectsOnGameThread();
+    bool CaptureSubjectsOnGameThread(FMtoUDiagnosticRecord& OutReason);
     void ReflectRestartOnGameThread();
     // Removes one object's subject (unless the Live Link client may already be
     // gone) and hands its displays back to their own Binding state; the
@@ -678,7 +681,8 @@ private:
     // revision and the common space both adapters must match.
     TArray<FString> SetObjects;
     int32 NegotiatedSetRevision = 0;
-    int32 NegotiatedSpaceRevision = 1;
+    // Shared deadline for optional import evidence across both init objects.
+    double StructuralRootEvidenceDeadline = 0.0;
     // The objects negotiated so far, primary first; streaming starts once it
     // holds every object of SetObjects.
     TArray<FMtoUSessionObject> SessionObjects;

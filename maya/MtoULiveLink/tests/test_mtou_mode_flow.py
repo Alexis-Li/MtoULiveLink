@@ -22,6 +22,7 @@ SCRIPTS = pathlib.Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+from character_space_fixture import level_world, linkage_space
 from mtou_livelink import cache as mtou_cache
 from mtou_livelink import config as mtou_config
 from mtou_livelink import controller as mtou_controller
@@ -83,10 +84,7 @@ class UnrealSocket(object):
                    "session_id": SESSION_ID,
                    "capabilities": dict(mtou_protocol.DEFAULT_CAPABILITIES),
                    "targets": [],
-                   "space": {"space_revision": 1,
-                             "anchor": {"translation": [0.0, 0.0, 0.0],
-                                        "rotation": [0.0, 0.0, 0.0, 1.0],
-                                        "scale": 1.0}}})
+                   "space": level_world()})
         self.push({"type": "ready", "target_instance_id": "hero-target", "session_id": SESSION_ID,
                    "object_id": mtou_config.CHARACTER_OBJECT_ID,
                    "set_revision": 1, "space_revision": 1, "revision": REVISION,
@@ -221,7 +219,7 @@ class ConnectionHarness(unittest.TestCase):
     def _fake_cmds(self):
         fake = mock.MagicMock()
         fake.control.return_value = False
-        fake.currentUnit.return_value = "film"
+        fake.currentUnit.side_effect = lambda **kwargs: "cm" if kwargs.get("linear") else "film"
         fake.about.return_value = False
         fake.evalDeferred.side_effect = self.deferred.append
         return fake
@@ -400,17 +398,12 @@ class LinkageAfterCachedTests(ConnectionHarness):
         self.assertFalse(control.cache_holds_connection())
         self.assertTrue(self.enter_linkage_enabled()[0])
 
-
-ANCHOR = {"location_cm": [0.0, 0.0, 0.0],
-          "rotation_deg": {"roll": 0.0, "pitch": 0.0, "yaw": 0.0}}
-
-
 def mode_state(revision, mode="linkage"):
     message = {"type": "mode_state", "session_id": SESSION_ID,
                "mode_revision": revision, "mode": mode,
                "control": "unreal" if mode == "linkage" else "maya", "detail": ""}
     if mode == "linkage":
-        message["anchor"] = ANCHOR
+        message.update(linkage_space())
     return message
 
 

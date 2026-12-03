@@ -26,8 +26,8 @@ Maya 与 Unreal 分别安装，通过线上协议和离线相机包协作，各�
 | --- | --- |
 | `MtoULiveLink.py` | 用户及工具架启动入口，唤起唯一主窗 |
 | `mtou_livelink/controller.py` | 无窗口的 Maya 操作入口。协调场景、连接、缓存、联动、离线相机导入和资源释放，向面板提供状态快照 |
-| `mtou_livelink/scene.py` | Character scene 与角色快照相关逻辑 |
-| `mtou_livelink/session.py` | 一条实际连接的 Streaming session、采样和资源；会话拥有实时去重和采样统计，发送线程处理协议、协商、独立截止检查并记录实际发送 |
+| `mtou_livelink/scene.py`、`space.py` | Character scene 与角色快照。绑定和求值矩阵共用厘米和轴向转换，缓存与联动从相同场景入口采样 |
+| `mtou_livelink/session.py` | 一条实际连接的 Streaming session、采样和资源；会话拥有实时去重和采样统计，发送线程处理协议、核对并保存本次连接的角色坐标声明、独立检查截止时间并记录实际发送 |
 | `mtou_livelink/protocol.py` | Maya 端消息构造与验证；契约正文在 protocol/ |
 | `mtou_livelink/cache.py` | Cached Playback |
 | `mtou_livelink/linkage.py`、`timecontrol.py`、`link_host.py`、`link_camera.py` | 联动会话、时间控制与临时联动相机的宿主管理 |
@@ -47,16 +47,17 @@ Maya 与 Unreal 分别安装，通过线上协议和离线相机包协作，各�
 
 | 模块 / 文件 | 职责与排查方向 |
 | --- | --- |
-| `MtoULiveLink` / `MtoULiveLinkSource.*` | Live Link Source、连接与收流；拥有终止原因、双端协调、一次性重连许可、新连接主体准入及实时预览性能统计 |
+| `MtoULiveLink` / `MtoULiveLinkSource.*` | Live Link Source、连接与收流；拥有终止原因、双端协调、一次性重连许可、新连接主体准入、主目标角色坐标快照及实时预览性能统计 |
 | `MtoULiveLink` / `MtoUPanelState.*` | Runtime 的公开面板快照与会话级缓存、结束预览接口。监听、连接阶段、诊断修订号和上次结束原因由 Source 提供 |
 | `MtoULiveLink` / `MtoUPreviewRemapAsset.*` | 实时预览的骨骼求值与完成回报；Source 聚合同一姿势的显示组件完成事件 |
 | `MtoULiveLink` / `MtoUConnectionNegotiator.*` | Character snapshot 与目标的连接协商 |
-| `MtoULiveLink` / `MtoULiveLinkProtocol.*` | UE 端线上消息与验证 |
-| `MtoULiveLink` / `MtoULiveLinkBinding.cpp`、`MtoULiveLinkActor.cpp` | Binding 配置及 Actor 的预览显示与生命周期 |
-| `MtoULiveLink` / `MtoUCharacterComposition.cpp` | Primary Driver 与 Additional Parts 的角色组成 |
+| `MtoULiveLink` / `MtoULiveLinkProtocol.*` | UE 端线上消息与验证、骨骼姿势换算和关卡坐标的根骨骼校核 |
+| `MtoULiveLinkEditor` / `MtoUStructuralRootImport.*` | 按网格的导入记录只读核对原始 FBX，提供绑定根、默认根和动作起始根姿势 |
+| `MtoULiveLink` / `MtoULiveLinkBinding.cpp`、`MtoULiveLinkActor.cpp` | Binding 资产配置，以及关卡 Actor 的角色坐标选项、摆放根、整组显示节点和恢复生命周期 |
+| `MtoULiveLink` / `MtoUCharacterComposition.cpp` | Primary Driver 与 Additional Parts 的角色组成，提供各实际网格与各 LOD 的根骨骼校核证据 |
 | `MtoULiveLink` / `MtoUCacheSession.*`、`MtoULinkageSession.*` | 缓存播放与联动会话状态 |
 | `MtoULiveLinkEditor` / `MtoULiveLinkPreview.cpp`、`MtoUDriverGarmentSurface.*` | 编辑器预览生成及 Driver garment surface 解析 |
-| `MtoULiveLinkEditor` / `MtoULinkageEditor.*` | 编辑器联动边界 |
+| `MtoULiveLinkEditor` / `MtoULinkageEditor.*` | 编辑器联动边界和临时联动相机按主 Actor 实际摆放的换算 |
 | `MtoULiveLinkEditor` / `MtoUShotPackage.*` | 离线相机包的结构、指纹、序列化、校验和文件写入 |
 | `MtoULiveLinkEditor` / `MtoUSequenceCameraSampler.*` | 序列求值、逐帧镜头和关卡世界相机采样，供相机包导出与联动共用 |
 | `MtoULiveLinkEditor` / `MtoUShotSceneExport.*` | 已加载关卡的几何选择、三角面统计、编辑器选择恢复与场景 FBX 导出 |
@@ -64,7 +65,7 @@ Maya 与 Unreal 分别安装，通过线上协议和离线相机包协作，各�
 | `MtoULiveLinkEditor` / `MtoUPanel.*` | 工具菜单和可停靠面板，读会话快照并调用会话级操作 |
 | `MtoULiveLinkEditor` / `MtoUSetupCheck.*` | 当前编辑器关卡的 Binding Actor、首次设置判断、选中与定位 |
 | `MtoULiveLinkEditor` / `MtoUDiagnostics.*` | 共享状态显示、错误码中文词典、界面操作诊断与完整诊断复制 |
-| `MtoULiveLinkEditor` / `MtoULiveLinkActorDetails.*` | Actor 资产配置、角色组成、预览操作与镜头联动配对 |
+| `MtoULiveLinkEditor` / `MtoULiveLinkActorDetails.*` | Actor 资产配置、角色组成、角色坐标、预览操作与镜头联动配对 |
 
 修改状态前核对调用者、线程边界和资源所有者；不要在面板或下游显示处复制会话
 状态或绕过统一终止路径。Actor/Binding 分类输入变化与主体更换并请求终止；

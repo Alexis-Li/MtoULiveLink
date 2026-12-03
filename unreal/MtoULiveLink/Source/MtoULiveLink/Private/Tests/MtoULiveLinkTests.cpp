@@ -11,6 +11,7 @@
 #include "Rendering/SkeletalMeshRenderData.h"
 #include "Rendering/SkinWeightVertexBuffer.h"
 #include "MtoULiveLinkProtocol.h"
+#include "UObject/EnumProperty.h"
 #include "MtoULiveLinkSource.h"
 #include "MtoULiveLinkTestAnimInstance.h"
 #include "MtoULinkage.h"
@@ -23,6 +24,7 @@
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/Engine.h"
 #include "Engine/SkeletalMesh.h"
+#include "Engine/SkeletalMeshSocket.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "Features/IModularFeatures.h"
@@ -48,6 +50,7 @@
 #include "Tests/EnsureScope.h"
 #include "UObject/GarbageCollection.h"
 #include "UObject/UObjectIterator.h"
+#include "UObject/StrongObjectPtr.h"
 #include "UObject/UObjectThreadContext.h"
 #include "Dom/JsonObject.h"
 #include "Serialization/JsonReader.h"
@@ -57,6 +60,7 @@
 #include "Editor.h"
 #include "LevelEditorViewport.h"
 #include "Editor/Transactor.h"
+#include "Editor/TransBuffer.h"
 #endif
 
 namespace
@@ -374,7 +378,7 @@ FString TransformJson(const FTransform& Transform)
         Scale.Z);
 }
 
-FString ReferenceSkeletonBonesJson(const FReferenceSkeleton& Skeleton)
+FString ReferenceSkeletonBonesJson(const FReferenceSkeleton& Skeleton, const TArray<FTransform>* BindPose = nullptr)
 {
     FString Bones;
     for (int32 Index = 0; Index < Skeleton.GetNum(); ++Index)
@@ -387,7 +391,7 @@ FString ReferenceSkeletonBonesJson(const FReferenceSkeleton& Skeleton)
             TEXT("[\"%s\",%d,%s]"),
             *Skeleton.GetBoneName(Index).ToString(),
             Skeleton.GetParentIndex(Index),
-            *TransformJson(Skeleton.GetRefBonePose()[Index]));
+            *TransformJson(BindPose ? (*BindPose)[Index] : Skeleton.GetRefBonePose()[Index]));
     }
     return Bones;
 }
@@ -484,6 +488,18 @@ FSocket* ConnectLoopback(ISocketSubsystem& SocketSubsystem, uint16 Port)
     return Socket;
 }
 
+void SetActorCharacterSpace(AMtoULiveLinkActor& Actor, EMtoUCharacterSpace Mode)
+{
+    FEnumProperty* Property = FindFProperty<FEnumProperty>(
+        AMtoULiveLinkActor::StaticClass(), TEXT("CharacterSpace"));
+    check(Property);
+    Actor.Modify();
+    Property->GetUnderlyingProperty()->SetIntPropertyValue(
+        Property->ContainerPtrToValuePtr<void>(&Actor), static_cast<uint64>(Mode));
+    FPropertyChangedEvent Change(Property);
+    Actor.PostEditChangeProperty(Change);
+}
+
 bool SendBytes(FSocket& Socket, const uint8* Data, int32 Num)
 {
     int32 Offset = 0;
@@ -509,7 +525,7 @@ FSocket* ConnectGreetedLoopback(
     FSocket* Socket = ConnectLoopback(SocketSubsystem, Port);
     if (Socket)
     {
-        const TArray<uint8> Hello = Packet(FString::Printf(TEXT("{\"type\":\"hello\"," MTOU_PROTOCOL_VERSION_FIELD
+        const TArray<uint8> Hello = Packet(FString::Printf(TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD
             ",\"maya_subject_id\":\"automation-subject\",\"host\":\"maya\",\"maya_version\":\"2024\","
             "\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1,\"fps\":24},"
             "\"capabilities\":{\"linkage\":true,\"cache\":true,\"model\":true%s}}"),
@@ -651,7 +667,7 @@ TArray<FTransform> RetargetPose(
     FString Error;
     const bool bBuilt = FMtoUProtocol::MakeRetargetedFrameData(
         FrameFromPose(CurrentPose), {}, SourceBindPose, TargetRefPose, BoneParents,
-        FrameData, Error);
+        FrameData, Error, EMtoUCharacterSpace::BindingOrigin);
     ensureMsgf(bBuilt, TEXT("shared retarget test input rejected: %s"), *Error);
     const FLiveLinkAnimationFrameData* Animation = FrameData.Cast<FLiveLinkAnimationFrameData>();
     return Animation ? Animation->Transforms : TArray<FTransform>();
@@ -725,7 +741,6 @@ struct FMtoULinkageTestHooks
     bool bTakeoverValid = true;
     int32 ValidateCalls = 0;
     // The takeover's common anchor every linkage mode_state names.
-    FTransform Anchor = FTransform::Identity;
 
     void Install()
     {
@@ -821,11 +836,6 @@ struct FMtoULinkageTestHooks
             ++ViewChanges;
             LastView = View;
         };
-        Hooks.GetAnchor = [this](FTransform& OutAnchor) -> bool
-        {
-            OutAnchor = Anchor;
-            return true;
-        };
     }
 };
 
@@ -918,7 +928,8 @@ public:
             }
         }
         Session.BeginSession(SessionId);
-        Session.NegotiateIdentity(SetObjects[0], SetRevision, SpaceRevision);
+        Session.SetCharacterSpace({EMtoUCharacterSpace::LevelWorld, SpaceRevision});
+        Session.NegotiateIdentity(SetObjects[0], SetRevision);
         for (int32 Index = 1; Index < SetObjects.Num(); ++Index)
         {
             Session.NegotiateObject(SetObjects[Index]);
@@ -1248,9 +1259,10 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
                 FMtoULinkageSession Session;
                 Session.SendReply = [](TArray<uint8>&&, bool) {};
                 Session.BeginSession(static_cast<int32>(Linkage->GetNumberField(TEXT("session_id"))));
+                Session.SetCharacterSpace({EMtoUCharacterSpace::LevelWorld,
+                    static_cast<int32>(Linkage->GetNumberField(TEXT("space_revision")))});
                 Session.NegotiateIdentity(TEXT("character"),
-                    static_cast<int32>(Linkage->GetNumberField(TEXT("set_revision"))),
-                    static_cast<int32>(Linkage->GetNumberField(TEXT("space_revision"))));
+                    static_cast<int32>(Linkage->GetNumberField(TEXT("set_revision"))));
                 for (const TSharedPtr<FJsonValue>& Object : Case->GetArrayField(TEXT("negotiated_set")))
                 {
                     Session.NegotiateObject(Object->AsString());
@@ -1811,10 +1823,43 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
             || Operation == TEXT("cache_paused") || Operation == TEXT("cache_resumed")
             || Operation == TEXT("cache_seeked") || Operation == TEXT("cache_looped")
             || Operation == TEXT("cache_loop_changed")
-            || Operation == TEXT("cache_cleared") || Operation == TEXT("realtime_metrics"))
+            || Operation == TEXT("cache_cleared") || Operation == TEXT("realtime_metrics")
+            || Operation == TEXT("mode_state"))
         {
             const TSharedPtr<FJsonObject> Source = Case->GetObjectField(TEXT("payload"));
             TArray<uint8> PacketBytes;
+            const auto ReadSpace = [](const FJsonObject& Space, const TCHAR* ModeField)
+            {
+                FMtoUCharacterSpace Result;
+                FString Mode;
+                if (Space.TryGetStringField(ModeField, Mode) && Mode == TEXT("binding_origin"))
+                {
+                    Result.Mode = EMtoUCharacterSpace::BindingOrigin;
+                }
+                Space.TryGetNumberField(TEXT("space_revision"), Result.Revision);
+                const TSharedPtr<FJsonObject>* Anchor = nullptr;
+                if (Space.TryGetObjectField(TEXT("anchor"), Anchor))
+                {
+                    const auto ReadVector = [&](const TCHAR* Field, const FVector& Fallback)
+                    {
+                        const TArray<TSharedPtr<FJsonValue>>* Values = nullptr;
+                        return (*Anchor)->TryGetArrayField(Field, Values) && Values->Num() == 3
+                            ? FVector((*Values)[0]->AsNumber(), (*Values)[1]->AsNumber(), (*Values)[2]->AsNumber())
+                            : Fallback;
+                    };
+                    Result.Anchor.SetTranslation(ReadVector(TEXT("location_cm"), FVector::ZeroVector));
+                    Result.Anchor.SetScale3D(ReadVector(TEXT("scale"), FVector::OneVector));
+                    const TSharedPtr<FJsonObject>* Degrees = nullptr;
+                    if ((*Anchor)->TryGetObjectField(TEXT("rotation_deg"), Degrees))
+                    {
+                        Result.Anchor.SetRotation(FRotator(
+                            (*Degrees)->GetNumberField(TEXT("pitch")),
+                            (*Degrees)->GetNumberField(TEXT("yaw")),
+                            (*Degrees)->GetNumberField(TEXT("roll"))).Quaternion());
+                    }
+                }
+                return Result;
+            };
             if (Operation == TEXT("ready"))
             {
                 auto Names = [&](const TCHAR* Field)
@@ -1884,10 +1929,7 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
                     Capability(TEXT("cache")),
                     Capability(TEXT("model")),
                     Targets,
-                    Space.IsValid()
-                        ? static_cast<int32>(Space->GetNumberField(TEXT("space_revision")))
-                        : 1,
-                    Space.IsValid() ? Space->GetObjectField(TEXT("anchor")) : nullptr,
+                    Space.IsValid() ? ReadSpace(*Space, TEXT("mode")) : FMtoUCharacterSpace(),
                     Source->GetStringField(TEXT("source_instance_id")), bRealtimeMetrics);
             }
             else if (Operation == TEXT("realtime_metrics"))
@@ -1902,14 +1944,13 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
             }
             else if (Operation == TEXT("mode_state"))
             {
-                const TSharedPtr<FJsonObject>* Anchor = nullptr;
                 PacketBytes = FMtoUProtocol::EncodeModeState(
                     static_cast<int32>(Source->GetNumberField(TEXT("session_id"))),
                     static_cast<int32>(Source->GetNumberField(TEXT("mode_revision"))),
                     Source->GetStringField(TEXT("mode")),
                     Source->GetStringField(TEXT("control")),
                     Source->GetStringField(TEXT("detail")),
-                    Source->TryGetObjectField(TEXT("anchor"), Anchor) ? *Anchor : nullptr);
+                    ReadSpace(*Source, TEXT("space_mode")));
             }
             else if (Operation == TEXT("camera_time"))
             {
@@ -2219,6 +2260,34 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
                     TestTrue(*FString::Printf(TEXT("%s required field %s"), *Id, Field),
                         Encoded->HasField(Field));
                 }
+                const auto CheckCharacterSpace = [&](const FJsonObject& Actual,
+                    const FJsonObject& ExpectedSpace, const TCHAR* ModeField)
+                {
+                    TestEqual(*(Id + TEXT(" character space mode")), Actual.GetStringField(ModeField),
+                        ExpectedSpace.GetStringField(ModeField));
+                    TestEqual(*(Id + TEXT(" character space revision")),
+                        Actual.GetNumberField(TEXT("space_revision")), ExpectedSpace.GetNumberField(TEXT("space_revision")));
+                    const TSharedPtr<FJsonObject> ActualAnchor = Actual.GetObjectField(TEXT("anchor"));
+                    const TSharedPtr<FJsonObject> ExpectedAnchor = ExpectedSpace.GetObjectField(TEXT("anchor"));
+                    for (const TCHAR* Field : {TEXT("location_cm"), TEXT("scale")})
+                    {
+                        const TArray<TSharedPtr<FJsonValue>>& Values = ActualAnchor->GetArrayField(Field);
+                        const TArray<TSharedPtr<FJsonValue>>& ExpectedValues = ExpectedAnchor->GetArrayField(Field);
+                        TestEqual(*FString::Printf(TEXT("%s anchor %s length"), *Id, Field), Values.Num(), 3);
+                        for (int32 Index = 0; Index < FMath::Min(Values.Num(), ExpectedValues.Num()); ++Index)
+                        {
+                            TestEqual(*FString::Printf(TEXT("%s anchor %s axis %d"), *Id, Field, Index),
+                                Values[Index]->AsNumber(), ExpectedValues[Index]->AsNumber(), 1.0e-6);
+                        }
+                    }
+                    const TSharedPtr<FJsonObject> Rotation = ActualAnchor->GetObjectField(TEXT("rotation_deg"));
+                    const TSharedPtr<FJsonObject> ExpectedRotation = ExpectedAnchor->GetObjectField(TEXT("rotation_deg"));
+                    for (const TCHAR* Field : {TEXT("roll"), TEXT("pitch"), TEXT("yaw")})
+                    {
+                        TestEqual(*FString::Printf(TEXT("%s anchor %s"), *Id, Field),
+                            Rotation->GetNumberField(Field), ExpectedRotation->GetNumberField(Field), 1.0e-6);
+                    }
+                };
                 if (Operation == TEXT("ready")
                     || Operation == TEXT("cache_ready"))
                 {
@@ -2287,34 +2356,12 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
                                 SourceTargets[Index]->AsObject()->GetStringField(Field));
                         }
                     }
-                    TestEqual(*FString::Printf(TEXT("%s echoes the space revision"), *Id),
-                        static_cast<int32>(
-                            Encoded->GetObjectField(TEXT("space"))->GetNumberField(TEXT("space_revision"))),
-                        static_cast<int32>(
-                            Source->GetObjectField(TEXT("space"))->GetNumberField(TEXT("space_revision"))));
+                    CheckCharacterSpace(*Encoded->GetObjectField(TEXT("space")),
+                        *Source->GetObjectField(TEXT("space")), TEXT("mode"));
                 }
-                if (Operation == TEXT("mode_state") && Source->HasField(TEXT("anchor")))
+                if (Operation == TEXT("mode_state") && Source->GetStringField(TEXT("mode")) == TEXT("linkage"))
                 {
-                    const TArray<TSharedPtr<FJsonValue>>& Location =
-                        Encoded->GetObjectField(TEXT("anchor"))->GetArrayField(TEXT("location_cm"));
-                    const TArray<TSharedPtr<FJsonValue>>& SourceLocation =
-                        Source->GetObjectField(TEXT("anchor"))->GetArrayField(TEXT("location_cm"));
-                    TestEqual(*FString::Printf(TEXT("%s names the anchor location"), *Id),
-                        Location.Num(), SourceLocation.Num());
-                    for (int32 Index = 0; Index < FMath::Min(Location.Num(), SourceLocation.Num()); ++Index)
-                    {
-                        TestEqual(*FString::Printf(TEXT("%s anchor location %d"), *Id, Index),
-                            Location[Index]->AsNumber(), SourceLocation[Index]->AsNumber());
-                    }
-                    const TSharedPtr<FJsonObject> Rotation =
-                        Encoded->GetObjectField(TEXT("anchor"))->GetObjectField(TEXT("rotation_deg"));
-                    const TSharedPtr<FJsonObject> SourceRotation =
-                        Source->GetObjectField(TEXT("anchor"))->GetObjectField(TEXT("rotation_deg"));
-                    for (const TCHAR* Field : {TEXT("roll"), TEXT("pitch"), TEXT("yaw")})
-                    {
-                        TestEqual(*FString::Printf(TEXT("%s anchor %s"), *Id, Field),
-                            Rotation->GetNumberField(Field), SourceRotation->GetNumberField(Field));
-                    }
+                    CheckCharacterSpace(*Encoded, *Source, TEXT("space_mode"));
                 }
                 if (Operation == TEXT("camera_time"))
                 {
@@ -3800,7 +3847,7 @@ bool FMtoUBindPoseInvariantTest::RunTest(const FString& Parameters)
     FString Error;
     TestTrue(TEXT("a valid bind pose retargets"), FMtoUProtocol::MakeRetargetedFrameData(
         SourceBindFrame, {}, SourceBindLocalPose, TargetRefLocalPose, {INDEX_NONE, 0},
-        FrameData, Error));
+        FrameData, Error, EMtoUCharacterSpace::BindingOrigin));
     const FLiveLinkAnimationFrameData* Animation = FrameData.Cast<FLiveLinkAnimationFrameData>();
     TestNotNull(TEXT("retargeted animation data is built"), Animation);
     if (!Animation)
@@ -4036,7 +4083,7 @@ bool FMtoUSingularRetargetTransformTest::RunTest(const FString& Parameters)
     {
         FLiveLinkFrameDataStruct FrameData;
         const bool bBuilt = FMtoUProtocol::MakeRetargetedFrameData(
-            FrameFromPose(CurrentPose), {}, BindPose, RefPose, Parents, FrameData, OutError);
+            FrameFromPose(CurrentPose), {}, BindPose, RefPose, Parents, FrameData, OutError, EMtoUCharacterSpace::BindingOrigin);
         TestNull(TEXT("a rejected pose publishes no frame data"),
             bBuilt ? nullptr : FrameData.Cast<FLiveLinkAnimationFrameData>());
         return bBuilt;
@@ -11219,6 +11266,140 @@ bool FMtoURequiredBoneRenameOrderTest::RunTest(const FString& Parameters)
     return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUStructuralRootCorrectionTest,
+    "MtoULiveLink.Protocol.StructuralRootCorrection",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUStructuralRootCorrectionTest::RunTest(const FString& Parameters)
+{
+    (void)Parameters;
+    const TArray<int32> Parents = {INDEX_NONE, 0, 0};
+    const FQuat SourceBasis(FVector::ForwardVector, PI / 2);
+    const FTransform SourceRoot(SourceBasis, FVector(100, 300, 200), FVector(2));
+    const TArray<FTransform> SourceBind = {
+        SourceRoot, FTransform(FVector(20, -10, 0)), FTransform(FVector(0, 10, 15))};
+    const FTransform CommonCorrection(SourceBasis.Inverse(), FVector::ZeroVector, FVector(0.5));
+    const FTransform ProperRoot = CommonCorrection * SourceRoot;
+    const FTransform PollutedRoot(FRotator(0, 175, 0), FVector(-7, 110, 0));
+    const auto TargetReference = [&](const FTransform& Root) -> TArray<FTransform>
+    {
+        return {Root,
+            (CommonCorrection * (SourceBind[1] * SourceRoot)).GetRelativeTransform(Root),
+            (CommonCorrection * (SourceBind[2] * SourceRoot)).GetRelativeTransform(Root)};
+    };
+    const auto Evidence = [](const TArray<FTransform>& Reference, const TArray<int32>& Bones)
+    {
+        TArray<FMtoUWeightedBoneReference> Result;
+        for (const int32 Bone : Bones)
+        {
+            const FMatrix Local = Reference[Bone].ToMatrixWithScale();
+            Result.Add({Bone, Bone == 0 ? Local : Local * Reference[0].ToMatrixWithScale()});
+        }
+        return Result;
+    };
+    const TArray<FTransform> MixedReference = TargetReference(PollutedRoot);
+    const TArray<FMtoUWeightedBoneReference> MatchingEvidence = Evidence(MixedReference, {1, 2});
+    const FMtoUStructuralRootImportEvidence MixedImport = {
+        {ProperRoot.ToMatrixWithScale()}, PollutedRoot.ToMatrixWithScale(), PollutedRoot.ToMatrixWithScale()};
+    const auto FindWithImport = [&](const TArray<FTransform>& Reference,
+        const TArray<FMtoUWeightedBoneReference>& Weighted, const FMtoUStructuralRootImportEvidence* Original)
+    {
+        return FMtoUProtocol::FindStructuralRootCorrection(
+            SourceBind, Reference[0], Parents, Weighted, [Original](FMtoUStructuralRootImportEvidence& Out)
+            {
+                if (Original)
+                {
+                    Out = *Original;
+                }
+                return Original != nullptr;
+            });
+    };
+    const auto Find = [&](const TArray<FTransform>& Reference,
+        const TArray<FMtoUWeightedBoneReference>& Weighted)
+    {
+        return FindWithImport(Reference, Weighted, &MixedImport);
+    };
+    const TOptional<FMatrix> Corrected = Find(MixedReference, MatchingEvidence);
+    TestTrue(TEXT("the explicit saved root and weighted branches agree on the original binding basis"),
+        Corrected.IsSet() && Corrected->Equals(CommonCorrection.ToMatrixWithScale(), 1.0e-6));
+    TestFalse(TEXT("weighted branches alone cannot replace the imported root"),
+        FindWithImport(MixedReference, MatchingEvidence, nullptr).IsSet());
+    FMtoUStructuralRootImportEvidence ConflictingImport = MixedImport;
+    ConflictingImport.SavedBindPoses = {PollutedRoot.ToMatrixWithScale()};
+    TestFalse(TEXT("an imported reference supported by its original saved binding is preserved"),
+        FindWithImport(MixedReference, MatchingEvidence, &ConflictingImport).IsSet());
+    ConflictingImport.SavedBindPoses.Add(ProperRoot.ToMatrixWithScale());
+    TestFalse(TEXT("conflicting explicit bind poses are insufficient to replace the root"),
+        FindWithImport(MixedReference, MatchingEvidence, &ConflictingImport).IsSet());
+    ConflictingImport = MixedImport;
+    ConflictingImport.AnimationStart = ProperRoot.ToMatrixWithScale();
+    TestFalse(TEXT("the animation start must corroborate the default pose and current imported reference"),
+        FindWithImport(MixedReference, MatchingEvidence, &ConflictingImport).IsSet());
+    const TArray<FTransform> ProperReference = TargetReference(ProperRoot);
+    TestFalse(TEXT("a properly imported root keeps its reference basis"),
+        Find(ProperReference, Evidence(ProperReference, {1, 2})).IsSet());
+    TestFalse(TEXT("positive root weight keeps an authored reference basis"),
+        Find(MixedReference, Evidence(MixedReference, {0, 1, 2})).IsSet());
+    TestFalse(TEXT("one directly skinned bone is insufficient evidence across parts"),
+        Find(MixedReference, Evidence(MixedReference, {1, 1})).IsSet());
+    TArray<FTransform> DisagreeingPart = MixedReference;
+    DisagreeingPart[1].ConcatenateRotation(FRotator(0, 0.2, 0).Quaternion());
+    TArray<FMtoUWeightedBoneReference> MergedEvidence = MatchingEvidence;
+    MergedEvidence.Append(Evidence(DisagreeingPart, {1}));
+    TestFalse(TEXT("a shared bone 0.2 degrees apart in two meshes disproves consensus"),
+        Find(MixedReference, MergedEvidence).IsSet());
+
+    DisagreeingPart = MixedReference;
+    DisagreeingPart[2].AddToTranslation(FVector(0.5, 0, 0));
+    TestFalse(TEXT("two conflicting bind corrections preserve the reference root"),
+        Find(MixedReference, Evidence(DisagreeingPart, {1, 2})).IsSet());
+    DisagreeingPart[2] = MixedReference[2];
+    DisagreeingPart[2].SetScale3D(FVector(-1, 1, 1));
+    TestFalse(TEXT("a reflected correction is not evidence of a shared basis"),
+        Find(MixedReference, Evidence(DisagreeingPart, {1, 2})).IsSet());
+    DisagreeingPart[2].SetScale3D(FVector(0, 1, 1));
+    TestFalse(TEXT("a singular correction cannot be selected"),
+        Find(MixedReference, Evidence(DisagreeingPart, {1, 2})).IsSet());
+
+    if (!Corrected.IsSet())
+    {
+        return false;
+    }
+    const FQuat AnimatedTurn(FVector::UpVector, PI / 6);
+    const FTransform SampledRoot(AnimatedTurn * SourceBasis, FVector(415, 600, 500), FVector(3));
+    const FMtoUFrameMessage Sample = FrameFromPose({SampledRoot, SourceBind[1], SourceBind[2]});
+    const FTransform ExpectedRoot(AnimatedTurn, SampledRoot.GetTranslation(), FVector(1.5));
+    FLiveLinkFrameDataStruct Frame;
+    FString Error;
+    if (!TestTrue(TEXT("the calibrated world sample builds"), FMtoUProtocol::MakeRetargetedFrameData(
+        Sample, {}, SourceBind, MixedReference, Parents, Frame, Error, EMtoUCharacterSpace::LevelWorld, Corrected)))
+    {
+        return false;
+    }
+    const FLiveLinkAnimationFrameData* Animation = Frame.Cast<FLiveLinkAnimationFrameData>();
+    TestTrue(TEXT("the published root keeps Maya placement and the shared axes and relative scale"),
+        Animation->Transforms[0].Equals(ExpectedRoot, 1.e-4));
+    for (int32 Bone : {1, 2})
+    {
+        const FTransform ExpectedChild = ProperReference[Bone] * ExpectedRoot;
+        TestTrue(*FString::Printf(TEXT("bone %d keeps its reference-relative world pose"), Bone),
+            (Animation->Transforms[Bone] * Animation->Transforms[0]).Equals(ExpectedChild, 1.e-4));
+    }
+
+    const TArray<FTransform> Legacy = RetargetPose({SampledRoot, SourceBind[1], SourceBind[2]},
+        SourceBind, MixedReference, Parents);
+    TestTrue(TEXT("Binding Origin still builds with the original reference"),
+        FMtoUProtocol::MakeRetargetedFrameData(Sample, {}, SourceBind, MixedReference, Parents,
+            Frame, Error, EMtoUCharacterSpace::BindingOrigin, Corrected));
+    Animation = Frame.Cast<FLiveLinkAnimationFrameData>();
+    for (int32 Bone : {0, 1, 2})
+    {
+        TestTrue(*FString::Printf(TEXT("Binding Origin leaves legacy bone %d unchanged"), Bone),
+            Animation->Transforms[Bone].Equals(Legacy[Bone], 1.e-6));
+    }
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoURequiredBoneLODTest,
     "MtoULiveLink.Negotiation.RequiredBoneLODs",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -11264,6 +11445,118 @@ bool FMtoURequiredBoneLODTest::RunTest(const FString& Parameters)
     Section.BoneMap[0] = ParentIndex + 1;
     LOD->SkinWeightVertexBuffer.CleanUp();
     TestFalse(TEXT("unreadable skinning data fails closed"), FMtoUCharacterComposition::Resolve(Binding).IsUsable());
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUStructuralRootPerMeshEvidenceTest,
+    "MtoULiveLink.Negotiation.StructuralRootPerMeshEvidence",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUStructuralRootPerMeshEvidenceTest::RunTest(const FString& Parameters)
+{
+    (void)Parameters;
+    USkeletalMesh* Base = LoadObject<USkeletalMesh>(nullptr, TEXT("/Engine/EngineMeshes/SkeletalCube.SkeletalCube"));
+    if (!TestNotNull(TEXT("fixture mesh loads"), Base))
+    {
+        return false;
+    }
+    auto* Binding = NewObject<UMtoULiveLinkBinding>();
+    USkeletalMesh* Primary = DuplicateObject<USkeletalMesh>(Base, Binding);
+    USkeletalMesh* Part = DuplicateObject<USkeletalMesh>(Base, Binding);
+    Binding->SkeletalMesh = Primary;
+    constexpr int32 SharedBone = 1;
+    FReferenceSkeleton Reference = Primary->GetRefSkeleton();
+    const int32 OtherBone = Reference.GetNum();
+    {
+        FReferenceSkeletonModifier Modifier(Reference, nullptr);
+        Modifier.UpdateRefPoseTransform(0, FTransform(FRotator(0, 45, 0), FVector(50, 22, 1)));
+        Modifier.Add(FMeshBoneInfo(TEXT("OtherWeight"), TEXT("OtherWeight"), 0),
+            FTransform(FVector(20, -15, 5)));
+    }
+    for (USkeletalMesh* Mesh : {Primary, Part})
+    {
+        Mesh->SetRefSkeleton(Reference);
+        // Both real mesh copies skin SharedBone while their root remains in
+        // the RequiredSkeleton only through the ancestor chain.
+        for (FSkeletalMeshLODRenderData& RenderLOD : Mesh->GetResourceForRendering()->LODRenderData)
+        {
+            for (FSkelMeshRenderSection& Section : RenderLOD.RenderSections)
+            {
+                for (FBoneIndexType& Index : Section.BoneMap)
+                {
+                    Index = SharedBone;
+                }
+            }
+        }
+    }
+    const auto AddLowerLODWeight = [](USkeletalMesh& Mesh, int32 BoneIndex) -> FSkeletalMeshLODRenderData&
+    {
+        auto* LOD = new FSkeletalMeshLODRenderData();
+        FSkelMeshRenderSection& Section = LOD->RenderSections.AddDefaulted_GetRef();
+        Section.NumVertices = 1;
+        Section.BoneMap.Add(BoneIndex);
+        TArray<FSkinWeightInfo> Weights;
+        Weights.AddZeroed();
+        Weights[0].InfluenceWeights[0] = 65535;
+        LOD->SkinWeightVertexBuffer.SetNeedsCPUAccess(true);
+        LOD->SkinWeightVertexBuffer = Weights;
+        Mesh.GetResourceForRendering()->LODRenderData.Add(LOD);
+        return *LOD;
+    };
+    AddLowerLODWeight(*Primary, OtherBone);
+    FSkeletalMeshLODRenderData& PartLOD = AddLowerLODWeight(*Part, SharedBone);
+    AddCharacterPart(*Binding, TEXT("Part"), Part);
+
+    FReferenceSkeleton Disagreeing = Reference;
+    {
+        FReferenceSkeletonModifier Modifier(Disagreeing, nullptr);
+        FTransform SharedRef = Reference.GetRefBonePose()[SharedBone];
+        SharedRef.ConcatenateRotation(FRotator(0, 0.2, 0).Quaternion());
+        Modifier.UpdateRefPoseTransform(SharedBone, SharedRef);
+    }
+    Part->SetRefSkeleton(Disagreeing);
+    FMtoUCharacterComposition Composition = FMtoUCharacterComposition::Resolve(Binding);
+    if (!TestTrue(TEXT("the existing composition permits a shared reference offset of 0.2 degrees"),
+            Composition.IsUsable()))
+    {
+        return false;
+    }
+    const TArray<int32> Parents = {INDEX_NONE, 0, 0};
+    const TArray<FTransform>& TargetBind = Composition.RequiredSkeleton.GetRefBonePose();
+    if (!TestEqual(TEXT("the union has the root and both weighted branches"), TargetBind.Num(), Parents.Num()))
+    {
+        return false;
+    }
+    const TArray<FTransform> SourceBind = {FTransform::Identity,
+        TargetBind[1] * TargetBind[0], TargetBind[2] * TargetBind[0]};
+    const auto ReadImport = [&Reference](FMtoUStructuralRootImportEvidence& Out)
+    {
+        const FMatrix EvaluatedPose = Reference.GetRefBonePose()[0].ToMatrixWithScale();
+        Out = {{FMatrix::Identity}, EvaluatedPose, EvaluatedPose};
+        return true;
+    };
+    TArray<FMtoUWeightedBoneReference> Evidence;
+    TestTrue(TEXT("both meshes supply evidence of their original references"),
+        Composition.CollectStructuralRootEvidence(nullptr, Evidence));
+    TestEqual(TEXT("the shared bone keeps both reference entries"), Evidence.Num(), 3);
+    TestFalse(TEXT("the tighter correction consensus sees the additional mesh's discrepancy"),
+        FMtoUProtocol::FindStructuralRootCorrection(SourceBind, TargetBind[0], Parents, Evidence, ReadImport).IsSet());
+
+    Binding->AdditionalParts[0].bEnabled = false;
+    Composition = FMtoUCharacterComposition::Resolve(Binding);
+    TestTrue(TEXT("the primary has enough skinning evidence without the conflicting part"),
+        Composition.CollectStructuralRootEvidence(nullptr, Evidence)
+        && FMtoUProtocol::FindStructuralRootCorrection(SourceBind, Reference.GetRefBonePose()[0],
+            Parents, Evidence, ReadImport).IsSet());
+
+    Part->SetRefSkeleton(Reference);
+    PartLOD.RenderSections[0].BoneMap[0] = 0;
+    Binding->AdditionalParts[0].bEnabled = true;
+    Composition = FMtoUCharacterComposition::Resolve(Binding);
+    TestTrue(TEXT("direct root weight in an enabled part's lower LOD still allows composition"),
+        Composition.IsUsable());
+    TestFalse(TEXT("that positive weight rules out structural root correction"),
+        Composition.CollectStructuralRootEvidence(nullptr, Evidence));
     return true;
 }
 
@@ -12645,7 +12938,7 @@ TArray<uint8> LinkageHelloPacket(const FString& Permit = FString())
     const FString RestartField = Permit.IsEmpty() ? FString()
         : FString::Printf(TEXT(",\"restart_token\":\"%s\""), *Permit);
     return Packet(FString::Printf(
-        TEXT("{\"type\":\"hello\"," MTOU_PROTOCOL_VERSION_FIELD ",\"maya_subject_id\":\"automation-subject\",\"host\":\"maya\",\"maya_version\":\"2024\","
+        TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD ",\"maya_subject_id\":\"automation-subject\",\"host\":\"maya\",\"maya_version\":\"2024\","
              "\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1.0,\"fps\":24.0},"
              "\"capabilities\":{\"linkage\":true,\"cache\":true,\"model\":true}%s}"), *RestartField));
 }
@@ -13137,7 +13430,7 @@ bool FMtoULinkageMixedVersionTest::RunTest(const FString& Parameters)
         Hooks.Install();
         MtoUSetLinkageHooks(Hooks.Hooks);
         const TArray<uint8> Hello = Packet(
-            TEXT("{\"type\":\"hello\"," MTOU_PROTOCOL_VERSION_FIELD ",\"maya_subject_id\":\"automation-subject\",\"host\":\"maya\","
+            TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD ",\"maya_subject_id\":\"automation-subject\",\"host\":\"maya\","
                  "\"maya_version\":\"2024\",\"plugin_version\":\"1.1.0\","
                  "\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1.0,\"fps\":24.0},"
                  "\"capabilities\":{\"linkage\":true,\"cache\":true,\"model\":true}}"));
@@ -13272,16 +13565,18 @@ bool FMtoULinkageMixedVersionTest::RunTest(const FString& Parameters)
 
 namespace
 {
-/** A listening source on a free loopback port, for the control budget tests. */
+/** A listening source with one placed actor, for the control budget tests. */
 struct FMtoUControlBudgetFixture
 {
     ISocketSubsystem* SocketSubsystem = nullptr;
     ILiveLinkClient* LiveLinkClient = nullptr;
     uint16 Port = 0;
     TSharedPtr<FMtoULiveLinkSource> Source;
+    UWorld* World = nullptr;
 
     bool Open(FAutomationTestBase& Test)
     {
+        CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
         SocketSubsystem = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
         Test.TestNotNull(TEXT("platform socket subsystem is available"), SocketSubsystem);
         IModularFeatures& Features = IModularFeatures::Get();
@@ -13301,6 +13596,12 @@ struct FMtoUControlBudgetFixture
         Port = static_cast<uint16>(ReservedAddress->GetPort());
         DestroySocket(*SocketSubsystem, Reservation);
 
+        World = UWorld::CreateWorld(EWorldType::Editor, false);
+        if (!Test.TestNotNull(TEXT("the greeting can resolve a placed editor actor"), World)
+            || !Test.TestNotNull(TEXT("the greeting can resolve a placed Binding actor"), AddBoundActor(*World)))
+        {
+            return false;
+        }
         Source = MakeShared<FMtoULiveLinkSource>(Port);
         Test.TestTrue(TEXT("Live Link source receives a guid"),
             LiveLinkClient->AddSource(Source.ToSharedRef()).IsValid());
@@ -13315,6 +13616,12 @@ struct FMtoUControlBudgetFixture
             Source->StopListener();
             LiveLinkClient->RemoveSource(Source.ToSharedRef());
             Source.Reset();
+        }
+        if (World)
+        {
+            World->DestroyWorld(false);
+            World = nullptr;
+            CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
         }
     }
 };
@@ -13914,10 +14221,36 @@ bool FMtoULinkageSessionTest::RunTest(const FString& Parameters)
     // waits for the subject to hold the published group, so the pump ticks it.
     const auto Pump = [&]() { Source->Update(); LiveLinkClient.ForceTick(); };
 
+    SetActorCharacterSpace(*Actor, EMtoUCharacterSpace::BindingOrigin);
+    Actor->SetActorTransform(FTransform(FRotator(-4.0, 37.0, 3.0),
+        FVector(60.0, 40.0, 0.0), FVector(1.5, 2.0, 3.0)));
     const TArray<uint8> Hello = LinkageHelloPacket();
     TestTrue(TEXT("greeting is sent"), SendBytes(*Client, Hello.GetData(), Hello.Num()));
     TArray<uint8> Payload;
     TestTrue(TEXT("the greeting is answered"), Reader.Next(*Client, TEXT("hello_ack"), Payload, Pump));
+    TSharedPtr<FJsonObject> Greeting;
+    if (!TestTrue(TEXT("the greeting declares the binding-origin space"), JsonObjectFromBytes(Payload, Greeting)))
+    {
+        DestroySocket(*SocketSubsystem, Client);
+        Source->StopListener();
+        LiveLinkClient.RemoveSource(Source);
+        World->DestroyWorld(false);
+        GEngine->DestroyWorldContext(World);
+        return false;
+    }
+    const FJsonObject& GreetedSpace = *Greeting->GetObjectField(TEXT("space"));
+    const auto TestFrozenSpace = [&](const FString& Label, const FJsonObject& Statement)
+    {
+        TestEqual(*(Label + TEXT(" repeats the mode")), Statement.GetStringField(TEXT("space_mode")),
+            GreetedSpace.GetStringField(TEXT("mode")));
+        TestEqual(*(Label + TEXT(" repeats the revision")), Statement.GetNumberField(TEXT("space_revision")),
+            GreetedSpace.GetNumberField(TEXT("space_revision")));
+        const TSharedPtr<FJsonValue> ModeAnchor = Statement.TryGetField(TEXT("anchor"));
+        const TSharedPtr<FJsonValue> GreetedAnchor = GreetedSpace.TryGetField(TEXT("anchor"));
+        TestTrue(*(Label + TEXT(" repeats the full anchor, including scale")),
+            ModeAnchor && GreetedAnchor && FJsonValue::CompareEqual(*ModeAnchor, *GreetedAnchor));
+    };
+
 
     const TArray<uint8> Init = Packet(FString::Printf(
         TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\","
@@ -13927,11 +14260,12 @@ bool FMtoULinkageSessionTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("init is sent"), SendBytes(*Client, Init.GetData(), Init.Num()));
     TestTrue(TEXT("negotiation reaches ready"), Reader.Next(*Client, TEXT("ready"), Payload, Pump));
 
+    Actor->SetActorTransform(FTransform(FRotator(13, 78, 4), FVector(4, 50, 20), FVector(1.2)));
+
     // The public boundary reaches this source, exactly as the editor does.
     const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
     FMtoULinkageTestHooks Hooks;
     Hooks.PlannedTargets = 2;
-    Hooks.Anchor = FTransform(FRotator(-4.0, 37.0, 3.0), FVector(60.0, 40.0, 0.0));
     Hooks.Install();
     MtoUSetLinkageHooks(Hooks.Hooks);
 
@@ -13944,6 +14278,13 @@ bool FMtoULinkageSessionTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("Unreal owns time in linkage"), EnterView.Control, FString(TEXT("unreal")));
     TestEqual(TEXT("the mode revision is the accepted one"), EnterView.Identity.ModeRevision, 1);
     TestTrue(TEXT("the pose gate is closed during the transition"), EnterView.bTransitioning);
+
+    TSharedPtr<FJsonObject> FirstModeState;
+    if (TestTrue(TEXT("Unreal sends the first linkage declaration"),
+            Reader.Next(*Client, TEXT("mode_state"), Payload, Pump) && JsonObjectFromBytes(Payload, FirstModeState)))
+    {
+        TestFrozenSpace(TEXT("First declaration"), *FirstModeState);
+    }
 
     // Maya confirms the transition it was told about.
     const TArray<uint8> ModeReady = Packet(
@@ -13968,7 +14309,7 @@ bool FMtoULinkageSessionTest::RunTest(const FString& Parameters)
             ModeState->GetStringField(TEXT("control")), FString(TEXT("unreal")));
         TestEqual(TEXT("the mode statement revision"),
             static_cast<int32>(ModeState->GetNumberField(TEXT("mode_revision"))), 1);
-        // The linkage statement names the takeover's static anchor A.
+        TestFrozenSpace(TEXT("Confirmation declaration"), *ModeState);
         const TSharedPtr<FJsonObject>* Anchor = nullptr;
         TestTrue(TEXT("the linkage statement names the anchor"),
             ModeState->TryGetObjectField(TEXT("anchor"), Anchor));
@@ -16563,6 +16904,7 @@ bool FMtoULinkageObjectSetTest::RunTest(const FString& Parameters)
         GEngine->DestroyWorldContext(World);
         return false;
     }
+    SetActorCharacterSpace(*Hero, EMtoUCharacterSpace::BindingOrigin);
     CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
     TestTrue(TEXT("the primary actor is paired"), PairLinkageTarget(Hero, TEXT("character")));
     TestTrue(TEXT("the second actor is paired"), PairLinkageTarget(Prop, TEXT("secondary")));
@@ -17230,13 +17572,13 @@ struct FMtoUSessionEndFixture
     }
 
     TArray<uint8> InitPacket(const TCHAR* SetObjects = TEXT("[\"character\"]"),
-        const TCHAR* ObjectId = FMtoUObjectIds::Character) const
+        const TCHAR* ObjectId = FMtoUObjectIds::Character, int32 SpaceRevision = 1) const
     {
         return Packet(FString::Printf(
             TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"%s\","
-                 "\"set_revision\":1,\"space_revision\":1,\"set_objects\":%s,\"workflow\":\"animation\","
+                 "\"set_revision\":1,\"space_revision\":%d,\"set_objects\":%s,\"workflow\":\"animation\","
                  "\"blendshapes_enabled\":true,\"bones\":[%s],\"curves\":[]}"),
-            ObjectId, SetObjects, *Bones));
+            ObjectId, SpaceRevision, SetObjects, *Bones));
     }
 
     bool HasSubject() const
@@ -17509,6 +17851,476 @@ bool WaitForRestartMessages(FMtoULiveLinkSource& Source, int32 Count)
 {
     return PollUntil([&]() { return FMtoURestartTestAccess::HandledMessages(Source) >= Count; }, 2.0);
 }
+
+FMtoUStructuralRootImportEvidence TestRootImportEvidence;
+int32 RootEvidenceReads = 0;
+bool bExhaustRootEvidenceDeadline = false;
+
+bool ReadTestRootEvidence(TConstArrayView<const USkeletalMesh*> Meshes, double Deadline,
+    FMtoUStructuralRootImportEvidence& OutEvidence)
+{
+    ++RootEvidenceReads;
+    if (bExhaustRootEvidenceDeadline)
+    {
+        const double Remaining = Deadline - FPlatformTime::Seconds();
+        if (Remaining > 0.0)
+        {
+            FPlatformProcess::Sleep(static_cast<float>(Remaining) + 0.01f);
+        }
+    }
+    OutEvidence = TestRootImportEvidence;
+    return Meshes.Num() == 1;
+}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUAuthoredStructuralRootSocketTest,
+    "MtoULiveLink.Source.AuthoredStructuralRootSocket",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUAuthoredStructuralRootSocketTest::RunTest(const FString& Parameters)
+{
+    (void)Parameters;
+    FMtoUSessionEndFixture Fixture;
+    ON_SCOPE_EXIT { Fixture.Close(); };
+    if (!Fixture.Open(*this))
+    {
+        return false;
+    }
+    USkeletalMeshComponent* Display = Fixture.Actor->GetSkeletalMeshComponent();
+    UMtoULiveLinkBinding* Binding = NewObject<UMtoULiveLinkBinding>();
+    USkeletalMesh* Mesh = DuplicateObject<USkeletalMesh>(Display->GetSkeletalMeshAsset(), Binding);
+    FReferenceSkeleton Reference = Mesh->GetRefSkeleton();
+    if (!TestEqual(TEXT("the fixture has one root and one child"), Reference.GetNum(), 2))
+    {
+        return false;
+    }
+
+    const FTransform AuthoredRoot(FRotator(0, 90, 0));
+    const TArray<FTransform> MayaBind = {
+        FTransform(FVector(117, -60, 45)), FTransform(FVector(32, 10, 3)), FTransform(FVector(-18, 15, 11))};
+    {
+        FReferenceSkeletonModifier Modifier(Reference, nullptr);
+        Modifier.UpdateRefPoseTransform(0, AuthoredRoot);
+        Modifier.UpdateRefPoseTransform(1, (MayaBind[1] * MayaBind[0]).GetRelativeTransform(AuthoredRoot));
+        Modifier.Add(FMeshBoneInfo(TEXT("SecondWeightedBone"), TEXT("SecondWeightedBone"), 0),
+            (MayaBind[2] * MayaBind[0]).GetRelativeTransform(AuthoredRoot));
+    }
+    Mesh->SetRefSkeleton(Reference);
+    Mesh->CalculateInvRefMatrices();
+    USkeleton* Skeleton = DuplicateObject<USkeleton>(Mesh->GetSkeleton(), Binding);
+    Mesh->SetSkeleton(Skeleton);
+    Skeleton->MergeAllBonesToBoneTree(Mesh);
+    for (FSkeletalMeshLODRenderData& LOD : Mesh->GetResourceForRendering()->LODRenderData)
+    {
+        for (FSkelMeshRenderSection& Section : LOD.RenderSections)
+        {
+            for (FBoneIndexType& Bone : Section.BoneMap)
+            {
+                Bone = 1;
+            }
+        }
+    }
+    FSkeletalMeshLODRenderData* SecondWeightLOD = new FSkeletalMeshLODRenderData();
+    FSkelMeshRenderSection& Section = SecondWeightLOD->RenderSections.AddDefaulted_GetRef();
+    Section.NumVertices = 1;
+    Section.BoneMap.Add(2);
+    TArray<FSkinWeightInfo> Weights;
+    Weights.AddZeroed();
+    Weights[0].InfluenceWeights[0] = 65535;
+    SecondWeightLOD->SkinWeightVertexBuffer.SetNeedsCPUAccess(true);
+    SecondWeightLOD->SkinWeightVertexBuffer = Weights;
+    Mesh->GetResourceForRendering()->LODRenderData.Add(SecondWeightLOD);
+
+    const FName RootBone = Reference.GetBoneName(0);
+    USkeletalMeshSocket* Socket = NewObject<USkeletalMeshSocket>(Mesh);
+    Socket->SocketName = TEXT("AuthoredRootAttachment");
+    Socket->BoneName = RootBone;
+    Socket->RelativeLocation = FVector(19, -6, 10);
+    Socket->RelativeRotation = FRotator(5, 11, -7);
+    const FTransform ExpectedRoot(AuthoredRoot.GetRotation(), MayaBind[0].GetLocation());
+    const FTransform ExpectedSocket = Socket->GetSocketLocalTransform() * ExpectedRoot;
+    Mesh->AddSocket(Socket);
+    Binding->SkeletalMesh = Mesh;
+    Fixture.Actor->SetBinding(Binding);
+    Fixture.Bones = ReferenceSkeletonBonesJson(Reference, &MayaBind);
+    const FMtoUCharacterComposition Composition = FMtoUCharacterComposition::Resolve(Binding);
+    TArray<FMtoUWeightedBoneReference> WeightsAtBind;
+    if (!TestTrue(TEXT("only the two compensated children carry skin weight"),
+            Composition.CollectStructuralRootEvidence(nullptr, WeightsAtBind)
+                && WeightsAtBind.Num() == 2))
+    {
+        return false;
+    }
+
+    const FString Frame = FString::Printf(TEXT("{\"type\":\"frame\",\"transforms\":[%s,%s,%s],\"curves\":[]}"),
+        *TransformJson(MayaBind[0]), *TransformJson(MayaBind[1]), *TransformJson(MayaBind[2]));
+    const auto CheckDisplayedReference = [&](USkeletalMeshComponent& Component)
+    {
+        TestTrue(TEXT("the connected display evaluates the binding frame"), PollUntil([&]()
+        {
+            Fixture.Pump();
+            Component.TickAnimation(1.0f / 60.0f, false);
+            Component.RefreshBoneTransforms();
+            return Component.GetBoneTransform(RootBone, RTS_World).GetLocation()
+                .Equals(ExpectedRoot.GetLocation(), 1.0e-4);
+        }, 3.0));
+        TestTrue(TEXT("the displayed root preserves the authored 90-degree direction"),
+            Component.GetBoneTransform(RootBone, RTS_World).Equals(ExpectedRoot, 1.0e-4));
+        TestTrue(TEXT("an attachment at the actual root socket keeps its world position and direction"),
+            Component.GetSocketTransform(Socket->SocketName, RTS_World).Equals(ExpectedSocket, 1.0e-4));
+    };
+
+    // Neither the in-memory mesh nor the Maya connection supplies import evidence.
+    {
+        FMtoUSessionEndMaya Maya(Fixture);
+        if (!Maya.Connect(*this, true)
+            || !TestTrue(TEXT("Maya sends its binding pose without import evidence"), Maya.Send(Packet(Frame))))
+        {
+            return false;
+        }
+        CheckDisplayedReference(*Display);
+    }
+    if (!TestTrue(TEXT("the first session ends"), Fixture.WaitSessionOver()))
+    {
+        return false;
+    }
+
+    const auto PreviousReader = MtoUSetStructuralRootEvidenceReader(&ReadTestRootEvidence);
+    ON_SCOPE_EXIT { MtoUSetStructuralRootEvidenceReader(PreviousReader); };
+    const FMatrix Imported = AuthoredRoot.ToMatrixWithScale();
+    TestRootImportEvidence = {{Imported}, Imported, Imported};
+    RootEvidenceReads = 0;
+    bExhaustRootEvidenceDeadline = false;
+    {
+        FMtoUSessionEndMaya Maya(Fixture);
+        if (!Maya.Connect(*this, true)
+            || !TestTrue(TEXT("Maya sends its binding pose with a verified authored root"), Maya.Send(Packet(Frame))))
+        {
+            return false;
+        }
+        CheckDisplayedReference(*Display);
+        TestEqual(TEXT("the existing authored reference was checked against its saved binding"),
+            RootEvidenceReads, 1);
+    }
+    if (!TestTrue(TEXT("the verified authored session ends"), Fixture.WaitSessionOver()))
+    {
+        return false;
+    }
+
+    AMtoULiveLinkActor* Secondary = Fixture.Place();
+    if (!TestNotNull(TEXT("the second character is placed"), Secondary)
+        || !TestTrue(TEXT("the two character set is paired"), PairLinkageTarget(Secondary, TEXT("secondary"))))
+    {
+        return false;
+    }
+    Secondary->SetBinding(Binding);
+    const FString Poses = TransformJson(MayaBind[0]) + TEXT(",") + TransformJson(MayaBind[1])
+        + TEXT(",") + TransformJson(MayaBind[2]);
+    const FString SetFrame = FString::Printf(TEXT("{\"type\":\"frame\",\"transforms\":[%s],\"curves\":[],"
+        "\"objects\":[{\"object_id\":\"secondary\",\"transforms\":[%s],\"curves\":[]}]}"), *Poses, *Poses);
+    const TCHAR* Both = TEXT("[\"character\",\"secondary\"]");
+    RootEvidenceReads = 0;
+    bExhaustRootEvidenceDeadline = true;
+    TestRootImportEvidence = {{MayaBind[0].ToMatrixWithScale()}, Imported, Imported};
+    FMtoUSessionEndMaya Maya(Fixture);
+    TSharedPtr<FJsonObject> Ready;
+    const double Started = FPlatformTime::Seconds();
+    if (!Maya.Connect(*this, false) || !Maya.Send(Fixture.InitPacket(Both))
+        || !Maya.Send(Fixture.InitPacket(Both, TEXT("secondary")))
+        || !TestTrue(TEXT("both characters connect after optional evidence times out"),
+            Maya.ReadReply(TEXT("ready"), Ready) && Maya.ReadReply(TEXT("ready"), Ready)))
+    {
+        return false;
+    }
+    TestTrue(TEXT("timed-out optional reads leave time for the five-second handshake"),
+        FPlatformTime::Seconds() - Started < 4.5);
+    TestEqual(TEXT("the second character does not start a new budget after the first expires"),
+        RootEvidenceReads, 1);
+    if (TestTrue(TEXT("Maya sends one frame for both characters"), Maya.Send(Packet(SetFrame))))
+    {
+        CheckDisplayedReference(*Display);
+        CheckDisplayedReference(*Secondary->GetSkeletalMeshComponent());
+    }
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUCharacterWorldDisplayTest,
+    "MtoULiveLink.Source.CharacterWorldDisplay",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUCharacterWorldDisplayTest::RunTest(const FString& Parameters)
+{
+    (void)Parameters;
+    FMtoUSessionEndFixture Fixture;
+    ON_SCOPE_EXIT { Fixture.Close(); };
+    if (!Fixture.Open(*this))
+    {
+        return false;
+    }
+    AMtoULiveLinkActor* Primary = Fixture.Actor;
+    AMtoULiveLinkActor* Secondary = Fixture.Place();
+    if (!TestNotNull(TEXT("the second actor exists"), Secondary)
+        || !TestTrue(TEXT("the second actor is explicitly paired"), PairLinkageTarget(Secondary, TEXT("secondary"))))
+    {
+        return false;
+    }
+    USkeletalMeshComponent* PrimaryDisplay = Primary->GetSkeletalMeshComponent();
+    USkeletalMeshComponent* SecondaryDisplay = Secondary->GetSkeletalMeshComponent();
+    USkeletalMesh* Mesh = DuplicateObject<USkeletalMesh>(PrimaryDisplay->GetSkeletalMeshAsset(), GetTransientPackage());
+    FReferenceSkeleton FixtureSkeleton = Mesh->GetRefSkeleton();
+    if (!TestTrue(TEXT("the driven fixture has a root and a child"), FixtureSkeleton.GetNum() == 2))
+    {
+        return false;
+    }
+    const FTransform TargetRoot(FQuat::Identity, FVector(25, 35, 45));
+    const FTransform TargetChild(FVector(40, 0, 0));
+    {
+        FReferenceSkeletonModifier Modifier(FixtureSkeleton, Mesh->GetSkeleton());
+        Modifier.UpdateRefPoseTransform(0, TargetRoot);
+        Modifier.UpdateRefPoseTransform(1, TargetChild);
+    }
+    Mesh->SetRefSkeleton(FixtureSkeleton);
+    for (AMtoULiveLinkActor* Actor : {Primary, Secondary})
+    {
+        UMtoULiveLinkBinding* Binding = NewObject<UMtoULiveLinkBinding>(GetTransientPackage());
+        Binding->SkeletalMesh = Mesh;
+        Actor->SetBinding(Binding);
+    }
+    const FName RootBone = FixtureSkeleton.GetBoneName(0);
+    const FName ChildBone = FixtureSkeleton.GetBoneName(1);
+    // Same physical bone spacing, with the 90-degree source root basis and
+    // 2x source bind scale represented in the source child's local space.
+    const FTransform BindRoot(FRotator(0, 90, 0), FVector(100, 300, 200), FVector(2));
+    const FTransform BindChild(FRotator(0, -90, 0), FVector(0, -20, 0), FVector(0.5));
+    const TArray<FTransform> BindPose = {BindRoot, BindChild};
+    Fixture.Bones = ReferenceSkeletonBonesJson(FixtureSkeleton, &BindPose);
+
+    const FTransform Placement(FRotator(15, 37, -4), FVector(80, -23, 17), FVector(1.5, 2.0, 0.75));
+    Primary->SetActorTransform(Placement);
+    Secondary->SetActorLocation(FVector(-150, -90, 15));
+    AActor* Parent = Fixture.World->SpawnActor<AActor>();
+    USceneComponent* ParentRoot = NewObject<USceneComponent>(Parent);
+    Parent->SetRootComponent(ParentRoot);
+    ParentRoot->RegisterComponent();
+    Primary->AttachToActor(Parent, FAttachmentTransformRules::KeepWorldTransform);
+
+    constexpr const TCHAR* Both = TEXT("[\"character\",\"secondary\"]");
+    FMtoUSessionEndMaya WrongRevision(Fixture);
+    if (!WrongRevision.Connect(*this, false))
+    {
+        return false;
+    }
+    TestTrue(TEXT("the init naming a different space revision reaches Unreal"),
+        WrongRevision.Send(Fixture.InitPacket(TEXT("[\"character\"]"), FMtoUObjectIds::Character, 2)));
+    TSharedPtr<FJsonObject> Error;
+    if (!TestTrue(TEXT("Unreal refuses an unacknowledged revision on the first object"),
+            WrongRevision.ReadReply(TEXT("error"), Error)))
+    {
+        return false;
+    }
+    TestEqual(TEXT("wrong space revision is an INVALID_MESSAGE"), Error->GetStringField(TEXT("code")),
+        FString(TEXT("INVALID_MESSAGE")));
+    WrongRevision.Drop();
+    TestTrue(TEXT("the bad revision leaves no session"), Fixture.WaitSessionOver());
+
+    FMtoUSessionEndMaya WorldPeer(Fixture);
+    if (!WorldPeer.SendGreeting(*this))
+    {
+        return false;
+    }
+    TSharedPtr<FJsonObject> Ack;
+    if (!TestTrue(TEXT("the level-space greeting succeeds"), WorldPeer.ReadReply(TEXT("hello_ack"), Ack)))
+    {
+        return false;
+    }
+    WorldPeer.SessionId = static_cast<int32>(Ack->GetNumberField(TEXT("session_id")));
+    const TSharedPtr<FJsonObject> Space = Ack->GetObjectField(TEXT("space"));
+    TestEqual(TEXT("a fresh actor advertises level world"), Space->GetStringField(TEXT("mode")),
+        FString(TEXT("level_world")));
+    const TSharedPtr<FJsonObject> Anchor = Space->GetObjectField(TEXT("anchor"));
+    TestEqual(TEXT("level space advertises identity translation"),
+        Anchor->GetArrayField(TEXT("location_cm"))[0]->AsNumber(), 0.0);
+    TestEqual(TEXT("level space advertises identity scale"),
+        Anchor->GetArrayField(TEXT("scale"))[0]->AsNumber(), 1.0);
+    if (!WorldPeer.Negotiate(*this, Both))
+    {
+        return false;
+    }
+    TestTrue(TEXT("a half-negotiated set keeps the display at its idle placement"),
+        PrimaryDisplay->GetComponentTransform().Equals(Placement, 1.0e-4));
+    TestTrue(TEXT("the differently placed second actor negotiates in level world"),
+        WorldPeer.Send(Fixture.InitPacket(Both, TEXT("secondary")))
+            && WorldPeer.ReadReply(TEXT("ready"), Ack));
+
+    const auto FramePacket = [&](const FTransform& Root, const FTransform& OtherRoot)
+    {
+        const FString Pose = TransformJson(Root) + TEXT(",") + TransformJson(BindChild);
+        const FString OtherPose = TransformJson(OtherRoot) + TEXT(",") + TransformJson(BindChild);
+        return Packet(FString::Printf(
+            TEXT("{\"type\":\"frame\",\"transforms\":[%s],\"curves\":[],"
+                 "\"objects\":[{\"object_id\":\"secondary\",\"transforms\":[%s],\"curves\":[]}]}"),
+            *Pose, *OtherPose));
+    };
+    const auto ReadBones = [&]()
+    {
+        Fixture.Pump();
+        for (USkeletalMeshComponent* Component : {PrimaryDisplay, SecondaryDisplay})
+        {
+            Component->TickAnimation(1.0f / 60.0f, false);
+            Component->RefreshBoneTransforms();
+        }
+    };
+    const auto MatchesBone = [](const FTransform& Actual, const FTransform& Expected)
+    {
+        return Actual.GetLocation().Equals(Expected.GetLocation(), 0.1)
+            && Actual.GetScale3D().Equals(Expected.GetScale3D(), 1.0e-3)
+            && FMath::RadiansToDegrees(Actual.GetRotation().AngularDistance(Expected.GetRotation())) <= 0.5;
+    };
+    const auto Reaches = [&](const FTransform& Root, const FTransform& OtherRoot)
+    {
+        return PollUntil([&]()
+        {
+            ReadBones();
+            return MatchesBone(PrimaryDisplay->GetBoneTransform(RootBone, RTS_World), Root)
+                && MatchesBone(SecondaryDisplay->GetBoneTransform(RootBone, RTS_World), OtherRoot);
+        }, 3.0);
+    };
+
+    const FTransform OtherWorldRoot(FRotator(0, 75, 0), FVector(-27, 143, 213), FVector(2));
+    const FTransform ExpectedOther(FRotator(0, -15, 0), OtherWorldRoot.GetTranslation());
+    const FTransform ExpectedBindWorld(FQuat::Identity, BindRoot.GetTranslation());
+    TestTrue(TEXT("the binding pose keeps the UE axes and size at Maya's world location"),
+        WorldPeer.Send(FramePacket(BindRoot, OtherWorldRoot)) && Reaches(ExpectedBindWorld, ExpectedOther));
+    TestTrue(TEXT("the real child bone keeps its UE bind offset"),
+        MatchesBone(PrimaryDisplay->GetBoneTransform(ChildBone, RTS_World), TargetChild * ExpectedBindWorld));
+
+    const FTransform WorldRoot(FRotator(0, 120, 0), FVector(400, 600, 500), FVector(3));
+    const FTransform ExpectedWorld(FRotator(0, 30, 0), WorldRoot.GetTranslation(), FVector(1.5));
+    TestTrue(TEXT("the animated world root follows the source turn and relative scale"),
+        WorldPeer.Send(FramePacket(WorldRoot, OtherWorldRoot)) && Reaches(ExpectedWorld, ExpectedOther));
+    const FTransform ChildBeforeMove = PrimaryDisplay->GetBoneTransform(ChildBone, RTS_World);
+    TestTrue(TEXT("the child follows the 30-degree turn at the target's corrected 1.5 scale"),
+        MatchesBone(ChildBeforeMove, TargetChild * ExpectedWorld));
+
+    Parent->SetActorTransform(FTransform(FRotator(14, 40, 8), FVector(100, -30, 8), FVector(0.75, 2.0, 1.25)));
+    Primary->SetActorRotation(FRotator(-24, 77, 5));
+    Secondary->SetActorLocation(FVector(91, 390, -50));
+    TestFalse(TEXT("the parent and actor edits changed the primary placement"),
+        Primary->GetActorTransform().Equals(Placement, 1.0e-4));
+    TestTrue(TEXT("the held child pose does not move while dragging Binding actors"),
+        MatchesBone(PrimaryDisplay->GetBoneTransform(ChildBone, RTS_World), ChildBeforeMove));
+    TestTrue(TEXT("the held roots do not move while dragging either Binding actor"), Reaches(ExpectedWorld, ExpectedOther));
+    const FVector MayaParentOffset(15, 0, 0);
+    FTransform NextWorldRoot = WorldRoot;
+    NextWorldRoot.AddToTranslation(MayaParentOffset);
+    FTransform ExpectedNext = ExpectedWorld;
+    ExpectedNext.AddToTranslation(MayaParentOffset);
+    TestTrue(TEXT("the next sampled Maya root still applies the animated parent's fifteen-centimeter move"),
+        WorldPeer.Send(FramePacket(NextWorldRoot, OtherWorldRoot)) && Reaches(ExpectedNext, ExpectedOther));
+    TestTrue(TEXT("the child moves with that Maya parent offset"),
+        PrimaryDisplay->GetBoneTransform(ChildBone, RTS_World).GetLocation()
+            .Equals(ChildBeforeMove.GetLocation() + MayaParentOffset, 0.1));
+
+    SetActorCharacterSpace(*Secondary, EMtoUCharacterSpace::BindingOrigin);
+    TestEqual(TEXT("a paired second actor still displays the primary's negotiated mode"),
+        Secondary->GetDisplayedCharacterSpace(), EMtoUCharacterSpace::LevelWorld);
+    TestTrue(TEXT("changing the second actor's saved mode does not end the session"), WorldPeer.StaysOpen());
+    // Keep the synthetic actor out of the editor's undo history, where it
+    // could outlive its fixture world and look like a second placed target.
+    const TStrongObjectPtr<UTransactor> PreviousTransactions(GEditor->Trans);
+    UTransBuffer* Transactions = NewObject<UTransBuffer>();
+    Transactions->Initialize(1024 * 1024);
+    GEditor->Trans = Transactions;
+    ON_SCOPE_EXIT { GEditor->Trans = PreviousTransactions.Get(); };
+    Primary->SetFlags(RF_Transactional);
+    GEditor->BeginTransaction(FText::FromString(TEXT("MtoU test character space change")));
+    SetActorCharacterSpace(*Primary, EMtoUCharacterSpace::BindingOrigin);
+    GEditor->EndTransaction();
+    FString Permit;
+    if (!WorldPeer.FinishCoordination(*this, 9, Permit))
+    {
+        return false;
+    }
+    TestTrue(TEXT("the old display is released before the automatic greeting"),
+        PrimaryDisplay->GetComponentTransform().Equals(Primary->GetActorTransform(), 1.0e-4));
+    WorldPeer.Drop();
+
+    Secondary->SetActorTransform(Primary->GetActorTransform());
+    FMtoUSessionEndMaya BindingPeer(Fixture);
+    if (!BindingPeer.SendGreeting(*this, Permit) || !BindingPeer.ReceiveGreeting(*this)
+        || !BindingPeer.Negotiate(*this, Both))
+    {
+        return false;
+    }
+    TestNotEqual(TEXT("switching the primary mode creates a different session"), BindingPeer.SessionId, WorldPeer.SessionId);
+    TestTrue(TEXT("the aligned second actor negotiates in Binding Origin"),
+        BindingPeer.Send(Fixture.InitPacket(Both, TEXT("secondary")))
+            && BindingPeer.ReadReply(TEXT("ready"), Ack));
+    const FTransform PrimaryPlacement = Primary->GetActorTransform();
+    const TArray<FTransform> RefPose = {TargetRoot, TargetChild};
+    const FTransform LegacyRoot = RetargetPose({WorldRoot, BindChild}, BindPose, RefPose, {INDEX_NONE, 0})[0];
+    const FTransform LegacyOtherRoot = RetargetPose({OtherWorldRoot, BindChild}, BindPose, RefPose, {INDEX_NONE, 0})[0];
+    TestTrue(TEXT("Binding Origin uses the legacy retarget and full actor transform"),
+        BindingPeer.Send(FramePacket(WorldRoot, OtherWorldRoot))
+            && Reaches(LegacyRoot * PrimaryPlacement, LegacyOtherRoot * Secondary->GetActorTransform()));
+    Secondary->SetActorLocation(FVector(301, 801, 390));
+    TestTrue(TEXT("an already connected secondary display still follows its own placement in Binding Origin"),
+        Reaches(LegacyRoot * PrimaryPlacement, LegacyOtherRoot * Secondary->GetActorTransform()));
+
+    FString LinkageError;
+    TestFalse(TEXT("misplaced targets cannot begin Binding Origin linkage"),
+        MtoURequestLinkageEnter(1, LinkageError));
+    TestEqual(TEXT("that refusal reports the common-placement rule"),
+        MtoUGetLinkageView().ErrorCode, FString(TEXT("ANCHOR_MISMATCH")));
+    Secondary->SetActorTransform(PrimaryPlacement);
+    TestTrue(TEXT("aligned targets can begin Binding Origin linkage"), MtoURequestLinkageEnter(1, LinkageError));
+    TestTrue(TEXT("the aligned targets hold linkage"), BindingPeer.ConfirmLinkage(*this, 1));
+    Secondary->SetActorLocation(FVector(301, 801, 390));
+    TestTrue(TEXT("moving a held Binding Origin target apart restores the writers"),
+        PollUntil([&]()
+        {
+            Fixture.Pump();
+            const FMtoULinkageView View = MtoUGetLinkageView();
+            return View.Mode == TEXT("realtime") && View.ErrorCode == TEXT("ANCHOR_MISMATCH")
+                && Fixture.Hooks.RestoreCalls == 1;
+        }));
+
+    TestTrue(TEXT("undo restores the actor's level-space choice"), GEditor->UndoTransaction());
+    TestEqual(TEXT("the restored choice is Level World"), Primary->GetCharacterSpace(), EMtoUCharacterSpace::LevelWorld);
+    FString UndoPermit;
+    if (!BindingPeer.FinishCoordination(*this, 9, UndoPermit))
+    {
+        return false;
+    }
+    BindingPeer.Drop();
+    FMtoUSessionEndMaya UndoPeer(Fixture);
+    if (!UndoPeer.SendGreeting(*this, UndoPermit)
+        || !TestTrue(TEXT("undo renegotiates the restored space"), UndoPeer.ReadReply(TEXT("hello_ack"), Ack)))
+    {
+        return false;
+    }
+    UndoPeer.SessionId = static_cast<int32>(Ack->GetNumberField(TEXT("session_id")));
+    TestEqual(TEXT("undo greeting announces Level World"),
+        Ack->GetObjectField(TEXT("space"))->GetStringField(TEXT("mode")), FString(TEXT("level_world")));
+
+    TestTrue(TEXT("redo reapplies Binding Origin during the replacement greeting"), GEditor->RedoTransaction());
+    TestEqual(TEXT("the redone choice is Binding Origin"), Primary->GetCharacterSpace(),
+        EMtoUCharacterSpace::BindingOrigin);
+    FString RedoPermit;
+    if (!UndoPeer.FinishCoordination(*this, 9, RedoPermit))
+    {
+        return false;
+    }
+    UndoPeer.Drop();
+    FMtoUSessionEndMaya RedoPeer(Fixture);
+    if (!RedoPeer.SendGreeting(*this, RedoPermit)
+        || !TestTrue(TEXT("redo renegotiates before init"), RedoPeer.ReadReply(TEXT("hello_ack"), Ack)))
+    {
+        return false;
+    }
+    TestEqual(TEXT("redo greeting announces Binding Origin"),
+        Ack->GetObjectField(TEXT("space"))->GetStringField(TEXT("mode")), FString(TEXT("binding_origin")));
+    return true;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUSessionEndDisconnectTest,
@@ -18715,7 +19527,7 @@ bool FMtoURestartPermitTest::RunTest(const FString& Parameters)
     Maya.Drop();
     FMtoUSessionEndMaya Next(F);
     Next.Socket = ConnectLoopback(*F.Sockets, F.Port);
-    const TArray<uint8> Hello = Packet(FString::Printf(TEXT("{\"type\":\"hello\"," MTOU_PROTOCOL_VERSION_FIELD
+    const TArray<uint8> Hello = Packet(FString::Printf(TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD
         ",\"host\":\"maya\",\"maya_version\":\"2024\",\"maya_subject_id\":\"automation-subject\",\"restart_token\":\"%s\","
         "\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1,\"fps\":24},"
         "\"capabilities\":{\"linkage\":true,\"cache\":true,\"model\":true}}"), *Permit));
@@ -19619,7 +20431,7 @@ bool FMtoURestartTransportDeadlineTest::RunTest(const FString& Parameters)
         }
         if (Scenario >= 2)
         {
-            const TArray<uint8> Hello = Packet(FString::Printf(TEXT("{\"type\":\"hello\"," MTOU_PROTOCOL_VERSION_FIELD
+            const TArray<uint8> Hello = Packet(FString::Printf(TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD
                 ",\"maya_subject_id\":\"automation-subject\",\"restart_token\":\"%s\",\"host\":\"maya\",\"maya_version\":\"2024\","
                 "\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1,\"fps\":24},\"capabilities\":{}}"), *Token));
             TArray<uint8> Payload;
@@ -19741,7 +20553,7 @@ bool FMtoURestartSourceInstanceTest::RunTest(const FString& Parameters)
     F.Port = static_cast<uint16>(ListeningPort(F.Source.ToSharedRef()));
     FMtoUSessionEndMaya Replay(F);
     Replay.Socket = ConnectLoopback(*F.Sockets, F.Port);
-    const TArray<uint8> Hello = Packet(FString::Printf(TEXT("{\"type\":\"hello\"," MTOU_PROTOCOL_VERSION_FIELD
+    const TArray<uint8> Hello = Packet(FString::Printf(TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD
         ",\"maya_subject_id\":\"automation-subject\",\"restart_token\":\"%s\",\"host\":\"maya\",\"maya_version\":\"2024\","
         "\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1,\"fps\":24},\"capabilities\":{}}"), *Token));
     TArray<uint8> Payload;
@@ -19886,7 +20698,7 @@ bool FMtoUPanelDiagnosticsTest::RunTest(const FString& Parameters)
     FMtoUSessionEndMaya Primary(F);
     Primary.Socket = ConnectLoopback(*F.Sockets, F.Port);
     if (!TestTrue(TEXT("a valid greeting names the new Maya release"), Primary.Send(Packet(TEXT(
-        "{\"type\":\"hello\"," MTOU_PROTOCOL_VERSION_FIELD ",\"maya_subject_id\":\"automation-subject\","
+        "{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD ",\"maya_subject_id\":\"automation-subject\","
         "\"plugin_version\":\"test-current\",\"host\":\"maya\",\"maya_version\":\"2024\","
         "\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1,\"fps\":24},\"capabilities\":{}}"))))
         || !Primary.ReceiveGreeting(*this) || !Primary.Negotiate(*this)) { return false; }

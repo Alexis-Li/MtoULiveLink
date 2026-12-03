@@ -12,7 +12,7 @@ from .config import BIND_MATRIX_TOLERANCE, CURVE_VALUE_TOLERANCE
 from .diagnostics import DIAGNOSTICS, make_diagnostic
 from .mayaapi import cmds, om, oma
 from .protocol import validate_pose_values
-from .space import centimeters_per_unit, convert_transform
+from .space import convert_transform
 
 
 def normalize_name(path):
@@ -458,7 +458,7 @@ def _capture_bind_local_transforms(subject, previous_fallbacks):
         bind_world.append(matrix)
         bind_world_inverse.append(
             matrix_inverse(matrix, bone["path"], "resolved bind world matrix"))
-        bind_local.append(sample_matrix(local, subject["unit_scale"]))
+        bind_local.append(sample_matrix(local))
     return bind_local, conflicts, fallbacks
 
 
@@ -526,9 +526,7 @@ def capture_subject(root=None, bind_fallbacks=None, previous_curves=()):
                "meshes": mesh_paths,
                "mesh_shapes": shapes,
                "curves": discover_curve_plugs(
-                   [bone["path"] for bone in bones], shapes, previous_curves),
-               "unit_scale": centimeters_per_unit(
-                   cmds.currentUnit(query=True, linear=True))}
+                   [bone["path"] for bone in bones], shapes, previous_curves)}
     cache_curve_handles(subject["curves"])
     bind_local, conflicts, fallbacks = _capture_bind_local_transforms(
         subject, bind_fallbacks or {})
@@ -538,12 +536,13 @@ def capture_subject(root=None, bind_fallbacks=None, previous_curves=()):
     return subject
 
 
-def sample_matrix(matrix, unit_scale, *, validate=True):
+def sample_matrix(matrix, *, validate=True):
+    """Convert a Maya API matrix whose translation is already in centimetres."""
     transform = om.MTransformationMatrix(matrix)
     translation = transform.translation(om.MSpace.kTransform)
     rotation = transform.rotation(asQuaternion=True)
     scale = transform.scale(om.MSpace.kTransform)
-    return convert_transform(translation, rotation, scale, unit_scale, validate=validate)
+    return convert_transform(translation, rotation, scale, validate=validate)
 
 
 def read_world_matrices(subject):
@@ -553,7 +552,6 @@ def read_world_matrices(subject):
 def convert_pose_matrices(subject, world_matrices):
     transforms = []
     parent_inverses = {}
-    unit_scale = subject["unit_scale"]
     for index, bone in enumerate(subject["bones"]):
         matrix = world_matrices[index]
         parent = bone["parent"]
@@ -562,7 +560,7 @@ def convert_pose_matrices(subject, world_matrices):
             if inverse is None:
                 inverse = parent_inverses[parent] = world_matrices[parent].inverse()
             matrix = matrix * inverse
-        transforms.append(sample_matrix(matrix, unit_scale, validate=False))
+        transforms.append(sample_matrix(matrix, validate=False))
     return transforms
 
 
@@ -972,9 +970,8 @@ class CharacterScene(object):
             curves = read_curve_values(subject)
             timings("curves", perf_counter() - started)
             started = perf_counter()
-            evaluated = subject["unit_scale"], matrices
             unchanged = (previous is not None and previous.revision == revision
-                         and previous.curves == curves and previous._evaluated == evaluated)
+                         and previous.curves == curves and previous._evaluated == matrices)
             timings("compare", perf_counter() - started)
             if unchanged:
                 return previous
@@ -982,7 +979,7 @@ class CharacterScene(object):
             transforms = convert_pose_matrices(subject, matrices)
             timings("transforms", perf_counter() - started)
             started = perf_counter()
-            frame = CharacterFrame(revision, transforms, curves, evaluated=evaluated)
+            frame = CharacterFrame(revision, transforms, curves, evaluated=matrices)
             timings("validation", perf_counter() - started)
             return frame
         except (RuntimeError, ValueError) as exc:

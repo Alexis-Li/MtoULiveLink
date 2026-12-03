@@ -185,7 +185,7 @@ FMtoULinkageView FMtoULinkageSession::GetView() const
     View.Control = Control;
     View.Identity.SessionId = SessionId;
     View.Identity.SetRevision = SetRevision;
-    View.Identity.SpaceRevision = SpaceRevision;
+    View.Identity.SpaceRevision = CharacterSpace.Revision;
     View.Identity.ModeRevision = ModeRevision;
     // The primary character's pairing is what the panel's linkage actions
     // need, before and after a session negotiates.
@@ -263,7 +263,7 @@ void FMtoULinkageSession::BeginSession(int32 InSessionId)
     bIssueOpen = false;
     IssuedRecord = INDEX_NONE;
     SetRevision = 0;
-    SpaceRevision = 1;
+    CharacterSpace = {};
     SessionObjectId.Reset();
     SetObjectIds.Reset();
     PendingRemovalObjectId.Reset();
@@ -321,7 +321,7 @@ void FMtoULinkageSession::EndSession()
     // answered or entered any more, and a request to end it is spent.
     SessionId = 0;
     SetRevision = 0;
-    SpaceRevision = 1;
+    CharacterSpace = {};
     SessionObjectId.Reset();
     Mode = TEXT("realtime");
     Control = TEXT("maya");
@@ -390,26 +390,23 @@ void FMtoULinkageSession::NoteHello(const FMtoUHelloMessage& Hello, const FStrin
             Target.Generation = Pairing->Generation;
         }
     }
-    const TSharedRef<FJsonObject> Anchor = MakeShared<FJsonObject>();
     SendControl(FMtoUProtocol::EncodeHelloAck(
         SessionId,
         true,
         true,
         true,
         Targets,
-        SpaceRevision,
-        Anchor, SourceInstanceId, Hello.bRealtimeMetrics));
+        CharacterSpace, SourceInstanceId, Hello.bRealtimeMetrics));
     Detail = FString::Printf(TEXT("Greeted %s (Maya %s)."), *Hello.Host, *Hello.MayaVersion);
     PublishView();
 }
 
 void FMtoULinkageSession::NegotiateIdentity(
-    const FString& ObjectId, int32 InSetRevision, int32 InSpaceRevision)
+    const FString& ObjectId, int32 InSetRevision)
 {
     SessionObjectId = ObjectId;
     SetObjectIds = {ObjectId};
     SetRevision = InSetRevision;
-    SpaceRevision = InSpaceRevision;
     PublishView();
 }
 
@@ -547,6 +544,10 @@ void FMtoULinkageSession::CompleteObjectRemoval(
 bool FMtoULinkageSession::ValidateCommonAnchor(FString& OutReason) const
 {
     OutReason.Reset();
+    if (CharacterSpace.Mode != EMtoUCharacterSpace::BindingOrigin)
+    {
+        return true;
+    }
     const FMtoULinkagePairing* Primary = FindPairing(FMtoUObjectIds::Character);
     if (!Primary || !Primary->Actor.IsValid())
     {
@@ -568,7 +569,7 @@ bool FMtoULinkageSession::ValidateCommonAnchor(FString& OutReason) const
                 Other->Actor->GetActorTransform(), Difference))
         {
             OutReason = FString::Printf(
-                TEXT("the target of object '%s' (%s) stands %s; the targets of one set share one placement"),
+                TEXT("the target of object '%s' (%s) stands %s; align the two targets or choose Level World"),
                 *ObjectId, *Other->BindingPath, *Difference);
             return false;
         }
@@ -626,7 +627,7 @@ void FMtoULinkageSession::NoteMode(const FMtoUModeMessage& Message, double NowSe
             Detail = TEXT("Maya follows the Unreal sequence time.");
             SendControl(FMtoUProtocol::EncodeModeState(
                 SessionId, ModeRevision, Mode, Control, Detail,
-                FMtoUProtocol::MakeAnchorObject(TakeoverAnchor)));
+                CharacterSpace));
             PublishView();
             return;
         }
@@ -648,7 +649,7 @@ void FMtoULinkageSession::NoteMode(const FMtoUModeMessage& Message, double NowSe
             SendControl(FMtoUProtocol::EncodeModeState(
                 SessionId, ModeRevision, Mode, Control,
                 FString::Printf(TEXT("Mode revision %d is not newer than the current %d."),
-                    Message.ModeRevision, ModeRevision)));
+                    Message.ModeRevision, ModeRevision), CharacterSpace));
             return;
         }
         // Maya started the transition: Unreal performs its own half.
@@ -658,7 +659,7 @@ void FMtoULinkageSession::NoteMode(const FMtoUModeMessage& Message, double NowSe
         {
             RejectedMayaEntryRevision = Message.ModeRevision;
             SendControl(FMtoUProtocol::EncodeModeState(
-                SessionId, ModeRevision, Mode, Control, TakeError));
+                SessionId, ModeRevision, Mode, Control, TakeError, CharacterSpace));
             Error = TakeError;
             ErrorCode = TakeCode;
             ReportDiagnostic(ErrorCode, Error);
@@ -691,7 +692,7 @@ void FMtoULinkageSession::NoteMode(const FMtoUModeMessage& Message, double NowSe
         ? TEXT("Maya owns its own timeline again.")
         : Message.Detail;
     SendControl(FMtoUProtocol::EncodeModeState(
-        SessionId, ModeRevision, Mode, Control, Detail));
+        SessionId, ModeRevision, Mode, Control, Detail, CharacterSpace));
     PublishView();
 }
 
@@ -727,7 +728,7 @@ void FMtoULinkageSession::NoteLeaveLinkage(
                 ? TEXT("The preview ended and the original writers were restored.")
                 : TEXT("Maya restored its own state; Unreal already follows Maya's time.");
         SendControl(FMtoUProtocol::EncodeModeState(
-            SessionId, ModeRevision, Mode, Control, Detail));
+            SessionId, ModeRevision, Mode, Control, Detail, CharacterSpace));
         PublishView();
         return;
     }
@@ -770,7 +771,7 @@ void FMtoULinkageSession::NoteLeaveLinkage(
             : TEXT("Maya restored its own state; Unreal keeps its takeover.");
     }
     SendControl(FMtoUProtocol::EncodeModeState(
-        SessionId, ModeRevision, Mode, Control, Detail));
+        SessionId, ModeRevision, Mode, Control, Detail, CharacterSpace));
     PublishView();
 }
 
@@ -895,12 +896,12 @@ bool FMtoULinkageSession::TakeNextStagedGroup(FMtoUPoseGroupMessage& OutMessage)
                 continue;
             }
         }
-        if (Group.SpaceRevision != SpaceRevision)
+        if (Group.SpaceRevision != CharacterSpace.Revision)
         {
             SendError(
                 TEXT("SPACE_REVISION_STALE"),
                 TEXT("A group named an older common space."),
-                FString::Printf(TEXT("group space revision %d, current %d"), Group.SpaceRevision, SpaceRevision),
+                FString::Printf(TEXT("group space revision %d, current %d"), Group.SpaceRevision, CharacterSpace.Revision),
                 ESendErrorKind::Failure, &Group);
             continue;
         }
@@ -1002,8 +1003,8 @@ void FMtoULinkageSession::Tick(double NowSeconds, bool bAskEditorNow)
     }
     if (bWritersBorrowed)
     {
-        // The anchor is static: a target moved apart from the others while
-        // linkage holds them ends the linkage instead of showing two spaces.
+        // Binding Origin requires the paired placements to stay together
+        // while linkage holds them.
         FString AnchorReason;
         if (!ValidateCommonAnchor(AnchorReason))
         {
@@ -1094,7 +1095,7 @@ bool FMtoULinkageSession::RequestLeave(
         ErrorCode = Residual.IsEmpty() ? FString() : TEXT("RECOVERY_REFUSED");
         Detail = TEXT("The preview ended and the original writers were restored.");
         SendControl(FMtoUProtocol::EncodeModeState(
-            SessionId, ModeRevision, Mode, Control, Detail));
+            SessionId, ModeRevision, Mode, Control, Detail, CharacterSpace));
         PublishView();
         return true;
     }
@@ -1136,7 +1137,7 @@ bool FMtoULinkageSession::RequestLeave(
             ? TEXT("Preview ended; every borrowed writer was restored.")
             : TEXT("Returned to realtime; Unreal keeps its takeover.");
     }
-    SendControl(FMtoUProtocol::EncodeModeState(SessionId, ModeRevision, Mode, Control, Detail));
+    SendControl(FMtoUProtocol::EncodeModeState(SessionId, ModeRevision, Mode, Control, Detail, CharacterSpace));
     PublishView();
     return true;
 }
@@ -1248,7 +1249,7 @@ void FMtoULinkageSession::IssueTarget(const FMtoUCameraTimeTarget& Target, doubl
     NoteQueuePeaks();
     Detail = FString::Printf(TEXT("Issued target %s at frame %.3f."), *Target.EvalId, Target.DisplayFrame);
     SendControl(FMtoUProtocol::EncodeCameraTime(
-        SessionId, SetRevision, ModeRevision, SpaceRevision, Target));
+        SessionId, SetRevision, ModeRevision, CharacterSpace.Revision, Target));
     PublishView();
 }
 
@@ -1317,7 +1318,7 @@ bool FMtoULinkageSession::BeginTakeover(
         if (!ValidateCommonAnchor(AnchorReason))
         {
             return Refuse(TEXT("ANCHOR_MISMATCH"), FString::Printf(
-                TEXT("The targets do not share one placement: %s."), *AnchorReason));
+                TEXT("Binding Origin requires one target placement: %s."), *AnchorReason));
         }
     }
 
@@ -1336,11 +1337,6 @@ bool FMtoULinkageSession::BeginTakeover(
     }
     bWritersBorrowed = true;
     bWritersRestored = false;
-    TakeoverAnchor = FTransform::Identity;
-    if (Hooks.GetAnchor)
-    {
-        Hooks.GetAnchor(TakeoverAnchor);
-    }
     // This takeover answers for its own writers: what an earlier restore could
     // not hand back, and the error that reported it, stop being open here.
     if (ErrorCode == TEXT("RECOVERY_REFUSED"))
@@ -1366,7 +1362,7 @@ bool FMtoULinkageSession::BeginTakeover(
         ? TEXT("Unreal owns the sequence time; waiting for Maya to confirm.")
         : TEXT("Unreal owns the sequence time; Maya follows.");
     SendControl(FMtoUProtocol::EncodeModeState(SessionId, ModeRevision, Mode, Control, Detail,
-        FMtoUProtocol::MakeAnchorObject(TakeoverAnchor)));
+        CharacterSpace));
     PublishView();
     return true;
 }
@@ -1392,7 +1388,7 @@ void FMtoULinkageSession::FailTransition(const FString& Code, const FString& InD
         ? (InDetail.IsEmpty() ? Code : InDetail)
         : FString::Printf(TEXT("%s; %s"), *InDetail, *Residual);
     ErrorCode = Residual.IsEmpty() ? Code : TEXT("RECOVERY_REFUSED");
-    SendControl(FMtoUProtocol::EncodeModeState(SessionId, ModeRevision, Mode, Control, Error));
+    SendControl(FMtoUProtocol::EncodeModeState(SessionId, ModeRevision, Mode, Control, Error, CharacterSpace));
     ReportDiagnostic(ErrorCode, Error, Residual);
     PublishView();
 }
@@ -1429,7 +1425,7 @@ void FMtoULinkageSession::EndForLostTakeover(const FString& Reason, const TCHAR*
     Error = Residual.IsEmpty() ? Detail : FString::Printf(TEXT("%s %s"), *Detail, *Residual);
     ErrorCode = Residual.IsEmpty() ? Code : TEXT("RECOVERY_REFUSED");
     SendControl(FMtoUProtocol::EncodeModeState(
-        SessionId, ModeRevision, Mode, Control, Error));
+        SessionId, ModeRevision, Mode, Control, Error, CharacterSpace));
     ReportDiagnostic(ErrorCode, Error, Residual);
     PublishView();
 }

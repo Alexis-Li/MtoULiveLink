@@ -232,7 +232,7 @@ public:
         {
             return false;
         }
-        if (!Send(TEXT("{\"type\":\"hello\"," MTOU_PROTOCOL_VERSION_FIELD
+        if (!Send(TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD
             ",\"maya_subject_id\":\"panel-automation\",\"plugin_version\":\"panel-automation\",\"host\":\"maya\","
             "\"maya_version\":\"2024\",\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1,\"fps\":24},"
             "\"capabilities\":{\"linkage\":true,\"cache\":true,\"model\":true}}")))
