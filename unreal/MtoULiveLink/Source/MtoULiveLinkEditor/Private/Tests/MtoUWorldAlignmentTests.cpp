@@ -26,6 +26,8 @@
 #include "MovieSceneSpawnable.h"
 #include "UObject/StrongObjectPtr.h"
 
+#include <limits>
+
 namespace
 {
 using MtoUGuiAcceptance::ReadJsonFile;
@@ -41,10 +43,46 @@ TArray<TSharedPtr<FJsonValue>> Numbers(std::initializer_list<double> Values)
     return Result;
 }
 
-FVector ReadVector(const FJsonObject& Object, const TCHAR* Key)
+bool TryReadVector(const FJsonObject& Object, const TCHAR* Key, FVector& Out)
 {
-    const auto& V = Object.GetArrayField(Key);
-    return FVector(V[0]->AsNumber(), V[1]->AsNumber(), V[2]->AsNumber());
+    const TArray<TSharedPtr<FJsonValue>>* Array = nullptr;
+    double Components[3];
+    constexpr int32 ComponentCount = UE_ARRAY_COUNT(Components);
+    if (!Object.TryGetArrayField(Key, Array) || Array->Num() != ComponentCount)
+    {
+        return false;
+    }
+    for (int32 Index = 0; Index < ComponentCount; ++Index)
+    {
+        const auto& Value = (*Array)[Index];
+        if (!Value.IsValid() || Value->Type != EJson::Number
+            || !Value->TryGetNumber(Components[Index]) || !FMath::IsFinite(Components[Index]))
+        {
+            return false;
+        }
+    }
+    Out = FVector(Components[0], Components[1], Components[2]);
+    return true;
+}
+
+bool ReadPlacement(FAutomationTestBase& Test, const FJsonObject& Fixture, const TCHAR* Key, FTransform& Out)
+{
+    const TSharedPtr<FJsonObject>* Object = nullptr;
+    if (!Fixture.TryGetObjectField(Key, Object) || !Object->IsValid())
+    {
+        Test.AddError(FString::Printf(TEXT("Fixture field '%s' must be an object"), Key));
+        return false;
+    }
+    FVector Location, Rotation;
+    if (!Test.AddErrorIfFalse(TryReadVector(**Object, TEXT("location_cm"), Location),
+            FString::Printf(TEXT("Fixture field '%s.location_cm' must contain exactly three finite numbers"), Key))
+        || !Test.AddErrorIfFalse(TryReadVector(**Object, TEXT("pitch_yaw_roll"), Rotation),
+            FString::Printf(TEXT("Fixture field '%s.pitch_yaw_roll' must contain exactly three finite numbers"), Key)))
+    {
+        return false;
+    }
+    Out = FTransform(FRotator(Rotation.X, Rotation.Y, Rotation.Z), Location);
+    return true;
 }
 
 TSharedRef<FJsonObject> TransformRecord(const FTransform& Transform)
@@ -167,6 +205,12 @@ private:
     {
         Fixture = ReadJsonFile(FixturePath);
         if (!Test.TestTrue(TEXT("Read the WorldAlignment fixture"), Fixture.IsValid()))
+        {
+            return false;
+        }
+        if (!ReadPlacement(Test, *Fixture, TEXT("placement"), InitialPlacement)
+            || !ReadPlacement(Test, *Fixture, TEXT("moved_placement"), MovedPlacement)
+            || (Fixture->HasField(TEXT("camera")) && !ReadPlacement(Test, *Fixture, TEXT("camera"), FixedCameraView.Emplace())))
         {
             return false;
         }
@@ -447,7 +491,7 @@ private:
         }
         FActorSpawnParameters Spawn;
         Spawn.ObjectFlags |= RF_Transient;
-        LiveActor = ReferenceWorld->SpawnActor<AMtoULiveLinkActor>(AMtoULiveLinkActor::StaticClass(), Placement(TEXT("placement")), Spawn);
+        LiveActor = ReferenceWorld->SpawnActor<AMtoULiveLinkActor>(AMtoULiveLinkActor::StaticClass(), InitialPlacement, Spawn);
         if (!LiveActor.IsValid())
         {
             return Abort(TEXT("The transient Binding Actor did not spawn"));
@@ -464,13 +508,6 @@ private:
             return Abort(TEXT("The transient Binding Actor did not pair: ") + Error);
         }
         return true;
-    }
-
-    FTransform Placement(const TCHAR* Key) const
-    {
-        const auto Object = Fixture->GetObjectField(Key);
-        const FVector Rotation = ReadVector(*Object, TEXT("pitch_yaw_roll"));
-        return FTransform(FRotator(Rotation.X, Rotation.Y, Rotation.Z), ReadVector(*Object, TEXT("location_cm")));
     }
 
     uint64 Applied() const
@@ -589,7 +626,12 @@ private:
                 continue;
             }
             const auto Joint = Joints->GetObjectField(Name);
-            const FVector Maya = ReadVector(*Joint, TEXT("world"));
+            FVector Maya;
+            if (!TryReadVector(*Joint, TEXT("world"), Maya))
+            {
+                Test.AddError(FString::Printf(TEXT("Maya snapshot field 'joints.%s.world' must contain exactly three finite numbers"), *Name));
+                continue;
+            }
             const FVector Converted(Maya.X, Maya.Z, Maya.Y);
             FQuat MayaQ, MayaStartQ;
             if (!MtoUGuiAcceptance::MayaWorldRotation(Joint, FQuat::Identity, MayaQ)
@@ -642,7 +684,7 @@ private:
         {
             AppliedBefore = Applied();
             PoseBeforeMove = LiveActor->GetActorTransform();
-            LiveActor->SetActorTransform(Placement(TEXT("moved_placement")));
+            LiveActor->SetActorTransform(MovedPlacement);
             WaitUntil = FPlatformTime::Seconds() + 0.5;
             return false;
         }
@@ -720,7 +762,8 @@ private:
     FGuid ReferenceBinding;
     FMovieSceneSequenceID ReferenceSequenceId = MovieSceneSequenceID::Root;
     FFrameRate DisplayRate;
-    FTransform PoseBeforeMove;
+    FTransform InitialPlacement, MovedPlacement, PoseBeforeMove;
+    TOptional<FTransform> FixedCameraView;
     MtoUGuiAcceptance::FMayaGuiDriver Driver;
     TWeakObjectPtr<UWorld> ReferenceWorld;
     TWeakObjectPtr<ULevelSequence> OriginalSequence, OriginalBindingSequence;
@@ -744,9 +787,9 @@ void FWorldAlignmentCommand::Capture(USkeletalMeshComponent& Display, int32 Fram
     }
     FTransform View;
     float FOV = 0.0f;
-    if (Fixture->HasTypedField<EJson::Object>(TEXT("camera")))
+    if (FixedCameraView.IsSet())
     {
-        View = Placement(TEXT("camera"));
+        View = FixedCameraView.GetValue();
         FOV = Fixture->GetObjectField(TEXT("camera"))->GetNumberField(TEXT("fov"));
     }
     else if (UCameraComponent* Camera = Player->GetActiveCameraComponent())
@@ -798,6 +841,35 @@ void FWorldAlignmentCommand::Capture(USkeletalMeshComponent& Display, int32 Fram
     }
     Camera->Destroy(false, false);
 }
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUWorldAlignmentFixtureTest, "MtoULiveLink.Editor.WorldAlignmentFixture",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUWorldAlignmentFixtureTest::RunTest(const FString& Parameters)
+{
+    FJsonObject Fixture;
+    const auto Camera = MakeShared<FJsonObject>();
+    Fixture.SetObjectField(TEXT("camera"), Camera);
+    Camera->SetArrayField(TEXT("location_cm"), Numbers({-300, 300, 200}));
+    Camera->SetArrayField(TEXT("pitch_yaw_roll"), Numbers({-10, -30, 0}));
+
+    FTransform Transform;
+    TestTrue(TEXT("Read a fixture camera"), ReadPlacement(*this, Fixture, TEXT("camera"), Transform));
+    TestEqual(TEXT("Camera location is unchanged"), Transform.GetLocation(), FVector(-300, 300, 200));
+    TestTrue(TEXT("Camera rotation is unchanged"), Transform.Rotator().Equals(FRotator(-10, -30, 0)));
+
+    AddExpectedErrorPlain(TEXT("Fixture field 'camera.location_cm' must contain exactly three finite numbers"),
+        EAutomationExpectedErrorFlags::Exact, 3);
+    Camera->SetArrayField(TEXT("location_cm"), Numbers({-300, 300}));
+    TestFalse(TEXT("Reject a camera with a missing location component"), ReadPlacement(*this, Fixture, TEXT("camera"), Transform));
+    Camera->SetArrayField(TEXT("location_cm"), Numbers({-300, 300, std::numeric_limits<double>::infinity()}));
+    TestFalse(TEXT("Reject a camera with an infinite location component"), ReadPlacement(*this, Fixture, TEXT("camera"), Transform));
+    TArray<TSharedPtr<FJsonValue>> StringLocation = Numbers({-300, 300});
+    StringLocation.Add(MakeShared<FJsonValueString>(TEXT("200")));
+    Camera->SetArrayField(TEXT("location_cm"), MoveTemp(StringLocation));
+    TestFalse(TEXT("Reject a numeric string in a camera location"), ReadPlacement(*this, Fixture, TEXT("camera"), Transform));
+    return true;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUWorldAlignmentTest, "MtoUOptIn.Editor.Linkage.WorldAlignment",
