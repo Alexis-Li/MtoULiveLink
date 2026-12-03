@@ -20,6 +20,7 @@ namespace
 // character rig measured in any unit.
 constexpr double ReferencePoseRelativeTolerance = 1.e-3;
 constexpr double ReferencePoseRotationToleranceDegrees = 1.0;
+FMtoUStructuralRootEvidenceReader StructuralRootEvidenceReader = nullptr;
 
 FString ParentName(const FReferenceSkeleton& Skeleton, int32 Index)
 {
@@ -209,6 +210,12 @@ bool FMtoUCharacterComposition::CollectStructuralRootEvidence(const USkeletalMes
             return false;
         }
         const FReferenceSkeleton& Skeleton = Mesh.GetRefSkeleton();
+        if (Skeleton.GetNum() == 0 || Skeleton.GetBoneName(0) != RequiredSkeleton.GetBoneName(0)
+            || !Skeleton.GetRefBonePose()[0].ToMatrixWithScale().Equals(
+                RequiredSkeleton.GetRefBonePose()[0].ToMatrixWithScale(), 1.0e-5))
+        {
+            return false;
+        }
         TArray<FMatrix> ComponentPoses;
         ComponentPoses.SetNumUninitialized(Skeleton.GetNum());
         for (int32 Index = 0; Index < Skeleton.GetNum(); ++Index)
@@ -256,6 +263,34 @@ bool FMtoUCharacterComposition::CollectStructuralRootEvidence(const USkeletalMes
             && AppendMesh(*GeneratedPreview, PreviewWeights);
     }
     return true;
+}
+
+FMtoUStructuralRootEvidenceReader MtoUSetStructuralRootEvidenceReader(FMtoUStructuralRootEvidenceReader Reader)
+{
+    check(IsInGameThread());
+    FMtoUStructuralRootEvidenceReader Previous = StructuralRootEvidenceReader;
+    StructuralRootEvidenceReader = Reader;
+    return Previous;
+}
+
+bool FMtoUCharacterComposition::ReadStructuralRootImportEvidence(
+    double Deadline, FMtoUStructuralRootImportEvidence& OutEvidence) const
+{
+    check(IsInGameThread());
+    if (!StructuralRootEvidenceReader || FPlatformTime::Seconds() >= Deadline)
+    {
+        return false;
+    }
+    TArray<const USkeletalMesh*> Meshes;
+    for (const FMtoUCharacterPartResolution& Part : Parts)
+    {
+        if (Part.bEnabled)
+        {
+            Meshes.AddUnique(Part.Mesh);
+        }
+    }
+    return StructuralRootEvidenceReader(Meshes, Deadline, OutEvidence)
+        && FPlatformTime::Seconds() < Deadline;
 }
 
 bool FMtoUCharacterComposition::HasPrimaryDriver(const UMtoULiveLinkBinding* Binding)

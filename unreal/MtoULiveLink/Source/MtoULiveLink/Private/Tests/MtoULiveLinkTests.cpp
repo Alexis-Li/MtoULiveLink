@@ -24,6 +24,7 @@
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/Engine.h"
 #include "Engine/SkeletalMesh.h"
+#include "Engine/SkeletalMeshSocket.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "Features/IModularFeatures.h"
@@ -11298,15 +11299,42 @@ bool FMtoUStructuralRootCorrectionTest::RunTest(const FString& Parameters)
     };
     const TArray<FTransform> MixedReference = TargetReference(PollutedRoot);
     const TArray<FMtoUWeightedBoneReference> MatchingEvidence = Evidence(MixedReference, {1, 2});
+    const FMtoUStructuralRootImportEvidence MixedImport = {
+        {ProperRoot.ToMatrixWithScale()}, PollutedRoot.ToMatrixWithScale(), PollutedRoot.ToMatrixWithScale()};
+    const auto FindWithImport = [&](const TArray<FTransform>& Reference,
+        const TArray<FMtoUWeightedBoneReference>& Weighted, const FMtoUStructuralRootImportEvidence* Original)
+    {
+        return FMtoUProtocol::FindStructuralRootCorrection(
+            SourceBind, Reference[0], Parents, Weighted, [Original](FMtoUStructuralRootImportEvidence& Out)
+            {
+                if (Original)
+                {
+                    Out = *Original;
+                }
+                return Original != nullptr;
+            });
+    };
     const auto Find = [&](const TArray<FTransform>& Reference,
         const TArray<FMtoUWeightedBoneReference>& Weighted)
     {
-        return FMtoUProtocol::FindStructuralRootCorrection(
-            SourceBind, Reference[0], Parents, Weighted);
+        return FindWithImport(Reference, Weighted, &MixedImport);
     };
     const TOptional<FMatrix> Corrected = Find(MixedReference, MatchingEvidence);
-    TestTrue(TEXT("two weighted branches recover the imported binding basis"),
+    TestTrue(TEXT("the explicit saved root and weighted branches agree on the original binding basis"),
         Corrected.IsSet() && Corrected->Equals(CommonCorrection.ToMatrixWithScale(), 1.0e-6));
+    TestFalse(TEXT("weighted branches alone cannot replace the imported root"),
+        FindWithImport(MixedReference, MatchingEvidence, nullptr).IsSet());
+    FMtoUStructuralRootImportEvidence ConflictingImport = MixedImport;
+    ConflictingImport.SavedBindPoses = {PollutedRoot.ToMatrixWithScale()};
+    TestFalse(TEXT("an imported reference supported by its original saved binding is preserved"),
+        FindWithImport(MixedReference, MatchingEvidence, &ConflictingImport).IsSet());
+    ConflictingImport.SavedBindPoses.Add(ProperRoot.ToMatrixWithScale());
+    TestFalse(TEXT("conflicting explicit bind poses are insufficient to replace the root"),
+        FindWithImport(MixedReference, MatchingEvidence, &ConflictingImport).IsSet());
+    ConflictingImport = MixedImport;
+    ConflictingImport.AnimationStart = ProperRoot.ToMatrixWithScale();
+    TestFalse(TEXT("the animation start must corroborate the default pose and current imported reference"),
+        FindWithImport(MixedReference, MatchingEvidence, &ConflictingImport).IsSet());
     const TArray<FTransform> ProperReference = TargetReference(ProperRoot);
     TestFalse(TEXT("a properly imported root keeps its reference basis"),
         Find(ProperReference, Evidence(ProperReference, {1, 2})).IsSet());
@@ -11501,19 +11529,25 @@ bool FMtoUStructuralRootPerMeshEvidenceTest::RunTest(const FString& Parameters)
     }
     const TArray<FTransform> SourceBind = {FTransform::Identity,
         TargetBind[1] * TargetBind[0], TargetBind[2] * TargetBind[0]};
+    const auto ReadImport = [&Reference](FMtoUStructuralRootImportEvidence& Out)
+    {
+        const FMatrix EvaluatedPose = Reference.GetRefBonePose()[0].ToMatrixWithScale();
+        Out = {{FMatrix::Identity}, EvaluatedPose, EvaluatedPose};
+        return true;
+    };
     TArray<FMtoUWeightedBoneReference> Evidence;
     TestTrue(TEXT("both meshes supply evidence of their original references"),
         Composition.CollectStructuralRootEvidence(nullptr, Evidence));
     TestEqual(TEXT("the shared bone keeps both reference entries"), Evidence.Num(), 3);
     TestFalse(TEXT("the tighter correction consensus sees the additional mesh's discrepancy"),
-        FMtoUProtocol::FindStructuralRootCorrection(SourceBind, TargetBind[0], Parents, Evidence).IsSet());
+        FMtoUProtocol::FindStructuralRootCorrection(SourceBind, TargetBind[0], Parents, Evidence, ReadImport).IsSet());
 
     Binding->AdditionalParts[0].bEnabled = false;
     Composition = FMtoUCharacterComposition::Resolve(Binding);
     TestTrue(TEXT("the primary has enough skinning evidence without the conflicting part"),
         Composition.CollectStructuralRootEvidence(nullptr, Evidence)
         && FMtoUProtocol::FindStructuralRootCorrection(SourceBind, Reference.GetRefBonePose()[0],
-            Parents, Evidence).IsSet());
+            Parents, Evidence, ReadImport).IsSet());
 
     Part->SetRefSkeleton(Reference);
     PartLOD.RenderSections[0].BoneMap[0] = 0;
@@ -17817,6 +17851,197 @@ bool WaitForRestartMessages(FMtoULiveLinkSource& Source, int32 Count)
 {
     return PollUntil([&]() { return FMtoURestartTestAccess::HandledMessages(Source) >= Count; }, 2.0);
 }
+
+FMtoUStructuralRootImportEvidence TestRootImportEvidence;
+int32 RootEvidenceReads = 0;
+bool bExhaustRootEvidenceDeadline = false;
+
+bool ReadTestRootEvidence(TConstArrayView<const USkeletalMesh*> Meshes, double Deadline,
+    FMtoUStructuralRootImportEvidence& OutEvidence)
+{
+    ++RootEvidenceReads;
+    if (bExhaustRootEvidenceDeadline)
+    {
+        const double Remaining = Deadline - FPlatformTime::Seconds();
+        if (Remaining > 0.0)
+        {
+            FPlatformProcess::Sleep(static_cast<float>(Remaining) + 0.01f);
+        }
+    }
+    OutEvidence = TestRootImportEvidence;
+    return Meshes.Num() == 1;
+}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUAuthoredStructuralRootSocketTest,
+    "MtoULiveLink.Source.AuthoredStructuralRootSocket",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUAuthoredStructuralRootSocketTest::RunTest(const FString& Parameters)
+{
+    (void)Parameters;
+    FMtoUSessionEndFixture Fixture;
+    ON_SCOPE_EXIT { Fixture.Close(); };
+    if (!Fixture.Open(*this))
+    {
+        return false;
+    }
+    USkeletalMeshComponent* Display = Fixture.Actor->GetSkeletalMeshComponent();
+    UMtoULiveLinkBinding* Binding = NewObject<UMtoULiveLinkBinding>();
+    USkeletalMesh* Mesh = DuplicateObject<USkeletalMesh>(Display->GetSkeletalMeshAsset(), Binding);
+    FReferenceSkeleton Reference = Mesh->GetRefSkeleton();
+    if (!TestEqual(TEXT("the fixture has one root and one child"), Reference.GetNum(), 2))
+    {
+        return false;
+    }
+
+    const FTransform AuthoredRoot(FRotator(0, 90, 0));
+    const TArray<FTransform> MayaBind = {
+        FTransform(FVector(117, -60, 45)), FTransform(FVector(32, 10, 3)), FTransform(FVector(-18, 15, 11))};
+    {
+        FReferenceSkeletonModifier Modifier(Reference, nullptr);
+        Modifier.UpdateRefPoseTransform(0, AuthoredRoot);
+        Modifier.UpdateRefPoseTransform(1, (MayaBind[1] * MayaBind[0]).GetRelativeTransform(AuthoredRoot));
+        Modifier.Add(FMeshBoneInfo(TEXT("SecondWeightedBone"), TEXT("SecondWeightedBone"), 0),
+            (MayaBind[2] * MayaBind[0]).GetRelativeTransform(AuthoredRoot));
+    }
+    Mesh->SetRefSkeleton(Reference);
+    Mesh->CalculateInvRefMatrices();
+    USkeleton* Skeleton = DuplicateObject<USkeleton>(Mesh->GetSkeleton(), Binding);
+    Mesh->SetSkeleton(Skeleton);
+    Skeleton->MergeAllBonesToBoneTree(Mesh);
+    for (FSkeletalMeshLODRenderData& LOD : Mesh->GetResourceForRendering()->LODRenderData)
+    {
+        for (FSkelMeshRenderSection& Section : LOD.RenderSections)
+        {
+            for (FBoneIndexType& Bone : Section.BoneMap)
+            {
+                Bone = 1;
+            }
+        }
+    }
+    FSkeletalMeshLODRenderData* SecondWeightLOD = new FSkeletalMeshLODRenderData();
+    FSkelMeshRenderSection& Section = SecondWeightLOD->RenderSections.AddDefaulted_GetRef();
+    Section.NumVertices = 1;
+    Section.BoneMap.Add(2);
+    TArray<FSkinWeightInfo> Weights;
+    Weights.AddZeroed();
+    Weights[0].InfluenceWeights[0] = 65535;
+    SecondWeightLOD->SkinWeightVertexBuffer.SetNeedsCPUAccess(true);
+    SecondWeightLOD->SkinWeightVertexBuffer = Weights;
+    Mesh->GetResourceForRendering()->LODRenderData.Add(SecondWeightLOD);
+
+    const FName RootBone = Reference.GetBoneName(0);
+    USkeletalMeshSocket* Socket = NewObject<USkeletalMeshSocket>(Mesh);
+    Socket->SocketName = TEXT("AuthoredRootAttachment");
+    Socket->BoneName = RootBone;
+    Socket->RelativeLocation = FVector(19, -6, 10);
+    Socket->RelativeRotation = FRotator(5, 11, -7);
+    const FTransform ExpectedRoot(AuthoredRoot.GetRotation(), MayaBind[0].GetLocation());
+    const FTransform ExpectedSocket = Socket->GetSocketLocalTransform() * ExpectedRoot;
+    Mesh->AddSocket(Socket);
+    Binding->SkeletalMesh = Mesh;
+    Fixture.Actor->SetBinding(Binding);
+    Fixture.Bones = ReferenceSkeletonBonesJson(Reference, &MayaBind);
+    const FMtoUCharacterComposition Composition = FMtoUCharacterComposition::Resolve(Binding);
+    TArray<FMtoUWeightedBoneReference> WeightsAtBind;
+    if (!TestTrue(TEXT("only the two compensated children carry skin weight"),
+            Composition.CollectStructuralRootEvidence(nullptr, WeightsAtBind)
+                && WeightsAtBind.Num() == 2))
+    {
+        return false;
+    }
+
+    const FString Frame = FString::Printf(TEXT("{\"type\":\"frame\",\"transforms\":[%s,%s,%s],\"curves\":[]}"),
+        *TransformJson(MayaBind[0]), *TransformJson(MayaBind[1]), *TransformJson(MayaBind[2]));
+    const auto CheckDisplayedReference = [&](USkeletalMeshComponent& Component)
+    {
+        TestTrue(TEXT("the connected display evaluates the binding frame"), PollUntil([&]()
+        {
+            Fixture.Pump();
+            Component.TickAnimation(1.0f / 60.0f, false);
+            Component.RefreshBoneTransforms();
+            return Component.GetBoneTransform(RootBone, RTS_World).GetLocation()
+                .Equals(ExpectedRoot.GetLocation(), 1.0e-4);
+        }, 3.0));
+        TestTrue(TEXT("the displayed root preserves the authored 90-degree direction"),
+            Component.GetBoneTransform(RootBone, RTS_World).Equals(ExpectedRoot, 1.0e-4));
+        TestTrue(TEXT("an attachment at the actual root socket keeps its world position and direction"),
+            Component.GetSocketTransform(Socket->SocketName, RTS_World).Equals(ExpectedSocket, 1.0e-4));
+    };
+
+    // Neither the in-memory mesh nor the Maya connection supplies import evidence.
+    {
+        FMtoUSessionEndMaya Maya(Fixture);
+        if (!Maya.Connect(*this, true)
+            || !TestTrue(TEXT("Maya sends its binding pose without import evidence"), Maya.Send(Packet(Frame))))
+        {
+            return false;
+        }
+        CheckDisplayedReference(*Display);
+    }
+    if (!TestTrue(TEXT("the first session ends"), Fixture.WaitSessionOver()))
+    {
+        return false;
+    }
+
+    const auto PreviousReader = MtoUSetStructuralRootEvidenceReader(&ReadTestRootEvidence);
+    ON_SCOPE_EXIT { MtoUSetStructuralRootEvidenceReader(PreviousReader); };
+    const FMatrix Imported = AuthoredRoot.ToMatrixWithScale();
+    TestRootImportEvidence = {{Imported}, Imported, Imported};
+    RootEvidenceReads = 0;
+    bExhaustRootEvidenceDeadline = false;
+    {
+        FMtoUSessionEndMaya Maya(Fixture);
+        if (!Maya.Connect(*this, true)
+            || !TestTrue(TEXT("Maya sends its binding pose with a verified authored root"), Maya.Send(Packet(Frame))))
+        {
+            return false;
+        }
+        CheckDisplayedReference(*Display);
+        TestEqual(TEXT("the existing authored reference was checked against its saved binding"),
+            RootEvidenceReads, 1);
+    }
+    if (!TestTrue(TEXT("the verified authored session ends"), Fixture.WaitSessionOver()))
+    {
+        return false;
+    }
+
+    AMtoULiveLinkActor* Secondary = Fixture.Place();
+    if (!TestNotNull(TEXT("the second character is placed"), Secondary)
+        || !TestTrue(TEXT("the two character set is paired"), PairLinkageTarget(Secondary, TEXT("secondary"))))
+    {
+        return false;
+    }
+    Secondary->SetBinding(Binding);
+    const FString Poses = TransformJson(MayaBind[0]) + TEXT(",") + TransformJson(MayaBind[1])
+        + TEXT(",") + TransformJson(MayaBind[2]);
+    const FString SetFrame = FString::Printf(TEXT("{\"type\":\"frame\",\"transforms\":[%s],\"curves\":[],"
+        "\"objects\":[{\"object_id\":\"secondary\",\"transforms\":[%s],\"curves\":[]}]}"), *Poses, *Poses);
+    const TCHAR* Both = TEXT("[\"character\",\"secondary\"]");
+    RootEvidenceReads = 0;
+    bExhaustRootEvidenceDeadline = true;
+    TestRootImportEvidence = {{MayaBind[0].ToMatrixWithScale()}, Imported, Imported};
+    FMtoUSessionEndMaya Maya(Fixture);
+    TSharedPtr<FJsonObject> Ready;
+    const double Started = FPlatformTime::Seconds();
+    if (!Maya.Connect(*this, false) || !Maya.Send(Fixture.InitPacket(Both))
+        || !Maya.Send(Fixture.InitPacket(Both, TEXT("secondary")))
+        || !TestTrue(TEXT("both characters connect after optional evidence times out"),
+            Maya.ReadReply(TEXT("ready"), Ready) && Maya.ReadReply(TEXT("ready"), Ready)))
+    {
+        return false;
+    }
+    TestTrue(TEXT("timed-out optional reads leave time for the five-second handshake"),
+        FPlatformTime::Seconds() - Started < 4.5);
+    TestEqual(TEXT("the second character does not start a new budget after the first expires"),
+        RootEvidenceReads, 1);
+    if (TestTrue(TEXT("Maya sends one frame for both characters"), Maya.Send(Packet(SetFrame))))
+    {
+        CheckDisplayedReference(*Display);
+        CheckDisplayedReference(*Secondary->GetSkeletalMeshComponent());
+    }
+    return true;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUCharacterWorldDisplayTest,

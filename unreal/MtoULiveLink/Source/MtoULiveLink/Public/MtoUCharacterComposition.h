@@ -55,6 +55,21 @@ struct FMtoUWeightedBoneReference
     FMatrix ComponentPose = FMatrix::Identity;
 };
 
+/** Independent poses from the source used to import the formal mesh. */
+struct FMtoUStructuralRootImportEvidence
+{
+    TArray<FMatrix> SavedBindPoses;
+    FMatrix DefaultPose = FMatrix::Identity;
+    FMatrix AnimationStart = FMatrix::Identity;
+};
+
+using FMtoUStructuralRootEvidenceReader = bool (*)(TConstArrayView<const USkeletalMesh*> Meshes,
+    double Deadline, FMtoUStructuralRootImportEvidence& OutEvidence);
+
+/** Installs the game-thread-only editor reader and returns the previous reader. */
+MTOULIVELINK_API FMtoUStructuralRootEvidenceReader MtoUSetStructuralRootEvidenceReader(
+    FMtoUStructuralRootEvidenceReader Reader);
+
 /** Stable connection-failure categories a composition refusal reports. */
 struct MTOULIVELINK_API FMtoUCompositionFailures
 {
@@ -114,6 +129,8 @@ struct MTOULIVELINK_API FMtoUCharacterComposition
      */
     bool CollectStructuralRootEvidence(const USkeletalMesh* GeneratedPreview,
         TArray<FMtoUWeightedBoneReference>& OutEvidence) const;
+
+    bool ReadStructuralRootImportEvidence(double Deadline, FMtoUStructuralRootImportEvidence& OutEvidence) const;
 
     /**
      * The one Primary Driver rule placement needs: a Binding may be placed

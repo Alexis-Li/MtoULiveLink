@@ -34,7 +34,7 @@ repository's issues.
 ### Fixed
 
 - Maya bind poses and evaluated poses keep the same physical size and position when the scene uses metres or other display units. (#41)
-- **关卡坐标** corrects an unweighted root imported in the wrong pose when the character’s skinned bones agree. Mesh and animation can be imported together or separately. (#41)
+- **关卡坐标** corrects an unweighted root imported in the wrong pose when the original FBX and the character’s skinned bones confirm the binding pose. Mesh and animation can be imported together or separately. (#41)
 - **诊断** and an open **完整诊断** window keep showing the latest result and recovery steps after a connection warning, while retaining earlier differences. (#47)
 - Re-entering linkage right after **结束联动** / **结束预览** keeps both hosts in sync; if Maya cannot restore prior state, it disconnects and lists remaining items in **完整诊断**. (#45)
 - Visible Template and Reference meshes now contribute BlendShapes, while hidden meshes (including LOD and visibility overrides) are excluded. (#46)

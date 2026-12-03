@@ -48,6 +48,7 @@ or a long measurement. (Before 2026-10-19 they used the `MtoULiveLink.` prefix, 
 | Test | Use |
 | --- | --- |
 | `MtoUOptIn.Actor.CharacterPartsAsset`, `.LoadedCharacterParts`, `.LoadedCharacterPartTransactions` | Split-character composition of a production Binding, and part transactions in a saved, loaded map |
+| `MtoUOptIn.Editor.Actor.LegacyBlueprintPlacement` | [Absolute placement on an upgraded Binding Blueprint](#legacyblueprintplacement) |
 | `MtoUOptIn.Source.MayaCacheReconnect`, `.MayaInteractivePlayback`, `.MayaCharacterPartsHost`, `.MayaLinkageHost` | Cross-host acceptance of cache, playback, character parts and linkage |
 | `MtoUOptIn.Editor.Preview.MayaRefreshPeer`, `.CharacterAcceptance` | Real Maya Preview refresh and complete-character acceptance |
 | `MtoUOptIn.Editor.Linkage.ProductionSequence` | [Linkage in a production Level Sequence copy](#productionsequence) or [Real-time Preview performance](#real-time-preview-performance) through a real Maya GUI |
@@ -56,6 +57,22 @@ or a long measurement. (Before 2026-10-19 they used the `MtoULiveLink.` prefix, 
 | `MtoUOptIn.Editor.Linkage.WorldAlignment` | [Native Sequencer and live Maya world alignment](#worldalignment) with original character tracks |
 | `MtoUOptIn.Editor.Workflow.GuiRegression` | Real-time, cached playback, Model/Refresh/garment comparison and Animation after Model through the same Maya GUI driver; start the editor on `/Engine/Maps/Entry` |
 | `MtoUOptIn.Editor.Preview.RefreshBenchmark` | Preview refresh performance changes; `-MtoUBenchmarkCase=<case>` measures one case in a fresh process |
+
+### LegacyBlueprintPlacement
+
+In an isolated project using the old plugin, save a Binding Actor Blueprint
+whose inherited skeletal mesh root uses absolute location, rotation and scale.
+Copy the still-legacy Blueprint and its dependencies to the test project.
+The check loads the Blueprint and verifies that all three flags move to its
+new placement root and that its mesh inherits the display root.
+
+```powershell
+& '<UE>/Engine/Binaries/Win64/UnrealEditor-Cmd.exe' '<Project.uproject>' '/Engine/Maps/Entry' `
+  '-ExecCmds=Automation RunTests MtoUOptIn.Editor.Actor.LegacyBlueprintPlacement; Quit' `
+  -unattended -nopause -nosplash -NullRHI '-MtoULiveLinkPort=<dedicated-test-port>' `
+  '-MtoULegacyAbsoluteBlueprint=/Game/<folder>/<Blueprint>.<Blueprint>' `
+  '-ReportExportPath=<scratch>/report'
+```
 
 ### ShotExport.WindowEntries
 
@@ -221,10 +238,12 @@ and landmarks against two native Unreal imports. In one, import the mesh in
 its bind pose and then import the animation onto that skeleton. In the other,
 import mesh and animation together. Use a case where the bind-to-reference
 correction differs between the imported root and its directly skinned
-descendants. Use each native sequence as the reference and keep separate
-evidence directories. Check the
-held-frame Binding move and the same position, rotation and image comparisons
-in both cases.
+descendants. Keep the mixed import's original FBX at the location Unreal
+records and verify the saved FBX bind differs from the default and first
+animation poses. Use each native sequence as the reference and keep separate
+evidence directories. Check the held-frame Binding move and the same position,
+rotation and image comparisons in both cases. Save the mixed mesh and map, then
+repeat the comparison from a new editor process with the saved assets.
 
 
 ### Real-time Preview performance

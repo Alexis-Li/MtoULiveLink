@@ -10,6 +10,7 @@
 #include "MtoULinkageTypes.h"
 
 struct FMtoUWeightedBoneReference;
+struct FMtoUStructuralRootImportEvidence;
 
 /**
  * The wire protocol version. A hand-written test message names it through
@@ -493,15 +494,16 @@ public:
     static FLiveLinkFrameDataStruct MakeFrameData(
         const FMtoUFrameMessage& Frame,
         const TArray<int32>& AcceptedCurveIndices);
-    // Returns false and publishes nothing when any local transform needed by
-    // retargeting is singular; OutError then names the offending bone.
-    /** Finds a single bind correction corroborated by the actual skinning bones. */
+    /** Requires both skinning consensus and independent evidence of the imported root. */
     static TOptional<FMatrix> FindStructuralRootCorrection(
         const TArray<FTransform>& SourceBindLocalPose,
         const FTransform& TargetRefRoot,
         const TArray<int32>& BoneParents,
-        TConstArrayView<FMtoUWeightedBoneReference> WeightedReferences);
+        TConstArrayView<FMtoUWeightedBoneReference> WeightedReferences,
+        TFunctionRef<bool(FMtoUStructuralRootImportEvidence&)> ReadImportEvidence);
 
+    // Returns false and publishes nothing when any local transform needed by
+    // retargeting is singular; OutError then names the offending bone.
     static bool MakeRetargetedFrameData(
         const FMtoUFrameMessage& Frame,
         const TArray<int32>& AcceptedCurveIndices,

@@ -39,6 +39,7 @@ const FName MtoULinkageGenerationKey(TEXT("MtoU.LinkageGeneration"));
 // Generations are game-thread-only and do not repeat across reconnects or sources.
 uint64 GNextRealtimeGeneration = 0;
 constexpr double RealtimeRateWindowSeconds = 1.0;
+constexpr double StructuralRootEvidenceBudgetSeconds = 1.5;
 
 void TrimRealtimeRateWindow(TRingBuffer<double>& Timestamps, double Now)
 {
@@ -2360,6 +2361,7 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
         PendingApplication.Reset();
         RestoreGeneration.Reset();
         SetObjects = Message.SetObjects;
+        StructuralRootEvidenceDeadline = FPlatformTime::Seconds() + StructuralRootEvidenceBudgetSeconds;
     }
     else if (SessionObjects.IsEmpty()
         || Message.SetObjects != SetObjects
@@ -2659,7 +2661,11 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
         if (Composition.CollectStructuralRootEvidence(bModelWorkflow ? Mesh : nullptr, Evidence))
         {
             Object.StructuralRootCorrection = FMtoUProtocol::FindStructuralRootCorrection(
-                Object.SourceBindLocalPose, Object.TargetRefLocalPose[0], Object.BoneParents, Evidence);
+                Object.SourceBindLocalPose, Object.TargetRefLocalPose[0], Object.BoneParents, Evidence,
+                [this, &Composition](FMtoUStructuralRootImportEvidence& Import)
+                {
+                    return Composition.ReadStructuralRootImportEvidence(StructuralRootEvidenceDeadline, Import);
+                });
         }
     }
     // A bone-only session streams no Morph values at all. StaticData, the

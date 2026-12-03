@@ -52,6 +52,7 @@ Maya 与 Unreal 分别安装，通过线上协议和离线相机包协作，各�
 | `MtoULiveLink` / `MtoUPreviewRemapAsset.*` | 实时预览的骨骼求值与完成回报；Source 聚合同一姿势的显示组件完成事件 |
 | `MtoULiveLink` / `MtoUConnectionNegotiator.*` | Character snapshot 与目标的连接协商 |
 | `MtoULiveLink` / `MtoULiveLinkProtocol.*` | UE 端线上消息与验证、骨骼姿势换算和关卡坐标的根骨骼校核 |
+| `MtoULiveLinkEditor` / `MtoUStructuralRootImport.*` | 按网格的导入记录只读核对原始 FBX，提供绑定根、默认根和动作起始根姿势 |
 | `MtoULiveLink` / `MtoULiveLinkBinding.cpp`、`MtoULiveLinkActor.cpp` | Binding 资产配置，以及关卡 Actor 的角色坐标选项、摆放根、整组显示节点和恢复生命周期 |
 | `MtoULiveLink` / `MtoUCharacterComposition.cpp` | Primary Driver 与 Additional Parts 的角色组成，提供各实际网格与各 LOD 的根骨骼校核证据 |
 | `MtoULiveLink` / `MtoUCacheSession.*`、`MtoULinkageSession.*` | 缓存播放与联动会话状态 |

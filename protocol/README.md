@@ -629,9 +629,9 @@ Mesh and animation can be imported together or separately. An Unreal import
 can produce a wrong reference transform for a structural root that carries
 no skin weight, even when its skinned descendants keep their reference poses.
 After successful bone mapping and composition validation, Unreal decides
-once per `level_world` object at init whether the skinned bones establish a
-consistent correction for that root. Unreal uses the Maya bind pose already
-sent in `init` and the Unreal asset reference poses.
+once per `level_world` object at init whether the original mesh import
+corroborates the root correction inferred from skinning. Unreal uses the Maya
+bind pose already sent in `init` and the Unreal asset reference poses.
 
 - Read direct positive vertex skin weights in every render LOD of the Primary
   Driver, each enabled Additional Part and, in Model preview, the Generated
@@ -652,12 +652,23 @@ sent in `init` and the Unreal asset reference poses.
   `1e-4` relative scale per axis. The candidate matrices and the imported root
   correction must be finite, invertible and orientation-preserving, with no
   near-zero scale or shear beyond `1e-4` in the dot products of normalized
-  axes. Unreal keeps the ordinary retargeting for a weighted root, invalid,
-  missing or inconsistent evidence, or an imported root correction already
-  within the same tolerances. The existing admission checks decide whether to
-  accept the connection.
-- With sufficient evidence and a disagreeing imported root, use the common
-  correction on the evaluated Maya root. Each descendant keeps its own
+  axes. A reference root whose existing correction already agrees needs no
+  import evidence.
+- A candidate requires an independent check of the original FBX. All formal
+  meshes must agree on the root reference and have the same recorded legacy
+  FBX source digest and conversion settings. The editor reads the recorded
+  source in chunks and checks the bytes against that digest before parsing.
+  This applies to ordinary skeletal mesh imports with no explicit frame-zero
+  reference or manual import transform and with a unique root and animation
+  stack. The root poses are compared after the import's axis and unit
+  conversions. Every explicitly saved global bind pose for that root must
+  agree with `C × B[root]`. The file's default pose and animation start must
+  agree with each other and the current Unreal reference root, and differ
+  from the saved bind. Unverified evidence, including a missing or changed
+  file or a shared deadline expiring during init, leaves ordinary retargeting
+  in use and leaves connection admission to the existing checks.
+- With this evidence, use the common correction on the evaluated Maya root.
+  Each descendant keeps its own
   component-space retargeted pose. Derive its published local transform
   against its evaluated target parent, including the corrected root. Publish
   the root's world translation directly from Maya in centimetres. This applies

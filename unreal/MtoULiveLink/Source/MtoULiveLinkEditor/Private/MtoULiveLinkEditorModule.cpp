@@ -9,6 +9,7 @@
 #include "MtoUBackgroundUpdates.h"
 #include "MtoUPanel.h"
 #include "MtoUShotExportWindow.h"
+#include "MtoUStructuralRootImport.h"
 
 #include "Editor.h"
 #include "IDetailCustomization.h"
@@ -61,6 +62,7 @@ public:
 
         // The editor half of the v10 linkage boundary, once per editor session.
         FMtoULinkageEditor::InstallHooks();
+        MtoUStructuralRootImport::InstallReader();
         FMtoUBackgroundUpdates::Get().Start();
         FMtoUPanel::Register();
         ToolbarCallback = UToolMenus::RegisterStartupCallback(FSimpleMulticastDelegate::FDelegate::CreateRaw(
@@ -72,6 +74,7 @@ public:
 
     virtual void ShutdownModule() override
     {
+        MtoUStructuralRootImport::UninstallReader();
         MtoUShotExportWindow::Close();
         UToolMenus::UnRegisterStartupCallback(ToolbarCallback);
         UToolMenus::UnregisterOwner(this);

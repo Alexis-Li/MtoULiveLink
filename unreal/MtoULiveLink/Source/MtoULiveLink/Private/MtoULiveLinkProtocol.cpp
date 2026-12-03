@@ -2568,7 +2568,8 @@ TOptional<FMatrix> FMtoUProtocol::FindStructuralRootCorrection(
     const TArray<FTransform>& SourceBindLocalPose,
     const FTransform& TargetRefRoot,
     const TArray<int32>& BoneParents,
-    TConstArrayView<FMtoUWeightedBoneReference> WeightedReferences)
+    TConstArrayView<FMtoUWeightedBoneReference> WeightedReferences,
+    TFunctionRef<bool(FMtoUStructuralRootImportEvidence&)> ReadImportEvidence)
 {
     if (WeightedReferences.Num() < 2)
     {
@@ -2631,6 +2632,40 @@ TOptional<FMatrix> FMtoUProtocol::FindStructuralRootCorrection(
         if (!TryInverse(SourceBindComponentPose[Reference.BoneIndex], BindInverse)
             || !DescribeBindCorrection(Reference.ComponentPose * BindInverse, Transform)
             || !BindCorrectionsAgree(Transform, CommonTransform))
+        {
+            return {};
+        }
+    }
+
+    // The weighted bones support a candidate pose. Only the original import
+    // can show whether the unweighted root was actually saved in that pose.
+    FMtoUStructuralRootImportEvidence Import;
+    FTransform ProposedRoot;
+    FTransform DefaultRoot;
+    FTransform AnimationStart;
+    if (!DescribeBindCorrection(CommonCorrection * SourceBindComponentPose[0], ProposedRoot)
+        || !ReadImportEvidence(Import) || Import.SavedBindPoses.IsEmpty()
+        || !DescribeBindCorrection(Import.DefaultPose, DefaultRoot)
+        || !DescribeBindCorrection(Import.AnimationStart, AnimationStart)
+        || !BindCorrectionsAgree(DefaultRoot, AnimationStart)
+        || !BindCorrectionsAgree(DefaultRoot, TargetRefRoot)
+        || !BindCorrectionsAgree(AnimationStart, TargetRefRoot))
+    {
+        return {};
+    }
+    FTransform FirstSavedRoot;
+    if (!DescribeBindCorrection(Import.SavedBindPoses[0], FirstSavedRoot))
+    {
+        return {};
+    }
+    for (const FMatrix& SavedBind : Import.SavedBindPoses)
+    {
+        FTransform SavedRoot;
+        if (!DescribeBindCorrection(SavedBind, SavedRoot)
+            || !BindCorrectionsAgree(SavedRoot, FirstSavedRoot)
+            || !BindCorrectionsAgree(SavedRoot, ProposedRoot)
+            || BindCorrectionsAgree(SavedRoot, DefaultRoot)
+            || BindCorrectionsAgree(SavedRoot, AnimationStart))
         {
             return {};
         }

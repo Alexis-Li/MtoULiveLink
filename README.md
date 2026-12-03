@@ -154,8 +154,10 @@ on the Actor and the primary controls it for the whole connected set.
 
 In **关卡坐标**, you can import the mesh and its animation together or import
 the mesh in its bind pose and add the animation separately. If Unreal imports
-an unweighted root in the wrong pose, MtoU corrects it when the skinned bones
-across the character agree, while keeping the character in its Maya position.
+an unweighted root in the wrong pose, MtoU corrects it when the original FBX
+and the character's skinned bones both confirm the binding pose. Keep the
+original FBX available if you rely on this correction. If MtoU cannot verify it,
+the preview uses the Unreal reference orientation.
 
 You can dock, close, and reopen the Unreal panel. Its position is saved with the
 editor layout. Closing it leaves the connection and cached playback running.

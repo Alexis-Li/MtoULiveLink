@@ -681,6 +681,8 @@ private:
     // revision and the common space both adapters must match.
     TArray<FString> SetObjects;
     int32 NegotiatedSetRevision = 0;
+    // Shared deadline for optional import evidence across both init objects.
+    double StructuralRootEvidenceDeadline = 0.0;
     // The objects negotiated so far, primary first; streaming starts once it
     // holds every object of SetObjects.
     TArray<FMtoUSessionObject> SessionObjects;
