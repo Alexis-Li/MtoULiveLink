@@ -126,6 +126,23 @@ void AMtoULiveLinkActor::Serialize(FArchive& Ar)
 void AMtoULiveLinkActor::PostLoad()
 {
     Super::PostLoad();
+    if (IsTemplate() && GetLinkerCustomVersion(CharacterPlacementVersion) < 1
+        && (GetRootComponent() == SkeletalMeshComponent || GetRootComponent() == PlacementRoot))
+    {
+        // Blueprint defaults can load without going through PostLoadSubobjects.
+        // Transfer the loaded fields without updating unregistered components.
+        bMigrateLegacyPlacement = false;
+        SetRootComponent(PlacementRoot);
+        PlacementRoot->SetUsingAbsoluteLocation(SkeletalMeshComponent->IsUsingAbsoluteLocation());
+        PlacementRoot->SetUsingAbsoluteRotation(SkeletalMeshComponent->IsUsingAbsoluteRotation());
+        PlacementRoot->SetUsingAbsoluteScale(SkeletalMeshComponent->IsUsingAbsoluteScale());
+        PlacementRoot->SetRelativeTransform_Direct(SkeletalMeshComponent->GetRelativeTransform());
+        SkeletalMeshComponent->SetUsingAbsoluteLocation(false);
+        SkeletalMeshComponent->SetUsingAbsoluteRotation(false);
+        SkeletalMeshComponent->SetUsingAbsoluteScale(false);
+        SkeletalMeshComponent->SetRelativeTransform_Direct(FTransform::Identity);
+        SkeletalMeshComponent->SetupAttachment(CharacterDisplayRoot);
+    }
     GeneratedPreviewMesh = nullptr;
     EnterUnrefreshedReadiness(TEXT("Level loaded. Run Refresh Preview."));
     // PostLoad may not initialize animation or register dynamic components:
@@ -152,15 +169,6 @@ void AMtoULiveLinkActor::PostLoadSubobjects(FObjectInstancingGraph* OuterInstanc
         // Instancing a Blueprint can restore its serialized native root
         // reference during the parent fixup.
         SetRootComponent(PlacementRoot);
-    }
-    if (bMigrateLegacyPlacement && IsTemplate())
-    {
-        // Blueprint construction inherits the placement root from its class
-        // default object. Templates are never registered, so fix them here.
-        bMigrateLegacyPlacement = false;
-        PlacementRoot->SetRelativeTransform_Direct(SkeletalMeshComponent->GetRelativeTransform());
-        SkeletalMeshComponent->SetRelativeTransform_Direct(FTransform::Identity);
-        SkeletalMeshComponent->SetupAttachment(CharacterDisplayRoot);
     }
 }
 
