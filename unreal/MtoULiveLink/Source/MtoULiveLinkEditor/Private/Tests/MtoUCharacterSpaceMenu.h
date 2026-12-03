@@ -5,6 +5,7 @@
 
 #if WITH_DEV_AUTOMATION_TESTS
 #include "MtoUGuiAcceptance.h"
+#include "RenderDeferredCleanup.h"
 #include "RenderingThread.h"
 #include "Widgets/Input/SComboButton.h"
 #include "UObject/StrongObjectPtr.h"
@@ -91,11 +92,12 @@ private:
         {
             Open(Actor, Size);
         }
-        FWidgetRenderer Renderer(true, false);
-        Renderer.DrawWindow(Target.Get(), Window->GetHittestGrid(), Window.ToSharedRef(), 1.0f, Size, 1.0f / 30.0f,
+        FWidgetRenderer* Renderer = new FWidgetRenderer(true, false);
+        Renderer->DrawWindow(Target.Get(), Window->GetHittestGrid(), Window.ToSharedRef(), 1.0f, Size, 1.0f / 30.0f,
             /*bDeferRenderTargetUpdate=*/false);
-        // Complete the queued draw while the renderer, window and target are still alive.
+        // Keep the window and target alive through the queued draw, then defer renderer cleanup.
         FlushRenderingCommands();
+        BeginCleanup(Renderer);
     }
 
     void Open(AMtoULiveLinkActor& Actor, FVector2D Size)
