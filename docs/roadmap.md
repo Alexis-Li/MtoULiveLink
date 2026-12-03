@@ -12,6 +12,8 @@
 
 - **实时预览**：Animation 与 Model 两种工作流，单角色或主角色加一个独立
   骨骼对象（道具或副角色），Additional Parts 属于同一角色的组成。
+- **角色坐标**：默认让 Maya 的角色世界坐标对齐 UE 关卡。需要沿用旧摆放时，
+  可在主 Binding Actor 选择 **以 Binding 为原点**（[#41](https://github.com/Alexis-Li/MtoULiveLink/issues/41)）。
 - **缓存播放**：Maya 捕获并完整上传单角色缓存，由 UE Binding Actor 播放、
   暂停、定位、循环和停止（[ADR 0013](adr/0013-upload-the-cache-before-local-replay.md)）。
 - **服装比较**：同一 Model 会话中切换原始服装与生成服装。
@@ -47,12 +49,9 @@
 
 ## 1.2 开发计划
 
-接下来是世界坐标对齐（#41）、姿势传输重做（#49）、
+接下来是姿势传输重做（#49）、
 由 Maya 控制时间的镜头联动（#50）和交付收尾（#52）。直接驱动关卡角色的调研（#51）
 排在 1.2 之后。各项需求、依赖和验收入口见[产品方向总工单 #43](https://github.com/Alexis-Li/MtoULiveLink/issues/43)。
-
-- 连接后 Maya 的角色世界坐标将默认对应 UE 关卡世界坐标，用户可选以 Binding
-  为原点（[#41](https://github.com/Alexis-Li/MtoULiveLink/issues/41)）。
 
 ## 下一阶段候选
 

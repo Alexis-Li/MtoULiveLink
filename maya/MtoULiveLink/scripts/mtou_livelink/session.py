@@ -37,6 +37,7 @@ from .mayaapi import cmds, om
 from .performance import StageTimings
 from .protocol import (
     ProtocolVersionMismatch,
+    character_space,
     encode_message,
     exact_int,
     make_frame_message,
@@ -246,6 +247,7 @@ class SenderWorker(threading.Thread):
         self._permit_session_id = permit_session_id
         self._target_identities = {}
         self._hello_reply = None
+        self._space = None
         self._restart = restart
         self._restart_phase = None
         self._restart_token = None
@@ -624,14 +626,24 @@ class SenderWorker(threading.Thread):
         deadline = self._init_deadline
         with self._lock:
             messages = self._init_messages
+            space = self._space
         for message in messages:
+            if space is not None:
+                message = dict(message, space_revision=space.revision)
             if not self._send_packet(sock, encode_message(message), deadline,
                                      "sending init message", initial=messages):
                 return False
         return True
 
     def _receive(self, sock, deadline, awaiting):
-        return validate_reply(recv_message(_DeadlineReader(self, sock, deadline, awaiting)))
+        reply = validate_reply(recv_message(_DeadlineReader(self, sock, deadline, awaiting)))
+        if (reply["type"] == "mode_state" and reply["mode"] == LINKAGE_MODE
+                and self._hello_reply is not None
+                and reply["session_id"] == self._hello_reply["session_id"]):
+            space = character_space(reply["space_mode"], reply["space_revision"], reply["anchor"])
+            if space != self._space:
+                raise ValueError("linkage mode_state character space does not match hello_ack")
+        return reply
 
     def _read_handshake_reply(self, sock, expected):
         deadline = time.monotonic() + HANDSHAKE_PHASE_SECONDS
@@ -677,6 +689,8 @@ class SenderWorker(threading.Thread):
             return False
         with self._lock:
             self._hello_reply = reply
+            space = reply["space"]
+            self._space = character_space(space["mode"], space["space_revision"], space["anchor"])
             self._peer_realtime_metrics = (
                 self._hello_message["capabilities"].get("realtime_metrics") is True
                 and reply["capabilities"].get("realtime_metrics") is True)
@@ -705,8 +719,10 @@ class SenderWorker(threading.Thread):
 
     def _identity_mismatch(self, reply, init_message):
         """Describe the first field the Ready reply fails to echo."""
-        for field, source in (("object_id", init_message), ("session_id", self._hello_reply or {}),
-                              ("set_revision", init_message), ("space_revision", init_message),
+        greeting = self._hello_reply or {}
+        space = greeting.get("space", init_message)
+        for field, source in (("object_id", init_message), ("session_id", greeting),
+                              ("set_revision", init_message), ("space_revision", space),
                               ("revision", init_message), ("workflow", init_message)):
             expected = source.get(field)
             actual = reply.get(field)
@@ -749,6 +765,11 @@ class SenderWorker(threading.Thread):
             self._detail = "Connected"
             self._warning = merge_object_warnings(warnings)
         return self._warning
+
+    @property
+    def space_revision(self):
+        with self._lock:
+            return self._space.revision if self._space is not None else None
 
     def hello_reply(self):
         with self._lock:
@@ -1070,7 +1091,7 @@ class StreamingSession(object):
     def __init__(self, scene, fps, on_event, playback_cap=DEFAULT_PLAYBACK_CAP,
                  playback_state=None, workflow=WORKFLOW_ANIMATION,
                  blendshapes_enabled=True, object_id=CHARACTER_OBJECT_ID,
-                 set_revision=1, space_revision=1, scene_units=None,
+                 set_revision=1, scene_units=None,
                  maya_version=None, secondary_scene=None, on_statement=None,
                  maya_subject_id=None, automatic_restart=None):
         if workflow not in WORKFLOWS:
@@ -1105,7 +1126,6 @@ class StreamingSession(object):
         self._blendshapes_enabled = bool(blendshapes_enabled)
         self._object_id = str(object_id)
         self._set_revision = int(set_revision)
-        self._space_revision = int(space_revision)
         self._scene_units = tuple(scene_units or ("cm", 1.0))
         self._maya_version = maya_version
         self._maya_subject_id = maya_subject_id or uuid4().hex
@@ -1175,7 +1195,7 @@ class StreamingSession(object):
 
     @property
     def space_revision(self):
-        return self._space_revision
+        return self._worker.space_revision if self._worker is not None else None
 
     @property
     def hello_reply(self):
@@ -1286,7 +1306,7 @@ class StreamingSession(object):
     def start(cls, scene, fps, on_event=None, playback_cap=DEFAULT_PLAYBACK_CAP,
               playback_state=None, workflow=WORKFLOW_ANIMATION,
               blendshapes_enabled=True, object_id=CHARACTER_OBJECT_ID,
-              set_revision=1, space_revision=1, scene_units=None,
+              set_revision=1, scene_units=None,
               maya_version=None, secondary_scene=None, on_statement=None,
               maya_subject_id=None, automatic_restart=None):
         try:
@@ -1307,7 +1327,7 @@ class StreamingSession(object):
                     error.code, text("secondary_reason_prefix") + error.message, error.details)
         session = cls(scene, fps, on_event, playback_cap, playback_state,
                       workflow, blendshapes_enabled, object_id, set_revision,
-                      space_revision, scene_units, maya_version, secondary_scene,
+                      scene_units, maya_version, secondary_scene,
                       on_statement, maya_subject_id, automatic_restart)
         try:
             session._start(snapshot, secondary_snapshot)
@@ -1334,7 +1354,7 @@ class StreamingSession(object):
             blendshapes_enabled=self._blendshapes_enabled,
             object_id=object_id,
             set_revision=self._set_revision,
-            space_revision=self._space_revision,
+            space_revision=None,
             set_objects=list(self.set_objects))
 
     def _start(self, snapshot, secondary_snapshot=None):

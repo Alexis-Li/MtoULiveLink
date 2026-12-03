@@ -7,6 +7,7 @@ import json
 from itertools import chain
 import math
 import struct
+from typing import NamedTuple
 
 from .config import (
     CHARACTER_OBJECT_ID,
@@ -66,19 +67,21 @@ def make_init_message(bones, curves, revision, workflow=WORKFLOW_ANIMATION,
         raise ValueError("object id {0!r} is not part of set_objects".format(object_id))
     if workflow != WORKFLOW_ANIMATION and len(objects) > 1:
         raise ValueError("the Model workflow keeps the single-character object set")
-    return {
+    message = {
         "type": "init",
         "version": PROTOCOL_VERSION,
         "revision": int(revision),
         "object_id": str(object_id),
         "set_revision": _positive_int(set_revision, "set revision"),
-        "space_revision": _positive_int(space_revision, "space revision"),
         "workflow": workflow,
         "blendshapes_enabled": bool(blendshapes_enabled),
         "bones": bones,
         "curves": curves,
         "set_objects": objects,
     }
+    if space_revision is not None:
+        message["space_revision"] = _positive_int(space_revision, "space revision")
+    return message
 
 
 def make_frame_message(transforms, curves, objects=None, *, validated=False):
@@ -160,6 +163,11 @@ def make_cache_begin_message(revision, start_frame, end_frame, fps, payload_size
     }
 
 
+CHARACTER_SPACE_CONTRACT = "character_space_v1"
+LEVEL_WORLD_SPACE = "level_world"
+BINDING_ORIGIN_SPACE = "binding_origin"
+
+
 DEFAULT_CAPABILITIES = {
     "linkage": True,
     "cache": True,
@@ -196,6 +204,7 @@ def make_hello_message(maya_version, linear_unit, unit_scale, fps,
         "type": "hello",
         "version": PROTOCOL_VERSION,
         "host": "maya",
+        "space_contract": CHARACTER_SPACE_CONTRACT,
         "maya_subject_id": subject_id,
         "maya_version": str(maya_version),
         "scene": {
@@ -502,28 +511,41 @@ def finite_float(value):
     """Return value as float when it is a non-bool finite JSON number."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
     return number if math.isfinite(number) else None
 
 
-def validate_anchor(anchor):
-    """A linkage ``mode_state`` names the target's placement.
+class _CharacterSpace(NamedTuple):
+    mode: str
+    revision: int
+    anchor: tuple
 
-    The shape is ``location_cm[3]`` and ``rotation_deg{roll, pitch, yaw}``,
-    all finite.
-    """
+
+def character_space(mode, revision, anchor):
+    """Validate and return the known fields of the negotiated character space."""
+    if mode not in (LEVEL_WORLD_SPACE, BINDING_ORIGIN_SPACE):
+        raise ValueError("character space mode must be 'level_world' or 'binding_origin'")
+    revision = _positive_int(revision, "character space_revision")
     if not isinstance(anchor, dict):
-        raise ValueError("a linkage mode_state must name its anchor")
+        raise ValueError("character space must name its anchor")
     location = anchor.get("location_cm")
     rotation = anchor.get("rotation_deg")
-    if (not isinstance(location, list) or len(location) != 3
-            or any(finite_float(value) is None for value in location)):
-        raise ValueError("anchor field 'location_cm' must be three finite numbers")
+    scale = anchor.get("scale")
+    for name, vector in (("location_cm", location), ("scale", scale)):
+        if (not isinstance(vector, list) or len(vector) != 3
+                or any(finite_float(value) is None for value in vector)):
+            raise ValueError("anchor field '{0}' must be three finite numbers".format(name))
+    angles = ("roll", "pitch", "yaw")
     if not isinstance(rotation, dict) or any(
-            finite_float(rotation.get(name)) is None
-            for name in ("roll", "pitch", "yaw")):
-        raise ValueError(
-            "anchor field 'rotation_deg' must name finite roll, pitch and yaw")
+            finite_float(rotation.get(name)) is None for name in angles):
+        raise ValueError("anchor field 'rotation_deg' must name finite roll, pitch and yaw")
+    transform = tuple(location), tuple(rotation[name] for name in angles), tuple(scale)
+    if mode == LEVEL_WORLD_SPACE and transform != ((0, 0, 0), (0, 0, 0), (1, 1, 1)):
+        raise ValueError("the level_world anchor must be the identity transform")
+    return _CharacterSpace(mode, revision, transform)
 
 
 # List fields whose entries are objects rather than names.
@@ -698,10 +720,7 @@ def validate_reply(reply):
             if value is None or not minimum <= value <= 2147483647:
                 raise ValueError("realtime_metrics field '{0}' is out of range".format(name))
         if "apply_ms" in reply:
-            try:
-                value = finite_float(reply["apply_ms"])
-            except OverflowError:
-                value = None
+            value = finite_float(reply["apply_ms"])
             if value is None or value < 0.0:
                 raise ValueError("realtime_metrics apply_ms must be a finite nonnegative number")
         return reply
@@ -715,6 +734,9 @@ def validate_reply(reply):
         if name not in reply:
             continue
         value = reply[name]
+        if name == "space_revision" and reply_type in ("ready", "mode_state"):
+            _positive_int(value, "space_revision")
+            continue
         if isinstance(value, bool) or not float(value).is_integer():
             raise ValueError(
                 "protocol reply field '{0}' must be an integer count".format(name))
@@ -748,8 +770,7 @@ def validate_reply(reply):
         if target_ids:
             validate_set_objects(target_ids)
         space = reply["space"]
-        if not isinstance(space.get("anchor"), dict):
-            raise ValueError("hello_ack space field 'anchor' must be an object")
+        character_space(space.get("mode"), space.get("space_revision"), space.get("anchor"))
     if reply_type == "error" and "kind" in reply and reply["kind"] not in ERROR_KINDS:
         raise ValueError(
             "protocol reply field 'kind' must be one of {0}".format(
@@ -769,7 +790,7 @@ def validate_reply(reply):
         except ValueError as exc:
             raise ValueError("protocol reply mode_state: {0}".format(exc))
         if reply["mode"] == LINKAGE_MODE:
-            validate_anchor(reply.get("anchor"))
+            character_space(reply.get("space_mode"), reply.get("space_revision"), reply.get("anchor"))
     if reply_type == "applied" and not reply["applied"]:
         if not reply["reason"]:
             raise ValueError(

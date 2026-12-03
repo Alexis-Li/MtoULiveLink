@@ -22,6 +22,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 from maya_shot_import_host_tests import ShotImportHostTests
+from character_space_fixture import level_world
 from mtou_livelink import (  # noqa: E402
     cache as mtou_cache,
 )
@@ -896,6 +897,33 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         self.assertNotEqual(snapshot.bind_local_transforms, current.transforms)
         self.assertEqual("middle", snapshot.bones[1][0])
 
+    def test_bind_and_evaluated_world_root_stay_in_centimetres_in_a_metre_scene(self):
+        cmds.currentUnit(linear="m")
+        group, root, unused_display = self._create_character_group()
+        cmds.xform(group, worldSpace=True, translation=(1, 2, 3))
+        cmds.select(root, replace=True)
+        child = cmds.joint(name="child", relative=True, position=(0, 0.5, 0))
+        mesh = cmds.polyCube(name="body")[0]
+        cmds.skinCluster(root, child, mesh)
+        cmds.xform(group, worldSpace=True, translation=(4, 5, 6))
+
+        def check_capture():
+            with contextlib.closing(mtou_scene.CharacterScene.capture(root)) as scene:
+                snapshot = scene.snapshot()
+                evaluated = scene.sample()
+                self.assertEqual((("root", -1), ("child", 0)), snapshot.bones)
+                for transform, expected in (
+                        (snapshot.bind_local_transforms[0], (100, 300, 200)),
+                        (snapshot.bind_local_transforms[1], (0, 0, 50)),
+                        (evaluated.transforms[0], (400, 600, 500)),
+                        (evaluated.transforms[1], (0, 0, 50))):
+                    for wanted, actual in zip(expected, transform[:3]):
+                        self.assertAlmostEqual(wanted, actual)
+
+        check_capture()
+        cmds.currentUnit(linear="cm")
+        check_capture()
+
     def test_hidden_outfit_bone_reads_bind_matrix_from_dagpose(self):
         group, root, unused_display = self._create_character_group()
         del group, unused_display
@@ -1241,8 +1269,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
             "type": "hello_ack", "version": mtou_config.PROTOCOL_VERSION,
             "session_id": session_id, "source_instance_id": "source",
             "capabilities": dict(mtou_protocol.DEFAULT_CAPABILITIES), "targets": [],
-            "space": {"space_revision": 1, "anchor": {
-                "translation": [0, 0, 0], "rotation": [0, 0, 0, 1], "scale": 1}},
+            "space": level_world(),
         })
         if fresh:
             deadline = time.monotonic() + 3
@@ -1639,11 +1666,10 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         # matrices and compare in the transmitted UE basis.
         worlds = [bone["dag_path"].inclusiveMatrix()
                   for bone in scene._subject["bones"]]
-        unit_scale = scene._subject["unit_scale"]
         correct = worlds[3] * worlds[2].inverse()
         wrong = worlds[3] * worlds[0].inverse()
-        expected = mtou_scene.sample_matrix(correct, unit_scale)
-        skipped = mtou_scene.sample_matrix(wrong, unit_scale)
+        expected = mtou_scene.sample_matrix(correct)
+        skipped = mtou_scene.sample_matrix(wrong)
         for actual, wanted in zip(frame.transforms[3], expected):
             self.assertAlmostEqual(wanted, actual, places=4)
         self.assertTrue(

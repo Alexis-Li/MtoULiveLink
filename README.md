@@ -145,6 +145,13 @@ on the Binding. All enabled parts pose and display under one connection:
 4. Switch the workflow to **动画** and click **连接** in the header. Pose, scrub,
    or play in Maya to preview the result in Unreal.
 
+In the primary Binding Actor’s **预览控制 > 角色坐标**, **关卡坐标** is the default.
+The character follows its placement in Maya, including animation on parent
+groups. Moving, rotating or scaling the Binding Actor leaves the connected
+preview in place. Choose **以 Binding 为原点** to preview origin-based animation
+at the Actor’s placement, as in earlier releases. The level saves this choice
+on the Actor and the primary controls it for the whole connected set.
+
 You can dock, close, and reopen the Unreal panel. Its position is saved with the
 editor layout. Closing it leaves the connection and cached playback running.
 Use the Binding Actor's Details panel for asset settings, garment comparison,
@@ -208,11 +215,13 @@ stay unchanged. A minimized editor does not draw its viewport.
 ## Changes while connected
 
 For the same captured Maya character and Unreal targets, changing the visible
-outfit mesh set, **动画** / **模型**, **传递 BS**, or **Additional Parts**
-ends the old session and automatically negotiates the latest inputs. This
+outfit mesh set, **动画** / **模型**, **传递 BS**, **Additional Parts**,
+or the primary Actor’s **角色坐标** ends the old session and automatically
+negotiates the latest inputs. This
 also applies to Undo/Redo and relevant Driver or Preview input/reimport changes.
 The old cache is cleared and camera linkage resources are restored; a successful
-new session returns to realtime preview, so enter linkage again when needed.
+new session returns to realtime preview. Capture the cache again for Cached
+Playback and re-enter linkage when needed. A **角色坐标** change reuses the generated garment preview.
 A label-only rename, a part reorder, a Template/Reference style change with the
 same visible mesh set, and garment comparison keep the current session.
 
@@ -336,8 +345,11 @@ comparison work without it.
    Maya or **结束预览** in Unreal. This remains available after **返回实时**
    until Unreal returns the tracks.
 
-**开始联动** uses the currently open Level Sequence. For file-based updates
-to imported cameras, export and import the package again.
+**开始联动** uses the currently open Level Sequence. The character follows
+the primary Actor’s **角色坐标** setting. The live linkage camera still uses
+the primary Actor’s placement to aim in Maya. To check framing in **关卡坐标**,
+use the camera from [Import cameras from Unreal](#import-cameras-from-unreal).
+For file-based updates, export and import the package again.
 
 While linkage is active, a camera edit, a pause, a cut or an explicit jump
 cancels the old target. During continuous camera movement, poses already on
@@ -366,11 +378,11 @@ Preview one independent skeletal prop or a second character together with the
 main character, in realtime preview and in camera linkage. Without a second
 object, every workflow stays as described above.
 
-1. Place a second Binding Actor for the object at exactly the same location
-   and rotation as the main character's Binding Actor; the object's own
-   placement comes from its root in Maya. In its Details, click
-   **配对为副对象** under **镜头联动**. The main character's actor must be paired
-   with **配对为主角色**.
+1. Place a second Binding Actor and click **配对为副对象** under **镜头联动**.
+   Pair the main character’s Actor with **配对为主角色**. Both use the primary
+   Actor’s **角色坐标**. With **关卡坐标**, you can place the two Actors anywhere
+   and each object follows its own Maya root. With **以 Binding 为原点**,
+   match the two Actors’ location, rotation and scale before connecting.
 2. In Maya, select the object's root joint. In **连接**, click **设为副对象**
    under **副对象**. You can select its Display controller with the root to
    supply an outfit label.
@@ -386,10 +398,10 @@ pairing or unpairing an Actor of the connected set, or deleting a paired Actor
 stops the connection; connect again. Input changes on the same objects end the
 old set and may automatically negotiate a new realtime session as described
 under [Changes while connected](#changes-while-connected). Other Binding Actors
-in the level do not follow Maya. A second actor at another placement, or one
-moved during linkage, is
-refused with 副对象与主角色在 UE 中的放置不一致. Cached Playback and the Model
-workflow support one character: remove the second object first. If removing
+in the level do not follow Maya. With **以 Binding 为原点**, each preview
+follows its own Actor during regular realtime playback. Linkage requires the
+two placements to match at entry and throughout. Cached Playback and the Model
+workflow support one character. Remove the second object first. If removing
 the object cannot restore its tracks, the connection ends and both hosts name
 what to restore by hand.
 
@@ -418,6 +430,7 @@ what to restore by hand.
 | Maya reports an incomplete MtoU_LiveLink install | The message names the missing file. Extract the whole Maya component again, drag its `install.mel` into a Maya viewport, then restart Maya. |
 | The MtoU button still opens the earlier version after installation | The current Maya session had already loaded the earlier version; restart Maya. |
 | Maya reports 连接失败 · 插件协议版本不匹配 | Open **诊断** > **完整诊断** or read the popup, if enabled, for the loaded Maya and Unreal versions. A missing value appears as a dash in the report and as 未知（对端未提供） in the popup. Install both components again from one release, restart Maya and Unreal, then connect. If Maya only shows the earlier text "Maya 与 UE 插件版本不匹配", its Maya component is older: search Unreal's Output Log for "another protocol version", where one warning names both sides' plugin and protocol versions. |
+| A character appears at a different spot after upgrading | Use **关卡坐标** to match the Maya scene, or switch to **以 Binding 为原点** on the primary Actor to preserve origin-based placement. For a Maya scene whose display units are metres or another non-centimetre unit, review any Actor offsets or scale added to compensate for the old unit conversion. |
 | Skeleton mismatch | Use **复制完整诊断** to check the reported root cause: the first unmapped Maya path and parent, the blocked Maya and unreached Unreal counts, and any suggested import rename. When the details report that one required bone is claimed by two Maya bones, rename one of them in Maya. Then check the selected Maya root, the hierarchy, and whether the Unreal Driver mesh is up to date. |
 | An Additional Part is rejected | **复制完整诊断** captures the part and the reason. Check the shared **Skeleton** asset, the reported required bones and their parent chains in Maya, and the shared reference poses. If skin weights cannot be read, rebuild or reimport the mesh with CPU skin data available. |
 | Preview refresh fails | Check mesh alignment and separate garment/body material slots. Correct the reported issue and refresh again. |

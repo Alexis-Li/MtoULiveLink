@@ -19,6 +19,7 @@ SCRIPTS = pathlib.Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+from character_space_fixture import level_world, linkage_space
 from mtou_livelink import config as mtou_config  # noqa: E402
 from mtou_livelink import protocol as mtou_protocol
 from mtou_livelink import session as mtou_session  # noqa: E402
@@ -52,7 +53,7 @@ class RealtimeMetricsTests(unittest.TestCase):
     SNAPSHOT = {"type": "realtime_metrics", "session_id": SESSION_ID,
                 "set_revision": 1, "editor_fps": 56}
 
-    def connect(self, peer_capability=True, maya_capability=True):
+    def connect(self, peer_capability=True, maya_capability=True, space=None):
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.addCleanup(listener.close)
         listener.bind(("127.0.0.1", 0))
@@ -81,11 +82,12 @@ class RealtimeMetricsTests(unittest.TestCase):
         caps = {}
         ack = {"type": "hello_ack", "version": mtou_config.PROTOCOL_VERSION,
                "session_id": self.SESSION_ID, "source_instance_id": "test-source",
-               "capabilities": caps, "targets": [], "space": {"anchor": {}}}
+               "capabilities": caps, "targets": [], "space": level_world() if space is None else space}
         if peer_capability is not None:
             caps["realtime_metrics"] = peer_capability
             ack.update(ue_host_version="5.7.4-test", ue_plugin_version="1.1-test")
         self.peer.sendall(mtou_protocol.encode_message(ack))
+        init = dict(init, space_revision=ack["space"]["space_revision"])
         self.assertEqual(init, mtou_protocol.recv_message(self.peer))
         self.assertEqual(ack, worker.hello_reply())
         ready = dict(init, type="ready", target_instance_id="test-target",
@@ -161,8 +163,7 @@ class RealtimeMetricsTests(unittest.TestCase):
 
         linkage = {"type": "mode_state", "session_id": self.SESSION_ID, "mode_revision": 1,
                    "mode": "linkage", "control": "unreal", "detail": "",
-                   "anchor": {"location_cm": [0, 0, 0],
-                              "rotation_deg": {"roll": 0, "pitch": 0, "yaw": 0}}}
+                   **linkage_space()}
         self.exchange(linkage, self.SNAPSHOT)
         self.assert_metrics(worker)
         worker.begin_ordered()
@@ -177,6 +178,27 @@ class RealtimeMetricsTests(unittest.TestCase):
         self.assert_metrics(worker, 56, 0.5)
         worker.stop()
         self.assertIsNone(worker.realtime_metrics())
+
+    def test_linkage_repeats_the_greeting_space_even_if_the_binding_moved(self):
+        space = level_world(7)
+        space["mode"] = "binding_origin"
+        space["anchor"]["location_cm"] = [42, 70, 15]
+        space["anchor"]["rotation_deg"]["yaw"] = 47
+        space["anchor"]["scale"] = [2, 3, 4]
+        for changed in (level_world(7), dict(space, space_revision=8),
+                        dict(space, anchor=dict(space["anchor"], scale=[4, 3, 2]))):
+            with self.subTest(changed=changed):
+                worker = self.connect(space=space)
+                entering = {"type": "mode_state", "session_id": self.SESSION_ID,
+                            "mode_revision": 1, "mode": "linkage", "control": "unreal",
+                            "detail": "", **linkage_space(space)}
+                self.exchange(entering, entering)
+                self.peer.sendall(mtou_protocol.encode_message(
+                    dict(entering, **linkage_space(changed))))
+                self.assertEqual(b"", self.peer.recv(1))
+                self.assertEqual("error", worker.status()[0])
+                self.assertEqual("INVALID_MESSAGE", worker.status()[3]["code"])
+                self.assertIn("hello_ack", worker.status()[3]["details"])
 
     def test_a_previous_unreal_greeting_leaves_metrics_unknown(self):
         worker = self.connect(peer_capability=None)

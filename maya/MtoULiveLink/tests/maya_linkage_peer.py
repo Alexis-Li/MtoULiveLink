@@ -135,8 +135,7 @@ def main():
         cmds.currentTime(1.0)
         scene = mtou_scene.CharacterScene.capture(root)
         object_id = str(fixture.get("object_id", mtou_config.CHARACTER_OBJECT_ID))
-        unit_scale = mtou_space.centimeters_per_unit(
-            cmds.currentUnit(query=True, linear=True))
+        linear_unit = cmds.currentUnit(query=True, linear=True)
         result["phase"] = "connecting"
         write_json(args.result, result)
 
@@ -175,8 +174,7 @@ def main():
 
         session = mtou_session.StreamingSession.start(
             scene, fps, on_event=session_events.append, object_id=object_id,
-            set_revision=1, space_revision=1,
-            scene_units=(cmds.currentUnit(query=True, linear=True), unit_scale),
+            scene_units=(linear_unit, mtou_space.centimeters_per_unit(linear_unit)),
             maya_version=cmds.about(version=True), on_statement=dispatch)
         deadline = time.time() + float(fixture.get("timeout_seconds", 60.0))
         while not session.is_ready and time.time() < deadline:
@@ -202,7 +200,8 @@ def main():
                 dispatch(reply)
 
         link = RecordingLinkage(
-            host, session, on_event=events.append, object_id=object_id)
+            host, session, on_event=events.append, object_id=object_id,
+            space_revision=session.space_revision)
         peer["link"] = link
         link.set_session_id((session.hello_reply or {}).get("session_id"))
         link.enter(1)

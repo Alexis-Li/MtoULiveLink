@@ -19,6 +19,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import MtoULiveLink as MODULE  # noqa: E402
+from character_space_fixture import level_world, linkage_space
 from mtou_livelink import (  # noqa: E402
     cache as mtou_cache,
 )
@@ -453,7 +454,6 @@ class CharacterSceneTests(unittest.TestCase):
             ],
             "meshes": ["|Group|body"],
             "curves": [{"name": "Smile", "plugs": ["face.Smile"]}],
-            "unit_scale": 1.0,
             "bind_local_transforms": [
                 [0, 0, 0, 0, 0, 0, 1, 1, 1, 1],
                 [0, 0, 0, 0, 0, 0, 1, 1, 1, 1],
@@ -677,7 +677,6 @@ class CharacterSceneTests(unittest.TestCase):
                        "dag_path": FakeDagPath()}],
             "meshes": ["|Group|body"],
             "curves": [],
-            "unit_scale": 1.0,
             "bind_local_transforms": [[0, 0, 0, 0, 0, 0, 1, 1, 1, 1]],
         }
         display = {"attribute": "clothes", "entries": ["Clothes01"],
@@ -1663,9 +1662,7 @@ class SenderLifecycleTests(unittest.TestCase):
             "capabilities": dict(mtou_protocol.DEFAULT_CAPABILITIES),
             "targets": [{"object_id": "character", "kind": "skeletal_mesh",
                          "binding_path": "/Game/Characters/Hero", "generation": "1"}],
-            "space": {"space_revision": 1,
-                      "anchor": {"translation": [0, 0, 0],
-                                 "rotation": [0, 0, 0, 1], "scale": [1, 1, 1]}},
+            "space": level_world(),
         }
 
         def run_with_ready_reply(reply, greeting=greeting):
@@ -1835,8 +1832,6 @@ class SenderLifecycleTests(unittest.TestCase):
         self.assertEqual("INVALID_MESSAGE", diagnostic["code"])
 
     def test_replies_naming_an_undefined_value_end_the_connection(self):
-        anchor = {"location_cm": [0.0, 0.0, 0.0],
-                  "rotation_deg": {"roll": 0.0, "pitch": 0.0, "yaw": 0.0}}
         undefined = {
             "error kind": {"type": "error", "code": "EVAL_STALE", "message": "m",
                            "details": "d", "kind": "fatal"},
@@ -1857,7 +1852,7 @@ class SenderLifecycleTests(unittest.TestCase):
             "linkage under maya": {
                 "type": "mode_state", "session_id": 1, "mode_revision": 2,
                 "mode": "linkage", "control": "maya", "detail": "",
-                "anchor": anchor},
+                **linkage_space()},
             "retired reference_query": {
                 "type": "reference_query", "session_id": 1,
                 "transfer_id": "tx-1", "scope": {"level": "L_Main"}},
@@ -1896,11 +1891,9 @@ class SenderLifecycleTests(unittest.TestCase):
     def test_statements_right_after_ready_reach_the_handler_in_order(self):
         # Unreal may start linkage and confirm a removal the moment the set is
         # ready; the handler exists before the sender starts.
-        anchor = {"location_cm": [0.0, 0.0, 0.0],
-                  "rotation_deg": {"roll": 0.0, "pitch": 0.0, "yaw": 0.0}}
         statements = [
             {"type": "mode_state", "session_id": 1, "mode_revision": 1,
-             "mode": "linkage", "control": "unreal", "detail": "", "anchor": anchor},
+             "mode": "linkage", "control": "unreal", "detail": "", **linkage_space()},
             {"type": "object_removed", "session_id": 1, "object_id": "secondary",
              "set_revision": 2, "restored": True, "detail": ""},
         ]
@@ -2297,9 +2290,7 @@ class VersionMismatchHandshakeTests(unittest.TestCase):
             "type": "hello_ack", "source_instance_id": "ue-source", "version": version, "session_id": 4242,
             "capabilities": dict(mtou_protocol.DEFAULT_CAPABILITIES),
             "targets": [],
-            "space": {"space_revision": 1,
-                      "anchor": {"translation": [0, 0, 0],
-                                 "rotation": [0, 0, 0, 1], "scale": [1, 1, 1]}},
+            "space": level_world(),
         }
 
     def handshake(self, *replies):
@@ -2451,6 +2442,14 @@ class VersionMismatchHandshakeTests(unittest.TestCase):
                 _, _, diagnostic = self.handshake(reply)
                 self.assertEqual("INVALID_MESSAGE", diagnostic["code"])
                 self.assertNotIn("version_lines", diagnostic)
+
+    def test_a_same_version_peer_without_character_space_is_refused_before_init(self):
+        reply = self.hello_ack(mtou_config.PROTOCOL_VERSION)
+        reply["space"] = {"space_revision": 1, "anchor": {}}
+        worker, _, diagnostic = self.handshake(reply)
+        self.assertEqual("INVALID_MESSAGE", diagnostic["code"])
+        self.assertIn("同一发行包", diagnostic["solution"])
+        self.assertIsNone(worker.hello_reply())
 
     def test_an_error_after_ready_is_reported_as_the_handshake_reports_it(self):
         error = self.mismatch_error(
@@ -4709,7 +4708,7 @@ class WorkflowTests(unittest.TestCase):
         controller._set_connected = mock.Mock()
         controller._show_error = mock.Mock()
         fake_cmds = type("FakeCmds", (), {
-            "currentUnit": staticmethod(lambda **kwargs: "film"),
+            "currentUnit": staticmethod(lambda **kwargs: "cm" if kwargs.get("linear") else "film"),
             "about": mock.Mock(return_value="2024.2"),
         })
         with patch_global("cmds", fake_cmds), \
@@ -4773,7 +4772,7 @@ class WorkflowTests(unittest.TestCase):
             session = mtou_session.StreamingSession.start(
                 scene, 24.0, None, workflow=mtou_config.WORKFLOW_MODEL,
                 blendshapes_enabled=False, object_id="character", set_revision=3,
-                space_revision=2, scene_units=("m", 100.0),
+                scene_units=("m", 100.0),
                 maya_version="2025")
             session.stop()
             session_init = captured["init"]
@@ -4783,7 +4782,8 @@ class WorkflowTests(unittest.TestCase):
             controller._scene = scene
             controller._set_connected = mock.Mock()
             fake_cmds = mock.Mock()
-            fake_cmds.currentUnit.return_value = "film"
+            fake_cmds.currentUnit.side_effect = lambda *, query, linear=False, time=False: (
+                "m" if linear else "film")
             fake_cmds.about.return_value = "2024.2"
             with patch_global("cmds", fake_cmds):
                 controller.connect()
@@ -4791,6 +4791,8 @@ class WorkflowTests(unittest.TestCase):
                 controller._session.stop()
             fake_cmds.about.assert_called_once_with(version=True)
             self.assertEqual("2024.2", captured["hello"]["maya_version"])
+            self.assertEqual({"linear_unit": "m", "unit_scale_cm": 100.0, "fps": 24.0},
+                             captured["hello"]["scene"])
 
         init_message = session_init
         self.assertEqual(mtou_config.PROTOCOL_VERSION, init_message["version"])
@@ -4801,19 +4803,19 @@ class WorkflowTests(unittest.TestCase):
         # can never re-target the wrong object; the set lists every object.
         self.assertEqual("character", init_message["object_id"])
         self.assertEqual(3, init_message["set_revision"])
-        self.assertEqual(2, init_message["space_revision"])
+        self.assertNotIn("space_revision", init_message)
         self.assertEqual(["character"], init_message["set_objects"])
         self.assertEqual(mtou_config.WORKFLOW_MODEL, session.workflow)
         self.assertFalse(session.blendshapes_enabled)
         self.assertEqual("character", session.object_id)
         self.assertEqual(3, session.set_revision)
-        self.assertEqual(2, session.space_revision)
 
         # The greeting precedes the object description so a peer with a
         # different protocol version refuses before it reads an object.
         hello_message = session_hello
         self.assertEqual(mtou_config.PROTOCOL_VERSION, hello_message["version"])
         self.assertEqual("maya", hello_message["host"])
+        self.assertEqual("character_space_v1", hello_message["space_contract"])
         self.assertEqual("2025", hello_message["maya_version"])
         self.assertEqual("m", hello_message["scene"]["linear_unit"])
         self.assertEqual(100.0, hello_message["scene"]["unit_scale_cm"])
@@ -5178,8 +5180,7 @@ class ProtocolTests(unittest.TestCase):
 
     # ------------------------------------------------------------- v10 linkage
     def _assert_hello_case(self, case):
-        """The greeting names the peer's scene; the common space is centimetres
-        at unit scale 1 and the frame rate must be one the timeline drives."""
+        """The greeting reports the peer's display unit and frame rate."""
         payload = case["payload"]
         expected = case["expected"]
         scene = payload["scene"]
@@ -5195,7 +5196,6 @@ class ProtocolTests(unittest.TestCase):
                 maya_subject_id=payload.get("maya_subject_id"),
                 restart_token=payload.get("restart_token"))
             self.assertEqual(payload, actual)
-            self.assertEqual(1.0, mtou_space.centimeters_per_unit(scene["linear_unit"]))
             self.assertEqual(
                 mtou_space.centimeters_per_unit(scene["linear_unit"]),
                 scene["unit_scale_cm"])
@@ -5208,14 +5208,11 @@ class ProtocolTests(unittest.TestCase):
                     payload["maya_version"], scene["linear_unit"], scene["unit_scale_cm"], scene["fps"],
                     maya_subject_id=payload.get("maya_subject_id"), restart_token=payload.get("restart_token"))
             return
-        if scene["linear_unit"] != "cm":
-            # A peer whose scene is not the common centimetre space is refused
-            # before it discovers a target, borrows a camera or mutes a writer.
-            self.assertNotEqual(
-                1.0, mtou_space.centimeters_per_unit(scene["linear_unit"]))
-            self.assertNotEqual(
-                mtou_space.centimeters_per_unit(scene["linear_unit"]),
-                scene["unit_scale_cm"])
+        if "unit_scale_cm" in expected.get("keywords", []):
+            with self.assertRaisesRegex(ValueError, "unit scale"):
+                mtou_protocol.make_hello_message(
+                    payload["maya_version"], scene["linear_unit"], scene["unit_scale_cm"], scene["fps"],
+                    maya_subject_id=payload["maya_subject_id"])
             return
         with self.assertRaisesRegex(ValueError, "|".join(expected["keywords"])):
             mtou_space.validate_frame_rate(scene["fps"])
@@ -5482,11 +5479,11 @@ class ProtocolTests(unittest.TestCase):
 
     def test_units_and_basis_conversion(self):
         self.assertEqual(100.0, mtou_space.centimeters_per_unit("m"))
-        transform = mtou_space.convert_transform((1, 2, 3), (0, 0, 0, 1), (1, 2, 3), 100.0)
-        self.assertEqual([100.0, 300.0, 200.0], transform[:3])
+        transform = mtou_space.convert_transform((1, 2, 3), (0, 0, 0, 1), (1, 2, 3))
+        self.assertEqual([1.0, 3.0, 2.0], transform[:3])
         self.assertEqual([1.0, 3.0, 2.0], transform[7:])
         half = math.sqrt(0.5)
-        rotated = mtou_space.convert_transform((0, 0, 0), (0, half, 0, half), (1, 1, 1), 1.0)
+        rotated = mtou_space.convert_transform((0, 0, 0), (0, half, 0, half), (1, 1, 1))
         self.assertAlmostEqual(-half, rotated[5])
         self.assertAlmostEqual(half, rotated[6])
 

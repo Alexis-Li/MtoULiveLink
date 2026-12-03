@@ -16,12 +16,11 @@ Git history.
 
 ## Version pairing
 
-- This **unreleased** v12 development contract includes required subject
-  identities, coordinated restart and opt-in realtime metrics. Earlier v12
-  snapshots missing the required identities fail closed. A v12 peer that
-  implements the identity and restart contract can still negotiate and stream
-  without metrics. Version and plugin release numbers alone never grant that
-  capability. A change to a released protocol still increments its version.
+- This **unreleased** v12 development contract requires subject identities and
+  character space negotiation and includes coordinated restart and opt-in
+  realtime metrics. A v12 peer may omit realtime metrics and stream once it
+  meets the required contract. A change to a released protocol increments its
+  version.
 - Both hosts declare `version: 12`: Maya's `PROTOCOL_VERSION` and the Unreal
   plugin report the same value.
 - The Maya client opens with `hello`. A peer that cannot answer with the same
@@ -31,9 +30,11 @@ Git history.
   `version` differs, including an `init` from an earlier version.
 - Maya refuses a `hello_ack` whose `version` differs the same way: it reports
   `PROTOCOL_VERSION_MISMATCH`, ends the connection and sends nothing more.
-- A mismatched pair never partially succeeds: no partial target takeover, no
-  cached pose left behind. Users therefore install
-  both components from one release.
+- After the version check, Unreal refuses a same-v12 `hello` without
+  `space_contract: "character_space_v1"` with `INVALID_MESSAGE` and closes
+  before discovering a target. Maya refuses a same-v12 `hello_ack` without a
+  valid `space` declaration before sending any `init`. Both diagnostics direct
+  users to update the two components together.
 - So that Maya can name both releases, the refusal carries the refuser's. Three
   optional fields hold them: `hello.plugin_version` (the Maya component's
   release) and, on an `error` with `code: "PROTOCOL_VERSION_MISMATCH"` only,
@@ -64,7 +65,8 @@ requires a known `object_id` and non-empty `target_instance_id`. Greeting
 `targets` contains only explicitly paired objects: it cannot replace the
 actual target identity in `ready`. Unknown or duplicate object ids and duplicate
 actual target identities are `INVALID_MESSAGE`. All objects of the negotiated
-set must be Ready before any sampling or publication resumes.
+set must be Ready before Unreal applies the selected character space or either
+host begins sampling or publication.
 
 Maya sends **only hello**, receives and validates a legal hello acknowledgement,
 and only then sends the complete ordered init set. Missing, empty or wrongly
@@ -151,7 +153,7 @@ backpressure instead of growing. There is no fixed bone or curve count.
 | `object_id` | both | stable object identifier, never a display name, bone short name or list position: `character` for the primary character, `secondary` for the independent object |
 | `upload_id`, `play_id`, `clear_id` | Maya (`upload_id`, `clear_id`), Unreal (`play_id`) | positive, increasing per connection; every cache outcome echoes the identity it belongs to, and reused or older identities are refused or ignored. A new connection starts again from 1 |
 | `mode_revision` | Unreal | increments per accepted mode transition |
-| `space_revision` | Unreal | binds the common anchor, unit and mapping; a pose group must match the current one |
+| `space_revision` | Unreal | positive int32 from `hello_ack.space`, fixed for the session; every `init`, `ready` and pose group echoes it |
 | `eval_id` | Unreal | opaque evaluation identity: time plus cut plus camera content, at 1/1000 tick precision, plus the editor's discrete-event count, so a pause or edit that keeps the time names new work |
 | `transport_serial` | Unreal | monotonically increasing send counter; ordering only |
 | `sample_serial` | Maya | increments per new sample of one `eval_id`; a paused edit produces a new sample |
@@ -162,23 +164,25 @@ with its specific code and changes no host state.
 
 ## Connection and negotiation
 
-1. Maya sends `hello` with its scene units, rate and capabilities. Unreal
-   answers `hello_ack` with the `session_id`, its capabilities, the explicitly
-   paired targets and the common space. The acknowledgement may include
-   `ue_host_version` and `ue_plugin_version` as strings. These report the
-   running Unreal Editor build and the version of the loaded Live Link
-   plugin. The protocol version stays in `version`. A missing version
-   field for the Editor or plugin is unknown, and these values never drive
-   protocol decisions.
-2. Maya sends one `init` per object in `set_objects` order. Each carries the
-   selected `workflow` (`animation` or `model`), whether BlendShapes are
-   transmitted, the parent-first bone list with bind-local transforms and the
-   ordered curve (BlendShape) names.
-3. Unreal resolves the placed Binding Actor, the workflow's readiness and the
-   skeleton and Morph pairing, then answers each `init` with `ready` (accepted
-   counts, missing names on either side, bone name remaps) or with an `error`
-   that closes the connection: a failed object ends the whole set. Streaming
-   starts only after every object of the set is ready.
+1. Maya sends `hello` with the character space contract, display units, rate
+   and capabilities. Unreal resolves the explicitly paired primary Actor or the
+   unique eligible placed Actor and pins the target on the game thread. An
+   automatic hello uses the target fixed by the permit. A missing or ambiguous
+   primary, or an invalid explicit pairing, fails before `init`. `hello_ack`
+   supplies the `session_id`, capabilities, explicitly paired targets and the
+   primary Actor’s character space. A repeated hello echoes that declaration.
+   The optional `ue_host_version` and `ue_plugin_version` describe the running
+   Editor and the loaded plugin for display.
+2. Maya validates the greeting and sends one `init` per object in `set_objects`
+   order. Each carries the acknowledged space revision, selected `workflow`
+   (`animation` or `model`), whether BlendShapes are transmitted, the
+   parent-first bone list with bind-local transforms and the ordered curves.
+3. Unreal validates the acknowledged space revision, the actual targets, the
+   workflow's readiness and the skeleton and Morph pairing. It answers each
+   `init` with `ready` (including the acknowledged space revision, accepted
+   counts, missing names and bone-name remaps) or a connection-closing `error`.
+   A failed object ends the whole set. Maya checks the space revision on every
+   `ready` before starting the stream.
 
 `blendshapes_enabled: false` still sends the complete `curves` manifest, while
 `ready.accepted_morph_count` and the published curve list stay empty. In the
@@ -253,8 +257,11 @@ A malformed snapshot with the wrong field type or range is
   Additional Parts belong to the character composition of their own Binding.
 - A target serves one object (`TARGET_ALREADY_PAIRED`), and the second object
   always needs an explicit pairing (`PAIRING_REQUIRED`).
-- Both targets share one placement (see [Space](#space)); otherwise the second
-  object is refused with `ANCHOR_MISMATCH`.
+- Both objects use the primary Actor’s character space. In `level_world`,
+  each object uses its own Maya world root and the Actors may be placed
+  independently. In `binding_origin`, the targets must share one placement
+  at negotiation or Unreal refuses the second object with `ANCHOR_MISMATCH`
+  (see [Space](#space)).
 - A two-object set is an Animation workflow set. The Model workflow and Cached
   Playback keep the single-character contract and refuse a two-object set with
   `OBJECT_SET_UNSUPPORTED` (Model at negotiation, Cached Playback at
@@ -359,11 +366,11 @@ and `cache_stop` are not protocol messages.
 
 | From | To | Preconditions | Failure and recovery |
 | --- | --- | --- | --- |
-| realtime | linkage | every object of the set paired and writer-isolatable, both targets at one placement; Maya has no cached playback active; either host may start it | Maya keeps realtime, Unreal restores every writer it took; both report the code (see below) |
+| realtime | linkage | every object of the set paired and writer-isolatable, matching placements in `binding_origin`; Maya has no cached playback active; either host may start it | Maya keeps realtime, Unreal restores every writer it took; both report the code (see below) |
 | cached | linkage | the user cleared the cache and Maya saw the matching `cache_cleared` | no new mode; the old cache is never revived (`CACHE_NOT_CLEARED`) |
 | linkage | realtime | linkage active | Maya restores time/view/gate and stays paused; Unreal keeps its takeover of every object; a failed restore ends the session and reports the residual |
 | linkage | end | linkage active or already left | every borrowed resource of every object is restored per resource, idempotently; the original writers return; an exit that already happened is confirmed with `mode_state`, not refused |
-| linkage | realtime | the takeover's Level Sequence was closed or switched, its world closed, a paired target destroyed, or the targets no longer share one placement | Unreal restores the writers, drops the last synchronisation and sends `mode_state` realtime at a new revision with `TARGET_UNKNOWN` (`ANCHOR_MISMATCH` for a moved target); Maya restores itself |
+| linkage | realtime | the takeover's Level Sequence was closed or switched, its world closed, a paired target destroyed, or the targets in `binding_origin` no longer share one placement | Unreal restores the writers, drops the last synchronisation and sends `mode_state` realtime at a new revision with `TARGET_UNKNOWN` (`ANCHOR_MISMATCH` for a moved target); Maya restores itself |
 | any | disconnected | socket loss | gate first, then restore; no automatic reconnect |
 
 `mode_revision` increments on every accepted transition and is echoed by both
@@ -379,8 +386,7 @@ wire mode.
 
 | `mode` | `control` | `transition` | Legal |
 | --- | --- | --- | --- |
-| `linkage` | `unreal` | `restart_state` | see [Coordinated restart](#coordinated-restart-after-an-input-change) | old-session coordination only |
-| `ready` | yes |
+| `linkage` | `unreal` | `ready` | yes |
 | `realtime` | `maya` | `ready` or `failed` | yes |
 | `linkage` | `unreal` | `failed` | no: Maya reports a failed transition as `realtime` |
 | `linkage` | `maya` | any | no |
@@ -420,7 +426,10 @@ refuses an illegal `mode_state` with `INVALID_MESSAGE` and ends the connection.
 - A `mode_state` is followed only for the connection that received it and only
   when it names that connection's `session_id`. Once linkage is confirmed, a
   realtime statement at the same or an older revision is stale and ignored; it
-  can roll Maya back only while its entry is still unconfirmed.
+  can roll Maya back only while its entry is still unconfirmed. Each linkage
+  statement, including an echo and a later entry on the same connection, copies
+  the first `hello_ack.space` mode, space revision and anchor. Maya validates the
+  declaration and ends the connection with `INVALID_MESSAGE` if it differs.
 
 ### Targets, groups and application
 
@@ -494,6 +503,9 @@ TCP remains briefly for coordination alone; a new client never displaces it.
 The Source owns at most one bounded operation and one unconsumed permission.
 The Maya controller owns one existing connection intent, never a fresh choice
 of subject. Both sides merge concurrent input changes into that operation.
+Changing the primary Actor’s character space uses this path, including Undo or
+Redo. The new connection negotiates the new choice and starts in realtime.
+The previous cache is cleared and the borrowed linkage resources are returned.
 
 | Direction | Message | Required fields |
 | --- | --- | --- |
@@ -574,25 +586,41 @@ observed, never assumes its peer received the same text.
 
 ## Space
 
-- Common space: centimetres, `C(x, y, z) = (x, z, y)` from Maya to Unreal, with
-  one static anchor `A` (translation and rotation, unit scale). `A = identity`
-  is the realtime and cached workflow without a paired target.
-- `A` is the placement of the primary target. Every object of the set is
-  published in that one anchor: the second target must stand at the same
-  placement (translation within 0.01 cm, rotation within 0.01°), so each
-  object's Maya root world pose, which already holds its own placement and any
-  reference-parent motion, reaches the Unreal world exactly once as
-  `A * maya_world_pose`. A target parented at a socket is refused
-  (`MOVING_SOCKET`); a target placed elsewhere is refused (`ANCHOR_MISMATCH`),
-  at negotiation and at the linkage entry, and a target moved while linkage
-  holds it ends the linkage.
-- The camera travels back through the inverse mapping; its
-  basis is transferred as basis vectors, never as Euler angles.
-  `camera_time.camera` is expressed relative to the static anchor in Unreal
-  axes, and `gate.pixel_aspect_ratio` is the shape of one pixel (1 for Unreal),
-  never the image aspect.
-- `space_revision` changes when `A`, the unit or the mapping changes. An
-  in-flight group from an older revision is refused (`SPACE_REVISION_STALE`).
+- Pose translations are in centimetres and Maya converts the axes using
+  `C(x, y, z) = (x, z, y)`. The Maya API supplies bind and evaluated matrices
+  in centimetres, including the world root and any motion from its parents.
+  `hello.scene.linear_unit` and `unit_scale_cm` describe Maya’s display unit at
+  connection time. Changing that display unit leaves the pose values and
+  negotiated space unchanged.
+- `hello_ack.space` declares one `mode`, a positive int32 `space_revision`
+  and a complete `anchor`. The anchor contains three finite numbers each in
+  `location_cm` and `scale`, and finite `roll`, `pitch` and `yaw` in
+  `rotation_deg`. The anchor is a handshake snapshot in Unreal axes.
+- `level_world` is the default for existing and newly placed Actors. It
+  declares the identity anchor (`location_cm` and all angles zero, `scale`
+  all ones). The displayed skeleton uses the converted Maya evaluated world
+  transform at its root. The usual retargeted local transforms still drive
+  the descendants. The display stays in that world space when an Actor or
+  its parent moves, rotates or scales.
+- `binding_origin` declares the primary Actor’s world placement at greeting,
+  including scale. The displayed skeleton uses the historical retargeted root
+  and descendants, under each object’s Binding Actor. The two Actors must
+  share placement (0.01 cm, 0.01° and 1e-4 scale tolerance) at negotiation and
+  while entering and holding linkage. A mismatch is `ANCHOR_MISMATCH`. Each
+  object continues to follow its own Actor if moved during regular realtime
+  preview.
+- The mode and revision stay fixed for the session, starting at revision 1.
+  An init or ready revision that differs from the greeting is
+  `INVALID_MESSAGE` and ends the session. A linkage group with a stale
+  revision is `SPACE_REVISION_STALE`. Retargeting uses the same root policy in
+  realtime, cache playback and linkage poses.
+- The temporary linkage camera uses the primary Actor’s current rigid
+  placement at evaluation time. `camera_time.camera` sends it relative to
+  that placement in Unreal axes, using basis vectors. The character anchor
+  echoed by `mode_state` remains the snapshot from `hello_ack`. The editor
+  refuses a target parented at a socket during linkage (`MOVING_SOCKET`).
+  `gate.pixel_aspect_ratio` describes one pixel (1 for Unreal). Offline shot
+  packages retain level-world camera placement.
 
 ## Message reference
 
@@ -600,7 +628,7 @@ observed, never assumes its peer received the same text.
 
 | `type` | Payload | Notes |
 | --- | --- | --- |
-| `hello` | `version`, `host`, `maya_version`, `scene{linear_unit, unit_scale_cm, fps}`, `capabilities{linkage, cache, model[, realtime_metrics]}`, `maya_subject_id`; optional `plugin_version`, `restart_token` | first message of a connection; `plugin_version` is the Maya component's release, shown when a protocol version is refused |
+| `hello` | `version`, `host`, `maya_version`, `scene{linear_unit, unit_scale_cm, fps}`, `capabilities{linkage, cache, model[, realtime_metrics]}`, `maya_subject_id`, `space_contract`; optional `plugin_version`, `restart_token` | first message of a connection; `plugin_version` is the Maya component's release, shown when a protocol version is refused |
 | `restart_request`, `restart_prepared`, `restart_cancel` | see [Coordinated restart](#coordinated-restart-after-an-input-change) | old-session coordination only |
 | `init` | `version`, `revision`, `workflow`, `blendshapes_enabled`, `bones[[name, parent_index, transform]]` parent first (root parent `-1`), `curves[name]`, `object_id`, `set_revision`, `space_revision`, `set_objects` | one per object of the set, in `set_objects` order; an existing pairing must name the placed Binding Actor |
 | `frame` | `transforms`, `curves` for the primary, plus `objects[{object_id, transforms, curves}]` for the other object of a two-object set | one realtime sample of the whole set at one Maya time |
@@ -618,7 +646,7 @@ observed, never assumes its peer received the same text.
 
 | `type` | Payload | Notes |
 | --- | --- | --- |
-| `hello_ack` | `version`, `session_id`, `source_instance_id`, `capabilities`, `targets[{object_id, kind, binding_path, generation}]`, `space{space_revision, anchor}`; optional `ue_host_version`, `ue_plugin_version` | `targets` lists the explicitly paired targets, primary first; empty until the user pairs |
+| `hello_ack` | `version`, `session_id`, `source_instance_id`, `capabilities`, `targets[{object_id, kind, binding_path, generation}]`, `space{mode, space_revision, anchor{location_cm[3], rotation_deg{roll, pitch, yaw}, scale[3]}}`; optional `ue_host_version`, `ue_plugin_version` | `targets` lists the explicitly paired targets, primary first; empty until the user pairs |
 | `realtime_metrics` | `session_id`, `set_revision`, `editor_fps`; optional `apply_ms` | optional negotiated snapshot for realtime preview |
 | `ready` | `revision`, `workflow`, `missing_in_unreal`, `missing_in_maya`, `bone_name_remaps`, `target_morph_count`, `accepted_morph_count`, `session_id`, `object_id`, `set_revision`, `space_revision`, `target_instance_id` | negotiation result for one object |
 | `error` | `code`, `message`, `details`, `kind`; `eval_id` and `sample_serial` for a refused `group`; `upload_id` and/or `play_id` for a cache error; `protocol_version` and `plugin_version` for `PROTOCOL_VERSION_MISMATCH` | a stable code from the table below; text is diagnostic only. `kind` is `scheduling` or `failure` (see [Error kinds](#error-kinds)). A recoverable cache error carries the positive identity of the upload or play attempt it belongs to; each field is omitted when the error has none, including a refused stale `cache_clear` and structural errors (see [Cached playback](#cached-playback)). The routing by `upload_id` and `play_id` does not depend on `kind`, `eval_id` or `sample_serial`. `protocol_version` and `plugin_version` name the refusing release (see [Version pairing](#version-pairing)) |
@@ -634,7 +662,7 @@ observed, never assumes its peer received the same text.
 | `cache_cleared` | `upload_id`, `play_id`, `clear_id` | echoes the identities that were dropped |
 | `camera_time` | `session_id`, `set_revision`, `mode_revision`, `space_revision`, `eval_id`, `eval_serial`, `transport_serial`, `frame_serial`, `time{display_frame, source_frame, seconds, tick, display_rate{n,d}, tick_resolution{n,d}, playback_range{start,end}}`, `camera{...}`, `gate{...}`, `cut{stage, name}` | the current linkage target |
 | `applied` | `session_id`, `mode_revision`, `eval_id`, `sample_serial`, `applied`, `applied_display_frame`, `lag_seconds`, `components[{object_id, bones, morphs, parts}]`, `reason` | completion evidence for the whole set |
-| `mode_state` | `session_id`, `mode_revision`, `mode`, `control`, `detail`; `anchor{location_cm[3], rotation_deg{roll, pitch, yaw}}` when `mode` is `linkage` | Unreal's authority statement, with `mode` and `control` paired as in [Legal statements](#legal-statements); a linkage statement names the takeover's static anchor `A` (see [Space](#space)) |
+| `mode_state` | `session_id`, `mode_revision`, `mode`, `control`, `detail`; `space_mode`, `space_revision` and `anchor{location_cm[3], rotation_deg{roll, pitch, yaw}, scale[3]}` when `mode` is `linkage` | Unreal’s authority statement. A linkage statement repeats the negotiated character space (see [Space](#space)) |
 | `object_removed` | `session_id`, `object_id`, `set_revision`, `restored`, `detail` | Unreal removed the second object (asked by Maya or by the Unreal user) and confirms the new set revision; `restored: false` names the residual and is followed by `RECOVERY_REFUSED`, which ends the connection |
 
 ## Rejection codes
@@ -647,7 +675,7 @@ it. A message whose `type` is not defined is always a structural failure.
 | Code | Trigger |
 | --- | --- |
 | `PROTOCOL_VERSION_MISMATCH` | version field or `hello` version differs, or Maya receives a `hello_ack` of another `version`; the `error` Unreal sends names its `protocol_version` and `plugin_version` |
-| `INVALID_MESSAGE` | malformed shape or framing, invalid UTF-8, non-finite number, wrong length, duplicate id, partial or unknown object set, an undefined `type`, a value the protocol does not define for a known field, a `mode` that its `control` or `transition` does not pair with; a dropped realtime frame keeps the connection, and so does an illegal `mode` |
+| `INVALID_MESSAGE` | malformed shape or framing, invalid UTF-8, non-finite number, wrong length, duplicate id, partial or unknown object set, an undefined `type`, a value the protocol does not define for a known field, a missing or invalid character space declaration, a character space declaration or revision that disagrees with the greeting, a `mode` that its `control` or `transition` does not pair with; a dropped realtime frame keeps the connection, and so does an illegal `mode` |
 | `SUBJECT_CHANGED` | automatic permission or a fixed subject no longer matches, including an unknown, consumed or expired restart token; closes without fallback target discovery |
 | `RESTART_TIMEOUT` | immutable coordination or total restart deadline expired; stops and revokes permission |
 | `RESTART_CANCELLED` | explicit user disconnect/cancellation stopped the automatic operation; revokes permission |
@@ -663,7 +691,7 @@ it. A message whose `type` is not defined is always a structural failure.
 | `WRITER_NOT_ISOLATABLE` | the target's writers cannot be muted without touching unrelated tracks |
 | `SHARED_WRITER` | a writer drives the target and another object, also the other object of the set |
 | `MOVING_SOCKET` | the target is parented to a moving socket |
-| `ANCHOR_MISMATCH` | the targets of one set do not share one placement, or one moved while linkage held it |
+| `ANCHOR_MISMATCH` | targets in `binding_origin` are at different placements during negotiation, linkage entry or active linkage |
 | `OBJECT_SET_UNSUPPORTED` | the set is larger than `max_set_objects`, or the workflow (Model, Cached Playback) keeps the single-character contract |
 | `MODE_CONFLICT` | the requested transition contradicts the current mode or revision |
 | `CACHE_NOT_CLEARED` | linkage requested while a cache is still owned |
@@ -862,7 +890,8 @@ identities, restart message shapes and invalid stages/codes/tokens, complete
 Ready identity sets (`ready_set`), resources, an
 earlier-version `hello`, `init`, `frame`, `cache_begin` and `hello_ack`.
 The corpus also covers successful-version fields, optional realtime metrics
-negotiation and snapshots, and invalid field types and ranges.
+negotiation and snapshots, required character space declarations, and invalid
+field types and ranges.
 The cancelled-target and paused-resample refusals are pinned by the linkage
 unit tests on both hosts rather than by a corpus case.
 

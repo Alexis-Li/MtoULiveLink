@@ -28,7 +28,9 @@ SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-from mtou_livelink.config import PROTOCOL_VERSION  # noqa: E402
+from character_space_fixture import level_world, linkage_space
+from mtou_livelink.config import PROTOCOL_VERSION
+from mtou_livelink.protocol import CHARACTER_SPACE_CONTRACT
 
 MAX_MESSAGE_BYTES = 32 * 1024 * 1024
 
@@ -83,6 +85,7 @@ class MockUnrealPeer(object):
         self.session_id = 71
         self.set_revision = 1
         self.space_revision = 1
+        self.space = level_world(self.space_revision)
         self.mode_revision = 1
         self.transport_serial = 0
         self.frame_serial = 0
@@ -116,6 +119,9 @@ class MockUnrealPeer(object):
         if hello.get("version") != PROTOCOL_VERSION:
             self.errors.append("hello version {0!r}".format(hello.get("version")))
             return
+        if hello.get("space_contract") != CHARACTER_SPACE_CONTRACT:
+            self.errors.append("hello lacks the current character space contract")
+            return
         if not hello.get("maya_subject_id"):
             self.errors.append("hello has no Maya subject identity")
             return
@@ -127,9 +133,7 @@ class MockUnrealPeer(object):
             "capabilities": {"linkage": True},
             "targets": [{"object_id": self.object_id, "kind": "binding_actor",
                          "binding_path": "/Game/Test/BP_Target", "generation": "1"}],
-            "space": {"space_revision": self.space_revision,
-                      "anchor": {"translation": [0.0, 0.0, 0.0],
-                                 "rotation": [0.0, 0.0, 0.0, 1.0], "scale": 1.0}},
+            "space": self.space,
         })
         init = recv_message(sock)
         self.identity["init"] = init
@@ -138,13 +142,16 @@ class MockUnrealPeer(object):
             return
         if init.get("object_id") != self.object_id:
             self.errors.append("init object id {0!r}".format(init.get("object_id")))
+        if init.get("space_revision") != self.space_revision:
+            self.errors.append("init does not echo the negotiated space revision")
+            return
         self._send(sock, {
             "type": "ready",
             "target_instance_id": "mock-linkage-target",
             "session_id": self.session_id,
             "object_id": self.object_id,
             "set_revision": init.get("set_revision", 1),
-            "space_revision": init.get("space_revision", 1),
+            "space_revision": self.space_revision,
             "revision": init.get("revision"),
             "missing_in_unreal": [],
             "missing_in_maya": [],
@@ -249,7 +256,16 @@ class MockUnrealPeer(object):
     def _handle(self, sock, message):
         message_type = message.get("type")
         if message_type == "mode":
-            self.mode = message.get("mode", self.mode)
+            mode = message.get("mode", self.mode)
+            if mode == "linkage" and message.get("transition") == "ready":
+                self.mode_revision = message["mode_revision"]
+                self._send(sock, {
+                    "type": "mode_state", "session_id": self.session_id,
+                    "mode_revision": self.mode_revision,
+                    "mode": "linkage", "control": "unreal", "detail": "",
+                    **linkage_space(self.space),
+                })
+            self.mode = mode
             self.identity.setdefault("modes", []).append(message)
             return
         if message_type == "leave_linkage":

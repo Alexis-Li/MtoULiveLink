@@ -10,6 +10,7 @@ repository's issues.
 ### Upgrade notes
 
 - Update and reinstall the Maya and Unreal components together: protocol v12 refuses a mixed pair before touching either scene, and Maya 2024 is now required (Maya 2022 is no longer supported). (#14, #42, #46, #47)
+- Existing and newly placed Binding Actors default to **关卡坐标**, so connected characters use their Maya scene placement. To keep earlier origin-based placement, select **以 Binding 为原点** on the primary Binding Actor. Review any Actor offsets or scale that compensated for the old conversion of Maya scenes displayed in metres or other non-centimetre units. Reinstall both components together, including when upgrading from an earlier v12 build. (#41)
 - Set the character and any second object in Maya's **连接** page for each scene; an earlier **Follow Scene** transmission limit becomes **60** fps. (#47)
 - Scene reference is removed: Unreal's **场景参考** group and Maya's **打开场景参考窗口** button / **MtoU 场景参考** window are gone. You may delete any `MtoU_UE_SceneRef` node imported by earlier versions by hand; camera import uses the new camera package workflow below. (#42, #40)
 
@@ -32,6 +33,7 @@ repository's issues.
 
 ### Fixed
 
+- Maya bind poses and evaluated poses keep the same physical size and position when the scene uses metres or other display units. (#41)
 - **诊断** and an open **完整诊断** window keep showing the latest result and recovery steps after a connection warning, while retaining earlier differences. (#47)
 - Re-entering linkage right after **结束联动** / **结束预览** keeps both hosts in sync; if Maya cannot restore prior state, it disconnects and lists remaining items in **完整诊断**. (#45)
 - Visible Template and Reference meshes now contribute BlendShapes, while hidden meshes (including LOD and visibility overrides) are excluded. (#46)

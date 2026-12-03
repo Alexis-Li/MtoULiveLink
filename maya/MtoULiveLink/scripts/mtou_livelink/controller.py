@@ -46,7 +46,7 @@ from .protocol import (
 from .scene import CharacterScene, CharacterSceneError, long_transform, require_maya, selected_root
 from .session import StreamingSession, StreamingSessionError, bind_conflict_status
 from .shot_package import ShotPackageError
-from .space import frames_per_second, validate_frame_rate
+from .space import centimeters_per_unit, frames_per_second, validate_frame_rate
 from .timeline import MayaTimeline, load_playback_cap, normalize_playback_cap
 from .preferences import ScenePreferences, SceneSettings
 from .strings import SCENE_ERROR_DETAILS, text
@@ -1185,9 +1185,11 @@ class Controller:
         try:
             # Unreal's statements reach the panel from the first one on,
             # whatever drives time on the connection.
+            linear_unit = cmds.currentUnit(query=True, linear=True)
             session = StreamingSession.start(
                 self._scene, fps, on_event, playback_cap=self.settings.playback_cap,
                 maya_version=cmds.about(version=True),
+                scene_units=(linear_unit, centimeters_per_unit(linear_unit)),
                 workflow=self.settings.workflow,
                 blendshapes_enabled=self.settings.blendshapes_enabled,
                 secondary_scene=secondary, on_statement=on_statement,

@@ -10,6 +10,7 @@ SCRIPTS = pathlib.Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+from character_space_fixture import linkage_space
 from mtou_livelink import config as mtou_config  # noqa: E402
 from mtou_livelink import linkage as mtou_linkage  # noqa: E402
 from mtou_livelink import protocol as mtou_protocol  # noqa: E402
@@ -59,11 +60,6 @@ def applied_message(eval_id="seq@10+0/cam#c1", sample_serial=1, applied=True,
         "reason": reason,
     }
 
-
-IDENTITY_ANCHOR = {"location_cm": [0.0, 0.0, 0.0],
-                   "rotation_deg": {"roll": 0.0, "pitch": 0.0, "yaw": 0.0}}
-
-
 def mode_state(mode_revision, mode=mtou_config.LINKAGE_MODE, session_id=5, detail=""):
     message = {
         "type": "mode_state", "session_id": session_id,
@@ -73,7 +69,7 @@ def mode_state(mode_revision, mode=mtou_config.LINKAGE_MODE, session_id=5, detai
         "detail": detail,
     }
     if mode == mtou_config.LINKAGE_MODE:
-        message["anchor"] = IDENTITY_ANCHOR
+        message.update(linkage_space())
     return message
 
 
@@ -740,9 +736,6 @@ class LinkageProtocolTests(unittest.TestCase):
         self.assertNotIn(mtou_config.CACHED_MODE, mtou_config.MODES)
 
     def test_a_mode_state_names_a_legal_mode_control_pair(self):
-        anchor = {"location_cm": [0.0, 0.0, 0.0],
-                  "rotation_deg": {"roll": 0.0, "pitch": 0.0, "yaw": 0.0}}
-
         def statement(mode, control, **extra):
             message = {"type": "mode_state", "session_id": 1, "mode_revision": 2,
                        "mode": mode, "control": control, "detail": ""}
@@ -750,13 +743,13 @@ class LinkageProtocolTests(unittest.TestCase):
             return message
 
         mtou_protocol.validate_reply(statement("realtime", "maya"))
-        mtou_protocol.validate_reply(statement("linkage", "unreal", anchor=anchor))
+        mtou_protocol.validate_reply(statement("linkage", "unreal", **linkage_space()))
         for mode, control in (("realtime", "unreal"), ("linkage", "maya"),
                               ("cached", "maya"), ("cached", "unreal")):
             with self.subTest(mode=mode, control=control):
                 with self.assertRaises(ValueError):
                     mtou_protocol.validate_reply(
-                        statement(mode, control, anchor=anchor))
+                        statement(mode, control, **linkage_space()))
 
     def test_an_error_names_its_kind_by_one_of_two_values(self):
         base = {"type": "error", "code": "EVAL_STALE", "message": "m", "details": "d"}

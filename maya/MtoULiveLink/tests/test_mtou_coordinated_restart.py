@@ -16,6 +16,7 @@ SCRIPTS = pathlib.Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+from character_space_fixture import level_world
 from mtou_livelink import config, protocol, session  # noqa: E402
 
 
@@ -29,20 +30,19 @@ def description(revision=1, **inputs):
     return protocol.make_init_message([["root", -1, BIND]], ["Smile"], revision, **inputs)
 
 
-def greeting(session_id, source=SOURCE):
+def greeting(session_id, source=SOURCE, space_revision=1):
     return {
         "type": "hello_ack", "session_id": session_id,
         "version": config.PROTOCOL_VERSION, "source_instance_id": source,
         "capabilities": dict(protocol.DEFAULT_CAPABILITIES), "targets": [],
-        "space": {"space_revision": 1, "anchor": {
-            "translation": [0, 0, 0], "rotation": [0, 0, 0, 1], "scale": 1}},
+        "space": level_world(space_revision),
     }
 
 
 def ready(session_id, init, target=TARGET):
     return {
         "type": "ready", "session_id": session_id, "target_instance_id": target,
-        "object_id": init["object_id"], "set_revision": 1, "space_revision": 1,
+        "object_id": init["object_id"], "set_revision": 1, "space_revision": init["space_revision"],
         "revision": init["revision"], "workflow": init["workflow"],
         "missing_in_unreal": [], "missing_in_maya": [], "bone_name_remaps": [],
         "target_morph_count": 1, "accepted_morph_count": 1,
@@ -130,14 +130,15 @@ class RestartTransportTests(unittest.TestCase):
         self.grant(original, peer)
 
         fresh, new_peer = self.open_connection(operation, "permission")
-        self.send(new_peer, greeting(12))
+        self.send(new_peer, greeting(12, space_revision=7))
         self.wait_for(lambda: fresh.status()[0] == "preparing_init")
         self.assertFalse(select.select([new_peer], [], [], 0.03)[0], "init before latest capture")
         fresh.request_restart(3)
         latest = description(8, workflow="model", blendshapes_enabled=False)
         fresh.prepare_init([latest])
-        self.assertEqual(latest, protocol.recv_message(new_peer))
-        self.send(new_peer, ready(12, latest))
+        negotiated = protocol.recv_message(new_peer)
+        self.assertEqual(dict(latest, space_revision=7), negotiated)
+        self.send(new_peer, ready(12, negotiated))
         self.wait_for(lambda: fresh.status()[0] == "ready")
         fresh.submit({"type": "frame", "new": True})
         self.assertEqual({"type": "frame", "new": True}, protocol.recv_message(new_peer))
