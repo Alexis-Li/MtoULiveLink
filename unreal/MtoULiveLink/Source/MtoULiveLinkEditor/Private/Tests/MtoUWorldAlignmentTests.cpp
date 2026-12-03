@@ -22,6 +22,8 @@
 #include "MovieScene.h"
 #include "ReferenceSkeleton.h"
 #include "MovieSceneBinding.h"
+#include "MovieScenePossessable.h"
+#include "MovieSceneSpawnable.h"
 #include "UObject/StrongObjectPtr.h"
 
 namespace
@@ -264,11 +266,16 @@ private:
         }
         const FString Name = Fixture->GetStringField(TEXT("reference_binding"));
         int32 Matches = 0;
-        for (const FMovieSceneBinding& Binding : BindingSequence->GetMovieScene()->GetBindings())
+        UMovieScene* Scene = BindingSequence->GetMovieScene();
+        for (const FMovieSceneBinding& OriginalBinding : AsConst(*Scene).GetBindings())
         {
-            if (Binding.GetName() == Name || Binding.GetObjectGuid().ToString() == Name)
+            const FGuid& Id = OriginalBinding.GetObjectGuid();
+            const FMovieScenePossessable* Possessable = Scene->FindPossessable(Id);
+            const FMovieSceneSpawnable* Spawnable = Scene->FindSpawnable(Id);
+            if (Id.ToString() == Name || (Possessable && Possessable->GetName() == Name)
+                || (Spawnable && Spawnable->GetName() == Name))
             {
-                ReferenceBinding = Binding.GetObjectGuid();
+                ReferenceBinding = Id;
                 ++Matches;
             }
         }
@@ -399,7 +406,7 @@ private:
         }
         FActorSpawnParameters Spawn;
         Spawn.ObjectFlags |= RF_Transient;
-        LiveActor = ReferenceWorld->SpawnActor<AMtoULiveLinkActor>(Placement(TEXT("placement")), Spawn);
+        LiveActor = ReferenceWorld->SpawnActor<AMtoULiveLinkActor>(AMtoULiveLinkActor::StaticClass(), Placement(TEXT("placement")), Spawn);
         if (!LiveActor.IsValid())
         {
             return Abort(TEXT("The transient Binding Actor did not spawn"));
@@ -713,7 +720,7 @@ void FWorldAlignmentCommand::Capture(USkeletalMeshComponent& Display, int32 Fram
     }
     FActorSpawnParameters Spawn;
     Spawn.ObjectFlags = RF_Transient;
-    ASceneCapture2D* Camera = ReferenceWorld->SpawnActor<ASceneCapture2D>(View, Spawn);
+    ASceneCapture2D* Camera = ReferenceWorld->SpawnActor<ASceneCapture2D>(ASceneCapture2D::StaticClass(), View, Spawn);
     if (!Test.TestNotNull(TEXT("Create the evidence-only camera"), Camera))
     {
         return;
@@ -722,7 +729,7 @@ void FWorldAlignmentCommand::Capture(USkeletalMeshComponent& Display, int32 Fram
     auto* Capture = Camera->GetCaptureComponent2D();
     Capture->FOVAngle = FOV;
     Capture->CaptureSource = SCS_FinalColorLDR;
-    Capture->PrimitiveRenderMode = PRM_UseShowOnlyList;
+    Capture->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
     Capture->bCaptureEveryFrame = false;
     Capture->bCaptureOnMovement = false;
     Capture->ShowFlags.SetLighting(false);
