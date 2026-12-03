@@ -598,9 +598,11 @@ observed, never assumes its peer received the same text.
   `rotation_deg`. The anchor is a handshake snapshot in Unreal axes.
 - `level_world` is the default for existing and newly placed Actors. It
   declares the identity anchor (`location_cm` and all angles zero, `scale`
-  all ones). The displayed skeleton uses the converted Maya evaluated world
-  transform at its root. The usual retargeted local transforms still drive
-  the descendants. The display stays in that world space when an Actor or
+  all ones). The displayed root takes its world position from the converted
+  Maya world root. Its rotation and scale retain the target reference basis
+  and follow the motion relative to the Maya bind pose. This preserves the
+  imported bone axes and mesh size. Descendants use their retargeted local
+  transforms. The display stays in that world space when an Actor or
   its parent moves, rotates or scales.
 - `binding_origin` declares the primary Actor’s world placement at greeting,
   including scale. The displayed skeleton uses the historical retargeted root
