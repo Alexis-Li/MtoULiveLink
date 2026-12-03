@@ -73,7 +73,8 @@ bool ReadPlacement(FAutomationTestBase& Test, const FJsonObject& Fixture, const 
         Test.AddError(FString::Printf(TEXT("Fixture field '%s' must be an object"), Key));
         return false;
     }
-    FVector Location, Rotation;
+    FVector Location = FVector::ZeroVector;
+    FVector Rotation = FVector::ZeroVector;
     if (!Test.AddErrorIfFalse(TryReadVector(**Object, TEXT("location_cm"), Location),
             FString::Printf(TEXT("Fixture field '%s.location_cm' must contain exactly three finite numbers"), Key))
         || !Test.AddErrorIfFalse(TryReadVector(**Object, TEXT("pitch_yaw_roll"), Rotation),
