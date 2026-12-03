@@ -4,7 +4,7 @@
 #include "MtoULiveLinkProtocol.h"
 
 #include "Misc/EngineVersion.h"
-
+#include "MtoUCharacterComposition.h"
 
 #include "Containers/StringConv.h"
 #include "Dom/JsonObject.h"
@@ -2509,6 +2509,135 @@ FLiveLinkFrameDataStruct FMtoUProtocol::MakeFrameData(
     return FrameData;
 }
 
+namespace
+{
+constexpr double StructuralRootTranslationToleranceCm = 0.01;
+constexpr double StructuralRootRotationToleranceDeg = 0.01;
+constexpr double StructuralRootRelativeScaleTolerance = 1.0e-4;
+constexpr double StructuralRootShearTolerance = 1.0e-4;
+
+bool DescribeBindCorrection(const FMatrix& Correction, FTransform& OutTransform)
+{
+    FMatrix CheckedInverse;
+    if (!TryInverse(Correction, CheckedInverse) || Correction.Determinant() <= 0.0)
+    {
+        return false;
+    }
+    FMatrix Rotation = Correction;
+    const FVector Scale = Rotation.ExtractScaling(0.0);
+    if (Scale.ContainsNaN() || Scale.GetMin() <= UE_DOUBLE_SMALL_NUMBER)
+    {
+        return false;
+    }
+    const FVector X = Rotation.GetScaledAxis(EAxis::X);
+    const FVector Y = Rotation.GetScaledAxis(EAxis::Y);
+    const FVector Z = Rotation.GetScaledAxis(EAxis::Z);
+    if (FMath::Abs(X | Y) > StructuralRootShearTolerance
+        || FMath::Abs(X | Z) > StructuralRootShearTolerance
+        || FMath::Abs(Y | Z) > StructuralRootShearTolerance)
+    {
+        return false;
+    }
+    OutTransform = FTransform(FQuat(Rotation).GetNormalized(), Correction.GetOrigin(), Scale);
+    return OutTransform.IsValid();
+}
+
+bool BindCorrectionsAgree(const FTransform& A, const FTransform& B)
+{
+    if (FVector::Distance(A.GetLocation(), B.GetLocation()) > StructuralRootTranslationToleranceCm
+        || FMath::RadiansToDegrees(A.GetRotation().AngularDistance(B.GetRotation()))
+            > StructuralRootRotationToleranceDeg)
+    {
+        return false;
+    }
+    const FVector ScaleA = A.GetScale3D();
+    const FVector ScaleB = B.GetScale3D();
+    for (int32 Axis = 0; Axis < 3; ++Axis)
+    {
+        if (FMath::Abs(ScaleA[Axis] - ScaleB[Axis])
+            > StructuralRootRelativeScaleTolerance * FMath::Max(ScaleA[Axis], ScaleB[Axis]))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+}
+
+TOptional<FMatrix> FMtoUProtocol::FindStructuralRootCorrection(
+    const TArray<FTransform>& SourceBindLocalPose,
+    const FTransform& TargetRefRoot,
+    const TArray<int32>& BoneParents,
+    TConstArrayView<FMtoUWeightedBoneReference> WeightedReferences)
+{
+    if (WeightedReferences.Num() < 2)
+    {
+        return {};
+    }
+    const FMtoUWeightedBoneReference* First = &WeightedReferences[0];
+    bool bDistinctBones = false;
+    for (const FMtoUWeightedBoneReference& Reference : WeightedReferences)
+    {
+        if (Reference.BoneIndex <= 0 || !SourceBindLocalPose.IsValidIndex(Reference.BoneIndex))
+        {
+            return {};
+        }
+        bDistinctBones |= Reference.BoneIndex != First->BoneIndex;
+        if (Reference.BoneIndex < First->BoneIndex)
+        {
+            First = &Reference;
+        }
+    }
+    if (!bDistinctBones)
+    {
+        return {};
+    }
+
+    check(BoneParents.Num() == SourceBindLocalPose.Num() && BoneParents[0] == INDEX_NONE);
+    TArray<FMatrix> SourceBindComponentPose;
+    SourceBindComponentPose.SetNumUninitialized(BoneParents.Num());
+    for (int32 Index = 0; Index < BoneParents.Num(); ++Index)
+    {
+        const FMatrix Local = SourceBindLocalPose[Index].ToMatrixWithScale();
+        const int32 Parent = BoneParents[Index];
+        SourceBindComponentPose[Index] = Parent == INDEX_NONE ? Local : Local * SourceBindComponentPose[Parent];
+    }
+    FMatrix FirstInverse;
+    FTransform CommonTransform;
+    if (!TryInverse(SourceBindComponentPose[First->BoneIndex], FirstInverse))
+    {
+        return {};
+    }
+    const FMatrix CommonCorrection = First->ComponentPose * FirstInverse;
+    if (!DescribeBindCorrection(CommonCorrection, CommonTransform))
+    {
+        return {};
+    }
+    FMatrix SourceRootInverse;
+    FTransform RootTransform;
+    if (!TryInverse(SourceBindComponentPose[0], SourceRootInverse)
+        || !DescribeBindCorrection(TargetRefRoot.ToMatrixWithScale() * SourceRootInverse, RootTransform)
+        || BindCorrectionsAgree(RootTransform, CommonTransform))
+    {
+        return {};
+    }
+
+    // A shared bone may have several reference poses, one from each mesh
+    // that weights it. Every one must corroborate the same correction.
+    for (const FMtoUWeightedBoneReference& Reference : WeightedReferences)
+    {
+        FMatrix BindInverse;
+        FTransform Transform;
+        if (!TryInverse(SourceBindComponentPose[Reference.BoneIndex], BindInverse)
+            || !DescribeBindCorrection(Reference.ComponentPose * BindInverse, Transform)
+            || !BindCorrectionsAgree(Transform, CommonTransform))
+        {
+            return {};
+        }
+    }
+    return CommonCorrection;
+}
+
 bool FMtoUProtocol::MakeRetargetedFrameData(
     const FMtoUFrameMessage& Frame,
     const TArray<int32>& AcceptedCurveIndices,
@@ -2517,7 +2646,8 @@ bool FMtoUProtocol::MakeRetargetedFrameData(
     const TArray<int32>& BoneParents,
     FLiveLinkFrameDataStruct& OutFrameData,
     FString& OutError,
-    EMtoUCharacterSpace Mode)
+    EMtoUCharacterSpace Mode,
+    const TOptional<FMatrix>& StructuralRootCorrection)
 {
     OutFrameData = FLiveLinkFrameDataStruct();
     OutError.Reset();
@@ -2600,6 +2730,12 @@ bool FMtoUProtocol::MakeRetargetedFrameData(
         }
         TargetCurrentComponentPose[Index] = TargetRefComponentPose[Index]
             * SourceBindInverse * SourceCurrentComponentPose[Index];
+    }
+    if (Mode == EMtoUCharacterSpace::LevelWorld && StructuralRootCorrection.IsSet())
+    {
+        // Child component poses retain each bone's own bind correction.
+        // Their local poses below are measured against this corrected root.
+        TargetCurrentComponentPose[0] = *StructuralRootCorrection * SourceCurrentComponentPose[0];
     }
 
     FMtoUFrameMessage RetargetedFrame;

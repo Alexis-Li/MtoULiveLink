@@ -9,6 +9,8 @@
 #include "MtoUConnectionNegotiator.h"
 #include "MtoULinkageTypes.h"
 
+struct FMtoUWeightedBoneReference;
+
 /**
  * The wire protocol version. A hand-written test message names it through
  * this macro, so a version change needs no edit in the tests.
@@ -493,6 +495,13 @@ public:
         const TArray<int32>& AcceptedCurveIndices);
     // Returns false and publishes nothing when any local transform needed by
     // retargeting is singular; OutError then names the offending bone.
+    /** Finds a single bind correction corroborated by the actual skinning bones. */
+    static TOptional<FMatrix> FindStructuralRootCorrection(
+        const TArray<FTransform>& SourceBindLocalPose,
+        const FTransform& TargetRefRoot,
+        const TArray<int32>& BoneParents,
+        TConstArrayView<FMtoUWeightedBoneReference> WeightedReferences);
+
     static bool MakeRetargetedFrameData(
         const FMtoUFrameMessage& Frame,
         const TArray<int32>& AcceptedCurveIndices,
@@ -501,5 +510,6 @@ public:
         const TArray<int32>& BoneParents,
         FLiveLinkFrameDataStruct& OutFrameData,
         FString& OutError,
-        EMtoUCharacterSpace Mode);
+        EMtoUCharacterSpace Mode,
+        const TOptional<FMatrix>& StructuralRootCorrection = {});
 };

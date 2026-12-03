@@ -11265,6 +11265,113 @@ bool FMtoURequiredBoneRenameOrderTest::RunTest(const FString& Parameters)
     return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUStructuralRootCorrectionTest,
+    "MtoULiveLink.Protocol.StructuralRootCorrection",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUStructuralRootCorrectionTest::RunTest(const FString& Parameters)
+{
+    (void)Parameters;
+    const TArray<int32> Parents = {INDEX_NONE, 0, 0};
+    const FQuat SourceBasis(FVector::ForwardVector, PI / 2);
+    const FTransform SourceRoot(SourceBasis, FVector(100, 300, 200), FVector(2));
+    const TArray<FTransform> SourceBind = {
+        SourceRoot, FTransform(FVector(20, -10, 0)), FTransform(FVector(0, 10, 15))};
+    const FTransform CommonCorrection(SourceBasis.Inverse(), FVector::ZeroVector, FVector(0.5));
+    const FTransform ProperRoot = CommonCorrection * SourceRoot;
+    const FTransform PollutedRoot(FRotator(0, 175, 0), FVector(-7, 110, 0));
+    const auto TargetReference = [&](const FTransform& Root) -> TArray<FTransform>
+    {
+        return {Root,
+            (CommonCorrection * (SourceBind[1] * SourceRoot)).GetRelativeTransform(Root),
+            (CommonCorrection * (SourceBind[2] * SourceRoot)).GetRelativeTransform(Root)};
+    };
+    const auto Evidence = [](const TArray<FTransform>& Reference, const TArray<int32>& Bones)
+    {
+        TArray<FMtoUWeightedBoneReference> Result;
+        for (const int32 Bone : Bones)
+        {
+            const FMatrix Local = Reference[Bone].ToMatrixWithScale();
+            Result.Add({Bone, Bone == 0 ? Local : Local * Reference[0].ToMatrixWithScale()});
+        }
+        return Result;
+    };
+    const TArray<FTransform> MixedReference = TargetReference(PollutedRoot);
+    const TArray<FMtoUWeightedBoneReference> MatchingEvidence = Evidence(MixedReference, {1, 2});
+    const auto Find = [&](const TArray<FTransform>& Reference,
+        const TArray<FMtoUWeightedBoneReference>& Weighted)
+    {
+        return FMtoUProtocol::FindStructuralRootCorrection(
+            SourceBind, Reference[0], Parents, Weighted);
+    };
+    const TOptional<FMatrix> Corrected = Find(MixedReference, MatchingEvidence);
+    TestTrue(TEXT("two weighted branches recover the imported binding basis"),
+        Corrected.IsSet() && Corrected->Equals(CommonCorrection.ToMatrixWithScale(), 1.0e-6));
+    const TArray<FTransform> ProperReference = TargetReference(ProperRoot);
+    TestFalse(TEXT("a properly imported root keeps its reference basis"),
+        Find(ProperReference, Evidence(ProperReference, {1, 2})).IsSet());
+    TestFalse(TEXT("positive root weight keeps an authored reference basis"),
+        Find(MixedReference, Evidence(MixedReference, {0, 1, 2})).IsSet());
+    TestFalse(TEXT("one directly skinned bone is insufficient evidence across parts"),
+        Find(MixedReference, Evidence(MixedReference, {1, 1})).IsSet());
+    TArray<FTransform> DisagreeingPart = MixedReference;
+    DisagreeingPart[1].ConcatenateRotation(FRotator(0, 0.2, 0).Quaternion());
+    TArray<FMtoUWeightedBoneReference> MergedEvidence = MatchingEvidence;
+    MergedEvidence.Append(Evidence(DisagreeingPart, {1}));
+    TestFalse(TEXT("a shared bone 0.2 degrees apart in two meshes disproves consensus"),
+        Find(MixedReference, MergedEvidence).IsSet());
+
+    DisagreeingPart = MixedReference;
+    DisagreeingPart[2].AddToTranslation(FVector(0.5, 0, 0));
+    TestFalse(TEXT("two conflicting bind corrections preserve the reference root"),
+        Find(MixedReference, Evidence(DisagreeingPart, {1, 2})).IsSet());
+    DisagreeingPart[2] = MixedReference[2];
+    DisagreeingPart[2].SetScale3D(FVector(-1, 1, 1));
+    TestFalse(TEXT("a reflected correction is not evidence of a shared basis"),
+        Find(MixedReference, Evidence(DisagreeingPart, {1, 2})).IsSet());
+    DisagreeingPart[2].SetScale3D(FVector(0, 1, 1));
+    TestFalse(TEXT("a singular correction cannot be selected"),
+        Find(MixedReference, Evidence(DisagreeingPart, {1, 2})).IsSet());
+
+    if (!Corrected.IsSet())
+    {
+        return false;
+    }
+    const FQuat AnimatedTurn(FVector::UpVector, PI / 6);
+    const FTransform SampledRoot(AnimatedTurn * SourceBasis, FVector(415, 600, 500), FVector(3));
+    const FMtoUFrameMessage Sample = FrameFromPose({SampledRoot, SourceBind[1], SourceBind[2]});
+    const FTransform ExpectedRoot(AnimatedTurn, SampledRoot.GetTranslation(), FVector(1.5));
+    FLiveLinkFrameDataStruct Frame;
+    FString Error;
+    if (!TestTrue(TEXT("the calibrated world sample builds"), FMtoUProtocol::MakeRetargetedFrameData(
+        Sample, {}, SourceBind, MixedReference, Parents, Frame, Error, EMtoUCharacterSpace::LevelWorld, Corrected)))
+    {
+        return false;
+    }
+    const FLiveLinkAnimationFrameData* Animation = Frame.Cast<FLiveLinkAnimationFrameData>();
+    TestTrue(TEXT("the published root keeps Maya placement and the shared axes and relative scale"),
+        Animation->Transforms[0].Equals(ExpectedRoot, 1.e-4));
+    for (int32 Bone : {1, 2})
+    {
+        const FTransform ExpectedChild = ProperReference[Bone] * ExpectedRoot;
+        TestTrue(*FString::Printf(TEXT("bone %d keeps its reference-relative world pose"), Bone),
+            (Animation->Transforms[Bone] * Animation->Transforms[0]).Equals(ExpectedChild, 1.e-4));
+    }
+
+    const TArray<FTransform> Legacy = RetargetPose({SampledRoot, SourceBind[1], SourceBind[2]},
+        SourceBind, MixedReference, Parents);
+    TestTrue(TEXT("Binding Origin still builds with the original reference"),
+        FMtoUProtocol::MakeRetargetedFrameData(Sample, {}, SourceBind, MixedReference, Parents,
+            Frame, Error, EMtoUCharacterSpace::BindingOrigin, Corrected));
+    Animation = Frame.Cast<FLiveLinkAnimationFrameData>();
+    for (int32 Bone : {0, 1, 2})
+    {
+        TestTrue(*FString::Printf(TEXT("Binding Origin leaves legacy bone %d unchanged"), Bone),
+            Animation->Transforms[Bone].Equals(Legacy[Bone], 1.e-6));
+    }
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoURequiredBoneLODTest,
     "MtoULiveLink.Negotiation.RequiredBoneLODs",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -11310,6 +11417,112 @@ bool FMtoURequiredBoneLODTest::RunTest(const FString& Parameters)
     Section.BoneMap[0] = ParentIndex + 1;
     LOD->SkinWeightVertexBuffer.CleanUp();
     TestFalse(TEXT("unreadable skinning data fails closed"), FMtoUCharacterComposition::Resolve(Binding).IsUsable());
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUStructuralRootPerMeshEvidenceTest,
+    "MtoULiveLink.Negotiation.StructuralRootPerMeshEvidence",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUStructuralRootPerMeshEvidenceTest::RunTest(const FString& Parameters)
+{
+    (void)Parameters;
+    USkeletalMesh* Base = LoadObject<USkeletalMesh>(nullptr, TEXT("/Engine/EngineMeshes/SkeletalCube.SkeletalCube"));
+    if (!TestNotNull(TEXT("fixture mesh loads"), Base))
+    {
+        return false;
+    }
+    auto* Binding = NewObject<UMtoULiveLinkBinding>();
+    USkeletalMesh* Primary = DuplicateObject<USkeletalMesh>(Base, Binding);
+    USkeletalMesh* Part = DuplicateObject<USkeletalMesh>(Base, Binding);
+    Binding->SkeletalMesh = Primary;
+    constexpr int32 SharedBone = 1;
+    FReferenceSkeleton Reference = Primary->GetRefSkeleton();
+    const int32 OtherBone = Reference.GetNum();
+    {
+        FReferenceSkeletonModifier Modifier(Reference, nullptr);
+        Modifier.UpdateRefPoseTransform(0, FTransform(FRotator(0, 45, 0), FVector(50, 22, 1)));
+        Modifier.Add(FMeshBoneInfo(TEXT("OtherWeight"), TEXT("OtherWeight"), 0),
+            FTransform(FVector(20, -15, 5)));
+    }
+    for (USkeletalMesh* Mesh : {Primary, Part})
+    {
+        Mesh->SetRefSkeleton(Reference);
+        // Both real mesh copies skin SharedBone while their root remains in
+        // the RequiredSkeleton only through the ancestor chain.
+        for (FSkeletalMeshLODRenderData& RenderLOD : Mesh->GetResourceForRendering()->LODRenderData)
+        {
+            for (FSkelMeshRenderSection& Section : RenderLOD.RenderSections)
+            {
+                for (FBoneIndexType& Index : Section.BoneMap)
+                {
+                    Index = SharedBone;
+                }
+            }
+        }
+    }
+    const auto AddLowerLODWeight = [](USkeletalMesh& Mesh, int32 BoneIndex) -> FSkeletalMeshLODRenderData&
+    {
+        auto* LOD = new FSkeletalMeshLODRenderData();
+        FSkelMeshRenderSection& Section = LOD->RenderSections.AddDefaulted_GetRef();
+        Section.NumVertices = 1;
+        Section.BoneMap.Add(BoneIndex);
+        TArray<FSkinWeightInfo> Weights;
+        Weights.AddZeroed();
+        Weights[0].InfluenceWeights[0] = 65535;
+        LOD->SkinWeightVertexBuffer.SetNeedsCPUAccess(true);
+        LOD->SkinWeightVertexBuffer = Weights;
+        Mesh.GetResourceForRendering()->LODRenderData.Add(LOD);
+        return *LOD;
+    };
+    AddLowerLODWeight(*Primary, OtherBone);
+    FSkeletalMeshLODRenderData& PartLOD = AddLowerLODWeight(*Part, SharedBone);
+    AddCharacterPart(*Binding, TEXT("Part"), Part);
+
+    FReferenceSkeleton Disagreeing = Reference;
+    {
+        FReferenceSkeletonModifier Modifier(Disagreeing, nullptr);
+        FTransform SharedRef = Reference.GetRefBonePose()[SharedBone];
+        SharedRef.ConcatenateRotation(FRotator(0, 0.2, 0).Quaternion());
+        Modifier.UpdateRefPoseTransform(SharedBone, SharedRef);
+    }
+    Part->SetRefSkeleton(Disagreeing);
+    FMtoUCharacterComposition Composition = FMtoUCharacterComposition::Resolve(Binding);
+    if (!TestTrue(TEXT("the existing composition permits a shared reference offset of 0.2 degrees"),
+            Composition.IsUsable()))
+    {
+        return false;
+    }
+    const TArray<int32> Parents = {INDEX_NONE, 0, 0};
+    const TArray<FTransform>& TargetBind = Composition.RequiredSkeleton.GetRefBonePose();
+    if (!TestEqual(TEXT("the union has the root and both weighted branches"), TargetBind.Num(), Parents.Num()))
+    {
+        return false;
+    }
+    const TArray<FTransform> SourceBind = {FTransform::Identity,
+        TargetBind[1] * TargetBind[0], TargetBind[2] * TargetBind[0]};
+    TArray<FMtoUWeightedBoneReference> Evidence;
+    TestTrue(TEXT("both meshes supply evidence of their original references"),
+        Composition.CollectStructuralRootEvidence(nullptr, Evidence));
+    TestEqual(TEXT("the shared bone keeps both reference entries"), Evidence.Num(), 3);
+    TestFalse(TEXT("the tighter correction consensus sees the additional mesh's discrepancy"),
+        FMtoUProtocol::FindStructuralRootCorrection(SourceBind, TargetBind[0], Parents, Evidence).IsSet());
+
+    Binding->AdditionalParts[0].bEnabled = false;
+    Composition = FMtoUCharacterComposition::Resolve(Binding);
+    TestTrue(TEXT("the primary has enough skinning evidence without the conflicting part"),
+        Composition.CollectStructuralRootEvidence(nullptr, Evidence)
+        && FMtoUProtocol::FindStructuralRootCorrection(SourceBind, Reference.GetRefBonePose()[0],
+            Parents, Evidence).IsSet());
+
+    Part->SetRefSkeleton(Reference);
+    PartLOD.RenderSections[0].BoneMap[0] = 0;
+    Binding->AdditionalParts[0].bEnabled = true;
+    Composition = FMtoUCharacterComposition::Resolve(Binding);
+    TestTrue(TEXT("direct root weight in an enabled part's lower LOD still allows composition"),
+        Composition.IsUsable());
+    TestFalse(TEXT("that positive weight rules out structural root correction"),
+        Composition.CollectStructuralRootEvidence(nullptr, Evidence));
     return true;
 }
 

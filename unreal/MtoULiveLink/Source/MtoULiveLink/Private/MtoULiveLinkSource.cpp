@@ -2653,6 +2653,15 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
         Object.SourceBindLocalPose.Add(Message.SourceBindLocalPose[Object.SourceBoneIndices[Index]]);
         Object.BoneParents.Add(Required.GetParentIndex(Index));
     }
+    if (CharacterSpace.Mode == EMtoUCharacterSpace::LevelWorld)
+    {
+        TArray<FMtoUWeightedBoneReference> Evidence;
+        if (Composition.CollectStructuralRootEvidence(bModelWorkflow ? Mesh : nullptr, Evidence))
+        {
+            Object.StructuralRootCorrection = FMtoUProtocol::FindStructuralRootCorrection(
+                Object.SourceBindLocalPose, Object.TargetRefLocalPose[0], Object.BoneParents, Evidence);
+        }
+    }
     // A bone-only session streams no Morph values at all. StaticData, the
     // ready reply, and the per-frame accepted indices must all agree on the
     // empty accepted set even though Maya still sends the full curve manifest.
@@ -3303,7 +3312,8 @@ bool FMtoULiveLinkSource::MakeObjectFrameOnGameThread(
         Object.BoneParents,
         OutFrame,
         OutError,
-        LinkageSession.GetCharacterSpace().Mode);
+        LinkageSession.GetCharacterSpace().Mode,
+        Object.StructuralRootCorrection);
 }
 
 bool FMtoULiveLinkSource::ApplyPoseGroupOnGameThread(

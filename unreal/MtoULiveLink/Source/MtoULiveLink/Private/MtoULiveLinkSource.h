@@ -217,6 +217,7 @@ struct FMtoUSessionObject
     int32 NegotiatedRevision = 0;
     TArray<FTransform> SourceBindLocalPose;
     TArray<FTransform> TargetRefLocalPose;
+    TOptional<FMatrix> StructuralRootCorrection;
     TArray<int32> BoneParents;
     TArray<int32> SourceBoneIndices;
     TArray<int32> AcceptedCurveIndices;
