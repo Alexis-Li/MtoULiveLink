@@ -112,7 +112,7 @@ const TMap<FString, FDiagnosticText>& DiagnosticTexts()
         MTOU_DIAGNOSTIC(MOVING_SOCKET, "UE 目标挂在会移动的插槽上",
             "父级运动会影响目标的联动位置。", "请把目标改为世界锚定的 Actor 后重试。"),
         MTOU_DIAGNOSTIC(ANCHOR_MISMATCH, "副对象与主角色在 UE 中的放置不一致",
-            "两个目标需要使用同一位置和朝向。", "请对齐两个 Binding Actor，并在联动期间保持它们的位置。"),
+            "以 Binding 为原点时，两个目标需要使用同一位置、朝向和缩放。", "请对齐两个 Binding Actor，或将主目标的角色坐标切换为关卡坐标。"),
         MTOU_DIAGNOSTIC(OBJECT_SET_UNSUPPORTED, "当前操作只支持单个角色",
             "双对象连接无法使用当前工作流或缓存播放。", "请在 Maya 的“连接”页移除副对象后重试。"),
         MTOU_DIAGNOSTIC(MODE_CONFLICT, "镜头联动模式冲突",

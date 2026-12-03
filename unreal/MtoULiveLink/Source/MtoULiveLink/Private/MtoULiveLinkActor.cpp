@@ -12,13 +12,29 @@
 #include "Engine/StaticMesh.h"
 #include "LiveLinkInstance.h"
 #include "MtoUPreviewRemapAsset.h"
+#include "Serialization/CustomVersion.h"
 #include "UObject/UObjectThreadContext.h"
+#if WITH_EDITOR
+#include "UObject/ObjectSaveContext.h"
+#endif
+
+namespace
+{
+const FGuid CharacterPlacementVersion(0x9457E064, 0x61B44486, 0xAA6B44D2, 0xF15027DD);
+const FCustomVersionRegistration RegisterCharacterPlacementVersion(
+    CharacterPlacementVersion, 1, TEXT("MtoULiveLinkCharacterPlacement"));
+}
 
 AMtoULiveLinkActor::AMtoULiveLinkActor()
 {
     PrimaryActorTick.bCanEverTick = true;
+    PlacementRoot = CreateDefaultSubobject<USceneComponent>(TEXT("PlacementRoot"));
+    SetRootComponent(PlacementRoot);
+    CharacterDisplayRoot = CreateDefaultSubobject<USceneComponent>(TEXT("CharacterDisplayRoot"));
+    CharacterDisplayRoot->SetupAttachment(PlacementRoot);
+
     SkeletalMeshComponent = CreateDefaultSubobject<USkeletalMeshComponent>(TEXT("SkeletalMeshComponent"));
-    SetRootComponent(SkeletalMeshComponent);
+    SkeletalMeshComponent->SetupAttachment(CharacterDisplayRoot);
     SkeletalMeshComponent->SetDisablePostProcessBlueprint(true);
 
     DriverMeshComponent = CreateDefaultSubobject<USkeletalMeshComponent>(TEXT("DriverMeshComponent"));
@@ -96,7 +112,15 @@ void AMtoULiveLinkActor::OnConstruction(const FTransform& Transform)
 void AMtoULiveLinkActor::PostRegisterAllComponents()
 {
     Super::PostRegisterAllComponents();
+    MigrateLegacyPlacement();
+    SetDisplayCharacterSpace(DisplayCharacterSpace);
     RefreshBinding();
+}
+
+void AMtoULiveLinkActor::Serialize(FArchive& Ar)
+{
+    Super::Serialize(Ar);
+    Ar.UsingCustomVersion(CharacterPlacementVersion);
 }
 
 void AMtoULiveLinkActor::PostLoad()
@@ -109,6 +133,130 @@ void AMtoULiveLinkActor::PostLoad()
     // PostRegisterAllComponents restores the display once loading has finished.
     DisplayTarget = EMtoUDisplayTarget::Driver;
 }
+
+void AMtoULiveLinkActor::PostLoadSubobjects(FObjectInstancingGraph* OuterInstanceGraph)
+{
+    bMigrateLegacyPlacement = GetLinkerCustomVersion(CharacterPlacementVersion) < 1
+        && (GetRootComponent() == SkeletalMeshComponent || GetRootComponent() == PlacementRoot);
+    if (bMigrateLegacyPlacement)
+    {
+        // AActor's default root fixup cannot preserve the old socket and
+        // would try to attach PlacementRoot to its own display child on a
+        // directly placed actor. Keep the mesh's loaded placement until all
+        // components are registered and we can transfer it with its socket.
+        SetRootComponent(PlacementRoot);
+    }
+    Super::PostLoadSubobjects(OuterInstanceGraph);
+    if (bMigrateLegacyPlacement)
+    {
+        // Instancing a Blueprint can restore its serialized native root
+        // reference during the parent fixup.
+        SetRootComponent(PlacementRoot);
+    }
+    if (bMigrateLegacyPlacement && IsTemplate())
+    {
+        // Blueprint construction inherits the placement root from its class
+        // default object. Templates are never registered, so fix them here.
+        bMigrateLegacyPlacement = false;
+        PlacementRoot->SetRelativeTransform_Direct(SkeletalMeshComponent->GetRelativeTransform());
+        SkeletalMeshComponent->SetRelativeTransform_Direct(FTransform::Identity);
+        SkeletalMeshComponent->SetupAttachment(CharacterDisplayRoot);
+    }
+}
+
+void AMtoULiveLinkActor::MigrateLegacyPlacement()
+{
+    if (!bMigrateLegacyPlacement)
+    {
+        return;
+    }
+    bMigrateLegacyPlacement = false;
+    // Keep the original mesh component and its attached children for any
+    // saved socket attachments and Sequencer component binding.
+    USceneComponent* Parent = SkeletalMeshComponent->GetAttachParent();
+    if (Parent && Parent->GetOwner() == this)
+    {
+        Parent = nullptr;
+    }
+    const FName Socket = SkeletalMeshComponent->GetAttachSocketName();
+    const FTransform Placement = SkeletalMeshComponent->GetRelativeTransform();
+    PlacementRoot->SetAbsolute(SkeletalMeshComponent->IsUsingAbsoluteLocation(),
+        SkeletalMeshComponent->IsUsingAbsoluteRotation(), SkeletalMeshComponent->IsUsingAbsoluteScale());
+    SkeletalMeshComponent->DetachFromComponent(FDetachmentTransformRules::KeepRelativeTransform);
+    SetRootComponent(PlacementRoot);
+    if (Parent)
+    {
+        PlacementRoot->AttachToComponent(Parent, FAttachmentTransformRules::KeepRelativeTransform, Socket);
+    }
+    PlacementRoot->SetRelativeTransform(Placement);
+
+    SkeletalMeshComponent->SetAbsolute(false, false, false);
+    SkeletalMeshComponent->AttachToComponent(
+        CharacterDisplayRoot, FAttachmentTransformRules::SnapToTargetIncludingScale);
+}
+
+void AMtoULiveLinkActor::SetDisplayCharacterSpace(EMtoUCharacterSpace Mode)
+{
+    DisplayCharacterSpace = Mode;
+    const bool bUseWorld = Mode == EMtoUCharacterSpace::LevelWorld;
+    CharacterDisplayRoot->SetAbsolute(bUseWorld, bUseWorld, bUseWorld);
+    CharacterDisplayRoot->SetRelativeTransform(FTransform::Identity);
+}
+
+EMtoUCharacterSpace AMtoULiveLinkActor::GetDisplayedCharacterSpace() const
+{
+    if (const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveLinkageSource().Pin())
+    {
+        return Source->GetDisplayedCharacterSpace(*this);
+    }
+    return CharacterSpace;
+}
+
+void AMtoULiveLinkActor::NotifyCharacterSpaceChanged()
+{
+    if (const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveLinkageSource().Pin())
+    {
+        Source->NotifyCharacterSpaceChanged(*this);
+    }
+}
+
+#if WITH_EDITOR
+void AMtoULiveLinkActor::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent)
+{
+    if (PropertyChangedEvent.GetPropertyName() == GET_MEMBER_NAME_CHECKED(AMtoULiveLinkActor, CharacterSpace))
+    {
+        NotifyCharacterSpaceChanged();
+    }
+    Super::PostEditChangeProperty(PropertyChangedEvent);
+}
+
+void AMtoULiveLinkActor::PostEditUndo()
+{
+    NotifyCharacterSpaceChanged();
+    Super::PostEditUndo();
+    SetDisplayCharacterSpace(DisplayCharacterSpace);
+}
+
+void AMtoULiveLinkActor::CollectSaveOverrides(FObjectCollectSaveOverridesContext SaveContext)
+{
+    Super::CollectSaveOverrides(SaveContext);
+    // The display node always has an identity relative transform. Save its
+    // idle attachment so a level saved during preview opens at its placement.
+    if (CharacterDisplayRoot && DisplayCharacterSpace == EMtoUCharacterSpace::LevelWorld)
+    {
+        FObjectSaveOverride Override;
+        for (const FName Flag : {USceneComponent::GetAbsoluteLocationPropertyName(),
+                USceneComponent::GetAbsoluteRotationPropertyName(), USceneComponent::GetAbsoluteScalePropertyName()})
+        {
+            if (FProperty* Property = FindFProperty<FProperty>(USceneComponent::StaticClass(), Flag))
+            {
+                Override.PropOverrides.Add({FFieldPath(Property), true});
+            }
+        }
+        SaveContext.AddSaveOverride(CharacterDisplayRoot, MoveTemp(Override));
+    }
+}
+#endif
 
 void AMtoULiveLinkActor::PostDuplicate(bool bDuplicateForPIE)
 {
@@ -645,6 +793,7 @@ int32 AMtoULiveLinkActor::RestoreLiveLinkEvaluation()
 void AMtoULiveLinkActor::ReleaseLiveLinkSubject()
 {
     bInLiveLinkSet = false;
+    SetDisplayCharacterSpace(EMtoUCharacterSpace::BindingOrigin);
     ApplyLiveLinkSubject(SkeletalMeshComponent);
     for (const TObjectPtr<UMtoUCharacterPartComponent>& Part : CharacterPartComponents)
     {

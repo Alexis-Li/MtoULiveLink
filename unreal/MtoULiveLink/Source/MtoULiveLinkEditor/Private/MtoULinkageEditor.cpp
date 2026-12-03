@@ -888,6 +888,12 @@ TArray<FMtoULinkageEditor::FWriterRecord> FMtoULinkageEditor::CollectTargetWrite
         AllowedObjects.Add(AnchorRoot);
         AllowedComponents.Add(AnchorRoot);
     }
+    if (const AMtoULiveLinkActor* BindingActor = Cast<AMtoULiveLinkActor>(TargetAnchor))
+    {
+        const USceneComponent* DisplayRoot = BindingActor->GetCharacterDisplayRoot();
+        AllowedObjects.Add(DisplayRoot);
+        AllowedComponents.Add(DisplayRoot);
+    }
     for (const UObject* Target : TargetObjects)
     {
         if (!Target)
@@ -1004,15 +1010,17 @@ bool FMtoULinkageEditor::TakeOverTarget(
         return false;
     }
 
-    // A socket already carries the parent motion, so the Maya world root pose
-    // would be applied on top of a motion this module cannot mute selectively.
-    for (const UObject* Object : TargetObjects)
+    // A socket carries motion this module cannot mute selectively. Check the
+    // placement root as well as the displays the sequence might drive.
+    TArray<UObject*> SocketTargets = TargetObjects;
+    SocketTargets.AddUnique(TargetAnchor->GetRootComponent());
+    for (const UObject* Object : SocketTargets)
     {
         const USceneComponent* Component = Cast<USceneComponent>(const_cast<UObject*>(Object));
         if (Component && Component->GetAttachSocketName() != NAME_None)
         {
             OutError = FString::Printf(
-                TEXT("the target '%s' is attached at socket '%s'; a socket carries the parent motion, so the Maya world root pose would be applied twice"),
+                TEXT("the target '%s' is attached at socket '%s'; its parent motion cannot be isolated for linkage"),
                 *Object->GetName(), *Component->GetAttachSocketName().ToString());
             OutErrorCode = CodeMovingSocket;
             return false;
@@ -1562,7 +1570,6 @@ void FMtoULinkageEditor::InstallHooks()
     Hooks.RestoreTarget = &RestoreTargetHook;
     Hooks.RestoreObject = &RestoreObjectHook;
     Hooks.ValidateTakeover = &ValidateTakeoverHook;
-    Hooks.GetAnchor = &FMtoULinkageEditor::TryGetPairedAnchor;
     Hooks.OnViewChanged = &OnViewChangedHook;
     MtoUSetLinkageHooks(Hooks);
     State.PropertyChangedHandle =
@@ -1611,15 +1618,4 @@ void FMtoULinkageEditor::RegisterLinkagePanelWidget(TWeakPtr<SWidget> Widget)
 {
     FMtoULinkageEditorState& State = GetState();
     State.PanelWidgets.AddUnique(Widget);
-}
-
-bool FMtoULinkageEditor::TryGetPairedAnchor(FTransform& OutAnchor)
-{
-    const AActor* Anchor = ResolvePairedAnchor();
-    if (!Anchor)
-    {
-        return false;
-    }
-    OutAnchor = Anchor->GetActorTransform();
-    return true;
 }

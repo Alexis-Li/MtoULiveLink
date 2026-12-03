@@ -21,7 +21,10 @@
 #include "Input/Reply.h"
 #include "HAL/PlatformApplicationMisc.h"
 #include "Misc/ScopedSlowTask.h"
+#include "Framework/MultiBox/MultiBoxBuilder.h"
+#include "PropertyHandle.h"
 #include "Widgets/Input/SButton.h"
+#include "Widgets/Input/SComboButton.h"
 #include "Widgets/Layout/SExpandableArea.h"
 #include "Widgets/SBoxPanel.h"
 #include "Widgets/Text/STextBlock.h"
@@ -31,6 +34,13 @@
 namespace
 {
 using ESeverity = FMtoULiveLinkActorDetails::ESeverity;
+
+FText CharacterSpaceText(EMtoUCharacterSpace Mode)
+{
+    return Mode == EMtoUCharacterSpace::BindingOrigin
+        ? LOCTEXT("CharacterSpaceBinding", "以 Binding 为原点")
+        : LOCTEXT("CharacterSpaceWorld", "关卡坐标");
+}
 
 TSharedRef<SButton> MakeOpenPanelButton()
 {
@@ -349,6 +359,8 @@ void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBui
     // Curated rows own all status text.
     DetailBuilder.HideProperty(FName(TEXT("ConnectionState")));
     DetailBuilder.HideProperty(FName(TEXT("ConnectionDetail")));
+    const TSharedRef<IPropertyHandle> CharacterSpace = DetailBuilder.GetProperty(FName(TEXT("CharacterSpace")));
+    DetailBuilder.HideProperty(CharacterSpace);
     const TSharedRef<FStatusPresenter> Status = MakeShared<FStatusPresenter>(Actor);
 
     IDetailCategoryBuilder& Runtime = DetailBuilder.EditCategory(
@@ -494,6 +506,51 @@ void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBui
         .DisplayName(LOCTEXT("BindingAsset", "绑定资产"));
     Controls.AddProperty(DetailBuilder.GetProperty(FName(TEXT("GeneratedPreviewMesh"))))
         .DisplayName(LOCTEXT("GeneratedPreviewMesh", "生成的预览网格"));
+    Controls.AddCustomRow(LOCTEXT("CharacterSpace", "角色坐标"))
+        .NameContent()[SNew(STextBlock).Text(LOCTEXT("CharacterSpace", "角色坐标"))]
+        .ValueContent()
+        [
+            SNew(SComboButton)
+            .IsEnabled_Lambda([Actor, bSingleActor = Objects.Num() == 1]()
+            {
+                return bSingleActor && Actor.IsValid() && PairedObjectOf(Actor) != TEXT("secondary");
+            })
+            .ToolTipText(LOCTEXT("CharacterSpaceTooltip",
+                "关卡坐标沿用 Maya 中的角色摆放。以 Binding 为原点使用关卡中 Binding Actor 的摆放。切换主角色坐标会重新连接。"))
+            .ButtonContent()
+            [
+                SNew(STextBlock)
+                .Text_Lambda([Actor]()
+                {
+                    if (!Actor.IsValid())
+                    {
+                        return FText::GetEmpty();
+                    }
+                    const FText Mode = CharacterSpaceText(Actor->GetDisplayedCharacterSpace());
+                    return PairedObjectOf(Actor) == TEXT("secondary")
+                        ? FText::Format(LOCTEXT("CharacterSpaceSecondary", "{0}（由主角色设置）"), Mode)
+                        : Mode;
+                })
+            ]
+            .OnGetMenuContent_Lambda([Actor, CharacterSpace]()
+            {
+                FMenuBuilder Menu(true, nullptr);
+                for (const EMtoUCharacterSpace Mode : {EMtoUCharacterSpace::LevelWorld,
+                         EMtoUCharacterSpace::BindingOrigin})
+                {
+                    Menu.AddMenuEntry(CharacterSpaceText(Mode), FText::GetEmpty(), FSlateIcon(),
+                        FUIAction(FExecuteAction::CreateLambda([Actor, CharacterSpace, Mode]()
+                        {
+                            if (Actor.IsValid() && PairedObjectOf(Actor) != TEXT("secondary")
+                                && Actor->GetCharacterSpace() != Mode)
+                            {
+                                CharacterSpace->SetValue(static_cast<uint8>(Mode));
+                            }
+                        })));
+                }
+                return Menu.MakeWidget();
+            })
+        ];
     Controls.AddCustomRow(LOCTEXT("DisplayFilter", "当前显示"))
         .WholeRowContent()
         [

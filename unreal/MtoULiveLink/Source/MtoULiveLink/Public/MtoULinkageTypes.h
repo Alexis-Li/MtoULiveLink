@@ -231,12 +231,6 @@ struct MTOULIVELINK_API FMtoULinkageHooks
      * paired target was destroyed. The runtime then ends the linkage.
      */
     TFunction<bool(FString& OutReason)> ValidateTakeover;
-    /**
-     * The common anchor of the takeover: the primary target's placement.
-     * Linkage's `mode_state` names it as the static anchor `A` of the
-     * common space the targets and the linkage camera share.
-     */
-    TFunction<bool(FTransform& OutAnchor)> GetAnchor;
     /** Report a new view snapshot for the panel. */
     TFunction<void(const FMtoULinkageView&)> OnViewChanged;
 };

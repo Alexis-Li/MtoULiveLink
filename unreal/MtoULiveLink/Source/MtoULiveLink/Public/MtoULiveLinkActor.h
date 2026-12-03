@@ -6,6 +6,7 @@
 #include "Components/SkeletalMeshComponent.h"
 #include "GameFramework/Actor.h"
 #include "MtoUCachePlayback.h"
+#include "MtoUCharacterSpace.h"
 
 #include "MtoULiveLinkActor.generated.h"
 
@@ -177,7 +178,14 @@ public:
     virtual void OnConstruction(const FTransform& Transform) override;
     virtual void PostRegisterAllComponents() override;
     virtual void PostLoad() override;
+    virtual void PostLoadSubobjects(FObjectInstancingGraph* OuterInstanceGraph) override;
     virtual void PostDuplicate(bool bDuplicateForPIE) override;
+#if WITH_EDITOR
+    virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
+    virtual void PostEditUndo() override;
+    virtual void CollectSaveOverrides(FObjectCollectSaveOverridesContext SaveContext) override;
+#endif
+    virtual void Serialize(FArchive& Ar) override;
     virtual void Destroyed() override;
     virtual void BeginDestroy() override;
 
@@ -186,10 +194,14 @@ public:
     void SetConnectionState(EMtoUConnectionState InState, const FString& InDetail = FString(),
         const FString& InErrorCode = FString());
     USkeletalMeshComponent* GetSkeletalMeshComponent() const { return SkeletalMeshComponent; }
+    USceneComponent* GetCharacterDisplayRoot() const { return CharacterDisplayRoot; }
     UMtoULiveLinkBinding* GetBinding() const { return Binding; }
     EMtoUConnectionState GetConnectionState() const { return ConnectionState; }
     const FString& GetConnectionDetail() const { return ConnectionDetail; }
     const FString& GetConnectionErrorCode() const { return ConnectionErrorCode; }
+    EMtoUCharacterSpace GetCharacterSpace() const { return CharacterSpace; }
+    /** The current set's mode when this actor is paired as its second object. */
+    EMtoUCharacterSpace GetDisplayedCharacterSpace() const;
 
     /** Whether this actor is idle, streaming, or past a session that ended. */
     EMtoULinkSessionState GetLinkSessionState() const { return LinkSessionState; }
@@ -349,6 +361,21 @@ private:
     void ApplyLiveLinkSubject(USkeletalMeshComponent* Component) const;
     void InheritPrimaryDisplaySettings(USkeletalMeshComponent& Component);
     void HandleCharacterPartMeshChanged();
+    void MigrateLegacyPlacement();
+    void SetDisplayCharacterSpace(EMtoUCharacterSpace Mode);
+    void NotifyCharacterSpaceChanged();
+
+    UPROPERTY()
+    TObjectPtr<USceneComponent> PlacementRoot;
+
+    UPROPERTY()
+    TObjectPtr<USceneComponent> CharacterDisplayRoot;
+
+    UPROPERTY(EditInstanceOnly, Category = "MtoU_LiveLink")
+    EMtoUCharacterSpace CharacterSpace = EMtoUCharacterSpace::LevelWorld;
+
+    EMtoUCharacterSpace DisplayCharacterSpace = EMtoUCharacterSpace::BindingOrigin;
+    bool bMigrateLegacyPlacement = false;
 
     UPROPERTY(VisibleAnywhere, Category = "MtoU_LiveLink")
     TObjectPtr<USkeletalMeshComponent> SkeletalMeshComponent;

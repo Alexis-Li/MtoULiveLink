@@ -844,6 +844,14 @@ bool FMtoUProtocol::ParseHello(
         return false;
     }
 
+    FString SpaceContract;
+    if (!GetStringField(Object, TEXT("space_contract"), SpaceContract, OutError)
+        || SpaceContract != TEXT("character_space_v1"))
+    {
+        OutError = TEXT("Field 'space_contract' must be 'character_space_v1'; update both hosts together.");
+        return false;
+    }
+
     if (!GetStringField(Object, TEXT("maya_subject_id"), OutMessage.MayaSubjectId, OutError)
         || OutMessage.MayaSubjectId.IsEmpty()
         || !GetOptionalString(Object, TEXT("restart_token"), OutMessage.RestartToken, OutError)
@@ -2053,14 +2061,48 @@ TArray<uint8> FMtoUProtocol::EncodeReady(
     return EncodeObject(Object);
 }
 
+namespace
+{
+const TCHAR* CharacterSpaceName(EMtoUCharacterSpace Mode)
+{
+    switch (Mode)
+    {
+    case EMtoUCharacterSpace::LevelWorld:
+        return TEXT("level_world");
+    case EMtoUCharacterSpace::BindingOrigin:
+        return TEXT("binding_origin");
+    }
+    checkNoEntry();
+    return TEXT("");
+}
+
+TSharedRef<FJsonObject> MakeAnchorObject(const FTransform& Placement)
+{
+    const auto VectorValues = [](const FVector& Value) -> TArray<TSharedPtr<FJsonValue>>
+    {
+        return {MakeShared<FJsonValueNumber>(Value.X),
+            MakeShared<FJsonValueNumber>(Value.Y), MakeShared<FJsonValueNumber>(Value.Z)};
+    };
+    const TSharedRef<FJsonObject> Anchor = MakeShared<FJsonObject>();
+    Anchor->SetArrayField(TEXT("location_cm"), VectorValues(Placement.GetLocation()));
+    const FRotator Rotation = Placement.Rotator();
+    const TSharedRef<FJsonObject> Degrees = MakeShared<FJsonObject>();
+    Degrees->SetNumberField(TEXT("roll"), Rotation.Roll);
+    Degrees->SetNumberField(TEXT("pitch"), Rotation.Pitch);
+    Degrees->SetNumberField(TEXT("yaw"), Rotation.Yaw);
+    Anchor->SetObjectField(TEXT("rotation_deg"), Degrees);
+    Anchor->SetArrayField(TEXT("scale"), VectorValues(Placement.GetScale3D()));
+    return Anchor;
+}
+}
+
 TArray<uint8> FMtoUProtocol::EncodeHelloAck(
     int32 SessionId,
     bool bLinkage,
     bool bCache,
     bool bModel,
     const TArray<FMtoUHelloTarget>& Targets,
-    int32 SpaceRevision,
-    const TSharedPtr<FJsonObject>& Anchor,
+    const FMtoUCharacterSpace& CharacterSpace,
     const FString& SourceInstanceId,
     bool bRealtimeMetrics)
 {
@@ -2101,10 +2143,9 @@ TArray<uint8> FMtoUProtocol::EncodeHelloAck(
     Object->SetArrayField(TEXT("targets"), TargetValues);
 
     const TSharedRef<FJsonObject> Space = MakeShared<FJsonObject>();
-    Space->SetNumberField(TEXT("space_revision"), SpaceRevision);
-    Space->SetObjectField(TEXT("anchor"), Anchor.IsValid()
-        ? Anchor.ToSharedRef()
-        : MakeShared<FJsonObject>());
+    Space->SetStringField(TEXT("mode"), CharacterSpaceName(CharacterSpace.Mode));
+    Space->SetNumberField(TEXT("space_revision"), CharacterSpace.Revision);
+    Space->SetObjectField(TEXT("anchor"), MakeAnchorObject(CharacterSpace.Anchor));
     Object->SetObjectField(TEXT("space"), Space);
     return EncodeObject(Object);
 }
@@ -2147,7 +2188,7 @@ TArray<uint8> FMtoUProtocol::EncodeModeState(
     const FString& Mode,
     const FString& Control,
     const FString& Detail,
-    const TSharedPtr<FJsonObject>& Anchor)
+    const FMtoUCharacterSpace& CharacterSpace)
 {
     const TSharedRef<FJsonObject> Object = MakeShared<FJsonObject>();
     Object->SetStringField(TEXT("type"), TEXT("mode_state"));
@@ -2156,28 +2197,13 @@ TArray<uint8> FMtoUProtocol::EncodeModeState(
     Object->SetStringField(TEXT("mode"), Mode);
     Object->SetStringField(TEXT("control"), Control);
     Object->SetStringField(TEXT("detail"), Detail);
-    if (Anchor.IsValid())
+    if (Mode == TEXT("linkage"))
     {
-        Object->SetObjectField(TEXT("anchor"), Anchor);
+        Object->SetStringField(TEXT("space_mode"), CharacterSpaceName(CharacterSpace.Mode));
+        Object->SetNumberField(TEXT("space_revision"), CharacterSpace.Revision);
+        Object->SetObjectField(TEXT("anchor"), MakeAnchorObject(CharacterSpace.Anchor));
     }
     return EncodeObject(Object);
-}
-
-TSharedRef<FJsonObject> FMtoUProtocol::MakeAnchorObject(const FTransform& Placement)
-{
-    const FTransform Rigid(Placement.GetRotation(), Placement.GetLocation());
-    const FRotator Rotation = Rigid.Rotator();
-    const TSharedRef<FJsonObject> Anchor = MakeShared<FJsonObject>();
-    Anchor->SetArrayField(TEXT("location_cm"), {
-        MakeShared<FJsonValueNumber>(Rigid.GetLocation().X),
-        MakeShared<FJsonValueNumber>(Rigid.GetLocation().Y),
-        MakeShared<FJsonValueNumber>(Rigid.GetLocation().Z)});
-    const TSharedRef<FJsonObject> Degrees = MakeShared<FJsonObject>();
-    Degrees->SetNumberField(TEXT("roll"), Rotation.Roll);
-    Degrees->SetNumberField(TEXT("pitch"), Rotation.Pitch);
-    Degrees->SetNumberField(TEXT("yaw"), Rotation.Yaw);
-    Anchor->SetObjectField(TEXT("rotation_deg"), Degrees);
-    return Anchor;
 }
 
 TArray<uint8> FMtoUProtocol::EncodeCameraTime(
@@ -2490,7 +2516,8 @@ bool FMtoUProtocol::MakeRetargetedFrameData(
     const TArray<FTransform>& TargetRefLocalPose,
     const TArray<int32>& BoneParents,
     FLiveLinkFrameDataStruct& OutFrameData,
-    FString& OutError)
+    FString& OutError,
+    EMtoUCharacterSpace Mode)
 {
     OutFrameData = FLiveLinkFrameDataStruct();
     OutError.Reset();
@@ -2608,9 +2635,12 @@ bool FMtoUProtocol::MakeRetargetedFrameData(
         // valid tiny axes to zero. Normalize axes before constructing rotation.
         FQuat Rotation(RotationMatrix);
         Rotation.Normalize();
-        const FTransform Transform(Rotation, TargetCurrentLocal.GetOrigin(), Scale);
+        // The world location comes from Maya. The target reference axes and
+        // scale still define the bone's basis and therefore its skinned children.
+        const FVector Translation = ParentIndex == INDEX_NONE && Mode == EMtoUCharacterSpace::LevelWorld
+            ? Frame.Transforms[Index].Translation : TargetCurrentLocal.GetOrigin();
         RetargetedFrame.Transforms.Add({
-            Transform.GetTranslation(), Transform.GetRotation(), Transform.GetScale3D()});
+            Translation, Rotation, Scale});
     }
     OutFrameData = MakeFrameData(RetargetedFrame, AcceptedCurveIndices);
     return true;

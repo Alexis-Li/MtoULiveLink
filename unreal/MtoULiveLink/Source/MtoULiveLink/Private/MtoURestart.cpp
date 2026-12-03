@@ -7,28 +7,61 @@
 #include "Misc/ScopeLock.h"
 #include "UObject/UObjectIterator.h"
 
-void FMtoULiveLinkSource::CaptureSubjectsOnGameThread()
+namespace
+{
+bool IsPlacedEditorActor(const AMtoULiveLinkActor* Actor)
+{
+    return IsValid(Actor) && !Actor->IsTemplate() && Actor->GetWorld()
+        && Actor->GetWorld()->WorldType == EWorldType::Editor;
+}
+}
+
+bool FMtoULiveLinkSource::CaptureSubjectsOnGameThread(FMtoUDiagnosticRecord& OutReason)
 {
     ProtectedSubjects.Reset();
+    const auto Refuse = [&OutReason](const TCHAR* Code, const TCHAR* Message, const FString& Detail = FString())
+    {
+        OutReason.Code = Code;
+        OutReason.RawMessage = Message;
+        OutReason.RawDetails = Detail;
+        return false;
+    };
     for (const TCHAR* Id : {FMtoUObjectIds::Character, FMtoUObjectIds::Secondary})
     {
+        const bool bPrimary = FCString::Strcmp(Id, FMtoUObjectIds::Character) == 0;
         const FMtoULinkagePairing* Pairing = LinkageSession.FindPairing(Id);
         AMtoULiveLinkActor* Actor = Pairing ? Pairing->Actor.Get() : nullptr;
-        if (!Pairing && FString(Id) == FMtoUObjectIds::Character)
+        if (bPrimary && Pairing && !IsPlacedEditorActor(Actor))
         {
-            int32 Count = 0;
+            return Refuse(TEXT("PAIRING_REQUIRED"),
+                TEXT("Pair a placed Binding actor with the primary Maya object before connecting."),
+                Pairing->BindingPath);
+        }
+        if (bPrimary && !Pairing)
+        {
+            TArray<FString> Names;
             for (TObjectIterator<AMtoULiveLinkActor> It; It; ++It)
             {
-                if (!It->HasAnyFlags(RF_ClassDefaultObject) && IsValid(*It)
-                    && It->GetWorld() && It->GetWorld()->WorldType == EWorldType::Editor)
+                if (IsPlacedEditorActor(*It))
                 {
                     Actor = *It;
-                    ++Count;
+                    Names.Add(Actor->GetPathName());
                 }
             }
-            if (Count != 1) { Actor = nullptr; }
+            if (Names.IsEmpty())
+            {
+                return Refuse(TEXT("NO_BINDING_ACTOR"),
+                    TEXT("Place an MtoU_LiveLink binding actor in the Editor world before connecting. PIE is not supported."));
+            }
+            if (Names.Num() > 1)
+            {
+                Names.Sort();
+                return Refuse(TEXT("MULTIPLE_BINDING_ACTORS"),
+                    TEXT("Pair the primary Maya object with its Binding actor when the Editor world contains several actors."),
+                    FString::Printf(TEXT("Found %d actors:\n%s"), Names.Num(), *FString::Join(Names, TEXT("\n"))));
+            }
         }
-        if (Actor)
+        if (IsPlacedEditorActor(Actor))
         {
             FProtectedSubject& Subject = ProtectedSubjects.AddDefaulted_GetRef();
             Subject.ObjectId = Id;
@@ -39,6 +72,7 @@ void FMtoULiveLinkSource::CaptureSubjectsOnGameThread()
             Subject.InstanceId = FGuid::NewGuid().ToString(EGuidFormats::Digits);
         }
     }
+    return true;
 }
 
 bool FMtoULiveLinkSource::ValidateSubjectsOnGameThread() const
@@ -47,7 +81,7 @@ bool FMtoULiveLinkSource::ValidateSubjectsOnGameThread() const
     {
         const AMtoULiveLinkActor* Actor = Subject.Actor.Get();
         const FMtoULinkagePairing* Pairing = LinkageSession.FindPairing(Subject.ObjectId);
-        if (!Actor || !Subject.World.IsValid() || Actor->GetWorld() != Subject.World.Get()
+        if (!IsPlacedEditorActor(Actor) || !Subject.World.IsValid() || Actor->GetWorld() != Subject.World.Get()
             || TWeakObjectPtr<UMtoULiveLinkBinding>(Actor->GetBinding()) != Subject.Binding
             || (Pairing ? Pairing->Generation : FString()) != Subject.PairingGeneration
             || (Pairing && Pairing->Actor.Get() != Actor))
