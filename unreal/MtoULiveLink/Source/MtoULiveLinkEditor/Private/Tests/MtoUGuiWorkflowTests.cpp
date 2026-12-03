@@ -1388,10 +1388,10 @@ private:
                     continue;
                 }
                 const FTransform Pose = Display->GetSocketTransform(Bone, RTS_World);
-                const FTransform Driver = Primary.GetSocketTransform(Bone, RTS_World);
-                MaxWorld = FMath::Max(MaxWorld, FVector::Distance(Pose.GetLocation(), Driver.GetLocation()));
+                const FTransform PrimaryPose = Primary.GetSocketTransform(Bone, RTS_World);
+                MaxWorld = FMath::Max(MaxWorld, FVector::Distance(Pose.GetLocation(), PrimaryPose.GetLocation()));
                 MaxDegrees = FMath::Max(MaxDegrees,
-                    FMath::RadiansToDegrees(Pose.GetRotation().AngularDistance(Driver.GetRotation())));
+                    FMath::RadiansToDegrees(Pose.GetRotation().AngularDistance(PrimaryPose.GetRotation())));
                 auto BoneRow = MakeShared<FJsonObject>();
                 BoneRow->SetStringField(TEXT("world_transform"), Pose.ToHumanReadableString());
                 Bones->SetObjectField(Joint.Key, BoneRow);
