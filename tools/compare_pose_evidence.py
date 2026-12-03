@@ -4,14 +4,23 @@
 """Compare paired AC-03 exports from the old and replacement display paths."""
 
 import argparse
+import hashlib
 import json
 import math
+import struct
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "maya/MtoULiveLink/scripts"))
+from mtou_livelink import pose_wire
 
 
 POSITION_CM = 0.01
 ROTATION_DEGREES = 0.05
 MORPH_WEIGHT = 0.0001
+# The archived run saved derived bind-local values. Normalizing Maya's
+# homogeneous-column residue before conversion can move their last few bits.
+LEGACY_BIND_ROUNDOFF = 1e-12
 UE_RECORDS = {"ue-run.json", "ue-cache.json"}
 MAYA_RECORDS = {"maya-command.json", "maya-driver-fixture.json", "maya-final.json",
                 "maya-result.json", "maya-cache.json"}
@@ -93,6 +102,34 @@ def compare_component(old, new, maxima, context):
     maxima["morph_rows"] += len(old["morphs"])
 
 
+def binary_pose(directory, record, kind, context):
+    filename = record["file"]
+    require(Path(filename).name == filename and filename.endswith(".m2up"), context,
+            "binary pose filename is invalid")
+    payload = (directory / filename).read_bytes()
+    require(len(payload) == record["payload_bytes"]
+            and hashlib.sha256(payload).hexdigest() == record["payload_sha256"], context,
+            "saved binary payload size or digest differs")
+    pose = pose_wire.decode_pose_payload(payload)
+    require(pose.kind == kind and len(pose.objects) == len(record["objects"])
+            and pose.metadata == record["metadata"], context, "binary pose metadata differs")
+    for field in ("kind", "session_id", "set_revision", "space_revision", "maya_frame", "scene_fps"):
+        require(getattr(pose, field) == record[field], context, f"binary pose {field} differs")
+    for row, saved in zip(pose.objects, record["objects"]):
+        matrices, curves = pose_wire.pose_values(row)
+        require((row.slot, row.snapshot_revision, list(map(list, matrices)), list(curves)) == (
+            saved["slot"], saved["snapshot_revision"], saved["world_matrices"], saved["curves"]),
+                context, "binary pose object data differs")
+    records_offset = 40 + struct.unpack_from("<I", payload, 20)[0]
+    digest = hashlib.sha256(payload[8:20] + payload[records_offset:]).hexdigest()
+    require(digest == record["content_sha256"], context, "binary pose content identity differs")
+    return pose
+
+
+def float32(values):
+    return [struct.unpack("<f", struct.pack("<f", value))[0] for value in values]
+
+
 def cache_sources(directory, names):
     prefix = "ue-cache-source-"
     cache_names = {name for name in names if name.startswith(prefix)}
@@ -117,10 +154,24 @@ def cache_sources(directory, names):
     for index in indices:
         sample = samples[str(index)]
         name = f"{prefix}{first + index}.json"
-        require(sample["index"] == index and sample["type"] == "cache_frame"
-                and sample["transforms"] and isinstance(sample["curves"], list),
-                name, "cache source sample is malformed")
-        result[name] = (first + index, count, begin["fps"], sample["transforms"], sample["curves"])
+        if "kind" in sample:
+            pose = binary_pose(directory, sample, pose_wire.CACHE, name)
+            require(pose.metadata == {"upload_id": begin["upload_id"], "index": index}
+                    and (pose.maya_frame, pose.scene_fps) == (first + index, begin["fps"])
+                    and len(pose.objects) == 1 and pose.objects[0].slot == 0
+                    and pose.objects[0].snapshot_revision == begin["revision"]
+                    and sizes[index] == sample["payload_bytes"], name, "cache pose disagrees with upload")
+            row, = sample["objects"]
+            require(len(sample["legacy_local"]) == len(row["world_matrices"]), name,
+                    "archived pose projection is incomplete")
+            matrices, transforms, curves = row["world_matrices"], sample["legacy_local"], row["curves"]
+        else:
+            require(sample["index"] == index and sample["type"] == "cache_frame"
+                    and sample["transforms"] and isinstance(sample["curves"], list),
+                    name, "archived cache source sample is malformed")
+            matrices, transforms, curves = None, sample["transforms"], sample["curves"]
+        result[name] = {"time": (first + index, count, begin["fps"]), "matrices": matrices,
+                        "transforms": transforms, "curves": curves}
     return result
 
 
@@ -146,7 +197,8 @@ def compare_runs(reference, candidate):
     maxima = dict(component_cm=0.0, world_cm=0.0, component_degrees=0.0,
                   world_degrees=0.0, scale=0.0, morph=0.0,
                   scale_sign_differences=0, zeroed_scale_axes=0,
-                  required_bone_rows=0, all_bone_rows=0, morph_rows=0, display_samples=0)
+                  required_bone_rows=0, all_bone_rows=0, morph_rows=0, display_samples=0,
+                  cache_raw_matrix_samples=0, cache_legacy_projection_samples=0)
     for name in sorted(old_names):
         old, new = load(reference / name), load(candidate / name)
         require(old["frame"] == new["frame"], name, "display time differs")
@@ -159,15 +211,30 @@ def compare_runs(reference, candidate):
         require(old["objects"] and old["objects"].keys() == new["objects"].keys(), name,
                 "display object set differs")
         if name in old_cache:
-            require(old_cache[name] == new_cache[name], name, "cache source input differs")
+            cached_old, cached_new = old_cache[name], new_cache[name]
+            require(cached_old["time"] == cached_new["time"], name, "cache source time differs")
+            if cached_old["matrices"] is not None and cached_new["matrices"] is not None:
+                require(cached_old["matrices"] == cached_new["matrices"], name, "cache source matrix differs")
+                maxima["cache_raw_matrix_samples"] += 1
+            else:
+                require(cached_old["transforms"] == cached_new["transforms"], name,
+                        "cache source archived transform differs")
+                maxima["cache_legacy_projection_samples"] += 1
+            old_curves, new_curves = cached_old["curves"], cached_new["curves"]
+            if (cached_old["matrices"] is None) != (cached_new["matrices"] is None):
+                old_curves, new_curves = float32(old_curves), float32(new_curves)
+            require(old_curves == new_curves, name, "cache source curves differ")
             require(old["objects"].keys() == {"character"}, name, "cache display object set differs")
             for row in (old, new):
-                require((row["frame"], row["cache_frame_count"]) == old_cache[name][:2]
+                require((row["frame"], row["cache_frame_count"]) == cached_old["time"][:2]
                         and row["cache_source_frame"] == row["frame"],
                         name, "cache displayed time or installed count disagrees with its source")
         else:
             maya_name = name.replace("ue-", "maya-", 1).replace("world-moved-", "world-", 1)
-            compare_sources(load(reference / maya_name), load(candidate / maya_name), old["objects"], name)
+            before, after = load(reference / maya_name), load(candidate / maya_name)
+            compare_sources(before, after, old["objects"], name)
+            check_source_wire(reference, before, name)
+            check_source_wire(candidate, after, name)
         for key, before in old["objects"].items():
             after = new["objects"][key]
             label = f"{name}/{key}"
@@ -182,6 +249,27 @@ def compare_runs(reference, candidate):
     return maxima
 
 
+def check_source_wire(directory, source, context):
+    wire = source.get("wire", {})
+    for key, kind in (("frame", pose_wire.REALTIME), ("group", pose_wire.LINKAGE)):
+        record = wire.get(key, {})
+        if "kind" not in record:
+            continue
+        pose = binary_pose(directory, record, kind, context)
+        if kind == pose_wire.REALTIME and "realtime_pose" in source:
+            requested, delivered = source["realtime_pose"], source["realtime_delivery"]
+            require(requested["sha256"] == delivered["sha256"] == record["content_sha256"]
+                    and delivered["payload_sha256"] == record["payload_sha256"]
+                    and source["frame"] == requested["frame"]
+                    and (requested["reuse"] or requested["frame"] == pose.maya_frame)
+                    and delivered["sent"] == requested["sent_before"] + (not requested["reuse"]),
+                    context, "realtime request and delivery disagree")
+            for row, obj in zip(record["objects"], source["objects"].values(), strict=True):
+                require((row["world_matrices"], row["curves"]) == (
+                    obj["world_matrices"], obj["sampled_curves_f32"]),
+                        context, "realtime payload differs from the evaluated Maya source")
+
+
 def compare_sources(old, new, displayed_objects, context):
     require((old["frame"], old["fps"], old["objects"].keys()) ==
             (new["frame"], new["fps"], new["objects"].keys()),
@@ -189,13 +277,35 @@ def compare_sources(old, new, displayed_objects, context):
     require(old["objects"].keys() == displayed_objects.keys(), context,
             "display object set differs from the source")
     for key, source in old["objects"].items():
-        bind = source["legacy_bind_local"]
-        require(len(bind) == len(source["bones"]) and bind
-                and all(len(row) == 10 and all(map(math.isfinite, row)) for row in bind),
-                context, f"source legacy_bind_local is incomplete or invalid for {key}")
-        for field in ("root", "mesh_paths", "bones", "world_matrices", "legacy_bind_local",
-                      "curve_names", "curves"):
-            require(source[field] == new["objects"][key][field], context,
+        candidate = new["objects"][key]
+        for obj in (source, candidate):
+            for field, width in (("legacy_bind_local", 10), ("world_matrices", 16)):
+                values = obj[field]
+                require(len(values) == len(obj["bones"]) and values
+                        and all(len(row) == width and all(map(math.isfinite, row)) for row in values),
+                        context, f"source {field} is incomplete or invalid for {key}")
+            if "bind_world_inputs" in obj:
+                inputs = obj["bind_world_inputs"]
+                require(len(inputs) == len(obj["bones"]) and all(
+                    world is not None and all(len(matrix) == 16 and all(map(math.isfinite, matrix))
+                                              for matrix in (world, parent) if matrix is not None)
+                    for world, parent in inputs), context, f"raw bind matrices are invalid for {key}")
+                require(obj["sampled_curves_f32"] == float32(obj["curves"]), context,
+                        f"native and original curve values differ for {key}")
+        raw_bind_before = "bind_world_inputs" in source
+        raw_bind_after = "bind_world_inputs" in candidate
+        if raw_bind_before and raw_bind_after:
+            require(source["bind_world_inputs"] == candidate["bind_world_inputs"], context,
+                    f"source raw bind matrices differ for {key}")
+        old_bind, new_bind = source["legacy_bind_local"], candidate["legacy_bind_local"]
+        bind_matches = old_bind == new_bind
+        if raw_bind_before != raw_bind_after:
+            bind_matches = all(abs(left - right) <= LEGACY_BIND_ROUNDOFF
+                               for before, after in zip(old_bind, new_bind, strict=True)
+                               for left, right in zip(before, after))
+        require(bind_matches, context, f"source legacy_bind_local differs for {key}")
+        for field in ("root", "mesh_paths", "bones", "world_matrices", "curve_names", "curves"):
+            require(source[field] == candidate[field], context,
                     f"source {field} differs for {key}")
 
 

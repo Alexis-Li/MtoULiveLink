@@ -4,19 +4,20 @@
 Run with Maya's mayapy; --fixture and --result are supplied by the Unreal
 Automation test. Uses a disposable skinned scene, real controller, sender,
 cache files and transport. No production scene or preferences are saved.
+Set MTOU_MAYA_SCRIPTS to the packaged scripts directory when testing a release.
 """
 import argparse
 import hashlib
 import importlib.util
 import json
-import pathlib
+import os
 import socket
 import sys
 import time
 import traceback
 from pathlib import Path
 
-SCRIPTS = pathlib.Path(__file__).resolve().parents[1] / "scripts"
+SCRIPTS = Path(os.environ.get("MTOU_MAYA_SCRIPTS", Path(__file__).resolve().parents[1] / "scripts")).resolve()
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
@@ -44,7 +45,7 @@ def main():
     try:
         import maya.cmds as cmds
         fixture = json.loads(Path(args.fixture).read_text(encoding="utf-8-sig"))
-        script = Path(__file__).resolve().parents[1] / "scripts" / "MtoULiveLink.py"
+        script = SCRIPTS / "MtoULiveLink.py"
         spec = importlib.util.spec_from_file_location("MtoUReconnectHost", str(script))
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)

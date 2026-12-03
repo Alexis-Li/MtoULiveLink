@@ -83,9 +83,12 @@ def verify(args):
     fixture = read_json(original)
     if not isinstance(fixture.get("reconnect"), dict):
         raise ValueError("The fixture must contain the reconnect workflow settings")
+    scripts = Path(fixture.get("maya", {}).get("scripts") or "")
+    if (not scripts.is_absolute() or not (scripts / "MtoULiveLink.py").is_file()
+            or not any(binary.is_file() for binary in (scripts / "mtou_livelink").glob("_maya_pose*.pyd"))):
+        raise ValueError("maya.scripts must point to the packaged Maya scripts directory with _maya_pose")
     fixture["evidence"] = evidence.as_posix()
     fixture["maya"]["driver"] = (REPO / "maya/MtoULiveLink/tests/maya_gui_linkage_driver.py").as_posix()
-    fixture["maya"]["scripts"] = (REPO / "maya/MtoULiveLink/scripts").as_posix()
     fixture_path.write_text(json.dumps(fixture, indent=2), encoding="utf-8")
 
     processes = []

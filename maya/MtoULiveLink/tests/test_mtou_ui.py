@@ -21,11 +21,12 @@ SCRIPTS = pathlib.Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-from character_space_fixture import linkage_space
+from character_space_fixture import level_world, linkage_space
+from pose_fixture import outgoing_type, recv_outgoing, sample, world_matrix
+from mtou_livelink import pose_wire
 from mtou_livelink import cache as mtou_cache  # noqa: E402
 from mtou_livelink import config as mtou_config  # noqa: E402
 from mtou_livelink import controller as mtou_controller
-from mtou_livelink import diagnostics as mtou_diagnostics  # noqa: E402
 from mtou_livelink import diagnostics as mtou_diagnostics  # noqa: E402
 from mtou_livelink import linkage as mtou_linkage  # noqa: E402
 from mtou_livelink import mayaapi as mtou_mayaapi  # noqa: E402
@@ -136,11 +137,10 @@ class FakeLinkageHost(object):
         self.applied.append((time_payload, camera, gate))
         return ({"maya_frame": time_payload["display_frame"],
                  "ue_display_frame": time_payload["display_frame"]},
-                {"world_matrix": [1.0]})
+                {"world_matrix": [1.0]}, 24.0)
 
     def sample_group(self, object_ids):
-        return [{"object_id": object_ids[0],
-                 "transforms": [[0.0] * 10], "curves": [0.25]}]
+        return (pose_wire.PoseObject.from_sample(0, sample(1, (world_matrix(),), (0.25,))),)
 
 
 class FakeStreamingSession(object):
@@ -180,6 +180,9 @@ class FakeStreamingSession(object):
         self.messages.append(message)
         return True
 
+    def submit_linkage_pose(self, packet):
+        self.messages.append(pose_wire.decode_pose_payload(packet[8:]))
+
     def _resume(self):
         self.resumed += 1
 
@@ -204,9 +207,8 @@ class FakeStreamingSession(object):
 class FakeCharacterScene(object):
     """One sampleable character scene."""
 
-    def sample(self):
-        return types.SimpleNamespace(
-            transforms=((0.0,) * 10,), curves=(0.0,))
+    def sample_world(self, previous=None, timings=None):
+        return sample(1, (world_matrix(),), (0.0,))
 
     def close(self):
         self.closed = True
@@ -571,7 +573,7 @@ class LinkageOperationTests(unittest.TestCase):
         self.assertEqual(1, len(self.timers))
         self.assertLessEqual(self.timers[0][0], 1.0 / 60.0)
         modes = [message for message in self.session.messages
-                 if message["type"] == "mode"]
+                 if outgoing_type(message) == "mode"]
         self.assertEqual(1, len(modes))
         self.assertEqual("linkage", modes[0]["mode"])
         self.assertEqual("unreal", modes[0]["control"])
@@ -592,10 +594,10 @@ class LinkageOperationTests(unittest.TestCase):
         self.run_timer()
 
         groups = [message for message in self.session.messages
-                  if message["type"] == "group"]
+                  if outgoing_type(message) == "linkage_pose"]
         self.assertEqual(1, len(groups))
-        self.assertEqual("seq@10+0/cam#c1", groups[0]["eval_id"])
-        self.assertEqual(1, groups[0]["sample_serial"])
+        self.assertEqual("seq@10+0/cam#c1", groups[0].metadata["eval_id"])
+        self.assertEqual(1, groups[0].metadata["sample_serial"])
         self.assertEqual(1, len(self.host.applied))
         status = self.controller.linkage_status()
         self.assertEqual(1, status["issued"])
@@ -916,8 +918,7 @@ class LinkageOperationTests(unittest.TestCase):
         sender.setblocking(False)
         peer.settimeout(2.0)
         scene = self.controller._scene
-        scene.sample = mock.Mock(return_value=types.SimpleNamespace(
-            revision=None, transforms=((0.0,) * 10,), curves=(0.0,)))
+        scene.sample_world = mock.Mock(wraps=scene.sample_world)
         session = mtou_session.StreamingSession(
             scene, 24.0, lambda event: self.controller._on_streaming_session_event(
                 session, event),
@@ -926,10 +927,16 @@ class LinkageOperationTests(unittest.TestCase):
         worker = mtou_session.SenderWorker(None, on_reply=session._route_reply)
         worker._socket = sender
         worker._hello_reply = {"session_id": 7}
+        worker._peer_capabilities = frozenset(("linkage",))
         worker._set_status("ready", "Connected")
         session._worker = worker
         session._worker_started = True
         session._phase = "ready"
+        session._revision = 1
+        session._timeline = mock.Mock(sample_time=lambda: (1.0, 24.0))
+        space = level_world()
+        worker._space = mtou_protocol.character_space(space["mode"], space["space_revision"],
+                                                     space["anchor"])
         self.controller._session = session
 
         received_replies = []
@@ -959,8 +966,8 @@ class LinkageOperationTests(unittest.TestCase):
             self.assertEqual(2, mtou_protocol.recv_message(peer)["mode_revision"])
             self.enter_linkage()
             while True:
-                packet = mtou_protocol.recv_message(peer)
-                if packet["type"] == "mode":
+                packet = recv_outgoing(peer)
+                if outgoing_type(packet) == "mode":
                     self.assertEqual(3, packet["mode_revision"])
                     break
             old = self.controller._linkage
@@ -971,7 +978,7 @@ class LinkageOperationTests(unittest.TestCase):
             def receive_refusal():
                 while True:
                     message = mtou_protocol.recv_message(peer)
-                    if message["type"] == "mode":
+                    if outgoing_type(message) == "mode":
                         break
                 if message.get("transition") == "failed":
                     peer.sendall(mtou_protocol.encode_message(
@@ -1005,7 +1012,7 @@ class LinkageOperationTests(unittest.TestCase):
         self.assertEqual(2, self.host.captured)
         self.assertEqual(2, len(self.host.restored))
         self.assertEqual(mtou_config.REALTIME_MODE, session.time_control.state)
-        self.assertEqual(1, scene.sample.call_count)
+        self.assertEqual(1, scene.sample_world.call_count)
         self.assertEqual(old.recovery_records(),
                          self.controller.linkage_status()["recovery_records"])
         diagnostic = self.controller._last_diagnostic
@@ -1144,8 +1151,8 @@ class LinkageOperationTests(unittest.TestCase):
         self.assertEqual(1, self.controller._linkage.pending_count())
         self.run_timer()
         groups = [message for message in self.session.messages
-                  if message["type"] == "group"]
-        self.assertEqual("seq@10+0/cam#c1", groups[-1]["eval_id"])
+                  if outgoing_type(message) == "linkage_pose"]
+        self.assertEqual("seq@10+0/cam#c1", groups[-1].metadata["eval_id"])
 
     def test_runtime_reply_reports_a_real_refusal(self):
         self.enter_linkage()
@@ -1174,7 +1181,7 @@ class LinkageOperationTests(unittest.TestCase):
         self.assertEqual(mtou_config.REALTIME_MODE, self.controller._mode)
         self.assertEqual(1, len(self.removed_callbacks))
         left = [message for message in self.session.messages
-                if message["type"] == "leave_linkage"]
+                if outgoing_type(message) == "leave_linkage"]
         self.assertEqual(1, len(left))
         self.assertEqual("realtime", left[0]["target"])
         self.assertEqual(2, left[0]["mode_revision"])
@@ -1186,7 +1193,7 @@ class LinkageOperationTests(unittest.TestCase):
             self.controller.leave_linkage("end")
 
         left = [message for message in self.session.messages
-                if message["type"] == "leave_linkage"]
+                if outgoing_type(message) == "leave_linkage"]
         self.assertEqual("end", left[-1]["target"])
         self.assertEqual(1, self.session.resumed)
         self.assertEqual(mtou_config.REALTIME_MODE, self.controller._mode)

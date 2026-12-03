@@ -3,16 +3,20 @@
 # Licensed under the GPL with additional terms; see NOTICE.
 """Maya character scene capture, bind pose and evaluated sampling."""
 
+import importlib
 import math
 import re
+import sys
+import threading
+from collections import Counter
+from dataclasses import dataclass
 from time import perf_counter
 
 from . import mayaapi
 from .config import BIND_MATRIX_TOLERANCE, CURVE_VALUE_TOLERANCE
 from .diagnostics import DIAGNOSTICS, make_diagnostic
+from .install import SAMPLER_ABI
 from .mayaapi import cmds, om, oma
-from .protocol import validate_pose_values
-from .space import convert_transform
 
 
 def normalize_name(path):
@@ -66,7 +70,31 @@ def duplicate_bone_diagnostic(error):
 
 def require_maya():
     if cmds is None or om is None:
-        raise RuntimeError("MtoU_LiveLink must be run inside Maya 2022.4")
+        raise RuntimeError("MtoU_LiveLink must be run inside Maya 2024 on Windows (64-bit)")
+    if threading.current_thread() is not threading.main_thread():
+        raise RuntimeError("Maya scene capture must run on Maya\x27s main thread.")
+
+
+def _require_sampling_thread():
+    if threading.current_thread() is not threading.main_thread():
+        raise RuntimeError("Maya scene sampling must run on Maya's main thread.")
+
+
+def _native_sampler():
+    _require_sampling_thread()
+    try:
+        native = importlib.import_module(__package__ + "._maya_pose")
+    except ImportError as exc:
+        raise CharacterSceneError(
+            "ROLE_SETUP_FAILED",
+            "The Maya 2024 Win64 sampler could not load. Reinstall the complete Maya package.",
+            details=str(exc)) from exc
+    if native.ABI_VERSION != SAMPLER_ABI:
+        raise CharacterSceneError(
+            "ROLE_SETUP_FAILED",
+            "The Maya sampler version differs from the package. "
+            "Reinstall the complete Maya package.")
+    return native
 
 
 def dag_path(path):
@@ -172,6 +200,11 @@ def top_level(path):
     return "|" + parts[0] if parts else path
 
 
+def outfit_enum_entries(definition):
+    entries = definition.split(":") if definition else []
+    return entries if any(re.match(r"(?i)^clothes", entry) for entry in entries) else []
+
+
 def enum_attributes(node):
     candidates = []
     for attribute in cmds.listAttr(node, userDefined=True) or []:
@@ -179,8 +212,8 @@ def enum_attributes(node):
         if cmds.getAttr(plug, type=True) != "enum":
             continue
         definitions = cmds.attributeQuery(attribute, node=node, listEnum=True) or []
-        entries = definitions[0].split(":") if definitions else []
-        if any(re.match(r"(?i)^clothes", entry or "") for entry in entries):
+        entries = outfit_enum_entries(definitions[0] if definitions else "")
+        if entries:
             candidates.append({"attribute": attribute, "entries": entries, "plug": plug})
     return candidates
 
@@ -211,49 +244,26 @@ def effective_mesh_transform(geometry):
     if not paths:
         return None
     path = paths[0]
-    if cmds.nodeType(path) == "mesh":
-        shape = path
-        parents = cmds.listRelatives(shape, parent=True, fullPath=True) or []
-        if not parents:
-            return None
-        transform = parents[0]
-    else:
-        transform = path
-        shapes = cmds.listRelatives(transform, shapes=True, noIntermediate=True,
-                                    fullPath=True, type="mesh") or []
-        if not shapes:
-            return None
-        return transform if any(effective_mesh_transform(shape) for shape in shapes) else None
-    if cmds.getAttr(shape + ".intermediateObject"):
-        return None
-    current = shape
-    while current:
-        if cmds.attributeQuery("visibility", node=current, exists=True) \
-                and not cmds.getAttr(current + ".visibility"):
-            return None
-        if cmds.attributeQuery("lodVisibility", node=current, exists=True) \
-                and not cmds.getAttr(current + ".lodVisibility"):
-            return None
-        if cmds.attributeQuery("overrideEnabled", node=current, exists=True) \
-                and cmds.getAttr(current + ".overrideEnabled"):
-            if cmds.attributeQuery("overrideVisibility", node=current, exists=True) \
-                    and not cmds.getAttr(current + ".overrideVisibility"):
-                return None
-        parents = cmds.listRelatives(current, parent=True, fullPath=True) or []
-        current = parents[0] if parents else None
-    return transform
+    if cmds.nodeType(path) != "mesh":
+        shapes = cmds.listRelatives(path, shapes=True, fullPath=True, type="mesh") or []
+        return path if visible_mesh_shapes(shapes) else None
+    return path.rsplit("|", 1)[0] if visible_mesh_shapes([path]) else None
 
 
 def skinned_mesh_candidates(bone_paths):
-    """All skin outputs, including hidden outfits, for evaluated visibility checks."""
+    """Find the exact skin output shapes, including hidden paths and instances."""
     skin_clusters = set()
     for path in bone_paths:
         skin_clusters.update(cmds.listConnections(path, type="skinCluster") or [])
-    geometries = set()
+    shapes = set()
     for skin_cluster in sorted(skin_clusters):
-        for geometry in cmds.skinCluster(skin_cluster, query=True, geometry=True) or []:
-            geometries.update(cmds.ls(geometry, long=True) or [])
-    return sorted(geometries)
+        selection = om.MSelectionList()
+        selection.add(skin_cluster)
+        function = oma.MFnSkinCluster(selection.getDependNode(0))
+        for output in function.getOutputGeometry():
+            if output.hasFn(om.MFn.kMesh):
+                shapes.update(path.fullPathName() for path in om.MDagPath.getAllPathsTo(output))
+    return sorted(shapes)
 
 
 def visible_skinned_meshes(bone_paths):
@@ -261,22 +271,19 @@ def visible_skinned_meshes(bone_paths):
 
 
 def mesh_transforms(shapes):
-    return sorted(set(parent for shape in shapes for parent in
-                      (cmds.listRelatives(shape, parent=True, fullPath=True) or [])))
+    return sorted({shape.rsplit("|", 1)[0] for shape in shapes})
 
 
 def visible_mesh_shapes(candidates):
-    """Keep skin output shape identity, including multi-shape transforms."""
-    visible = set()
-    for path in candidates:
-        shapes = ([path] if cmds.nodeType(path) == "mesh" else cmds.listRelatives(
-            path, shapes=True, noIntermediate=True, fullPath=True, type="mesh") or [])
-        visible.update(shape for shape in shapes if effective_mesh_transform(shape))
-    return sorted(visible)
+    """Keep every visible instance path, including multi-shape transforms."""
+    paths = tuple(candidates)
+    native = _native_sampler()
+    mask = native.visible_mask(native.bind_visibility(paths))
+    return [path for path, visible in zip(paths, mask) if visible]
 
 
 def mesh_identities(mesh_paths):
-    return tuple(sorted(set(cmds.ls(path, uuid=True)[0] for path in mesh_paths)))
+    return tuple(sorted({cmds.ls(path, uuid=True)[0] for path in mesh_paths}))
 
 
 def mesh_label(mesh_paths):
@@ -333,11 +340,36 @@ class BindMatrixCandidate(object):
         self.influence_count = int(influence_count)
 
 
-def matrix_inverse(matrix, bone_path, source):
+_AFFINE_COLUMN = (3, 7, 11, 15)
+_AFFINE_VALUES = (0.0, 0.0, 0.0, 1.0)
+# Both dagPose and bindPreMatrix can store Maya's previous inverse calculation.
+# A small double-precision allowance covers that stored homogeneous-column noise.
+_BIND_AFFINE_ROUNDOFF = 64 * sys.float_info.epsilon
+
+
+def _with_affine_column(matrix):
+    values = list(matrix)
+    for index, value in zip(_AFFINE_COLUMN, _AFFINE_VALUES):
+        values[index] = value
+    return om.MMatrix(values)
+
+
+def _stored_bind_matrix(matrix, bone_path, source):
     if not matrix_is_finite(matrix):
         raise BindPoseError(
             "bone {0} has non-finite bind matrix from {1}".format(
                 bone_path, source))
+    column = tuple(matrix[index] for index in _AFFINE_COLUMN)
+    if column == _AFFINE_VALUES:
+        return matrix
+    if any(abs(value - expected) > _BIND_AFFINE_ROUNDOFF
+           for value, expected in zip(column, _AFFINE_VALUES)):
+        raise BindPoseError(
+            "bone {0} has non-affine bind matrix from {1}".format(bone_path, source))
+    return _with_affine_column(matrix)
+
+
+def matrix_inverse(matrix, bone_path, source):
     determinant = float(matrix.det4x4())
     if not math.isfinite(determinant) or determinant == 0.0:
         raise BindPoseError(
@@ -348,7 +380,9 @@ def matrix_inverse(matrix, bone_path, source):
         raise BindPoseError(
             "bone {0} has non-finite inverse bind matrix from {1}".format(
                 bone_path, source))
-    return inverse
+    # The inverse of an affine input is affine. Maya's general inverse may
+    # leave numerical residue in its homogeneous column.
+    return _with_affine_column(inverse)
 
 
 def highest_priority_bind_candidates(records):
@@ -390,18 +424,18 @@ def bind_world_candidates(subject):
                 continue
             logical_index = function.indexForInfluenceObject(influence)
             plug = "{0}.bindPreMatrix[{1}]".format(skin_cluster, logical_index)
+            pre_bind = _stored_bind_matrix(matrix_attr(plug), path, plug)
             candidates[path].append(BindMatrixCandidate(
                 BindMatrixCandidate.SKIN_CLUSTER,
                 plug,
-                matrix_inverse(matrix_attr(plug), path, plug),
+                matrix_inverse(pre_bind, path, plug),
                 influence_count=len(influences)))
 
     for bone in subject["bones"]:
         if cmds.nodeType(bone["path"]) != "joint":
             # Structural transforms have no joint bindPose/dagPose; when they
             # are not skin influences they fall back to the capture-time
-            # local re-anchored to the parent bind frame in
-            # _capture_bind_local_transforms.
+            # matrix pair.
             continue
         plug = bone["path"] + ".bindPose"
         for pose_plug in cmds.listConnections(
@@ -410,56 +444,49 @@ def bind_world_candidates(subject):
             if cmds.nodeType(pose) == "dagPose" and cmds.getAttr(pose + ".bindPose"):
                 # The joint-connected dagPose is the pose Go to Bind Pose
                 # restores and the most likely Skeletal Mesh export pose.
-                matrix = matrix_attr(pose_plug)
+                matrix = _stored_bind_matrix(matrix_attr(pose_plug), bone["path"], pose_plug)
                 matrix_inverse(matrix, bone["path"], pose_plug)
                 candidates[bone["path"]].append(BindMatrixCandidate(
                     BindMatrixCandidate.DAG_POSE, pose_plug, matrix))
     return candidates
 
 
-def _capture_bind_local_transforms(subject, previous_fallbacks):
+def _capture_bind_world_inputs(subject, previous_fallbacks):
     candidates = bind_world_candidates(subject)
     bones = subject["bones"]
-    bind_world = []
-    bind_world_inverse = []
-    bind_local = []
+    bone_ids = subject["bone_ids"]
+    identity_keys = [(node, bone_ids[bone["parent"]] if bone["parent"] >= 0 else None)
+                     for node, bone in zip(bone_ids, bones)]
+    key_counts = Counter(identity_keys)
+    instance_paths = []
+    bind_inputs = []
     fallbacks = {}
     conflicts = 0
-    for bone in bones:
+    for i, bone in enumerate(bones):
         parent = bone["parent"]
+        instance = (instance_paths[parent] if parent >= 0 else ()) + (bone_ids[i],)
+        instance_paths.append(instance)
         records = candidates[bone["path"]]
         if records:
-            # Skin clusters can legitimately disagree when outfits were bound
-            # at different poses; the joint-connected dagPose wins, otherwise
-            # the skin cluster with the most influences. Equally ranked
-            # candidates must agree so node naming cannot choose the pose.
             matrix, conflict = select_bind_world_candidate(bone["path"], records)
             conflicts += int(conflict)
-            local = matrix * bind_world_inverse[parent] if parent >= 0 else matrix
+            bind_inputs.append((tuple(matrix), None))
         else:
-            # With no stored bind data, the capture-time local is the bind
-            # input. Keep it for the same Maya node and parent across refreshes.
-            node = om.MFnDependencyNode(bone["dag_path"].node()).uuid().asString()
-            parent_node = None
-            if parent >= 0:
-                parent_node = om.MFnDependencyNode(
-                    bones[parent]["dag_path"].node()).uuid().asString()
-            key = (node, parent_node)
-            local = previous_fallbacks.get(key)
-            if local is None:
-                local = bone["dag_path"].inclusiveMatrix()
-                if parent >= 0:
-                    parent_inverse = matrix_inverse(
-                        bones[parent]["dag_path"].inclusiveMatrix(), bone["path"],
-                        "capture-time parent matrix")
-                    local = local * parent_inverse
-            fallbacks[key] = local
-            matrix = local * bind_world[parent] if parent >= 0 else local
-        bind_world.append(matrix)
-        bind_world_inverse.append(
-            matrix_inverse(matrix, bone["path"], "resolved bind world matrix"))
-        bind_local.append(sample_matrix(local))
-    return bind_local, conflicts, fallbacks
+            # Keep both raw inputs across outfit and layout refreshes for the
+            # same Maya nodes. A later evaluated pose cannot become the bind.
+            key = identity_keys[i]
+            prior_instances = previous_fallbacks.get(key, {})
+            pair = prior_instances.get(instance)
+            if pair is None and key_counts[key] == 1 and len(prior_instances) == 1:
+                # A sole path keeps its first binding sample when an ancestor moves.
+                pair = next(iter(prior_instances.values()))
+            if pair is None:
+                parent_world = (bones[parent]["dag_path"].inclusiveMatrix()
+                                if parent >= 0 else om.MMatrix())
+                pair = (tuple(bone["dag_path"].inclusiveMatrix()), tuple(parent_world))
+            fallbacks.setdefault(key, {})[instance] = pair
+            bind_inputs.append(pair)
+    return bind_inputs, conflicts, fallbacks
 
 
 def discover_curve_plugs(bone_paths, visible_meshes=None, previous_curves=()):
@@ -500,17 +527,6 @@ def discover_curve_plugs(bone_paths, visible_meshes=None, previous_curves=()):
     return list(by_name.values())
 
 
-def cache_curve_handles(curves):
-    """Resolve each blendShape attribute once for this captured subject."""
-    for curve in curves:
-        handles = []
-        for plug in curve["plugs"]:
-            selection = om.MSelectionList()
-            selection.add(plug)
-            handles.append(selection.getPlug(0))
-        curve["handles"] = tuple(handles)
-
-
 def capture_subject(root=None, bind_fallbacks=None, previous_curves=()):
     require_maya()
     root = root or selected_root()
@@ -523,66 +539,22 @@ def capture_subject(root=None, bind_fallbacks=None, previous_curves=()):
     if not mesh_paths:
         raise ValueError("NO_VISIBLE_SKINNED_MESH")
     subject = {"root": root, "bones": bones,
+               "bone_ids": tuple(om.MFnDependencyNode(bone["dag_path"].node()).uuid().asString()
+                                 for bone in bones),
                "meshes": mesh_paths,
                "mesh_shapes": shapes,
                "curves": discover_curve_plugs(
                    [bone["path"] for bone in bones], shapes, previous_curves)}
-    cache_curve_handles(subject["curves"])
-    bind_local, conflicts, fallbacks = _capture_bind_local_transforms(
+    bind_inputs, conflicts, fallbacks = _capture_bind_world_inputs(
         subject, bind_fallbacks or {})
-    subject["bind_local_transforms"] = bind_local
+    subject["bind_world_inputs"] = bind_inputs
     subject["bind_conflict_count"] = conflicts
     subject["bind_fallbacks"] = fallbacks
+    subject["native_pose"] = _native_sampler().bind_pose(
+        tuple(bone["path"] for bone in bones),
+        tuple((curve["name"], tuple(curve["plugs"])) for curve in subject["curves"]),
+        CURVE_VALUE_TOLERANCE)
     return subject
-
-
-def sample_matrix(matrix, *, validate=True):
-    """Convert a Maya API matrix whose translation is already in centimetres."""
-    transform = om.MTransformationMatrix(matrix)
-    translation = transform.translation(om.MSpace.kTransform)
-    rotation = transform.rotation(asQuaternion=True)
-    scale = transform.scale(om.MSpace.kTransform)
-    return convert_transform(translation, rotation, scale, validate=validate)
-
-
-def read_world_matrices(subject):
-    return tuple(bone["dag_path"].inclusiveMatrix() for bone in subject["bones"])
-
-
-def convert_pose_matrices(subject, world_matrices):
-    transforms = []
-    parent_inverses = {}
-    for index, bone in enumerate(subject["bones"]):
-        matrix = world_matrices[index]
-        parent = bone["parent"]
-        if parent >= 0:
-            inverse = parent_inverses.get(parent)
-            if inverse is None:
-                inverse = parent_inverses[parent] = world_matrices[parent].inverse()
-            matrix = matrix * inverse
-        transforms.append(sample_matrix(matrix, validate=False))
-    return transforms
-
-
-def read_curve_values(subject):
-    curves = []
-    for curve in subject["curves"]:
-        handles = curve["handles"]
-        reference = handles[0].asDouble()
-        if len(handles) > 1:
-            aliases = [plug.asDouble() for plug in handles[1:]]
-            if any(not math.isfinite(value) or abs(value - reference) > CURVE_VALUE_TOLERANCE
-                   for value in aliases):
-                details = ", ".join("{0}={1}".format(plug, value)
-                                    for plug, value in zip(curve["plugs"], [reference] + aliases))
-                raise ValueError("conflicting values for BlendShape alias {0}: {1}".format(
-                    curve["name"], details))
-        curves.append(reference)
-    return tuple(curves)
-
-
-def sample_pose(subject):
-    return convert_pose_matrices(subject, read_world_matrices(subject)), read_curve_values(subject)
 
 
 class CharacterSceneError(RuntimeError):
@@ -618,7 +590,7 @@ class CharacterSceneError(RuntimeError):
 
 class CharacterSnapshot(object):
     def __init__(self, revision, root, outfit, bones, curve_names,
-                 duplicate_paths=(), mesh_paths=(), bind_local_transforms=(),
+                 duplicate_paths=(), mesh_paths=(), bind_world_inputs=(),
                  bind_conflict_count=0, mesh_identities=()):
         self._revision = int(revision)
         self._root = root
@@ -629,9 +601,10 @@ class CharacterSnapshot(object):
         self._mesh_paths = tuple(mesh_paths)
         self._mesh_identities = tuple(mesh_identities)
         self._bind_conflict_count = int(bind_conflict_count)
-        self._bind_local_transforms = tuple(
-            tuple(value for value in transform) for transform in bind_local_transforms)
-        if len(self._bind_local_transforms) != len(self._bones):
+        self._bind_world_inputs = tuple(
+            (tuple(world), None if parent is None else tuple(parent))
+            for world, parent in bind_world_inputs)
+        if len(self._bind_world_inputs) != len(self._bones):
             raise ValueError("bind pose count must match skeleton bone count")
 
     @property
@@ -667,33 +640,22 @@ class CharacterSnapshot(object):
         return self._mesh_identities
 
     @property
-    def bind_local_transforms(self):
-        return self._bind_local_transforms
+    def bind_world_inputs(self):
+        return self._bind_world_inputs
 
     @property
     def bind_conflict_count(self):
         return self._bind_conflict_count
 
 
-class CharacterFrame(object):
-    def __init__(self, revision, transforms, curves, evaluated=None):
-        self._revision = int(revision)
-        self._transforms = tuple(map(tuple, transforms))
-        self._curves = tuple(curves)
-        validate_pose_values(self._transforms, self._curves)
-        self._evaluated = evaluated
+@dataclass(frozen=True)
+class CharacterWorldFrame:
+    """One frozen pose in snapshot order, safe to pass to the sender thread."""
 
-    @property
-    def revision(self):
-        return self._revision
-
-    @property
-    def transforms(self):
-        return self._transforms
-
-    @property
-    def curves(self):
-        return self._curves
+    _origin: object
+    revision: int
+    matrix_bytes: bytes
+    curve_bytes: bytes
 
 
 class CharacterSceneEvent(object):
@@ -727,11 +689,23 @@ class CharacterScene(object):
         self._snapshot = None
         self._callback_ids = []
         self._input_callback_ids = []
-        self._candidate_paths = []
+        self._candidate_paths = ()
+        self._candidate_uuids = ()
+        self._native = None
+        self._visibility = None
+        self._visibility_mask = None
+        self._visible_mesh_paths = ()
+        self._visible_mesh_ids = ()
+        self._mesh_outfit = ""
+        self._display_input = None
+        self._display_definition = None
+        self._display_entries = ()
+        self._sample_origin = object()
         self._graph_dirty = False
         self._paths_dirty = False
         self._refresh_token = None
         self._root_dag = None
+        self._root_handle = None
         self._display_dag = None
         self._refreshing = False
         self._closed = False
@@ -877,9 +851,9 @@ class CharacterScene(object):
             [curve["name"] for curve in subject["curves"]],
             duplicate_paths,
             subject["meshes"],
-            subject["bind_local_transforms"],
+            subject["bind_world_inputs"],
             subject.get("bind_conflict_count", 0),
-            mesh_identities(subject.get("mesh_shapes", subject["meshes"])))
+            mesh_identities(subject["mesh_shapes"]))
         return subject, snapshot
 
     def _commit_capture(self, revision):
@@ -890,9 +864,10 @@ class CharacterScene(object):
     def _register_callbacks(self):
         try:
             self._root_dag = self._subject["bones"][0]["dag_path"]
+            root_node = self._root_dag.node()
+            self._root_handle = om.MObjectHandle(root_node)
             self._callback_ids.append(om.MNodeMessage.addNodeDestroyedCallback(
-                self._root_dag.node(),
-                self._on_root_destroyed))
+                root_node, self._on_root_destroyed))
             if self._display_path is not None:
                 self._display_dag = dag_path(self._display_path)
             self._callback_ids.append(om.MDagMessage.addAllDagChangesCallback(
@@ -947,41 +922,30 @@ class CharacterScene(object):
         self._rebuild_input_observers()
         self._queue_refresh()
 
-    def sample(self, previous=None, timings=None):
-        """Return a full frame or reuse a prior frame with identical inputs.
-
-        Only realtime passes a prior frame. Cached Playback and linkage always
-        evaluate and convert the complete pose they requested.
-        """
-        started = perf_counter()
+    def sample_world(self, previous=None, timings=None):
+        """Read one full world-matrix and curve sample on Maya's main thread."""
+        _require_sampling_thread()
+        started = perf_counter() if timings is not None else None
         self._ensure_available()
         self._check_evaluated_inputs()
         self._ensure_available()
         revision, subject = self._snapshot.revision, self._subject
         try:
-            if timings is None:
-                transforms, curves = sample_pose(subject)
-                return CharacterFrame(revision, transforms, curves)
-            timings("inputs", perf_counter() - started)
-            started = perf_counter()
-            matrices = read_world_matrices(subject)
-            timings("matrices", perf_counter() - started)
-            started = perf_counter()
-            curves = read_curve_values(subject)
-            timings("curves", perf_counter() - started)
-            started = perf_counter()
-            unchanged = (previous is not None and previous.revision == revision
-                         and previous.curves == curves and previous._evaluated == matrices)
-            timings("compare", perf_counter() - started)
+            if timings is not None:
+                timings("inputs", perf_counter() - started)
+                started = perf_counter()
+            matrices, curves = self._native.sample(subject["native_pose"])
+            if timings is not None:
+                timings("matrices_curves", perf_counter() - started)
+                started = perf_counter()
+            unchanged = (previous is not None and previous._origin is self._sample_origin
+                         and previous.revision == revision
+                         and previous.matrix_bytes == matrices and previous.curve_bytes == curves)
+            if timings is not None:
+                timings("compare", perf_counter() - started)
             if unchanged:
                 return previous
-            started = perf_counter()
-            transforms = convert_pose_matrices(subject, matrices)
-            timings("transforms", perf_counter() - started)
-            started = perf_counter()
-            frame = CharacterFrame(revision, transforms, curves, evaluated=matrices)
-            timings("validation", perf_counter() - started)
-            return frame
+            return CharacterWorldFrame(self._sample_origin, revision, matrices, curves)
         except (RuntimeError, ValueError) as exc:
             raise self._wrap_error("SAMPLING_FAILED", exc)
 
@@ -1010,7 +974,11 @@ class CharacterScene(object):
     def _remove_callbacks(self):
         callback_ids = self._callback_ids + self._input_callback_ids
         self._callback_ids, self._input_callback_ids = [], []
-        self._candidate_paths = []
+        self._candidate_paths = ()
+        self._candidate_uuids = ()
+        self._visibility = None
+        self._visibility_mask = None
+        self._display_input = None
         self._remove_callback_ids(callback_ids)
 
     def _remove_callback_ids(self, callback_ids):
@@ -1040,7 +1008,12 @@ class CharacterScene(object):
         self._update_paths()
         bones = build_hierarchy(self._root, maya_children, allow_duplicates=True)
         candidates = skinned_mesh_candidates([bone["path"] for bone in bones])
-        self._candidate_paths = [dag_path(path) for path in candidates]
+        self._candidate_paths = tuple(candidates)
+        self._candidate_uuids = tuple(cmds.ls(path, uuid=True)[0] for path in candidates)
+        self._native = _native_sampler()
+        self._visibility = self._native.bind_visibility(self._candidate_paths)
+        self._visibility_mask = None
+        self._cache_display_input()
         nodes = set(candidates + [bone["path"] for bone in bones])
         if self._display_path is not None:
             nodes.add(self._display_dag.fullPathName())
@@ -1050,8 +1023,7 @@ class CharacterScene(object):
             current = path
             while current:
                 nodes.add(current)
-                parents = cmds.listRelatives(current, parent=True, fullPath=True) or []
-                current = parents[0] if parents else None
+                current = current.rsplit("|", 1)[0]
         # Observe outputs, ancestors, hidden variants and their deformation
         # inputs. Layer membership itself can change, so observe layers too.
         for path in candidates:
@@ -1088,7 +1060,7 @@ class CharacterScene(object):
         if not message & om.MNodeMessage.kAttributeSet:
             return
         attribute = plug.partialName(useLongNames=True).split("[", 1)[0].split(".", 1)[0]
-        if attribute in ("bindPreMatrix", "bindPose"):
+        if attribute in ("bindPreMatrix", "bindPose", "attributeAliasList"):
             self._on_graph_changed()
             return
         if attribute in ("worldMatrix", "matrix"):
@@ -1121,22 +1093,54 @@ class CharacterScene(object):
             self._emit(CharacterSceneEvent(
                 "character_change_started", snapshot=self._snapshot))
 
+    def _cache_display_input(self):
+        self._display_input = None
+        self._display_definition = None
+        self._display_entries = ()
+        if self._display_path is not None and self._display_attribute is not None:
+            node = om.MFnDependencyNode(self._display_dag.node())
+            if node.hasAttribute(self._display_attribute):
+                plug = node.findPlug(self._display_attribute, False)
+                if plug.attribute().hasFn(om.MFn.kEnumAttribute):
+                    self._display_input = plug
+
+    def _read_outfit_label(self):
+        if self._display_input is None:
+            return self._mesh_outfit
+        # Maya 2024 emits no attribute-change callback for edits to enum
+        # definitions. Read this one definition when a label source is set.
+        definition = cmds.attributeQuery(
+            self._display_attribute, node=self._display_path, listEnum=True) or ()
+        if definition != self._display_definition:
+            self._display_definition = definition
+            self._display_entries = outfit_enum_entries(definition[0] if definition else "")
+        if not self._display_entries:
+            return self._mesh_outfit
+        value = self._display_input.asInt()
+        entries = self._display_entries
+        return entries[value] if 0 <= value < len(entries) else str(value)
+
     def _visible_inputs(self):
-        self._update_paths()
-        shapes = visible_mesh_shapes([path.fullPathName() for path in self._candidate_paths])
-        meshes = mesh_transforms(shapes)
-        record = self._display_record()
-        outfit = current_enum_label(record) if record is not None else mesh_label(meshes)
-        return meshes, mesh_identities(shapes), outfit
+        mask = self._native.visible_mask(self._visibility)
+        if mask != self._visibility_mask:
+            visible = [(path, identity) for path, identity, show
+                       in zip(self._candidate_paths, self._candidate_uuids, mask) if show]
+            self._visible_mesh_paths = tuple(mesh_transforms(path for path, _ in visible))
+            self._visible_mesh_ids = tuple(sorted({identity for _, identity in visible}))
+            self._mesh_outfit = mesh_label(self._visible_mesh_paths)
+            self._visibility_mask = mask
+        return self._visible_mesh_paths, self._visible_mesh_ids, self._read_outfit_label()
 
     def _update_paths(self):
-        self._root = self._root_dag.fullPathName()
-        if not self._root or not cmds.objExists(self._root):
+        path = (self._root_dag.fullPathName()
+                if self._root_handle.isValid() and self._root_dag.isValid() else None)
+        if not path:
             raise CharacterSceneError(
                 "CHARACTER_ROOT_DESTROYED", "The character root was deleted or unloaded.")
+        self._root = path
         if self._display_dag is not None:
-            path = self._display_dag.fullPathName()
-            self._display_path = path if path and cmds.objExists(path) else None
+            path = self._display_dag.fullPathName() if self._display_dag.isValid() else None
+            self._display_path = path or None
 
     def _check_evaluated_inputs(self):
         # Visibility can be animated or driven without an attribute-set event.
@@ -1166,41 +1170,30 @@ class CharacterScene(object):
             paths_dirty, self._paths_dirty = self._paths_dirty, False
             if graph_dirty or paths_dirty:
                 self._rebuild_input_observers()
+            else:
+                self._cache_display_input()
             meshes, identities, outfit = self._visible_inputs()
             if identities != previous.mesh_identities:
                 self._begin_change()
             if self._closed:
                 return
-            if graph_dirty or identities != previous.mesh_identities:
+            if graph_dirty or paths_dirty or identities != previous.mesh_identities:
                 subject, candidate = self._capture_values(previous.revision + 1)
             else:
                 subject = self._subject
-                duplicates = previous.duplicate_paths
-                if paths_dirty:
-                    subject = dict(subject)
-                    subject["bones"] = [dict(bone, path=bone["dag_path"].fullPathName())
-                                        for bone in subject["bones"]]
-                    subject["root"], subject["meshes"] = self._root, meshes
-                    subject["curves"] = discover_curve_plugs(
-                        [bone["path"] for bone in subject["bones"]],
-                        visible_mesh_shapes([
-                            path.fullPathName() for path in self._candidate_paths]),
-                        subject["curves"])
-                    cache_curve_handles(subject["curves"])
-                    grouped = duplicate_bone_paths(subject["bones"])
-                    duplicates = [path for name in sorted(grouped) for path in grouped[name]]
                 candidate = CharacterSnapshot(
                     previous.revision + 1, self._root, outfit, previous.bones,
-                    [curve["name"] for curve in subject["curves"]], duplicates, meshes,
-                    previous.bind_local_transforms, previous.bind_conflict_count, identities)
+                    previous.curve_names, previous.duplicate_paths, meshes,
+                    previous.bind_world_inputs, previous.bind_conflict_count, identities)
         except (RuntimeError, ValueError) as error:
             self._invalidate(self._wrap_error("ROLE_SETUP_FAILED", error))
             return
         changed = (
             candidate.mesh_identities != previous.mesh_identities
             or candidate.bones != previous.bones
-            or candidate.curve_names != previous.curve_names
-            or candidate.bind_local_transforms != previous.bind_local_transforms)
+            or subject["bone_ids"] != self._subject["bone_ids"]
+            or candidate.bind_world_inputs != previous.bind_world_inputs
+            or candidate.curve_names != previous.curve_names)
         if changed:
             self._begin_change()
         if self._closed:
@@ -1209,7 +1202,7 @@ class CharacterScene(object):
             candidate = CharacterSnapshot(
                 previous.revision, candidate.root, candidate.outfit,
                 candidate.bones, candidate.curve_names, candidate.duplicate_paths,
-                candidate.mesh_paths, candidate.bind_local_transforms,
+                candidate.mesh_paths, candidate.bind_world_inputs,
                 candidate.bind_conflict_count, candidate.mesh_identities)
         self._subject = subject
         self._snapshot = candidate

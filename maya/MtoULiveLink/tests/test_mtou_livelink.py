@@ -20,6 +20,8 @@ if str(SCRIPTS) not in sys.path:
 
 import MtoULiveLink as MODULE  # noqa: E402
 from character_space_fixture import level_world, linkage_space
+from pose_fixture import outgoing_type, read_outgoing, realtime_packet, recv_outgoing, sample as pose_sample, values, world_matrix
+from mtou_livelink import pose_wire
 from mtou_livelink import (  # noqa: E402
     cache as mtou_cache,
 )
@@ -120,7 +122,7 @@ def patch_global(name, value=mock.DEFAULT, **kwargs):
     return _GlobalPatcher(name, value, kwargs)
 
 
-BIND_IDENTITY = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0)
+BIND_IDENTITY = (world_matrix(), None)
 
 
 def character_snapshot(revision, root, outfit, bones, curves,
@@ -214,6 +216,11 @@ class PlaybackCapPersistenceTests(unittest.TestCase):
 
 
 class PlaybackSchedulingTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(mtou_timeline.MayaTimeline, "sample_time", return_value=(1.0, 24.0))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _runtime(self, state, intervals, callbacks, worker):
         def timer_factory(interval, callback):
             intervals.append(interval)
@@ -242,14 +249,14 @@ class PlaybackSchedulingTests(unittest.TestCase):
         scene = mock.Mock()
         scene.snapshot.return_value = character_snapshot(
             7, "|root", "Clothes01", [("root", -1)], [])
-        scene.sample.return_value = mtou_scene.CharacterFrame(7, [[1, 2, 3]], [])
+        scene.sample_world.return_value = pose_sample(7, (world_matrix(1, 2, 3),), [])
         return fake_om, scene, lambda: state["playing"]
 
     def test_playback_cap_applies_only_while_playing_and_stale_timer_is_ignored(self):
         state = {"playing": False}
         intervals = []
         callbacks = []
-        worker = mock.Mock()
+        worker = mock.Mock(session_id=71, space_revision=1)
         worker.status.return_value = (
             "ready", "Connected", {
                 "missing_in_unreal": [], "missing_in_maya": [],
@@ -268,23 +275,23 @@ class PlaybackSchedulingTests(unittest.TestCase):
             state["playing"] = True
             callbacks[0](0.0, 0.0, None)
             self.assertEqual([1.0 / 30.0, 1.0 / 20.0], intervals)
-            self.assertEqual(1, scene.sample.call_count)
+            self.assertEqual(1, scene.sample_world.call_count)
 
             stale_callback = callbacks[0]
             state["playing"] = False
             callbacks[1](0.0, 0.0, None)
             self.assertEqual([1.0 / 30.0, 1.0 / 20.0, 1.0 / 30.0], intervals)
-            self.assertEqual(2, scene.sample.call_count)
+            self.assertEqual(2, scene.sample_world.call_count)
 
             stale_callback(0.0, 0.0, None)
-            self.assertEqual(2, scene.sample.call_count)
+            self.assertEqual(2, scene.sample_world.call_count)
             session.stop()
 
     def test_a_rate_changed_while_a_lease_holds_time_applies_on_release(self):
         state = {"playing": False}
         intervals = []
         callbacks = []
-        worker = mock.Mock()
+        worker = mock.Mock(session_id=71, space_revision=1)
         worker.status.return_value = (
             "ready", "Connected", {
                 "missing_in_unreal": [], "missing_in_maya": [],
@@ -311,7 +318,7 @@ class PlaybackSchedulingTests(unittest.TestCase):
         state = {"playing": True}
         intervals = []
         callbacks = []
-        worker = mock.Mock()
+        worker = mock.Mock(session_id=71, space_revision=1)
         worker.status.return_value = (
             "ready", "Connected", {
                 "missing_in_unreal": [], "missing_in_maya": [],
@@ -332,7 +339,7 @@ class PlaybackSchedulingTests(unittest.TestCase):
         state = {"playing": True}
         intervals = []
         callbacks = []
-        worker = mock.Mock()
+        worker = mock.Mock(session_id=71, space_revision=1)
         worker.status.return_value = (
             "ready", "Connected", {
                 "missing_in_unreal": [], "missing_in_maya": [],
@@ -363,7 +370,7 @@ class PlaybackSchedulingTests(unittest.TestCase):
         state = {"playing": True}
         intervals = []
         callbacks = []
-        worker = mock.Mock()
+        worker = mock.Mock(session_id=71, space_revision=1)
         worker.status.return_value = ("ready", "Connected", {}, None)
         worker.submit.return_value = True
         fake_om, scene, playback_state = self._runtime(
@@ -371,11 +378,10 @@ class PlaybackSchedulingTests(unittest.TestCase):
         transforms = ((1, 2, 3),)
 
         def sample(previous=None, timings=None):
-            if previous is not None and previous.transforms == transforms:
-                return previous
-            return mtou_scene.CharacterFrame(7, transforms, [])
+            frame = pose_sample(7, tuple(world_matrix(*point) for point in transforms))
+            return previous if previous == frame else frame
 
-        scene.sample.side_effect = sample
+        scene.sample_world.side_effect = sample
 
         with patch_global("om", fake_om), \
              patch_global("SenderWorker", return_value=worker), \
@@ -388,7 +394,7 @@ class PlaybackSchedulingTests(unittest.TestCase):
                 if changed:
                     transforms = ((4, 5, 6),)
                 session._on_time_changed()
-                self.assertEqual(1, scene.sample.call_count)
+                self.assertEqual(1, scene.sample_world.call_count)
 
                 if action == "stop":
                     state["playing"] = False
@@ -396,10 +402,11 @@ class PlaybackSchedulingTests(unittest.TestCase):
                 else:
                     session.change_cap("15 fps")
 
-                self.assertEqual(2, scene.sample.call_count)
+                self.assertEqual(2, scene.sample_world.call_count)
                 self.assertEqual(2 if changed else 1, worker.submit.call_count)
-                self.assertEqual(list(transforms),
-                                 worker.submit.call_args.args[0]["transforms"])
+                packet = pose_wire.decode_pose_payload(worker.submit.call_args.args[0][8:])
+                self.assertEqual(tuple(world_matrix(*point) for point in transforms),
+                                 pose_wire.pose_values(packet.objects[0])[0])
             finally:
                 session.stop()
 
@@ -454,10 +461,10 @@ class CharacterSceneTests(unittest.TestCase):
             ],
             "meshes": ["|Group|body"],
             "curves": [{"name": "Smile", "plugs": ["face.Smile"]}],
-            "bind_local_transforms": [
-                [0, 0, 0, 0, 0, 0, 1, 1, 1, 1],
-                [0, 0, 0, 0, 0, 0, 1, 1, 1, 1],
-            ],
+            "bone_ids": ("root-uuid", "spine-uuid"),
+            "native_pose": object(),
+            "bind_world_inputs": [BIND_IDENTITY] * 2,
+            "mesh_shapes": ["|Group|body"],
         }
         display = {"attribute": "clothes", "entries": ["Clothes01", "Clothes02"],
                    "plug": "|Group|Display_ctrl.clothes"}
@@ -483,33 +490,35 @@ class CharacterSceneTests(unittest.TestCase):
             mock.patch.object(mtou_scene.CharacterScene, "_register_callbacks", register),
             mock.patch.object(mtou_scene.CharacterScene, "_visible_inputs", visible_inputs),
             mock.patch.object(mtou_scene.CharacterScene, "_rebuild_input_observers"),
+            mock.patch.object(mtou_scene.CharacterScene, "_cache_display_input"),
             patch_global("mesh_identities", side_effect=tuple),
             patch_global("enum_attributes", return_value=[display]),
             patch_global("current_enum_label", return_value="Clothes01"),
             patch_global("dag_path", return_value=FakeDagPath()),
-            patch_global("sample_pose",
-                side_effect=sample_side_effect
-                if sample_side_effect is not None
-                else lambda captured: ([[1, 2, 3]], [0.25])),
+            mock.patch.object(mtou_scene, "_native_sampler", return_value=mock.Mock(
+                sample=mock.Mock(side_effect=sample_side_effect, return_value=(
+                    struct.pack("<32d", *world_matrix(1, 2, 3), *world_matrix()),
+                    struct.pack("<f", 0.25))))),
         ]
         for patcher in patches:
             patcher.start()
             self.addCleanup(patcher.stop)
         scene = mtou_scene.CharacterScene.capture("|Group|root", on_event=on_event)
+        scene._native = mtou_scene._native_sampler()
         return scene, callbacks, deferred, removed, subject
 
     def test_snapshot_and_frame_are_values_at_one_revision(self):
         scene, _, _, _, _ = self._capture()
 
         snapshot = scene.snapshot()
-        frame = scene.sample()
+        frame = scene.sample_world()
 
         self.assertEqual(1, snapshot.revision)
         self.assertEqual((('root', -1), ('spine', 0)), snapshot.bones)
         self.assertEqual(("Smile",), snapshot.curve_names)
         self.assertEqual(1, frame.revision)
-        self.assertEqual(((1, 2, 3),), frame.transforms)
-        self.assertEqual((0.25,), frame.curves)
+        self.assertEqual((world_matrix(1, 2, 3), world_matrix()), values(frame)[0])
+        self.assertEqual((0.25,), values(frame)[1])
         with self.assertRaises(AttributeError):
             snapshot.revision = 2
 
@@ -527,7 +536,7 @@ class CharacterSceneTests(unittest.TestCase):
         with patch_global("current_enum_label", return_value="Clothes02"):
             changed(1, FakePlug(), None, None)
             changed(1, FakePlug(), None, None)
-            self.assertEqual(1, scene.sample().revision)
+            self.assertEqual(1, scene.sample_world().revision)
             self.assertEqual(1, len(deferred))
             deferred[0]()
         self.assertEqual(["display_changed"], [event.kind for event in events])
@@ -536,12 +545,12 @@ class CharacterSceneTests(unittest.TestCase):
 
     def test_sampling_failure_does_not_terminate_scene(self):
         scene, _, _, _, _ = self._capture(
-            sample_side_effect=[ValueError("bad pose"), ([[0]], [])])
+            sample_side_effect=[ValueError("bad pose"), (b"", b"")])
 
         with self.assertRaises(mtou_scene.CharacterSceneError) as caught:
-            scene.sample()
+            scene.sample_world()
         self.assertEqual("SAMPLING_FAILED", caught.exception.code)
-        self.assertEqual(1, scene.sample().revision)
+        self.assertEqual(1, scene.sample_world().revision)
 
     def test_destroyed_character_keeps_terminal_reason_and_cleans_callbacks(self):
         events = []
@@ -550,7 +559,7 @@ class CharacterSceneTests(unittest.TestCase):
         callbacks["destroyed"][0]()
 
         self.assertEqual(["character_invalidated"], [event.kind for event in events])
-        for operation in (scene.snapshot, scene.sample):
+        for operation in (scene.snapshot, scene.sample_world):
             with self.assertRaises(mtou_scene.CharacterSceneError) as caught:
                 operation()
             self.assertEqual("CHARACTER_ROOT_DESTROYED", caught.exception.code)
@@ -561,7 +570,7 @@ class CharacterSceneTests(unittest.TestCase):
     def test_synchronous_sample_retires_its_queued_refresh(self):
         scene, _, deferred, _, _ = self._capture()
         scene._on_graph_changed()
-        self.assertEqual(1, scene.sample().revision)
+        self.assertEqual(1, scene.sample_world().revision)
 
         scene._on_graph_changed()
         scene._on_graph_changed()
@@ -634,7 +643,7 @@ class CharacterSceneTests(unittest.TestCase):
             callbacks["changed"][0](1, FakePlug(), None, None)
 
         with self.assertRaises(mtou_scene.CharacterSceneError) as caught:
-            scene.sample()
+            scene.sample_world()
         self.assertEqual("CHARACTER_SCENE_REFRESHING", caught.exception.code)
 
     def test_callback_registration_failure_rolls_back_registered_callback(self):
@@ -661,6 +670,7 @@ class CharacterSceneTests(unittest.TestCase):
                 return 42
 
         fake_om = type("FakeOpenMaya", (), {
+            "MObjectHandle": staticmethod(lambda node: node),
             "MNodeMessage": FailingNodeMessage,
             "MDagMessage": type("FailingDagMessage", (), {
                 "addAllDagChangesCallback": staticmethod(
@@ -677,7 +687,8 @@ class CharacterSceneTests(unittest.TestCase):
                        "dag_path": FakeDagPath()}],
             "meshes": ["|Group|body"],
             "curves": [],
-            "bind_local_transforms": [[0, 0, 0, 0, 0, 0, 1, 1, 1, 1]],
+            "bind_world_inputs": [BIND_IDENTITY],
+            "mesh_shapes": ["|Group|body"],
         }
         display = {"attribute": "clothes", "entries": ["Clothes01"],
                    "plug": "|Group|Display_ctrl.clothes"}
@@ -700,6 +711,11 @@ class CharacterSceneTests(unittest.TestCase):
 
 
 class StreamingSessionTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(mtou_timeline.MayaTimeline, "sample_time", return_value=(1.0, 24.0))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _runtime(self, timer_callbacks=None,
                  deferred=None, removed=None, timer_factory=None):
         timer_callbacks = timer_callbacks if timer_callbacks is not None else []
@@ -836,14 +852,19 @@ class StreamingSessionTests(unittest.TestCase):
                     "bone_name_remaps": [], "has_warning": False,
                 }, None)
 
+            session_id = 71
+            space_revision = 1
+
             def submit(self, frame):
                 self.submitted.append(frame)
+                return True
 
             def begin_ordered(self):
                 pass
 
-            def submit_ordered(self, frame):
+            def submit_ordered(self, frame, **unused):
                 self.submitted.append(frame)
+                return True
 
             def ordered_pending(self):
                 return 0
@@ -877,7 +898,8 @@ class StreamingSessionTests(unittest.TestCase):
         scene = mock.Mock()
         scene.snapshot.return_value = character_snapshot(
             7, "|root", "Clothes01", [("root", -1)], ["Smile"])
-        scene.sample.return_value = mtou_scene.CharacterFrame(7, [[1, 2, 3]], [0.25])
+        scene.sample_world.side_effect = [pose_sample(7, (world_matrix(x, 2, 3),), [0.25])
+                                          for x in (1, 2)]
 
         with patch_global("om", fake_om), \
              patch_global("SenderWorker", FakeWorker), \
@@ -888,13 +910,13 @@ class StreamingSessionTests(unittest.TestCase):
             session.stop()
 
         self.assertEqual(["ready", "stopped"], [event.kind for event in events])
-        self.assertEqual(2, scene.sample.call_count)
+        self.assertEqual(2, scene.sample_world.call_count)
         self.assertEqual(2, len(FakeWorker.instance.submitted))
 
     def test_time_changed_event_streams_without_idle_timer_and_caps_burst(self):
         time_callbacks = []
         timer_callbacks = []
-        worker = mock.Mock()
+        worker = mock.Mock(session_id=71, space_revision=1)
         worker.status.return_value = (
             "ready", "Connected", {
                 "missing_in_unreal": [], "missing_in_maya": [],
@@ -921,7 +943,7 @@ class StreamingSessionTests(unittest.TestCase):
         scene = mock.Mock()
         scene.snapshot.return_value = character_snapshot(
             7, "|root", "Clothes01", [("root", -1)], [])
-        scene.sample.side_effect = [mtou_scene.CharacterFrame(7, [[value, 2, 3]], [])
+        scene.sample_world.side_effect = [pose_sample(7, (world_matrix(value, 2, 3),), [])
                                     for value in (1, 2)]
 
         with patch_global("om", fake_om), \
@@ -937,7 +959,7 @@ class StreamingSessionTests(unittest.TestCase):
                     time_callbacks[0][1](None)
             session.stop()
 
-        self.assertEqual(2, scene.sample.call_count)
+        self.assertEqual(2, scene.sample_world.call_count)
         self.assertEqual(2, worker.submit.call_count)
 
     def test_worker_failure_defers_cleanup_and_wins_over_later_stop(self):
@@ -1092,7 +1114,7 @@ class StreamingSessionTests(unittest.TestCase):
         scene = mock.Mock()
         scene.snapshot.return_value = character_snapshot(
             7, "|root", "Clothes01", [("root", -1)], [])
-        scene.sample.side_effect = mtou_scene.CharacterSceneError(
+        scene.sample_world.side_effect = mtou_scene.CharacterSceneError(
             "SAMPLING_FAILED", "bad pose", details="bad plug")
 
         with patch_global("om", fake_om), \
@@ -1280,6 +1302,9 @@ class StreamingSessionTests(unittest.TestCase):
         state = {"value": "ready"}
 
         class Worker(object):
+            session_id = 71
+            space_revision = 1
+
             def __init__(self, init_message, hello_message=None, on_reply=None):
                 del init_message
                 self.hello_message = hello_message
@@ -1299,6 +1324,9 @@ class StreamingSessionTests(unittest.TestCase):
             def join(self, timeout):
                 del timeout
 
+            def supports(self, capability):
+                return capability == "linkage"
+
             def begin_ordered(self):
                 pass
 
@@ -1316,7 +1344,7 @@ class StreamingSessionTests(unittest.TestCase):
 
 
         fake_om, fake_cmds, scene = self._runtime(timers, deferred)
-        scene.sample.return_value = mtou_scene.CharacterFrame(7, [[1, 2, 3]], [])
+        scene.sample_world.return_value = pose_sample(7, (world_matrix(1, 2, 3),), [])
         with patch_global("om", fake_om), \
              patch_global("cmds", fake_cmds), \
              patch_global("SenderWorker", Worker):
@@ -1443,19 +1471,19 @@ class StreamingSessionTests(unittest.TestCase):
 
     def _assert_ready_session_rejects_revision_change(self, edited_object):
         events, timers, deferred = [], [], []
-        worker = mock.Mock()
+        worker = mock.Mock(session_id=71, space_revision=1)
         worker.status.return_value = ("ready", "Connected", None, None)
         fake_om, fake_cmds, scene = self._runtime(timers, deferred)
-        changed_frame = mtou_scene.CharacterFrame(8, [], [])
+        changed_frame = pose_sample(8)
         secondary = None
         if edited_object == "character":
-            scene.sample.return_value = changed_frame
+            scene.sample_world.return_value = changed_frame
         else:
-            scene.sample.return_value = mtou_scene.CharacterFrame(7, [], [])
+            scene.sample_world.return_value = pose_sample(7)
             secondary = mock.Mock()
             secondary.snapshot.return_value = character_snapshot(
                 7, "|secondary", "Clothes01", [("secondary", -1)], [])
-            secondary.sample.return_value = changed_frame
+            secondary.sample_world.return_value = changed_frame
 
         with patch_global("om", fake_om), \
              patch_global("cmds", fake_cmds), \
@@ -1503,11 +1531,11 @@ class StreamingSessionTests(unittest.TestCase):
     def test_event_consumer_failure_does_not_break_frame_submission(self):
         timers = []
         warnings = []
-        worker = mock.Mock()
+        worker = mock.Mock(session_id=71, space_revision=1)
         worker.status.return_value = ("ready", "Connected", None, None)
         fake_om, fake_cmds, scene = self._runtime(timers)
         fake_cmds.warning = staticmethod(warnings.append)
-        scene.sample.return_value = mtou_scene.CharacterFrame(7, [], [])
+        scene.sample_world.return_value = pose_sample(7)
 
         def reject_event(event):
             del event
@@ -1535,7 +1563,7 @@ class StreamingSessionTests(unittest.TestCase):
             timers[0](0.0, 0.0, None)
 
         worker.status.assert_not_called()
-        scene.sample.assert_not_called()
+        scene.sample_world.assert_not_called()
 
 
 class SenderLifecycleTests(unittest.TestCase):
@@ -1657,7 +1685,7 @@ class SenderLifecycleTests(unittest.TestCase):
             "target_morph_count": 0, "accepted_morph_count": 0,
         }
         greeting = {
-            "type": "hello_ack", "source_instance_id": "ue-source", "version": mtou_config.PROTOCOL_VERSION,
+            "type": "hello_ack", "pose_contract": "world_matrix_v1", "source_instance_id": "ue-source", "version": mtou_config.PROTOCOL_VERSION,
             "session_id": 4242,
             "capabilities": dict(mtou_protocol.DEFAULT_CAPABILITIES),
             "targets": [{"object_id": "character", "kind": "skeletal_mesh",
@@ -1947,11 +1975,15 @@ class SenderLifecycleTests(unittest.TestCase):
         fake_socket = RecordingSocket()
         worker.begin_ordered()
         worker.submit_ordered({"type": "cache_clear", "clear_id": 1})
-        worker.submit_ordered({"type": "frame", "order": "first-live"})
-        # Switch back to Latest mode without discarding queued controls, then
-        # queue a fresh live pose that must follow them.
+        row = pose_wire.PoseObject.from_sample(0, pose_sample(1, (world_matrix(1),)))
+        cached = pose_wire.encode_pose_packet(
+            pose_wire.CACHE, 1, 1, 1, 1, 24, (row,), {"upload_id": 1, "index": 0})
+        worker.submit_ordered(cached, pose_capability="cache")
+        # Switch back to latest mode without discarding queued work, then
+        # queue a fresh live pose that must follow it.
         worker.end_ordered(discard_pending=False)
-        worker.submit({"type": "frame", "order": "second-live"})
+        realtime = realtime_packet(2)
+        worker.submit(realtime)
 
         def selectable(unused_rlist, unused_wlist, unused_xlist, unused_timeout):
             if len(fake_socket.sent) >= 3:
@@ -1967,8 +1999,8 @@ class SenderLifecycleTests(unittest.TestCase):
 
         self.assertEqual(3, len(fake_socket.sent))
         self.assertIn(b'"cache_clear"', fake_socket.sent[0])
-        self.assertIn(b'first-live', fake_socket.sent[1])
-        self.assertIn(b'second-live', fake_socket.sent[2])
+        self.assertEqual(cached, fake_socket.sent[1])
+        self.assertEqual(realtime, fake_socket.sent[2])
 
     def test_stop_during_connection_prevents_init_and_terminates(self):
         entered = threading.Event()
@@ -2287,7 +2319,7 @@ class VersionMismatchHandshakeTests(unittest.TestCase):
 
     def hello_ack(self, version):
         return {
-            "type": "hello_ack", "source_instance_id": "ue-source", "version": version, "session_id": 4242,
+            "type": "hello_ack", "pose_contract": "world_matrix_v1", "source_instance_id": "ue-source", "version": version, "session_id": 4242,
             "capabilities": dict(mtou_protocol.DEFAULT_CAPABILITIES),
             "targets": [],
             "space": level_world(),
@@ -2314,14 +2346,20 @@ class VersionMismatchHandshakeTests(unittest.TestCase):
         with mock.patch.object(worker, "_connect", side_effect=connect), \
              mock.patch.object(worker, "_set_status", side_effect=record):
             worker.run()
-        # The refusal is final: the session never became ready, and nothing
-        # but hello went to the peer.
+        # A local refusal may return one diagnostic. Init must not be sent.
         self.assertEqual(["error"], states)
-        self.assertEqual(mtou_protocol.encode_message(hello_message), peer.sent)
         self.assertEqual([], peer.send_all_calls)
         self.assertTrue(peer.closed)
         state, _, _, diagnostic = worker.status()
         self.assertEqual("error", state)
+        encoded_hello = mtou_protocol.encode_message(hello_message)
+        self.assertEqual(encoded_hello, peer.sent[:len(encoded_hello)])
+        rest = peer.sent[len(encoded_hello):]
+        if rest:
+            self.assertEqual(len(rest) - 8, struct.unpack(">Q", rest[:8])[0])
+            reply = json.loads(rest[8:].decode("utf-8"))
+            self.assertEqual("error", reply["type"])
+            self.assertEqual(diagnostic["code"], reply["code"])
         return worker, peer, diagnostic
 
     def maya_line(self):
@@ -2466,8 +2504,8 @@ class VersionMismatchHandshakeTests(unittest.TestCase):
 
 
 class PlaybackCacheTests(unittest.TestCase):
-    def _frame(self, value):
-        return {"type": "frame", "transforms": [[value] * 10], "curves": []}
+    def _frame(self, value, revision=7):
+        return pose_sample(revision, (world_matrix(value),))
 
     def test_begin_metadata_write_failure_removes_partial_files(self):
         with __import__("tempfile").TemporaryDirectory() as directory:
@@ -2475,26 +2513,29 @@ class PlaybackCacheTests(unittest.TestCase):
                 with self.assertRaises(mtou_cache.PlaybackCacheError):
                     mtou_cache.PlaybackCache.begin(
                         snapshot_revision=7, capture_start=0, capture_end=1,
-                        scene_fps=24.0, temp_dir=directory, capture_time=123.0)
+                        scene_fps=24.0, bone_count=1, curve_count=0, temp_dir=directory, capture_time=123.0)
             self.assertEqual([], list(pathlib.Path(directory).iterdir()))
 
     def test_incremental_cache_finalizes_atomically_and_replays_in_order(self):
         with __import__("tempfile").TemporaryDirectory() as directory:
             cache = mtou_cache.PlaybackCache.begin(
                 snapshot_revision=7, capture_start=10, capture_end=11,
-                scene_fps=30.0, temp_dir=directory, capture_time=123.0)
-            cache.append(self._frame(10))
+                scene_fps=30.0, bone_count=1, curve_count=0, temp_dir=directory, capture_time=123.0)
+            cache.append(10, 30.0, self._frame(10))
             self.assertFalse(cache.completed)
             self.assertTrue(__import__("os").path.exists(cache._partial_frames_path))
-            cache.append(self._frame(11))
+            cache.append(11, 30.0, self._frame(11))
             cache.finalize()
             self.assertTrue(cache.completed)
             self.assertEqual((10, 11), cache.capture_range)
             self.assertEqual(2, cache.frame_count)
-            self.assertEqual([10, 11], [frame["transforms"][0][0]
-                                        for frame in cache.iter_frames()])
+            self.assertEqual([10, 11], [pose_wire.pose_values(row)[0][0][12]
+                                        for unused_time, unused_rate, row in cache.iter_frames()])
             loaded = mtou_cache.PlaybackCache.load(cache.metadata_path)
             self.assertEqual(cache.metadata, loaded.metadata)
+            self.assertEqual([11], [frame for frame, unused_rate, unused_row in loaded.iter_frames(1)])
+            with self.assertRaises(mtou_cache.PlaybackCacheError):
+                list(loaded.iter_frames(2))
             cache.delete()
             self.assertFalse(__import__("os").path.exists(cache.metadata_path))
             self.assertFalse(__import__("os").path.exists(cache.frames_path))
@@ -2503,8 +2544,8 @@ class PlaybackCacheTests(unittest.TestCase):
         with __import__("tempfile").TemporaryDirectory() as directory:
             cache = mtou_cache.PlaybackCache.begin(
                 snapshot_revision=7, capture_start=10, capture_end=10,
-                scene_fps=30.0, temp_dir=directory, capture_time=123.0)
-            cache.append(self._frame(10))
+                scene_fps=30.0, bone_count=1, curve_count=0, temp_dir=directory, capture_time=123.0)
+            cache.append(10, 30.0, self._frame(10))
             cache.finalize()
 
             with mock.patch("builtins.open", mock.mock_open()) as open_file:
@@ -2517,8 +2558,8 @@ class PlaybackCacheTests(unittest.TestCase):
         with __import__("tempfile").TemporaryDirectory() as directory:
             cache = mtou_cache.PlaybackCache.begin(
                 snapshot_revision=7, capture_start=10, capture_end=12,
-                scene_fps=30.0, temp_dir=directory, capture_time=123.0)
-            cache.append(self._frame(10))
+                scene_fps=30.0, bone_count=1, curve_count=0, temp_dir=directory, capture_time=123.0)
+            cache.append(10, 30.0, self._frame(10))
             with self.assertRaises(mtou_cache.PlaybackCacheError):
                 cache.finalize()
             self.assertFalse(__import__("os").path.exists(cache.metadata_path))
@@ -2529,18 +2570,18 @@ class PlaybackCacheTests(unittest.TestCase):
         import gc
         import weakref
 
-        class TrackedFrame(dict):
+        class TrackedFrame(mtou_scene.CharacterWorldFrame):
             pass
 
         with __import__("tempfile").TemporaryDirectory() as directory:
             cache = mtou_cache.PlaybackCache.begin(
                 snapshot_revision=7, capture_start=0, capture_end=9,
-                scene_fps=30.0, temp_dir=directory, capture_time=123.0)
+                scene_fps=30.0, bone_count=1, curve_count=0, temp_dir=directory, capture_time=123.0)
             collected = []
             for value in range(10):
-                frame = TrackedFrame(self._frame(value))
+                frame = TrackedFrame(None, 7, self._frame(value).matrix_bytes, b"")
                 reference = weakref.ref(frame)
-                cache.append(frame)
+                cache.append(value, 30.0, frame)
                 del frame
                 gc.collect()
                 collected.append(reference() is None)
@@ -2552,13 +2593,13 @@ class PlaybackCacheTests(unittest.TestCase):
         with __import__("tempfile").TemporaryDirectory() as directory:
             cache = mtou_cache.PlaybackCache.begin(
                 snapshot_revision=7, capture_start=10, capture_end=10,
-                scene_fps=30.0, temp_dir=directory, capture_time=123.0)
-            cache.append(self._frame(10))
+                scene_fps=30.0, bone_count=1, curve_count=0, temp_dir=directory, capture_time=123.0)
+            cache.append(10, 30.0, self._frame(10))
             cache.finalize()
             metadata = json.loads(pathlib.Path(cache.metadata_path).read_text())
             metadata["frames_file"] = "foreign.frames"
             pathlib.Path(directory, "foreign.frames").write_text(
-                json.dumps(self._frame(10)) + "\n")
+                "foreign sample\n")
             pathlib.Path(cache.metadata_path).write_text(json.dumps(metadata) + "\n")
             with self.assertRaises(mtou_cache.PlaybackCacheError):
                 mtou_cache.PlaybackCache.load(cache.metadata_path)
@@ -2567,12 +2608,14 @@ class PlaybackCacheTests(unittest.TestCase):
         with __import__("tempfile").TemporaryDirectory() as directory:
             cache = mtou_cache.PlaybackCache.begin(
                 snapshot_revision=7, capture_start=10, capture_end=11,
-                scene_fps=30.0, temp_dir=directory, capture_time=123.0)
-            cache.append(self._frame(10))
-            cache.append(self._frame(11))
+                scene_fps=30.0, bone_count=1, curve_count=0, temp_dir=directory, capture_time=123.0)
+            cache.append(10, 30.0, self._frame(10))
+            cache.append(11, 30.0, self._frame(11))
             cache.finalize()
-            lines = pathlib.Path(cache.frames_path).read_text().splitlines()
-            pathlib.Path(cache.frames_path).write_text(lines[0] + "\n")
+            path = pathlib.Path(cache.frames_path)
+            path.write_bytes(path.read_bytes()[:-1])
+            with self.assertRaises(mtou_cache.PlaybackCacheError):
+                mtou_cache.PlaybackCache.load(cache.metadata_path)
             with self.assertRaises(mtou_cache.PlaybackCacheError):
                 list(cache.iter_frames())
 
@@ -2582,8 +2625,8 @@ class PlaybackCacheTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             cache = mtou_cache.PlaybackCache.begin(
                 snapshot_revision=1, capture_start=0, capture_end=0,
-                scene_fps=24.0, temp_dir=directory, capture_time=1.0)
-            cache.append(self._frame(0))
+                scene_fps=24.0, bone_count=1, curve_count=0, temp_dir=directory, capture_time=1.0)
+            cache.append(0, 24.0, self._frame(0, revision=1))
             cache.finalize()
             for path in (cache.metadata_path, cache.frames_path):
                 os.utime(path, (1.0, 1.0))
@@ -2602,8 +2645,8 @@ class PlaybackCacheTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             cache = mtou_cache.PlaybackCache.begin(
                 snapshot_revision=1, capture_start=0, capture_end=0,
-                scene_fps=24.0, temp_dir=directory, capture_time=1.0)
-            cache.append(self._frame(0))
+                scene_fps=24.0, bone_count=1, curve_count=0, temp_dir=directory, capture_time=1.0)
+            cache.append(0, 24.0, self._frame(0, revision=1))
             cache.finalize()
             foreign_metadata = os.path.join(directory, "foreign.metadata.json")
             os.replace(cache.metadata_path, foreign_metadata)
@@ -2618,6 +2661,7 @@ class CachedPlaybackTests(unittest.TestCase):
     class Timeline(object):
         def __init__(self):
             self.current = 42
+            self.fps = 24.0
             self.ranges = (0, 3)
             self.playing = True
             self.stopped = 0
@@ -2625,6 +2669,12 @@ class CachedPlaybackTests(unittest.TestCase):
 
         def current_frame(self):
             return self.current
+
+        def scene_rate(self):
+            return self.fps
+
+        def sample_time(self):
+            return self.current, self.fps
 
         def playback_range(self):
             return self.ranges
@@ -2668,6 +2718,7 @@ class CachedPlaybackTests(unittest.TestCase):
     class Stream(object):
         def __init__(self, revision=7):
             self.is_ready = True
+            self.pose_identity = (71, 1, 1)
             self.revision = revision
             self.polled = 0
             # While a list, Unreal's messages wait here instead of arriving.
@@ -2695,12 +2746,14 @@ class CachedPlaybackTests(unittest.TestCase):
             return self.is_ready
 
         def submit_cached(self, message):
+            if isinstance(message, bytes):
+                message = pose_wire.decode_pose_payload(message[8:])
             self.submitted.append(message)
-            self.actions.append(message["type"])
-            if message["type"] == "cache_begin":
+            self.actions.append(outgoing_type(message))
+            if outgoing_type(message) == "cache_begin":
                 self.upload_id = message["upload_id"]
                 self.play_id = 0
-            elif message["type"] == "cache_clear":
+            elif outgoing_type(message) == "cache_clear":
                 self.emit({"type": "cache_cleared", "upload_id": self.upload_id,
                            "play_id": self.play_id,
                            "clear_id": message["clear_id"]})
@@ -2715,7 +2768,7 @@ class CachedPlaybackTests(unittest.TestCase):
             self.is_ready = False
 
         def emit(self, message):
-            if message["type"] == "cache_playing":
+            if outgoing_type(message) == "cache_playing":
                 self.play_id = message["play_id"]
             if self.held is not None:
                 self.held.append(message)
@@ -2744,9 +2797,9 @@ class CachedPlaybackTests(unittest.TestCase):
 
         def sample():
             value = float(self.timeline.current)
-            return mtou_scene.CharacterFrame(revision, [[value] * 10], [])
+            return pose_sample(revision, (world_matrix(value),))
 
-        scene.sample.side_effect = sample
+        scene.sample_world.side_effect = sample
         return scene
 
     def _attached(self, on_change=None, stream=None, scene=None, retention=None,
@@ -2763,7 +2816,7 @@ class CachedPlaybackTests(unittest.TestCase):
 
     @staticmethod
     def _types(stream):
-        return [message["type"] for message in stream.submitted]
+        return [outgoing_type(message) for message in stream.submitted]
 
     @staticmethod
     def _capabilities(view):
@@ -2771,7 +2824,8 @@ class CachedPlaybackTests(unittest.TestCase):
 
     def _capture_to_upload(self, cached, stream):
         completed = self._types(stream).count("cache_end")
-        cached.capture(2.0, lambda unused_size, unused_frames: True)
+        self.timeline.fps = 2.0
+        cached.capture(lambda unused_size, unused_frames: True)
         # Exactly one cache_end per capture: an earlier capture of the same
         # fake stream must not satisfy this wait.
         self.timer.fire_until(
@@ -2780,7 +2834,7 @@ class CachedPlaybackTests(unittest.TestCase):
         self.assertEqual((True, False, False, True),
                          self._capabilities(cached.view))
         return [message for message in stream.submitted
-                if message["type"] == "cache_begin"][-1]
+                if outgoing_type(message) == "cache_begin"][-1]
 
     def _capture_to_replay(self, cached, stream, loop=False):
         begin = self._capture_to_upload(cached, stream)
@@ -2808,23 +2862,25 @@ class CachedPlaybackTests(unittest.TestCase):
         elif prior_state == "replaying":
             self._capture_to_replay(cached, stream)
         self.timeline.current = 17
-        samples_before = scene.sample.call_count
+        samples_before = scene.sample_world.call_count
         begins_before = self._types(stream).count("cache_begin")
         clear_ids_before = [message["clear_id"] for message in stream.submitted
-                            if message["type"] == "cache_clear"]
+                            if outgoing_type(message) == "cache_clear"]
         cached._cache_factory = mock.Mock()
         cached._cache_factory.begin.side_effect = failure
 
         with self.assertRaises(mtou_cache.CachedPlaybackError) as caught:
-            cached.capture(24.0)
+            cached.capture()
 
         self.assertEqual("CACHED_PLAYBACK_SPACE", caught.exception.code)
         self.assertEqual(1, cached._cache_factory.begin.call_count)
-        self.assertEqual(samples_before, scene.sample.call_count)
+        self.assertEqual(samples_before, scene.sample_world.call_count)
         self.assertEqual(begins_before, self._types(stream).count("cache_begin"))
         self.assertEqual(17, self.timeline.current)
         self.assertEqual(17, self.timeline.set_frames[-1])
-        self.assertEqual("failed", cached._phase)
+        self.assertEqual(cached.CLEARING, cached.view.state)
+        self.assertEqual(0, stream.resumed)
+        self.timer.fire()
         self.assertEqual(cached.REALTIME, cached.view.state)
         self.assertEqual("CACHED_PLAYBACK_SPACE", changes[-1].diagnostic["code"])
         self.assertEqual(cached.REALTIME, changes[-1].state)
@@ -2834,7 +2890,7 @@ class CachedPlaybackTests(unittest.TestCase):
         self.assertLess(max(index for index, action in enumerate(stream.actions)
                             if action == "cache_enter"), len(stream.actions) - 2)
         clear_ids_after = [message["clear_id"] for message in stream.submitted
-                           if message["type"] == "cache_clear"]
+                           if outgoing_type(message) == "cache_clear"]
         expected_new_clears = 2 if prior_state in ("entered", "replaying") else 1
         self.assertEqual(len(clear_ids_before) + expected_new_clears,
                          len(clear_ids_after))
@@ -2897,8 +2953,8 @@ class CachedPlaybackTests(unittest.TestCase):
         self.assertEqual(4, summary.frame_count)
         self.assertEqual(2.0, summary.scene_fps)
         self.assertEqual([0.0, 1.0, 2.0, 3.0], [
-            message["transforms"][0][0] for message in stream.submitted
-            if message["type"] == "cache_frame"])
+            pose_wire.pose_values(message.objects[0])[0][0][12] for message in stream.submitted
+            if outgoing_type(message) == "cache_pose"])
         self.assertIn(mtou_cache.CachedPlayback.CAPTURING, [view.state for view in changes])
         self.assertIn(mtou_cache.CachedPlayback.UPLOADING, [view.state for view in changes])
 
@@ -2906,12 +2962,13 @@ class CachedPlaybackTests(unittest.TestCase):
         cached, stream = self._attached()
         with mock.patch.object(self.timeline, "playback_range",
                                side_effect=AssertionError("custom range must not query playback")):
-            cached.capture(30.0, lambda unused_size, unused_frames: True,
+            self.timeline.fps = 30.0
+            cached.capture(lambda unused_size, unused_frames: True,
                            capture_range=(-2, -2))
         self.timeline.ranges = (100, 120)
         self.timer.fire_until(lambda: "cache_end" in self._types(stream))
         begin = [message for message in stream.submitted
-                 if message["type"] == "cache_begin"][-1]
+                 if outgoing_type(message) == "cache_begin"][-1]
         self.assertEqual((-2, -2, 1, 30.0),
                          (begin["start_frame"], begin["end_frame"],
                           begin["frame_count"], begin["fps"]))
@@ -2935,7 +2992,7 @@ class CachedPlaybackTests(unittest.TestCase):
                                 ((False, 1), "CACHED_PLAYBACK_CAPTURE_RANGE"),
                                 ((-20000, 1), "CACHED_PLAYBACK_FRAME_LIMIT")):
             with self.assertRaises(mtou_cache.CachedPlaybackError) as caught:
-                cached.capture(24.0, capture_range=selection)
+                cached.capture(capture_range=selection)
             self.assertEqual(code, caught.exception.code)
         self.assertEqual([], self.timeline.set_frames)
         self.assertEqual([], list(pathlib.Path(self.temp.name).iterdir()))
@@ -2947,7 +3004,7 @@ class CachedPlaybackTests(unittest.TestCase):
         before = len(self.timeline.set_frames)
         # Hold the clear acknowledgement while the old playback is active.
         queued = stream.held = []
-        cached.capture(24.0, capture_range=(-1, 0))
+        cached.capture(capture_range=(-1, 0))
         clear_id = stream.submitted[-2]["clear_id"]
         self.timer.fire()
         self.assertEqual(before, len(self.timeline.set_frames))
@@ -2966,12 +3023,12 @@ class CachedPlaybackTests(unittest.TestCase):
     def test_ready_unplayed_upload_can_be_recaptured_after_old_play(self):
         cached, stream = self._attached()
         self._capture_to_replay(cached, stream)
-        cached.capture(24.0, capture_range=(-1, 0))
+        cached.capture(capture_range=(-1, 0))
         self.timer.fire_until(lambda: len([
             message for message in stream.submitted
-            if message["type"] == "cache_end"]) == 2)
+            if outgoing_type(message) == "cache_end"]) == 2)
         begin = [message for message in stream.submitted
-                 if message["type"] == "cache_begin"][-1]
+                 if outgoing_type(message) == "cache_begin"][-1]
         stream.emit({"type": "cache_ready", "upload_id": begin["upload_id"],
                      "revision": begin["revision"], "frame_count": 2})
         self.timer.fire_until(lambda: cached.view.state == cached.READY)
@@ -2980,7 +3037,7 @@ class CachedPlaybackTests(unittest.TestCase):
 
         before = len(self.timeline.set_frames)
         held = stream.held = []
-        cached.capture(24.0, capture_range=(5, 5))
+        cached.capture(capture_range=(5, 5))
         self.assertEqual(2, cached._awaiting_clear)
         stream.deliver({"type": "cache_cleared", "upload_id": 1,
                         "play_id": 1, "clear_id": 1})
@@ -3001,7 +3058,7 @@ class CachedPlaybackTests(unittest.TestCase):
         stream.emit({"type": "cache_playing", "upload_id": 1, "play_id": 2,
                      "loop": False})
         before = len(self.timeline.set_frames)
-        cached.capture(24.0, capture_range=(-1, -1))
+        cached.capture(capture_range=(-1, -1))
         self.assertEqual(1, cached._active_play_id)
         self.timer.fire_until(lambda: len(self.timeline.set_frames) > before)
         self.assertEqual(-1, self.timeline.set_frames[before])
@@ -3012,35 +3069,40 @@ class CachedPlaybackTests(unittest.TestCase):
         self._capture_to_replay(cached, stream)
         before = len(self.timeline.set_frames)
         held = stream.held = []
-        cached.capture(24.0, capture_range=(-1, 1))
+        cached.capture(capture_range=(-1, 1))
         self.assertEqual(1, len(held))
         cached.cancel_capture()
         self.timer.fire()
-        self.assertEqual(cached.REALTIME, cached.view.state)
-        self.assertIsNone(cached._awaiting_clear)
+        self.assertEqual(cached.CLEARING, cached.view.state)
         self.assertEqual(before + 1, len(self.timeline.set_frames))
         self.assertEqual(42, self.timeline.set_frames[-1])
-        self.assertEqual(1, stream.resumed)
+        self.assertEqual(0, stream.resumed)
         self.assertEqual(1, len([message for message in stream.submitted
-                                  if message["type"] == "cache_begin"]))
+                                  if outgoing_type(message) == "cache_begin"]))
         stream.held = None
         stream.deliver(held[0])
         self.timer.fire()
+        self.assertEqual(cached.CLEARING, cached.view.state)
+        self.assertEqual(0, stream.resumed)
+        stream.deliver(held[1])
+        self.timer.fire()
         self.assertEqual(cached.REALTIME, cached.view.state)
+        self.assertIsNone(cached._awaiting_clear)
+        self.assertEqual(1, stream.resumed)
         self.assertEqual(before + 1, len(self.timeline.set_frames))
 
     def test_cancel_restores_frame_deletes_partial_cache_and_clears_before_resume(self):
         changes = []
         cached, stream = self._attached(changes.append)
         cached.enter()
-        cached.capture(24.0, lambda unused_size, unused_frames: True)
+        cached.capture(lambda unused_size, unused_frames: True)
         self.timer.fire()
         self.assertEqual(mtou_cache.CachedPlayback.CAPTURING, cached.view.state)
         self.assertEqual((False, False, True, False),
                          self._capabilities(cached.view))
 
         cached.cancel_capture()
-        self.timer.fire()
+        self.timer.fire_until(lambda: cached.view.state == cached.REALTIME)
 
         # Cancellation already resumed Real-time Preview, so the controller
         # completes that transition: a REALTIME view carrying the truthful
@@ -3060,7 +3122,7 @@ class CachedPlaybackTests(unittest.TestCase):
         cached, unused_stream = self._attached()
         cached.enter()
         with patch_global("CACHE_CONFIRMATION_BYTES", 1):
-            cached.capture(24.0, lambda size, frames: confirmations.append((size, frames)) or False)
+            cached.capture(lambda size, frames: confirmations.append((size, frames)) or False)
             self.timer.fire()
         self.assertEqual(mtou_cache.CachedPlayback.REALTIME, cached.view.state)
         self.assertEqual(4, confirmations[0][1])
@@ -3070,7 +3132,9 @@ class CachedPlaybackTests(unittest.TestCase):
             lambda view: diagnostics.append(view.diagnostic),
             disk_usage=lambda unused: type("Usage", (), {"free": 0})())
         cached.enter()
-        cached.capture(24.0, lambda unused_size, unused_frames: True)
+        with self.assertRaises(mtou_cache.CachedPlaybackError) as caught:
+            cached.capture(lambda unused_size, unused_frames: True)
+        self.assertEqual("CACHED_PLAYBACK_SPACE", caught.exception.code)
         self.timer.fire()
         # The space failure deleted the partial cache, cleared Unreal
         # ownership, and resumed Real-time Preview; the view says exactly that.
@@ -3082,13 +3146,14 @@ class CachedPlaybackTests(unittest.TestCase):
         cached, stream = self._attached()
         cached.enter()
         with patch_global("UPLOAD_CHUNK_FRAMES", 2):
-            cached.capture(2.0, lambda unused_size, unused_frames: True)
+            self.timeline.fps = 2.0
+            cached.capture(lambda unused_size, unused_frames: True)
             self.timer.fire_until(
                 lambda: cached.view.state == mtou_cache.CachedPlayback.UPLOADING)
             self.timer.fire()
-            self.assertEqual(2, self._types(stream).count("cache_frame"))
+            self.assertEqual(2, self._types(stream).count("cache_pose"))
             self.timer.fire()
-            self.assertEqual(4, self._types(stream).count("cache_frame"))
+            self.assertEqual(4, self._types(stream).count("cache_pose"))
             self.timer.fire()
         self.assertIn("cache_end", self._types(stream))
 
@@ -3478,6 +3543,7 @@ class CachedPlaybackTests(unittest.TestCase):
         self.assertEqual(0, cached.view.current)
 
         cached.leave()
+        self.timer.fire()
         self.assertEqual(mtou_cache.CachedPlayback.REALTIME, cached.view.state)
         self.assertEqual((False, 0, None),
                          (cached.view.loop_enabled, cached.view.loop_round,
@@ -3489,6 +3555,7 @@ class CachedPlaybackTests(unittest.TestCase):
 
         cached.leave()
         cached.leave()
+        self.timer.fire()
 
         self.assertEqual(mtou_cache.CachedPlayback.REALTIME, cached.view.state)
         self.assertIsNotNone(cached.view.cache_summary)
@@ -3511,12 +3578,11 @@ class CachedPlaybackTests(unittest.TestCase):
         next_cached.enter()
         with patch_global("UPLOAD_CHUNK_FRAMES", 2):
             next_cached.upload_retained_cache()
+            self.assertEqual(["cache_enter", "cache_begin"], self._types(next_stream))
+            self.assertEqual(4 * pose_wire.cache_payload_size(1, 0),
+                             next_stream.submitted[1]["payload_size"])
             self.timer.fire()
-            self.assertNotIn("cache_begin", self._types(next_stream))
-            self.timer.fire()
-            self.assertNotIn("cache_begin", self._types(next_stream))
-            self.timer.fire()
-        self.assertIn("cache_begin", self._types(next_stream))
+            self.assertEqual(2, self._types(next_stream).count("cache_pose"))
 
     def test_cached_detected_transport_loss_retains_cache_on_stopped_outcome(self):
         cached, stream = self._attached()
@@ -3542,7 +3608,7 @@ class CachedPlaybackTests(unittest.TestCase):
 
         partial, unused_stream = self._attached()
         partial.enter()
-        partial.capture(24.0, lambda unused_size, unused_frames: True)
+        partial.capture(lambda unused_size, unused_frames: True)
         self.timer.fire()
         self.assertIsNone(partial.detach(mtou_session.StreamingSessionEvent(
             "failed", diagnostic=mtou_diagnostics.make_diagnostic("STREAM_INTERRUPTED"))))
@@ -3555,7 +3621,10 @@ class CachedPlaybackTests(unittest.TestCase):
                 self.capture_range = (
                     options["capture_start"], options["capture_end"])
                 self.scene_fps = options["scene_fps"]
-                self.capture_time = options["capture_time"]
+                self.capture_time = 0.0
+                self.completed_disk_bytes = 1024
+                self.payload_bytes = pose_wire.cache_payload_size(1, 0) * (
+                    self.capture_range[1] - self.capture_range[0] + 1)
                 self.frame_count = 0
                 self.completed = False
                 self.deleted = False
@@ -3564,7 +3633,7 @@ class CachedPlaybackTests(unittest.TestCase):
             def metadata(self):
                 return {"frame_count": self.frame_count}
 
-            def append(self, unused_frame):
+            def append(self, unused_time, unused_rate, unused_sample):
                 self.frame_count += 1
 
             def finalize(self):
@@ -3573,7 +3642,7 @@ class CachedPlaybackTests(unittest.TestCase):
             def compatible_with(self, revision):
                 return revision == self.snapshot_revision
 
-            def iter_frames(self):
+            def _open_records(self):
                 raise mtou_cache.PlaybackCacheError("corrupt frame file")
 
             def delete(self):
@@ -3591,7 +3660,7 @@ class CachedPlaybackTests(unittest.TestCase):
         cached, stream = self._attached(
             changes.append, cache_factory=CorruptFactory)
         cached.enter()
-        cached.capture(24.0, lambda unused_size, unused_frames: True)
+        cached.capture(lambda unused_size, unused_frames: True)
 
         def failed_realtime_view():
             return any(
@@ -3603,8 +3672,7 @@ class CachedPlaybackTests(unittest.TestCase):
         self.assertEqual(mtou_cache.CachedPlayback.REALTIME, cached.view.state)
         self.assertIsNone(cached.view.cache_summary)
         self.assertTrue(CorruptFactory.cache.deleted)
-        self.assertEqual(["cache_enter", "cache_clear", "cache_enter",
-                          "cache_begin", "cache_clear"],
+        self.assertEqual(["cache_enter", "cache_clear", "cache_enter", "cache_clear"],
                          self._types(stream))
         diagnostic = [view.diagnostic for view in changes if view.diagnostic][-1]
         self.assertEqual("CACHED_PLAYBACK_NO_CACHE", diagnostic["code"])
@@ -3615,43 +3683,38 @@ class CachedPlaybackTests(unittest.TestCase):
         self.timeline.ranges = (0, mtou_config.MAX_CACHE_FRAME_COUNT)
 
         with self.assertRaises(mtou_cache.CachedPlaybackError) as caught:
-            cached.capture(24.0, lambda unused_size, unused_frames: True)
+            cached.capture(lambda unused_size, unused_frames: True)
 
         self.assertEqual("CACHED_PLAYBACK_FRAME_LIMIT", caught.exception.code)
         # Zero frames were captured, no owned data exists, and the cached
         # workflow remains usable for a shorter range or leaving.
         self.assertEqual([], list(pathlib.Path(self.temp.name).iterdir()))
-        self.assertNotIn("cache_frame", self._types(stream))
+        self.assertNotIn("cache_pose", self._types(stream))
         self.assertEqual(mtou_cache.CachedPlayback.CACHED_IDLE, cached.view.state)
         self.assertEqual((True, False, False, True),
                          self._capabilities(cached.view))
 
-    def test_capture_stops_as_soon_as_encoded_bytes_cross_the_payload_limit(self):
-        changes = []
-        cached, stream = self._attached(changes.append)
-        cached.enter()
-        first_frame_bytes = mtou_protocol.cache_frame_wire_size(
-            0, [[0.0] * 10], [])
-        budget = first_frame_bytes * 2
-        with patch_global("MAX_CACHE_PAYLOAD_BYTES", budget):
-            cached.capture(24.0, lambda unused_size, unused_frames: True)
-            self.timer.fire_until(
-                lambda: any(view.diagnostic for view in changes))
-
-        self.assertEqual(mtou_cache.CachedPlayback.REALTIME, cached.view.state)
-        diagnostic = [view.diagnostic for view in changes if view.diagnostic][-1]
-        self.assertEqual("CACHED_PLAYBACK_PAYLOAD_LIMIT", diagnostic["code"])
+    def test_capture_rejects_a_range_one_byte_over_the_exact_payload_limit(self):
+        cached, stream = self._attached()
+        budget = pose_wire.cache_payload_size(1, 0) * 4
+        with patch_global("MAX_CACHE_PAYLOAD_BYTES", budget - 1):
+            with self.assertRaises(mtou_cache.CachedPlaybackError) as caught:
+                cached.capture()
+        self.assertEqual("CACHED_PLAYBACK_PAYLOAD_LIMIT", caught.exception.code)
         self.assertEqual([], list(pathlib.Path(self.temp.name).iterdir()))
-        self.assertLess(stream.actions.index("cache_clear"), stream.actions.index("resume"))
+        self.assertFalse(stream.time_control.cache_holds_connection())
+        with patch_global("MAX_CACHE_PAYLOAD_BYTES", budget):
+            cached.capture()
+        self.assertEqual(mtou_cache.CachedPlayback.CAPTURING, cached.view.state)
 
     def test_capture_observes_transport_loss_before_the_next_sample(self):
         changes = []
         scene = self._scene()
         cached, stream = self._attached(changes.append, scene=scene)
         cached.enter()
-        cached.capture(24.0, lambda unused_size, unused_frames: True)
+        cached.capture(lambda unused_size, unused_frames: True)
         self.timer.fire()
-        self.assertEqual(1, scene.sample.call_count)
+        self.assertEqual(1, scene.sample_world.call_count)
         self.assertTrue(list(pathlib.Path(self.temp.name).iterdir()))
 
         stream.is_ready = False
@@ -3660,7 +3723,7 @@ class CachedPlaybackTests(unittest.TestCase):
         self.assertEqual(mtou_cache.CachedPlayback.DETACHED, cached.view.state)
         diagnostic = [view.diagnostic for view in changes if view.diagnostic][-1]
         self.assertEqual("STREAM_INTERRUPTED", diagnostic["code"])
-        self.assertEqual(1, scene.sample.call_count)
+        self.assertEqual(1, scene.sample_world.call_count)
         self.assertEqual(42, self.timeline.current)
         self.assertEqual([], list(pathlib.Path(self.temp.name).iterdir()))
         self.assertEqual(1, stream.polled)
@@ -3777,285 +3840,126 @@ class CachedPlaybackTests(unittest.TestCase):
         self.assertFalse(hasattr(MODULE, "_CachedPlaybackSession"))
 
 class CacheUploadTests(unittest.TestCase):
-    """Focused start/advance/close coverage for the internal upload module."""
     UPLOAD_ID = 9
     REVISION = 7
+    POSE_IDENTITY = (71, 1, 1)
 
-    class _TrackingIterator(object):
-        def __init__(self, frames):
-            self._it = iter(frames)
-            self.closed = False
+    def setUp(self):
+        self.temp = __import__("tempfile").TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
 
-        def __next__(self):
-            return next(self._it)
+    def _cache(self, count=2):
+        cache = mtou_cache.PlaybackCache.begin(
+            self.REVISION, 0, count - 1, 24.0, 1, 0, temp_dir=self.temp.name)
+        for frame in range(count):
+            cache.append(frame, 24.0, pose_sample(self.REVISION, (world_matrix(frame),)))
+        return cache.finalize()
 
-        def next(self):
-            return self.__next__()
-
-        def close(self):
-            self.closed = True
-
-    class _FakeCache(object):
-        def __init__(self, frames, fps=24.0):
-            self._frames = list(frames)
-            self.scene_fps = fps
-            self.frame_count = len(frames)
-            self.capture_range = (0, len(frames) - 1)
-            self.opens = 0
-            self.iters = []
-
-        def iter_frames(self):
-            self.opens += 1
-            iterator = CacheUploadTests._TrackingIterator(self._frames)
-            self.iters.append(iterator)
-            return iterator
-
-    @staticmethod
-    def _frame(value):
-        return {"transforms": [[float(value)] * 10], "curves": []}
-
-    def _expected_bytes(self, frames):
-        return sum(
-            mtou_protocol.cache_frame_wire_size(
-                index, frame["transforms"], frame["curves"])
-            for index, frame in enumerate(frames))
-
-    def _upload(self, submitted, drained):
-        return mtou_cache.CacheUpload(
-            submit=submitted.append, is_drained=lambda: drained[0])
-
-    def test_declaration_reopens_cache_and_declares_exact_bytes_in_chunks(self):
-        frames = [self._frame(value) for value in range(5)]
-        cache = self._FakeCache(frames)
-        submitted = []
-        upload = self._upload(submitted, [True])
-        with patch_global("UPLOAD_CHUNK_FRAMES", 2):
-            outcome = upload.start(cache, (self.UPLOAD_ID, self.REVISION))
-            self.assertIsNone(outcome.action)
-            self.assertEqual([], submitted)
-            self.assertEqual(1, cache.opens)
-            declaration_steps = 0
-            while not any(
-                    message["type"] == "cache_begin" for message in submitted):
-                before = len(submitted)
-                outcome = upload.advance()
-                declaration_steps += 1
-                self.assertIsNone(outcome.action)
-                self.assertTrue(outcome.processed)
-                self.assertLessEqual(len(submitted) - before, 1)
-                self.assertLessEqual(declaration_steps, 3)
-            self.assertEqual(3, declaration_steps)
-            begin = [message for message in submitted
-                     if message["type"] == "cache_begin"][-1]
-            self.assertEqual(
-                self._expected_bytes(frames), begin["payload_size"])
-            self.assertEqual(2, cache.opens)
-            self.assertTrue(cache.iters[0].closed)
-            send_steps = 0
-            while not any(
-                    message["type"] == "cache_end" for message in submitted):
-                before = [message for message in submitted
-                          if message["type"] == "cache_frame"]
-                outcome = upload.advance()
-                send_steps += 1
-                self.assertIsNone(outcome.action)
-                sent = [message for message in submitted
-                        if message["type"] == "cache_frame"][len(before):]
-                self.assertLessEqual(len(sent), 2)
-                self.assertLessEqual(send_steps, 3)
-            sent_frames = [message for message in submitted
-                           if message["type"] == "cache_frame"]
-            self.assertEqual(
-                [0, 1, 2, 3, 4],
-                [message["index"] for message in sent_frames])
-            self.assertEqual(
-                [0.0, 1.0, 2.0, 3.0, 4.0],
-                [message["transforms"][0][0] for message in sent_frames])
-            self.assertTrue(upload.end_sent)
-            self.assertTrue(cache.iters[1].closed)
-
-    def test_send_waits_for_drain_and_arms_deadline_only_after_drain(self):
-        frames = [self._frame(value) for value in range(2)]
-        cache = self._FakeCache(frames)
+    def test_fixed_width_declaration_and_bounded_send_chunks(self):
+        cache = self._cache(5)
         submitted = []
         drained = [True]
-        now = [1000.0]
-        upload = self._upload(submitted, drained)
-        with patch_global("UPLOAD_CHUNK_FRAMES", 8), \
-                mock.patch.object(time, "time", lambda: now[0]):
-            outcome = upload.start(
-                cache, (self.UPLOAD_ID, self.REVISION),
-                self._expected_bytes(frames))
+        upload = mtou_cache.CacheUpload(submitted.append, lambda: drained[0])
+        self.addCleanup(upload.close)
+        with patch_global("UPLOAD_CHUNK_FRAMES", 2):
+            outcome = upload.start(cache, (self.UPLOAD_ID, self.REVISION), self.POSE_IDENTITY)
             self.assertIsNone(outcome.action)
-            self.assertEqual(["cache_begin"],
-                             [message["type"] for message in submitted])
+            self.assertEqual(1, len(submitted))
+            self.assertEqual(5 * pose_wire.cache_payload_size(1, 0), submitted[0]["payload_size"])
             drained[0] = False
-            outcome = upload.advance()
-            self.assertFalse(outcome.processed)
-            self.assertIsNone(outcome.action)
-            self.assertEqual(["cache_begin"],
-                             [message["type"] for message in submitted])
+            self.assertFalse(upload.advance().processed)
+            self.assertEqual(1, len(submitted))
             drained[0] = True
-            outcome = upload.advance()
-            self.assertTrue(outcome.processed)
-            self.assertIsNone(outcome.action)
+            self.assertTrue(upload.advance().processed)
+            self.assertEqual(3, len(submitted))
+            self.assertTrue(upload.advance().processed)
+            self.assertEqual(5, len(submitted))
+            self.assertTrue(upload.advance().processed)
+        self.assertEqual({"type": "cache_end"}, submitted[-1])
+        decoded = [pose_wire.decode_pose_payload(packet[8:]) for packet in submitted[1:-1]]
+        self.assertEqual(list(range(5)), [packet.metadata["index"] for packet in decoded])
+        self.assertEqual(list(range(5)), [packet.maya_frame for packet in decoded])
+        self.assertEqual({self.UPLOAD_ID}, {packet.metadata["upload_id"] for packet in decoded})
+        self.assertEqual(list(range(5)),
+                         [pose_wire.pose_values(packet.objects[0])[0][0][12] for packet in decoded])
+        self.assertEqual(submitted[0]["payload_size"], sum(len(packet) - 8 for packet in submitted[1:-1]))
+        self.assertTrue(upload.end_sent)
+
+    def test_timeout_arms_only_after_end_has_drained(self):
+        cache = self._cache()
+        drained = [True]
+        now = [1000.0]
+        upload = mtou_cache.CacheUpload(lambda message: None, lambda: drained[0])
+        self.addCleanup(upload.close)
+        with mock.patch.object(time, "monotonic", lambda: now[0]):
+            upload.start(cache, (self.UPLOAD_ID, self.REVISION), self.POSE_IDENTITY)
+            upload.advance()
             self.assertTrue(upload.end_sent)
             drained[0] = False
             now[0] += mtou_config.UPLOAD_READY_TIMEOUT_SECONDS + 10.0
-            outcome = upload.advance()
-            self.assertFalse(outcome.processed)
-            self.assertIsNone(outcome.action)
+            self.assertIsNone(upload.advance().action)
+            self.assertIsNone(upload._deadline)
             drained[0] = True
-            outcome = upload.advance()
-            self.assertIsNone(outcome.action)
-            armed = upload._deadline
-            self.assertIsNotNone(armed)
-            now[0] = armed - 0.5
-            outcome = upload.advance()
-            self.assertIsNone(outcome.action)
-            now[0] = armed + 0.5
-            outcome = upload.advance()
-            self.assertFalse(outcome.processed)
-            self.assertEqual(mtou_cache.CacheUpload.FAILED, outcome.action)
-            self.assertEqual("CACHED_UPLOAD_TIMEOUT", outcome.detail["code"])
+            self.assertIsNone(upload.advance().action)
+            now[0] = upload._deadline + 0.5
+            self.assertEqual("CACHED_UPLOAD_TIMEOUT", upload.advance().detail["code"])
 
-    def test_open_failure_is_corrupt(self):
-        class BadCache(self._FakeCache):
-            def iter_frames(self):
-                raise mtou_cache.PlaybackCacheError("corrupt frame file")
-
-        upload = self._upload([], [True])
-        outcome = upload.start(
-            BadCache([self._frame(0.0)]), (self.UPLOAD_ID, self.REVISION), 8)
+    def test_truncated_cache_refuses_before_begin(self):
+        cache = self._cache()
+        path = pathlib.Path(cache.frames_path)
+        path.write_bytes(path.read_bytes()[:-1])
+        submitted = []
+        upload = mtou_cache.CacheUpload(submitted.append, lambda: True)
+        self.addCleanup(upload.close)
+        outcome = upload.start(cache, (self.UPLOAD_ID, self.REVISION), self.POSE_IDENTITY)
         self.assertEqual(mtou_cache.CacheUpload.CORRUPT, outcome.action)
-        upload.close()
+        self.assertEqual([], submitted)
 
-    def test_iteration_failure_is_corrupt_and_closes_the_file(self):
-        frames = [self._frame(0.0), self._frame(1.0)]
-        cache = self._FakeCache(frames)
-
-        class FailingIterator(CacheUploadTests._TrackingIterator):
-            def __init__(self, frames):
-                super(FailingIterator, self).__init__(frames)
-                self.calls = 0
-
-            def __next__(self):
-                self.calls += 1
-                if self.calls > 1:
-                    raise mtou_cache.PlaybackCacheError("torn frame row")
-                return super(FailingIterator, self).__next__()
-
-        def failing_iter():
-            iterator = FailingIterator(cache._frames)
-            cache.iters.append(iterator)
-            cache.opens += 1
-            return iterator
-        cache.iter_frames = failing_iter
+    def test_bad_last_record_never_sends_end(self):
+        cache = self._cache()
+        path = pathlib.Path(cache.frames_path)
+        data = bytearray(path.read_bytes())
+        struct.pack_into("<d", data, mtou_cache.PlaybackCache.record_size(1, 0), float("nan"))
+        path.write_bytes(data)
         submitted = []
-        upload = self._upload(submitted, [True])
-        with patch_global("UPLOAD_CHUNK_FRAMES", 8):
-            outcome = upload.start(
-                cache, (self.UPLOAD_ID, self.REVISION),
-                self._expected_bytes(frames))
-            self.assertIsNone(outcome.action)
-            outcome = upload.advance()
-            self.assertEqual(mtou_cache.CacheUpload.CORRUPT, outcome.action)
-            self.assertTrue(cache.iters[0].closed)
-
-    def test_unencodable_frame_is_corrupt_and_closes_the_file(self):
-        frames = [self._frame(0.0),
-                  {"transforms": [[float("nan")] * 10], "curves": []}]
-        cache = self._FakeCache(frames)
-        submitted = []
-        upload = self._upload(submitted, [True])
-        with patch_global("UPLOAD_CHUNK_FRAMES", 8):
-            outcome = upload.start(
-                cache, (self.UPLOAD_ID, self.REVISION),
-                self._expected_bytes([frames[0]]) + 8)
-            self.assertIsNone(outcome.action)
-            outcome = upload.advance()
-            self.assertTrue(outcome.processed)
-            self.assertEqual(mtou_cache.CacheUpload.CORRUPT, outcome.action)
-            self.assertTrue(cache.iters[0].closed)
+        upload = mtou_cache.CacheUpload(submitted.append, lambda: True)
+        self.addCleanup(upload.close)
+        outcome = upload.start(cache, (self.UPLOAD_ID, self.REVISION), self.POSE_IDENTITY)
+        self.assertIsNone(outcome.action)
+        self.assertEqual(mtou_cache.CacheUpload.CORRUPT, upload.advance().action)
+        self.assertEqual(2, len(submitted))
+        self.assertFalse(upload.end_sent)
+        self.assertIsNone(upload._frame_iter)
 
     def test_submit_failures_are_transport(self):
-        frames = [self._frame(0.0)]
+        cache = self._cache()
+        for fail_at in (0, 1):
+            sent = []
 
-        def failing_submit(unused_message):
-            raise mtou_session.StreamingSessionError("connection lost")
+            def submit(message):
+                if len(sent) == fail_at:
+                    raise mtou_session.StreamingSessionError("connection lost")
+                sent.append(message)
 
-        upload = mtou_cache.CacheUpload(
-            submit=failing_submit, is_drained=lambda: True)
-        outcome = upload.start(
-            self._FakeCache(frames), (self.UPLOAD_ID, self.REVISION),
-            self._expected_bytes(frames))
-        self.assertEqual(mtou_cache.CacheUpload.TRANSPORT, outcome.action)
-        submitted = []
-        cache = self._FakeCache(frames)
-        calls = {"count": 0}
-
-        def fail_on_frame(message):
-            calls["count"] += 1
-            if message["type"] == "cache_frame":
-                raise mtou_session.StreamingSessionError("connection lost")
-            submitted.append(message)
-        upload = mtou_cache.CacheUpload(
-            submit=fail_on_frame, is_drained=lambda: True)
-        with patch_global("UPLOAD_CHUNK_FRAMES", 8):
-            outcome = upload.start(
-                cache, (self.UPLOAD_ID, self.REVISION),
-                self._expected_bytes(frames))
-            self.assertIsNone(outcome.action)
-            outcome = upload.advance()
+            upload = mtou_cache.CacheUpload(submit, lambda: True)
+            self.addCleanup(upload.close)
+            outcome = upload.start(cache, (self.UPLOAD_ID, self.REVISION), self.POSE_IDENTITY)
+            if outcome.action is None:
+                outcome = upload.advance()
             self.assertEqual(mtou_cache.CacheUpload.TRANSPORT, outcome.action)
 
-    def test_declared_overflow_is_failed(self):
-        frames = [self._frame(value) for value in range(2)]
-        first_bytes = mtou_protocol.cache_frame_wire_size(
-            0, frames[0]["transforms"], frames[0]["curves"])
-        cache = self._FakeCache(frames)
-        upload = self._upload([], [True])
-        with patch_global("UPLOAD_CHUNK_FRAMES", 8), \
-                patch_global("MAX_CACHE_PAYLOAD_BYTES", first_bytes):
-            outcome = upload.start(cache, (self.UPLOAD_ID, self.REVISION))
-            self.assertIsNone(outcome.action)
-            outcome = upload.advance()
-            self.assertTrue(outcome.processed)
-            self.assertEqual(mtou_cache.CacheUpload.FAILED, outcome.action)
-            self.assertEqual("CACHED_UPLOAD_FAILED", outcome.detail["code"])
+    def test_close_during_send_is_idempotent(self):
+        cache = self._cache()
+        upload = mtou_cache.CacheUpload(lambda message: None, lambda: True)
+        with patch_global("UPLOAD_CHUNK_FRAMES", 1):
+            upload.start(cache, (self.UPLOAD_ID, self.REVISION), self.POSE_IDENTITY)
+            self.assertTrue(upload.advance().processed)
             upload.close()
-
-    def test_close_during_declaration_and_send_closes_file_and_is_idempotent(self):
-        frames = [self._frame(value) for value in range(4)]
-        cache = self._FakeCache(frames)
-        upload = self._upload([], [True])
-        with patch_global("UPLOAD_CHUNK_FRAMES", 2):
-            outcome = upload.start(cache, (self.UPLOAD_ID, self.REVISION))
-            self.assertIsNone(outcome.action)
-            outcome = upload.advance()
-            self.assertTrue(outcome.processed)
-            self.assertFalse(cache.iters[0].closed)
             upload.close()
-            self.assertTrue(cache.iters[0].closed)
-            upload.close()
-            outcome = upload.advance()
-            self.assertFalse(outcome.processed)
-            self.assertIsNone(outcome.action)
-        send_cache = self._FakeCache(frames)
-        send_upload = self._upload([], [True])
-        with patch_global("UPLOAD_CHUNK_FRAMES", 2):
-            outcome = send_upload.start(
-                send_cache, (self.UPLOAD_ID, self.REVISION),
-                self._expected_bytes(frames))
-            self.assertIsNone(outcome.action)
-            outcome = send_upload.advance()
-            self.assertTrue(outcome.processed)
-            send_upload.close()
-            self.assertTrue(send_cache.iters[0].closed)
-            send_upload.close()
-            outcome = send_upload.advance()
-            self.assertFalse(outcome.processed)
-            self.assertIsNone(outcome.action)
+            self.assertFalse(upload.advance().processed)
+            self.assertFalse(upload.end_sent)
+        cache.delete()
+        self.assertFalse(pathlib.Path(cache.frames_path).exists())
 
 
 class ControllerLifecycleTests(unittest.TestCase):
@@ -4243,7 +4147,7 @@ class ControllerLifecycleTests(unittest.TestCase):
 
         controller.capture_cache()
         cached.capture.assert_called_once_with(
-            24.0, controller._confirm_large_cache, capture_range=None)
+            controller._confirm_large_cache, capture_range=None)
         controller.set_capture_range(True, -12, 80)
         controller.capture_cache()
         self.assertEqual((-12, 80), cached.capture.call_args.kwargs["capture_range"])
@@ -4368,15 +4272,16 @@ class ControllerLifecycleTests(unittest.TestCase):
         controller._session = session = mtou_session.StreamingSession(mock.Mock(), 24.0, None)
         session._worker = worker = mtou_session.SenderWorker(None)
         worker._set_status("ready", "Connected")
-        worker.submit({"type": "frame"})
-        worker.submit({"type": "frame"})
-        session._sample_timings.add("validation", 0.001)
+        worker.submit(realtime_packet())
+        worker.submit(realtime_packet())
+        session._sample_timings.add("matrices_curves", 0.001)
+        session._sample_timings.add("encoding", 0.002)
         shown = mtou_diagnostics.realtime_diagnostic_text(controller.metrics())
         self.assertIn("实际发送频率：0 帧/秒", shown)
         self.assertIn("被新帧替换：1 帧", shown)
-        self.assertIn("有限值检查：1.00 ms", shown)
-        self.assertIn("JSON 编码", shown)
-        self.assertNotIn("骨骼矩阵读取", shown)
+        self.assertIn("骨骼矩阵与表情读取：1.00 ms", shown)
+        self.assertIn("姿势封包：2.00 ms", shown)
+        self.assertNotIn("Maya 帧时间读取", shown)
 
     def test_connect_presents_session_start_failure_without_retaining_session(self):
         snapshot = character_snapshot(
@@ -4388,8 +4293,8 @@ class ControllerLifecycleTests(unittest.TestCase):
                 return snapshot
 
             @staticmethod
-            def sample():
-                return mtou_scene.CharacterFrame(1, [], [])
+            def sample_world():
+                return pose_sample(1)
 
         controller = mtou_controller.Controller()
         controller._scene = FakeScene()
@@ -4696,7 +4601,7 @@ class WorkflowTests(unittest.TestCase):
             snapshot = staticmethod(lambda: character_snapshot(
                 1, "|root", "Clothes01", [("root", -1)], []))
 
-            sample = staticmethod(lambda: mtou_scene.CharacterFrame(1, [], []))
+            sample_world = staticmethod(lambda: pose_sample(1))
 
         def record_start(*args, **kwargs):
             del args
@@ -4731,7 +4636,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_streaming_session_init_carries_protocol_v11_workflow_fields(self):
         captured = {}
-        worker = mock.Mock()
+        worker = mock.Mock(session_id=71, space_revision=1)
         worker.status.return_value = ("connecting", "Connecting", None, None)
 
         def worker_factory(init_messages, hello_message=None, on_reply=None, **kwargs):
@@ -4880,12 +4785,11 @@ class _LinkageHost(object):
         return []
 
     def apply_target(self, time, camera, gate):
-        return dict(time), {"camera": camera, "gate": gate}
+        return dict(time, maya_frame=time["display_frame"], ue_display_frame=time["display_frame"]), {
+            "camera": camera, "gate": gate}, 24.0
 
     def sample_group(self, object_ids):
-        return [{"object_id": "character",
-                 "transforms": [[0, 0, 0, 0, 0, 0, 1, 1, 1, 1]],
-                 "curves": [0.0]}]
+        return (pose_wire.PoseObject.from_sample(0, pose_sample(1, (world_matrix(),), (0.0,))),)
 
 
 class _LinkageMessageStream(object):
@@ -4898,6 +4802,9 @@ class _LinkageMessageStream(object):
     def submit_linkage(self, message):
         self.ordered.append(message)
         return True
+
+    def submit_linkage_pose(self, packet):
+        self.ordered.append(pose_wire.decode_pose_payload(packet[8:]))
 
 
 class ProtocolTests(unittest.TestCase):
@@ -4925,7 +4832,7 @@ class ProtocolTests(unittest.TestCase):
         # The linkage group is metered as one whole message, so the framing
         # ceiling and the group ceiling are the same frozen budget.
         self.assertEqual(
-            CORPUS["limits"]["max_linkage_group_bytes"],
+            CORPUS["limits"]["max_message_bytes"],
             mtou_config.MAX_LINKAGE_GROUP_BYTES)
 
     def test_maya_cache_limits_match_the_shared_corpus_limits(self):
@@ -5010,14 +4917,6 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(payload, actual)
             self.assertTrue(mtou_protocol.encode_message(actual))
             return
-        if operation == "frame":
-            payload = case["payload"]
-            actual = mtou_protocol.make_frame_message(
-                payload["transforms"], payload["curves"], payload.get("objects"))
-            actual.update({key: value for key, value in payload.items() if key == "future"})
-            self.assertEqual(payload, actual)
-            self.assertTrue(mtou_protocol.encode_message(actual))
-            return
         if operation in ("ready", "error", "realtime_metrics", "cache_ready", "cache_playing",
                          "cache_complete", "cache_progress", "cache_stopped", "cache_cleared",
                          "cache_paused", "cache_resumed", "cache_seeked",
@@ -5045,36 +4944,12 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(payload, actual)
             self.assertTrue(mtou_protocol.encode_message(actual))
             return
-        if operation == "cache_frame":
-            payload = case["payload"]
-            counts = case.get("expected_counts")
-            transforms = payload.get(
-                "transforms",
-                [[0, 0, 0, 0, 0, 0, 1, 1, 1, 1]
-                 for unused in range((counts or {}).get("transforms", 0))])
-            curves = payload.get(
-                "curves", [0.0 for unused in range((counts or {}).get("curves", 0))])
-            actual = mtou_protocol.make_cache_frame_message(
-                payload.get("index", 0), transforms, curves)
-            actual.update({key: value for key, value in payload.items()
-                           if key not in ("index", "transforms", "curves")})
-            self.assertEqual(payload, actual)
-            self.assertTrue(mtou_protocol.encode_message(actual))
-            return
         if operation == "cache_end":
             payload = dict(case["payload"])
             actual = mtou_protocol.make_cache_end_message()
             actual.update({key: value for key, value in payload.items() if key != "type"})
             self.assertEqual(payload, actual)
             self.assertTrue(mtou_protocol.encode_message(actual))
-            return
-        if operation == "unknown_type":
-            # A type the protocol does not define, whether it was never
-            # defined or retired, is refused whatever its fields are.
-            self.assertFalse(expected["accepted"])
-            self.assertTrue(expected["close"])
-            with self.assertRaisesRegex(ValueError, "|".join(expected["keywords"])):
-                mtou_protocol.validate_reply(case["payload"])
             return
         if operation in ("cache_clear", "cache_enter"):
             payload = dict(case["payload"])
@@ -5092,13 +4967,22 @@ class ProtocolTests(unittest.TestCase):
         if operation == "hello":
             self._assert_hello_case(case)
             return
+        if operation in ("extension", "unknown_type"):
+            if expected["accepted"]:
+                self.assertEqual(case["payload"], mtou_protocol.validate_reply(case["payload"]))
+            else:
+                with self.assertRaisesRegex(ValueError, "|".join(expected.get("keywords", ()))) as caught:
+                    mtou_protocol.validate_reply(case["payload"])
+                self.assertEqual(expected["error_code"],
+                                 mtou_session.invalid_reply_diagnostic(caught.exception)["code"])
+            return
         if operation == "hello_ack":
             payload = case["payload"]
             if expected["accepted"]:
                 self.assertEqual(payload, mtou_protocol.validate_reply(payload))
                 return
             with self.assertRaisesRegex(
-                    ValueError, "|".join(expected["keywords"])) as caught:
+                    ValueError, "|".join(expected.get("keywords", ()))) as caught:
                 mtou_protocol.validate_reply(payload)
             # The code is the one the session reports for the refusal.
             diagnostic = mtou_session.invalid_reply_diagnostic(caught.exception)
@@ -5117,9 +5001,6 @@ class ProtocolTests(unittest.TestCase):
             return
         if operation in ("camera_time", "applied"):
             self._assert_linkage_message_case(case)
-            return
-        if operation == "group":
-            self._assert_group_case(case)
             return
         if operation == "resource_limit":
             self._assert_resource_limit_case(case)
@@ -5201,6 +5082,16 @@ class ProtocolTests(unittest.TestCase):
                 scene["unit_scale_cm"])
             self.assertEqual(scene["fps"], mtou_space.validate_frame_rate(scene["fps"]))
             self.assertTrue(mtou_protocol.encode_message(actual))
+            return
+        if payload.get("pose_contract") != mtou_protocol.POSE_CONTRACT:
+            with self.assertRaisesRegex(ValueError, "pose_contract"):
+                mtou_protocol.validate_pose_contract(payload)
+            return
+        if any(type(value) is not bool for value in payload["capabilities"].values()):
+            with self.assertRaisesRegex(ValueError, "capabilities"):
+                mtou_protocol.make_hello_message(
+                    payload["maya_version"], scene["linear_unit"], scene["unit_scale_cm"], scene["fps"],
+                    maya_subject_id=payload["maya_subject_id"], capabilities=payload["capabilities"])
             return
         if "maya_subject_id" in expected.get("keywords", []) or "restart_token" in expected.get("keywords", []):
             with self.assertRaisesRegex(ValueError, "|".join(expected["keywords"])):
@@ -5297,31 +5188,6 @@ class ProtocolTests(unittest.TestCase):
             mtou_protocol.validate_reply(payload)
             answer(session)
         self._assert_stable_refusal(case, caught.exception)
-
-    def _assert_group_case(self, case):
-        payload = self._case_payload(case)
-        expected = case["expected"]
-
-        def build():
-            return mtou_protocol.make_group_message(
-                payload["session_id"], payload["set_revision"],
-                payload["mode_revision"], payload["space_revision"],
-                payload["eval_id"], payload["transport_serial"],
-                payload["sample_serial"], payload["objects"], payload["camera"],
-                payload["time"])
-
-        if expected["accepted"]:
-            actual = build()
-            self.assertEqual(payload, actual)
-            # The complete group is metered as one message against the frozen
-            # linkage budget.
-            self.assertLessEqual(
-                mtou_protocol.group_wire_size(actual),
-                mtou_config.MAX_LINKAGE_GROUP_BYTES)
-            self.assertTrue(mtou_protocol.encode_message(actual))
-            return
-        with self.assertRaisesRegex(ValueError, "|".join(expected["keywords"])):
-            build()
 
     def _assert_resource_limit_case(self, case):
         """An oversized case names its budget and its measured size, so the
@@ -5479,25 +5345,11 @@ class ProtocolTests(unittest.TestCase):
 
     def test_units_and_basis_conversion(self):
         self.assertEqual(100.0, mtou_space.centimeters_per_unit("m"))
-        transform = mtou_space.convert_transform((1, 2, 3), (0, 0, 0, 1), (1, 2, 3))
-        self.assertEqual([1.0, 3.0, 2.0], transform[:3])
-        self.assertEqual([1.0, 3.0, 2.0], transform[7:])
-        half = math.sqrt(0.5)
-        rotated = mtou_space.convert_transform((0, 0, 0), (0, half, 0, half), (1, 1, 1))
-        self.assertAlmostEqual(-half, rotated[5])
-        self.assertAlmostEqual(half, rotated[6])
-
     def test_length_prefix_and_large_dynamic_message(self):
         bones = [["bone_{0}".format(index), index - 1] for index in range(701)]
         packet = mtou_protocol.encode_message(mtou_protocol.make_init_message(bones, [], 7))
         self.assertEqual(len(packet) - 8, struct.unpack(">Q", packet[:8])[0])
         self.assertIn(b"bone_700", packet)
-
-    def test_non_finite_frame_is_rejected(self):
-        for value in (float("nan"), float("inf"), float("-inf")):
-            with self.subTest(value=value):
-                with self.assertRaisesRegex(ValueError, "finite"):
-                    mtou_protocol.make_frame_message([[0, 0, 0, 0, 0, 0, 1, 1, 1, value]], [])
 
 
 class CharacterPartDiscoveryTests(unittest.TestCase):
@@ -5596,7 +5448,10 @@ class CharacterPartDiscoveryTests(unittest.TestCase):
 
     def test_head_mesh_is_a_visible_skinned_mesh_of_the_same_character(self):
         fake_cmds = self._fake_cmds()
-        with patch_global("cmds", fake_cmds):
+        shapes = [path + "|" + self.SHAPES[path] for path in self.MESHES]
+        with patch_global("cmds", fake_cmds), \
+                patch_global("skinned_mesh_candidates", return_value=shapes), \
+                patch_global("visible_mesh_shapes", return_value=shapes):
             meshes = mtou_scene.visible_skinned_meshes(list(self.BONES))
         self.assertEqual(list(self.MESHES), meshes)
 

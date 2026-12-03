@@ -18,20 +18,20 @@ from mtou_livelink import linkage as mtou_linkage  # noqa: E402
 from mtou_livelink import timecontrol as mtou_timecontrol  # noqa: E402
 
 
+from pose_fixture import sample, world_matrix
+from mtou_livelink import pose_wire
+
+
 class FakeScene(object):
-    def __init__(self, transforms=None, curves=None):
+    def __init__(self):
         self.sampled = 0
-        self._transforms = transforms or [[0, 0, 0, 0, 0, 0, 1, 1, 1, 1]]
-        self._curves = curves or [0.25]
 
-    def sample(self):
+    def snapshot(self):
+        return mock.Mock(revision=1)
+
+    def sample_world(self):
         self.sampled += 1
-
-        class Frame(object):
-            transforms = self._transforms
-            curves = self._curves
-
-        return Frame()
+        return sample(1, (world_matrix(),), (0.25,))
 
 
 class FakeCamera(object):
@@ -109,7 +109,8 @@ def target(display_frame=5.0):
 def build(fps=24.0, time_value=1.0):
     camera = FakeCamera()
     commands, state = fake_cmds(time_value)
-    host = mtou_link_host.MayaLinkageHost(FakeScene(), ["character"], fps)
+    host = mtou_link_host.MayaLinkageHost(FakeScene(), ["character"])
+    host._timeline = mock.Mock(scene_rate=lambda: fps, sample_time=lambda: (state["time"], fps))
     patchers = [
         mock.patch.object(mtou_link_host, "cmds", commands),
         mock.patch.object(mtou_link_host, "camera_module",
@@ -219,7 +220,7 @@ class LinkageHostTests(unittest.TestCase):
         for patcher in patchers:
             patcher.start()
             self.addCleanup(patcher.stop)
-        applied_time, readback = host.apply_target(
+        applied_time, readback, unused_rate = host.apply_target(
             target(5.0), {"focal_length_mm": 35.0}, {"output_width": 1920})
         # origin 3.0 + (5.0 - 1) * 24 / 24
         self.assertEqual(7.0, applied_time["maya_frame"])
@@ -237,7 +238,7 @@ class LinkageHostTests(unittest.TestCase):
         captured = host.capture_state()
         host.set_origin_frame(captured["time"])
         state["time"] = 11.0
-        applied_time, unused_readback = host.apply_target(
+        applied_time, unused_readback, unused_rate = host.apply_target(
             target(5.0), {}, {})
         self.assertEqual(7.0, applied_time["maya_frame"])
 
@@ -249,8 +250,8 @@ class LinkageHostTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         host.capture_state()
-        first, unused_readback = host.apply_target(target(5.0), {}, {})
-        second, unused_readback = host.apply_target(target(9.0), {}, {})
+        first, unused_readback, unused_rate = host.apply_target(target(5.0), {}, {})
+        second, unused_readback, unused_rate = host.apply_target(target(9.0), {}, {})
         self.assertEqual(7.0, first["maya_frame"])
         self.assertEqual(11.0, second["maya_frame"])
 
@@ -263,27 +264,24 @@ class LinkageHostTests(unittest.TestCase):
         host.restore_state(captured)
         state["time"] = 20.0
         host.capture_state()
-        applied_time, unused_readback = host.apply_target(target(5.0), {}, {})
+        applied_time, unused_readback, unused_rate = host.apply_target(target(5.0), {}, {})
         # origin 20.0 + (5.0 - 1) * 24 / 24
         self.assertEqual(24.0, applied_time["maya_frame"])
 
     def test_sample_group_returns_one_complete_row_per_object(self):
         scene = FakeScene()
         camera = FakeCamera()
-        host = mtou_link_host.MayaLinkageHost(scene, ["character", "prop"], 24.0)
+        host = mtou_link_host.MayaLinkageHost(scene, ["character", "prop"])
         with mock.patch.object(mtou_link_host, "camera_module",
                                return_value=FakeCameraModule(camera)):
             rows = host.sample_group(["character", "prop"])
-        self.assertEqual(["character", "prop"],
-                         [row["object_id"] for row in rows])
+        self.assertEqual([0, 1], [row.slot for row in rows])
         for row in rows:
-            self.assertEqual([[0, 0, 0, 0, 0, 0, 1, 1, 1, 1]],
-                             [list(transform) for transform in row["transforms"]])
-        self.assertEqual([0.25], list(rows[0]["curves"]))
+            self.assertEqual(((world_matrix(),), (0.25,)), pose_wire.pose_values(row))
         self.assertEqual(2, scene.sampled)
 
     def test_camera_module_is_imported_only_when_linkage_starts(self):
-        host = mtou_link_host.MayaLinkageHost(FakeScene(), ["character"], 24.0)
+        host = mtou_link_host.MayaLinkageHost(FakeScene(), ["character"])
         with mock.patch.object(mtou_link_host, "camera_module") as loader:
             loader.return_value = FakeCameraModule(FakeCamera())
             host.sample_group(["character"])
@@ -336,7 +334,9 @@ class ResolutionGateExitTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.host = mtou_link_host.MayaLinkageHost(
-            FakeScene(), ["character"], 24.0, camera=mtou_camera.LinkCamera())
+            FakeScene(), ["character"], camera=mtou_camera.LinkCamera())
+        self.host._timeline = mock.Mock(scene_rate=lambda: 24.0, sample_time=lambda: (
+            self.cmds.currentTime(query=True), 24.0))
         self.clock = {"now": 0.0}
         self.linkage = mtou_linkage.LinkageSession(
             self.host, LinkageSessionStub(), clock=lambda: self.clock["now"])

@@ -37,12 +37,12 @@ from .config import (
 from .protocol import (
     exact_int,
     finite_float,
-    group_wire_size,
-    make_group_message,
     make_leave_linkage_message,
     make_mode_message,
     validate_reply,
 )
+from .session import StreamingSessionError
+from .pose_wire import LINKAGE, PosePayloadLimit, encode_pose_packet
 from .timecontrol import TimeControlRefused
 
 
@@ -856,11 +856,15 @@ class LinkageSession(object):
             self._pending = None
             object_ids = list(self._object_ids)
             set_revision = self._set_revision
+            mode_revision = self._mode_revision
+            space_revision = self._space_revision
+            session_id = self._session_id
         if target is None:
             return 0
         try:
-            applied_time, readback = self._host.apply_target(
+            applied_time, readback, scene_fps = self._host.apply_target(
                 target.time, target.camera, target.gate)
+            objects = self._host.sample_group(object_ids)
         except LinkageError:
             raise
         except Exception as exc:
@@ -870,8 +874,10 @@ class LinkageSession(object):
                 mode_revision=self._mode_revision, detail=str(exc),
                 diagnostic=self._diagnostic("LINKAGE_APPLY_FAILED", exc)))
             return 0
-        objects = self._host.sample_group(object_ids)
         with self._lock:
+            if (self._closed or self._mode != LINKAGE_MODE or self._mode_revision != mode_revision
+                    or self._session_id != session_id or self._space_revision != space_revision):
+                return 0
             if self._set_revision != set_revision or self._removing:
                 # The set changed while Maya sampled: the target is answered
                 # again by the current set instead of by the closed one.
@@ -886,12 +892,20 @@ class LinkageSession(object):
                 self._request = target
                 self._request_first_sample = sample_serial
             self._detail = text("sampled_pose").format(target.eval_id)
-        message = make_group_message(
-            self._session_id, set_revision, self._mode_revision,
-            self._space_revision, target.eval_id, target.transport_serial,
-            sample_serial, objects, readback, applied_time, validated=True)
-        size = group_wire_size(message)
-        if size > MAX_LINKAGE_GROUP_BYTES:
+        metadata = {
+            "mode_revision": mode_revision,
+            "eval_id": target.eval_id,
+            "transport_serial": target.transport_serial,
+            "sample_serial": sample_serial,
+            "camera": readback,
+            "time": applied_time,
+        }
+        try:
+            packet = encode_pose_packet(
+                LINKAGE, session_id, set_revision, space_revision, applied_time["maya_frame"],
+                scene_fps, objects, metadata)
+        except PosePayloadLimit as error:
+            size = error.size
             with self._lock:
                 self._issued = None
                 self._detail = text("group_size_limit")
@@ -909,7 +923,12 @@ class LinkageSession(object):
                 "linkage group exceeds the frozen message budget",
                 details="group {0} bytes, budget {1} bytes".format(
                     size, MAX_LINKAGE_GROUP_BYTES))
-        self._session.submit_linkage(message)
+        try:
+            self._session.submit_linkage_pose(packet)
+        except StreamingSessionError:
+            with self._lock:
+                self._issued = None
+            raise
         self._emit(LinkageEvent(
             "group", mode=LINKAGE_MODE, control=CONTROL_UNREAL,
             mode_revision=self._mode_revision,

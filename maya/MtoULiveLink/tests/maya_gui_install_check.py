@@ -4,7 +4,8 @@
 Run with a host Python (not mayapy):
 
     python maya_gui_install_check.py --maya <Maya2024>/bin/maya.exe
-        --old-entry <0.9.0 MtoULiveLink.py> --app-dir-template <Maya 2024 prefs>
+        --old-entry <0.9.0 MtoULiveLink.py> --maya-native-stage <built sampler>
+        --app-dir-template <Maya 2024 prefs>
         --evidence <scratch dir>
 
 The check builds the Maya component archive with `tools/package.py`
@@ -29,8 +30,8 @@ dialogs are answered with their first button and recorded.
 4. ``reinstall``: dropping the same ``install.mel`` again changes nothing
    that matters: no conflict, no restart, one ``.mod``, one button.
 5. ``same_session``: with the tool open, dropping the same package needs no
-   restart; dropping a package whose version marker differs (written into the
-   same module copy) requests a restart and the session keeps the old code.
+   restart; dropping a changed package of the same version into the same
+   module copy requests a restart and the session keeps the old code.
 6. ``broken_package`` and ``partial_package``: dropping ``install.mel`` from a
    package without its ``mtou_livelink`` folder, or without one module the
    entry imports, reports it and leaves the installed copy and ``.mod`` as
@@ -74,8 +75,6 @@ CLEAN_STEPS = ("clean_install", "clean_restart")
 # Steps that start by pressing a button saved by an earlier step.
 SAVED_BUTTON_STEPS = ("drag_install", "upgrade", "same_session", "missing_module",
                       "missing_package", "rollback", "clean_restart")
-# Version marker of the package `same_session` writes over the installed copy.
-CHANGED_VERSION = "0.10.0+install-check"
 
 
 def _repository_entries(paths, scripts):
@@ -340,12 +339,13 @@ def _in_maya():
 
 
 # ------------------------------------------------------------- host driver
-def _build_package(evidence):
+def _build_package(evidence, native_stage):
     """Build the component archive with the repository packager; return its path."""
     tools = Path(__file__).resolve().parents[3] / "tools"
     sys.path.insert(0, str(tools))
     import package
-    result = package.package_maya(evidence / "package", apply=True)
+    result = package.package_maya(evidence / "package", apply=True, native_stage=native_stage,
+                                  preview=True)
     return evidence / "package" / Path(result["archive"]).name
 
 
@@ -503,6 +503,7 @@ def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--maya", required=True)
     parser.add_argument("--old-entry", required=True)
+    parser.add_argument("--maya-native-stage", required=True, type=Path)
     parser.add_argument("--app-dir-template", required=True)
     parser.add_argument("--evidence", required=True)
     parser.add_argument("--timeout", type=float, default=300.0)
@@ -517,7 +518,7 @@ def main(argv):
     if evidence.exists():
         parser.error("--evidence must be a new folder: " + str(evidence))
     evidence.mkdir(parents=True)
-    archive = _build_package(evidence)
+    archive = _build_package(evidence, args.maya_native_stage.resolve())
     chinese = _extract(archive, evidence / "发布 目录" / "MtoULiveLink")
     ascii_release = _extract(archive, evidence / "release ascii" / "MtoULiveLink")
     broken = _extract(archive, evidence / "broken" / "MtoULiveLink")
@@ -527,10 +528,8 @@ def main(argv):
     changed = _extract(archive, evidence / "发布 目录2" / "MtoULiveLink")
     config = changed / "scripts" / "mtou_livelink" / "config.py"
     text = config.read_text(encoding="utf-8")
-    marker = '__version__ = "{0}"'
-    version = text.split('__version__ = "', 1)[1].split('"', 1)[0]
-    config.write_text(text.replace(marker.format(version), marker.format(CHANGED_VERSION)),
-                      encoding="utf-8")
+    version = _declared_version(config)
+    config.write_text(text + "\n# Same-version install check.\n", encoding="utf-8")
     app_dir = evidence / "maya-app"
     clean_app_dir = evidence / "maya-app-clean"
     shutil.copytree(template, app_dir)

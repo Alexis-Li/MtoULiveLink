@@ -16,6 +16,8 @@ from _project_tools import (
     maya_version,
     unreal_version,
 )
+from build_maya_sampler import (NATIVE_SOURCE, build_inputs_sha256, load_installer,
+                                read_build_inputs, revision_matches_inputs)
 
 PRODUCT = "MtoULiveLink"
 MAYA_INCLUDED = ("scripts", "plug-ins", "icons", "presets", "install.mel")
@@ -23,14 +25,14 @@ LEGAL_FILES = ("LICENSE", "NOTICE")
 UNREAL_EXCLUDED_DIRS = {"Binaries", "DerivedDataCache", "Intermediate", "Saved", ".vs", ".git"}
 
 
-def _write_archive(archive: Path, entries: list[tuple[str, Path]]) -> None:
+def _write_archive(archive: Path, entries: list[tuple[str, Path | bytes]]) -> None:
     archive.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as output:
         for name, source in sorted(entries):
             info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = 0o100644 << 16
-            output.writestr(info, source.read_bytes())
+            output.writestr(info, source if isinstance(source, bytes) else source.read_bytes())
 
 
 def _legal_entries(prefix: str = "") -> list[tuple[str, Path]]:
@@ -51,7 +53,13 @@ def _result(archive: Path, entries: list, apply: bool) -> dict:
     }
 
 
-def package_maya(output_dir: Path, apply: bool = False) -> dict:
+def package_maya(output_dir: Path, apply: bool = False,
+                 native_stage: Path | None = None, *, preview: bool = False) -> dict:
+    legal_entries = _legal_entries()
+    installer = load_installer(MAYA_COMPONENT)
+    version = maya_version()
+    if native_stage is None and apply:
+        raise ValueError("Maya packaging requires --maya-native-stage from build_maya_sampler.py")
     files = []
     for name in MAYA_INCLUDED:
         item = MAYA_COMPONENT / name
@@ -61,13 +69,40 @@ def package_maya(output_dir: Path, apply: bool = False) -> dict:
             files.extend(
                 path for path in item.rglob("*")
                 if path.is_file() and "__pycache__" not in path.parts
+                and path.suffix.lower() not in (".pyd", ".pyc", ".pyo")
+                and path.name != installer.SAMPLER_BUILD_FILE
             )
-    entries = [(path.relative_to(MAYA_COMPONENT).as_posix(), path) for path in files]
-    entries += _legal_entries()
-    archive = output_dir / "{0}-{1}.zip".format(PRODUCT, maya_version())
+    entries: list[tuple[str, Path | bytes]] = [
+        (path.relative_to(MAYA_COMPONENT).as_posix(), path) for path in files
+    ]
+    entries += legal_entries
+    inputs = read_build_inputs()
+    entries += [("source/" + name, content) for name, content in inputs.items()]
+    entries.append(("source/BUILD.md", NATIVE_SOURCE.with_name("README.md")))
+    if native_stage is not None:
+        try:
+            record, image, receipt = installer.read_sampler_bundle(native_stage, version)
+        except installer.InstallError as error:
+            raise ValueError(str(error)) from error
+        if record["build_inputs_sha256"] != build_inputs_sha256(inputs):
+            raise ValueError("staged Maya sampler was built from different sources")
+        revision = record["source_revision"]
+        if revision is None:
+            if not preview:
+                raise ValueError("Maya release requires a sampler built from committed sources; "
+                                 "use --maya-preview for local testing")
+        elif not revision_matches_inputs(revision, inputs):
+            raise ValueError("staged Maya sampler source commit does not match the packaged sources")
+        binary_folder = "scripts/" + installer.PACKAGE_DIR + "/"
+        entries += [(binary_folder + installer.SAMPLER_FILE, image),
+                    (binary_folder + installer.SAMPLER_BUILD_FILE, receipt)]
+    archive = output_dir / "{0}-{1}.zip".format(PRODUCT, version)
     if apply:
         _write_archive(archive, entries)
-    return _result(archive, entries, apply)
+    result = _result(archive, entries, apply)
+    if native_stage is None:
+        result["file_count"] += 2  # The verified sampler and build record required at --apply.
+    return result
 
 
 def package_unreal(engine: str, output_dir: Path, apply: bool = False) -> dict:
@@ -77,7 +112,7 @@ def package_unreal(engine: str, output_dir: Path, apply: bool = False) -> dict:
         and not any(part in UNREAL_EXCLUDED_DIRS
                     for part in path.relative_to(UNREAL_COMPONENT).parts)
     ]
-    entries = [
+    entries: list[tuple[str, Path | bytes]] = [
         ((Path(PRODUCT) / path.relative_to(UNREAL_COMPONENT)).as_posix(), path)
         for path in files
     ]
@@ -93,6 +128,10 @@ def main(argv=None) -> int:
     parser.add_argument("host", choices=("all", "maya", "unreal"), nargs="?", default="all")
     parser.add_argument("--engine", default="5.7", help="Engine version used in the archive name.")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "releases")
+    parser.add_argument("--maya-native-stage", type=Path,
+                        help="Verified sampler output from build_maya_sampler.py.")
+    parser.add_argument("--maya-preview", action="store_true",
+                        help="Allow locally built Maya sampler sources without a verified commit.")
     parser.add_argument(
         "--apply", action="store_true", help="Write the archives; otherwise preview only."
     )
@@ -103,7 +142,8 @@ def main(argv=None) -> int:
     try:
         results = []
         if args.host in ("all", "maya"):
-            results.append(package_maya(output_dir, args.apply))
+            results.append(package_maya(output_dir, args.apply, args.maya_native_stage,
+                                        preview=args.maya_preview))
         if args.host in ("all", "unreal"):
             results.append(package_unreal(args.engine, output_dir, args.apply))
     except (ValueError, OSError, json.JSONDecodeError) as exc:

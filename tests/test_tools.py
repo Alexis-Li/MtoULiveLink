@@ -13,11 +13,14 @@ from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(ROOT / "maya" / "MtoULiveLink" / "tests"))
 
 import _project_tools
+import build_maya_sampler as build
 import package
 import validate_project
 import version
+from native_bundle_fixture import sampler_bundle
 
 CONFORMANCE_GENERATOR = ROOT / "protocol" / "generate_unreal_corpus.py"
 
@@ -301,7 +304,12 @@ class ProjectToolTests(unittest.TestCase):
     def test_packages_contain_only_component_files(self):
         with tempfile.TemporaryDirectory() as directory:
             output = pathlib.Path(directory)
-            maya_result = package.package_maya(output, apply=True)
+            installer = package.load_installer()
+            stage = output / "native"
+            sampler_bundle(stage, installer, _project_tools.maya_version(),
+                           sources=package.build_inputs_sha256())
+            maya_result = package.package_maya(output, apply=True, native_stage=stage,
+                                               preview=True)
             unreal_result = package.package_unreal("5.7", output, apply=True)
 
             with zipfile.ZipFile(output / pathlib.Path(maya_result["archive"]).name) as archive:
@@ -311,6 +319,10 @@ class ProjectToolTests(unittest.TestCase):
             self.assertIn("scripts/mtou_livelink/ui/style.py", names)
             self.assertIn("install.mel", names)
             self.assertIn("scripts/mtou_livelink/install.py", names)
+            self.assertIn("scripts/mtou_livelink/" + installer.SAMPLER_FILE, names)
+            self.assertIn("scripts/mtou_livelink/" + installer.SAMPLER_BUILD_FILE, names)
+            self.assertIn("source/maya/MtoULiveLink/native/maya_pose.cpp", names)
+            self.assertIn("source/tools/build_maya_sampler.py", names)
             self.assertIn("LICENSE", names)
             self.assertIn("NOTICE", names)
             self.assertFalse([name for name in names if name.startswith("tests/")])
@@ -336,6 +348,68 @@ class ProjectToolTests(unittest.TestCase):
                 [name for name in names
                  if {"Binaries", "Intermediate", "Saved"} & set(pathlib.PurePosixPath(name).parts)]
             )
+
+    def test_maya_package_requires_a_sampler_built_from_the_current_sources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = pathlib.Path(directory)
+            with self.assertRaisesRegex(ValueError, "--maya-native-stage"):
+                package.package_maya(output, apply=True)
+            stage = output / "native"
+            installer = package.load_installer()
+            sampler_bundle(stage, installer, _project_tools.maya_version())
+            with self.assertRaisesRegex(ValueError, "different sources"):
+                package.package_maya(output, apply=True, native_stage=stage)
+            self.assertEqual([], list(output.glob("*.zip")))
+
+    def test_maya_build_records_a_commit_only_when_its_inputs_match(self):
+        revision = "a" * 40
+        inputs = build.read_build_inputs()
+        git_blobs = dict(inputs)
+        name = next(iter(git_blobs))
+        git_blobs.pop(name)
+
+        def git(command, *args):
+            if command == "rev-parse":
+                return revision.encode() + b"\n"
+            if args == ("-t", revision):
+                return b"commit\n"
+            self.assertEqual("blob", args[0])
+            return git_blobs.get(args[1].removeprefix(revision + ":"))
+
+        with mock.patch.object(build, "_git", side_effect=git):
+            self.assertIsNone(build._source_revision(None, None, inputs))
+            with self.assertRaisesRegex(ValueError, "source commit does not match"):
+                build._source_revision(revision, None, inputs)
+            git_blobs[name] = inputs[name] + b"changed"
+            self.assertIsNone(build._source_revision(None, None, inputs))
+            git_blobs[name] = inputs[name]
+            self.assertEqual(revision, build._source_revision(None, None, inputs))
+            self.assertEqual(revision, build._source_revision(revision, None, inputs))
+
+    def test_maya_release_packaging_verifies_the_source_commit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = pathlib.Path(directory)
+            stage = output / "native"
+            installer = package.load_installer()
+            digest = package.build_inputs_sha256()
+            sampler_bundle(stage, installer, _project_tools.maya_version(), sources=digest)
+            with self.assertRaisesRegex(ValueError, "requires a sampler built from committed"):
+                package.package_maya(output, apply=True, native_stage=stage)
+            self.assertEqual([], list(output.glob("*.zip")))
+
+            revision = "b" * 40
+            sampler_bundle(stage, installer, _project_tools.maya_version(), sources=digest,
+                           revision=revision)
+            with mock.patch.object(package, "revision_matches_inputs", return_value=False):
+                with self.assertRaisesRegex(ValueError, "source commit does not match"):
+                    package.package_maya(output, apply=True, native_stage=stage, preview=True)
+            with mock.patch.object(package, "revision_matches_inputs", return_value=True) as verify:
+                result = package.package_maya(output, apply=True, native_stage=stage)
+                verify.assert_called_once_with(revision, build.read_build_inputs())
+            with zipfile.ZipFile(output / pathlib.Path(result["archive"]).name) as archive:
+                archived = {name: archive.read("source/" + name)
+                            for name in build.read_build_inputs()}
+                self.assertEqual(digest, build.build_inputs_sha256(archived))
 
     def test_packaging_fails_without_the_legal_files(self):
         with tempfile.TemporaryDirectory() as directory:

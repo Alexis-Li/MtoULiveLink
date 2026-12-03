@@ -9,6 +9,8 @@ __version__ = "1.0.0"
 
 PROTOCOL_VERSION = 12
 
+POSE_MAGIC = b"M2UP"
+
 WORKFLOW_ANIMATION = "animation"
 
 WORKFLOW_MODEL = "model"
@@ -51,7 +53,7 @@ PLAYBACK_CAP_CHOICES = (15, 20, 24, 30, 60)
 
 CACHE_OWNER = "MtoULiveLink"
 
-CACHE_FORMAT_VERSION = 1
+CACHE_FORMAT_VERSION = 2
 
 CACHE_FILE_PREFIX = "MtoULiveLinkPlayback-"
 

@@ -92,10 +92,11 @@ class TimeControlLease(object):
 class TimeControl(object):
     """The time-control state of one connection, created with its session."""
 
-    def __init__(self, pause=None, resume=None, on_change=None):
+    def __init__(self, pause=None, resume=None, on_change=None, check_entry=None):
         self._pause = pause
         self._resume = resume
         self._on_change = on_change
+        self._check_entry = check_entry
         self._lock = threading.Lock()
         self._lease = None
         self._pending_clear = None
@@ -189,6 +190,8 @@ class TimeControl(object):
                     if current.state == LINKAGE_MODE
                     else text("cache_already_entered"),
                     "time control: {0}, requested {1}".format(current.state, state))
+            if self._check_entry is not None:
+                self._check_entry(state)
             lease = TimeControlLease(self, state, owner, receive)
             self._lease = lease
         if self._pause is not None:

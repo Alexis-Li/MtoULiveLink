@@ -1,12 +1,15 @@
 # ruff: noqa: E402
 import contextlib
 import importlib.util
+import os
 import pathlib
 import socket
+import struct
 import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 try:
@@ -17,12 +20,15 @@ except ImportError:
 
 import sys
 
-SCRIPTS = pathlib.Path(__file__).resolve().parents[1] / "scripts"
+SCRIPTS = pathlib.Path(os.environ.get(
+    "MTOU_MAYA_SCRIPTS", pathlib.Path(__file__).resolve().parents[1] / "scripts")).resolve()
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 from maya_shot_import_host_tests import ShotImportHostTests
 from character_space_fixture import level_world
+from pose_fixture import outgoing_type, recv_outgoing, sample as pose_sample, values, world_matrix
+from mtou_livelink import pose_wire
 from mtou_livelink import (  # noqa: E402
     cache as mtou_cache,
 )
@@ -121,7 +127,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
     def setUp(self):
         mtou_mayaapi.drain_deferred()
         cmds.file(new=True, force=True)
-        cmds.currentUnit(linear="cm")
+        cmds.currentUnit(linear="cm", time="film")
 
     def _create_display(self, parent, entries="Clothes01:Clothes02", namespace=""):
         prefix = namespace + ":" if namespace else ""
@@ -142,6 +148,159 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         root = cmds.joint(name="root")
         cmds.parent(root, group)
         return group, root, display
+
+    def _ready_pose_session(self, scene, secondary=None):
+        worker = mtou_session.SenderWorker(None)
+        worker._hello_reply = {"session_id": 71}
+        space = level_world()
+        worker._space = mtou_protocol.character_space(
+            space["mode"], space["space_revision"], space["anchor"])
+        worker._peer_capabilities = frozenset(("cache", "linkage"))
+        worker._set_status("ready", "Host test")
+        session = mtou_session.StreamingSession(
+            scene, 24.0, None, playback_state=lambda: False, secondary_scene=secondary)
+        session._worker = worker
+        session._phase = "ready"
+        session._revision = scene.snapshot().revision
+        session._secondary_revision = None if secondary is None else secondary.snapshot().revision
+        self.addCleanup(session.stop)
+        return session, worker
+
+    def test_native_realtime_group_uses_one_clock_and_deduplicates_across_time(self):
+        from mtou_livelink import pose_wire
+
+        root = cmds.createNode("joint", name="primary")
+        other = cmds.createNode("joint", name="secondary")
+        self._skinned_outfit(root, "body", "Smile")
+        self._skinned_outfit(other, "prop", "Smile")
+        cmds.setAttr("propBS.weight[0]", 0.75)
+        cmds.currentUnit(time="23.976fps")
+        cmds.currentTime(-2.25)
+        primary, secondary = (mtou_scene.CharacterScene.capture(node) for node in (root, other))
+        self.addCleanup(primary.close)
+        self.addCleanup(secondary.close)
+        session, worker = self._ready_pose_session(primary, secondary)
+        read_time = session._timeline.sample_time
+        with mock.patch.object(session._timeline, "sample_time", wraps=read_time) as measured:
+            session._sample_and_submit(immediate=True)
+            packet = pose_wire.decode_pose_payload(worker._latest.take()[8:])
+            self.assertEqual((71, 1, 1), session.pose_identity)
+            self.assertEqual((-2.25, read_time()[1]), (packet.maya_frame, packet.scene_fps))
+            self.assertAlmostEqual(23.976, packet.scene_fps, places=3)
+            self.assertEqual([0, 1], [row.slot for row in packet.objects])
+            self.assertEqual([(0.25,), (0.75,)],
+                             [pose_wire.pose_values(row)[1] for row in packet.objects])
+            self.assertEqual(1, measured.call_count)
+            cmds.currentTime(25.5)
+            session._sample_and_submit(immediate=True)
+            self.assertIsNone(worker._latest.take())
+            self.assertEqual(1, session.realtime_metrics()["unchanged_samples"])
+
+            cmds.setAttr(other + ".translateX", 12.5)
+            session._sample_and_submit(immediate=True)
+            packet = pose_wire.decode_pose_payload(worker._latest.take()[8:])
+            self.assertEqual(25.5, packet.maya_frame)
+            self.assertEqual(12.5, pose_wire.pose_values(packet.objects[1])[0][0][12])
+            session._sample_and_submit(force=True)
+            forced = pose_wire.decode_pose_payload(worker._latest.take()[8:])
+            self.assertEqual(packet, forced)
+            self.assertEqual(3, measured.call_count)
+
+    def test_realtime_invalid_secondary_sample_leaves_previous_group_and_connection(self):
+        root = cmds.createNode("joint", name="primary")
+        other = cmds.createNode("joint", name="secondary")
+        self._skinned_outfit(root, "body")
+        self._skinned_outfit(other, "prop")
+        primary, secondary = (mtou_scene.CharacterScene.capture(node) for node in (root, other))
+        self.addCleanup(primary.close)
+        self.addCleanup(secondary.close)
+        session, worker = self._ready_pose_session(primary, secondary)
+        events = []
+        session._on_event = events.append
+        session._sample_and_submit(immediate=True)
+        accepted = worker._latest.take()
+        cmds.setAttr(root + ".translateX", 5.0)
+        cmds.setAttr(other + ".translateX", float("inf"))
+        session._sample_and_submit(immediate=True)
+        self.assertIsNone(worker._latest.take())
+        self.assertTrue(session.is_ready)
+        self.assertEqual("pose_rejected", events[-1].kind)
+        self.assertIn("secondary: Non-finite world matrix for bone 0",
+                      events[-1].diagnostic["details"])
+        cmds.setAttr(other + ".translateX", 3.0)
+        session._sample_and_submit(immediate=True)
+        payload = worker._latest.take()
+        self.assertNotEqual(accepted, payload)
+        packet = pose_wire.decode_pose_payload(payload[8:])
+        self.assertEqual([5.0, 3.0], [pose_wire.pose_values(row)[0][0][12] for row in packet.objects])
+
+    def test_native_cache_captures_binary_records_retries_and_aborts_on_rate_change(self):
+        from mtou_livelink import pose_wire
+
+        root = cmds.createNode("joint", name="primary")
+        self._skinned_outfit(root, "body")
+        cmds.currentUnit(time="23.976fps")
+        cmds.currentTime(4.5)
+        character = mtou_scene.CharacterScene.capture(root)
+        self.addCleanup(character.close)
+        session, worker = self._ready_pose_session(character)
+
+        def drain():
+            messages = []
+            while True:
+                data, pending, unused = worker._pop_stream_packet()
+                if data is None:
+                    return messages
+                if pending is not None:
+                    pending.task_done()
+                payload = data[8:]
+                messages.append(pose_wire.decode_pose_payload(payload) if payload.startswith(b"M2UP")
+                                else mtou_protocol.decode_json_object(payload))
+
+        with tempfile.TemporaryDirectory() as directory:
+            cached = mtou_cache.CachedPlayback(character, session, temp_dir=directory)
+            self.addCleanup(cached.discard)
+            cached.capture(capture_range=(-2, -1))
+            self.assertTrue(cached._capture_step())
+            self.assertTrue(cached._capture_step())
+            self.assertEqual(4.5, cmds.currentTime(query=True))
+            enter, begin = drain()
+            self.assertEqual(("cache_enter", "cache_begin"), (enter["type"], begin["type"]))
+            cached._upload.advance()
+            first, last, end = drain()
+            self.assertEqual("cache_end", end["type"])
+            self.assertEqual(2 * pose_wire.cache_payload_size(1, 0), begin["payload_size"])
+            for index, packet in enumerate((first, last)):
+                self.assertEqual(pose_wire.CACHE, packet.kind)
+                self.assertEqual((-2 + index, begin["fps"]), (packet.maya_frame, packet.scene_fps))
+                self.assertEqual({"upload_id": begin["upload_id"], "index": index}, packet.metadata)
+            cache = mtou_cache.PlaybackCache.load(cached._cache.metadata_path)
+            self.assertEqual(2 * mtou_cache.PlaybackCache.record_size(1, 0),
+                             pathlib.Path(cache.frames_path).stat().st_size)
+
+            reopened = mtou_cache.CacheUpload(session.submit_cached, session.cached_delivery_drained)
+            self.addCleanup(reopened.close)
+            start = reopened.start(cache, (begin["upload_id"] + 1, character.snapshot().revision),
+                                   session.pose_identity)
+            self.assertIsNone(start.action)
+            drain()
+            reopened.advance()
+            retry_first, retry_last, unused = drain()
+            self.assertGreater(retry_first.metadata["upload_id"], first.metadata["upload_id"])
+            self.assertEqual((first.objects, last.objects), (retry_first.objects, retry_last.objects))
+
+            cached.leave()
+            cleared = next(row for row in drain() if isinstance(row, dict) and row["type"] == "cache_clear")
+            session._route_reply({"type": "cache_cleared", "clear_id": cleared["clear_id"],
+                                  "upload_id": 0, "play_id": 0})
+            cached._poll()
+            cached.capture(capture_range=(-2, -1))
+            self.assertTrue(cached._capture_step())
+            cmds.currentUnit(time="film")
+            self.assertTrue(cached._capture_step())
+            self.assertIsNone(cached._capture_cache)
+            self.assertFalse(any(pathlib.Path(directory).iterdir()))
+            self.assertEqual(4.5, cmds.currentTime(query=True))
 
     def test_character_scene_discovers_display_and_visible_skinned_meshes(self):
         group, root, display = self._create_character_group()
@@ -194,7 +353,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
             try:
                 self.assertEqual((mesh,), scene.snapshot().mesh_paths)
                 self.assertEqual(("VisibleSmile",), scene.snapshot().curve_names)
-                self.assertEqual((0.25,), scene.sample().curves)
+                self.assertEqual((0.25,), values(scene.sample_world())[1])
                 return scene.snapshot().outfit
             finally:
                 scene.close()
@@ -219,6 +378,260 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
             root, display=display, display_attribute="wardrobe")
         self.addCleanup(explicit.close)
         self.assertEqual("ClothesLegacy", explicit.snapshot().outfit)
+
+    def test_worker_sampling_leaves_captured_character_and_callbacks_available(self):
+        root = cmds.createNode("joint", name="root")
+        self._skinned_outfit(root, "outfit", "Smile")
+        character = mtou_scene.CharacterScene.capture(root)
+        self.addCleanup(character.close)
+        before = character.sample_world()
+        callbacks = character._callback_ids + character._input_callback_ids
+        self.assertTrue(callbacks)
+
+        with mock.patch.object(character, "_check_evaluated_inputs",
+                               wraps=character._check_evaluated_inputs) as check:
+            with ThreadPoolExecutor() as worker:
+                with self.assertRaisesRegex(RuntimeError, "Maya's main thread"):
+                    worker.submit(character.sample_world).result(timeout=5)
+            check.assert_not_called()
+        self.assertEqual(callbacks, character._callback_ids + character._input_callback_ids)
+        self.assertIs(before, character.sample_world(previous=before))
+        cmds.setAttr("outfitBS.weight[0]", 0.75)
+        self.assertEqual(struct.pack("<f", 0.75), character.sample_world().curve_bytes)
+
+    def test_native_samples_use_exact_dag_instances_and_frozen_values(self):
+        parent_a = cmds.createNode("transform", name="instanceA")
+        parent_b = cmds.createNode("transform", name="instanceB")
+        cmds.setAttr(parent_b + ".translateX", 500.0)
+        root = cmds.createNode("joint", name="root", parent=parent_a)
+        cmds.createNode("joint", name="child", parent=root)
+        self._skinned_outfit(root, "body", "Smile")
+        cmds.parent(root, parent_b, addObject=True)
+        path_a, path_b = "|instanceA|root", "|instanceB|root"
+        first = mtou_scene.CharacterScene.capture(path_a)
+        second = mtou_scene.CharacterScene.capture(path_b)
+        self.addCleanup(first.close)
+        self.addCleanup(second.close)
+        cmds.setAttr(path_a + ".translateZ", 2.0)
+        for units in ("cm", "m", "in"):
+            cmds.currentUnit(linear=units)
+            left = first.sample_world()
+            right = second.sample_world()
+            for owner, sample in ((first, left), (second, right)):
+                self.assertEqual(2 * 128, len(sample.matrix_bytes))
+                self.assertEqual(struct.pack("<f", 0.25), sample.curve_bytes)
+                expected = b"".join(struct.pack("<16d", *matrix) for matrix in
+                                    (bone["dag_path"].inclusiveMatrix()
+                                     for bone in owner._subject["bones"]))
+                self.assertEqual(expected, sample.matrix_bytes)
+                self.assertEqual(owner.snapshot().revision, sample.revision)
+                with self.assertRaises(AttributeError):
+                    sample.revision = 8
+            self.assertEqual((0.0, 0.0, 2.0), struct.unpack_from("<3d", left.matrix_bytes, 96))
+            self.assertEqual((500.0, 0.0, 2.0),
+                             struct.unpack_from("<3d", right.matrix_bytes, 96))
+            self.assertIs(left, first.sample_world(previous=left))
+            self.assertIsNot(right, first.sample_world(previous=right))
+        other_root = cmds.createNode("joint", name="otherRoot")
+        self._skinned_outfit(other_root, "otherBody", "Smile")
+        other = mtou_scene.CharacterScene.capture(other_root)
+        self.addCleanup(other.close)
+        cmds.setAttr("otherBodyBS.weight[0]", 0.75)
+        self.assertEqual(struct.pack("<f", 0.75), other.sample_world().curve_bytes)
+        self.assertEqual(struct.pack("<f", 0.25), first.sample_world().curve_bytes)
+
+        cmds.parent(path_b, removeObject=True)
+        with self.assertRaises(mtou_scene.CharacterSceneError) as caught:
+            second.sample_world()
+        self.assertEqual("CHARACTER_ROOT_DESTROYED", caught.exception.code)
+        self.assertEqual(128 * 2, len(first.sample_world().matrix_bytes))
+
+    def test_native_world_matrix_canonicalizes_only_homogeneous_roundoff(self):
+        from maya import cmds
+        from maya.api import OpenMaya
+        from mtou_livelink import _maya_pose
+
+        root = cmds.createNode("joint", name="matrixRoot")
+        selected = OpenMaya.MSelectionList()
+        selected.add(root)
+        path = selected.getDagPath(0)
+        pose = _maya_pose.bind_pose((path.fullPathName(),), (), 1e-6)
+        column_indices = (3, 7, 11, 15)
+        expected = (1.0, 0.25, 0.125, 0.0,
+                    0.5, 2.0, -0.25, 0.0,
+                    0.375, 0.625, 3.0, 0.0,
+                    3.0, -4.0, 5.0, 1.0)
+
+        def set_column(column):
+            matrix = list(expected)
+            for index, value in zip(column_indices, column):
+                matrix[index] = value
+            cmds.setAttr(root + ".offsetParentMatrix", *matrix, type="matrix")
+            self.assertEqual(matrix, list(path.inclusiveMatrix()))
+
+        epsilon = sys.float_info.epsilon
+        for column in ((-1.3e-20, 1.3e-18, 1.9e-19, 1.0),
+                       (epsilon, -epsilon, epsilon, 1.0)):
+            with self.subTest(column=column):
+                set_column(column)
+                self.assertEqual((struct.pack("<16d", *expected), b""), _maya_pose.sample(pose))
+
+        for column in ((2 * epsilon, 0, 0, 1), (0, -1e-4, 0, 1),
+                       (0, 0, 1e-4, 1), (0, 0, 0, 1 + epsilon)):
+            with self.subTest(column=column):
+                set_column(column)
+                with self.assertRaisesRegex(FloatingPointError, "Non-affine world matrix"):
+                    _maya_pose.sample(pose)
+        set_column((0, 0, 0, 1))
+        cmds.setAttr(root + ".translateX", float("inf"))
+        with self.assertRaisesRegex(FloatingPointError, "Non-finite world matrix"):
+            _maya_pose.sample(pose)
+
+    def test_edited_display_enum_labels_and_missing_entries_keep_the_revision(self):
+        _group, root, display = self._create_character_group()
+        self._skinned_outfit(root, "outfit")
+        events = []
+        scene = mtou_scene.CharacterScene.capture(root, on_event=events.append)
+        self.addCleanup(scene.close)
+        original = scene.sample_world()
+        self.assertEqual("Clothes01", scene.snapshot().outfit)
+        for entries, value, expected in (("ClothesA:ClothesB", None, "ClothesA"),
+                                         ("ClothesX:ClothesY=4", 4, "4"),
+                                         ("Mode:Other", 0, "outfit"),
+                                         ("ClothesNew:ClothesOld", 0, "ClothesNew")):
+            with self.subTest(entries=entries):
+                cmds.addAttr(display + ".clothes", edit=True, enumName=entries)
+                if value is not None:
+                    cmds.setAttr(display + ".clothes", value)
+                self.assertIs(original, scene.sample_world(previous=original))
+                mtou_mayaapi.drain_deferred()
+                self.assertEqual(expected, scene.snapshot().outfit)
+        self.assertEqual(["display_changed"] * 4, [event.kind for event in events])
+
+    def test_native_alias_diagnostics_and_invalid_handles(self):
+        root = cmds.createNode("joint", name="root")
+        child = cmds.createNode("joint", name="child", parent=root)
+        self._skinned_outfit(root, "body", "Smile")
+        self._skinned_outfit(root, "outfit", "Smile")
+        scene = mtou_scene.CharacterScene.capture(root)
+        self.addCleanup(scene.close)
+        cmds.setAttr("outfitBS.weight[0]", 0.25 + 0.9e-6)
+        self.assertEqual(struct.pack("<f", 0.25), scene.sample_world().curve_bytes)
+        cmds.setAttr("outfitBS.weight[0]", 0.25 + 1.3e-6)
+        with self.assertRaises(mtou_scene.CharacterSceneError) as caught:
+            scene.sample_world()
+        self.assertEqual("SAMPLING_FAILED", caught.exception.code)
+        self.assertIn("conflicting values for BlendShape alias Smile", caught.exception.details)
+        self.assertIn("bodyBS.weight[0]", caught.exception.details)
+        self.assertIn("outfitBS.weight[0]", caught.exception.details)
+        # These Maya double plugs preserve differences invisible at float precision.
+        for name, value in (("testWeightA", 64.0), ("testWeightB", 64.0 + 0.9e-6)):
+            cmds.addAttr(root, longName=name, attributeType="double", defaultValue=value)
+        double_pose = scene._native.bind_pose(
+            (), (("Double", (root + ".testWeightA", root + ".testWeightB")),), 1e-6)
+        self.assertEqual(struct.pack("<f", 64.0), scene._native.sample(double_pose)[1])
+        cmds.setAttr(root + ".testWeightB", 64.0 + 1.1e-6)
+        with self.assertRaisesRegex(ValueError, "conflicting values for BlendShape alias Double"):
+            scene._native.sample(double_pose)
+        for value in (4e38, float("inf"), float("nan")):
+            cmds.setAttr(root + ".testWeightA", value)
+            with self.assertRaisesRegex(FloatingPointError, "finite float range"):
+                scene._native.sample(double_pose)
+        cmds.setAttr("outfitBS.weight[0]", 0.25)
+        cmds.setAttr(root + ".translateX", float("inf"))
+        with self.assertRaisesRegex(FloatingPointError, "Non-finite world matrix"):
+            scene.sample_world()
+        cmds.setAttr(root + ".translateX", 0.0)
+        native_pose = scene._subject["native_pose"]
+        with ThreadPoolExecutor() as executor:
+            with self.assertRaisesRegex(RuntimeError, "Maya main thread"):
+                executor.submit(scene._native.sample, native_pose).result(timeout=5)
+        cmds.delete(child)
+        with self.assertRaisesRegex(ValueError, "bone 1 is invalid"):
+            scene._native.sample(native_pose)
+
+    def test_instanced_output_paths_change_without_changing_mesh_identity(self):
+        root = cmds.createNode("joint", name="root")
+        mesh = self._skinned_outfit(root, "outfit", "Smile")
+        copy = cmds.instance(mesh, name="outfitInstance")[0]
+        parent = cmds.group(copy, name="hiddenAncestor")
+        instance = "|" + parent + "|" + copy
+        cmds.setKeyframe(parent, attribute="visibility", time=1, value=0)
+        cmds.setKeyframe(parent, attribute="visibility", time=2, value=1)
+        cmds.setKeyframe(mesh, attribute="visibility", time=1, value=1, shape=False)
+        cmds.setKeyframe(mesh, attribute="visibility", time=2, value=0, shape=False)
+        cmds.currentTime(1)
+        events = []
+        scene = mtou_scene.CharacterScene.capture(root, on_event=events.append)
+        self.addCleanup(scene.close)
+        before = scene.snapshot()
+        self.assertEqual((mesh,), before.mesh_paths)
+        cmds.currentTime(2)
+        with mock.patch.object(mtou_scene, "skinned_mesh_candidates",
+                               side_effect=AssertionError("per-frame graph scan")):
+            self.assertEqual(before.revision, scene.sample_world().revision)
+        mtou_mayaapi.drain_deferred()
+        after = scene.snapshot()
+        self.assertEqual((instance,), after.mesh_paths)
+        self.assertEqual(before.mesh_identities, after.mesh_identities)
+        self.assertEqual(before.revision, after.revision)
+        self.assertEqual(["display_changed"], [event.kind for event in events])
+        self.assertEqual(struct.pack("<f", 0.25), scene.sample_world().curve_bytes)
+
+        cmds.delete(mesh, instance)
+        replacement = self._skinned_outfit(root, "outfit", "Smile")
+        self.assertEqual(mesh, replacement)
+        mtou_mayaapi.drain_deferred()
+        replaced = scene.snapshot()
+        self.assertNotEqual(before.mesh_identities, replaced.mesh_identities)
+        self.assertEqual(before.revision + 1, replaced.revision)
+
+    def test_bind_world_fallback_keeps_both_original_matrices(self):
+        root = cmds.createNode("joint", name="root")
+        self._skinned_outfit(root, "body")
+        extra = self._skinned_outfit(root, "replacement")
+        cmds.setAttr(extra + ".visibility", False)
+        parent = cmds.createNode("transform", name="structural", parent=root)
+        leaf = cmds.createNode("joint", name="leaf", parent=parent)
+        cmds.setAttr(root + ".translateX", 4.0)
+        cmds.setAttr(parent + ".translateY", 3.0)
+        scene = mtou_scene.CharacterScene.capture(root)
+        self.addCleanup(scene.close)
+        bind = scene.snapshot().bind_world_inputs
+        self.assertIsNone(bind[0][1])
+        self.assertEqual(tuple(mtou_scene.dag_path(parent).inclusiveMatrix()), bind[1][0])
+        self.assertEqual(tuple(mtou_scene.dag_path(root).inclusiveMatrix()), bind[1][1])
+        self.assertEqual(tuple(mtou_scene.dag_path(leaf).inclusiveMatrix()), bind[2][0])
+        self.assertEqual(bind[1][0], bind[2][1])
+        cmds.setAttr(parent + ".translateY", 30.0)
+        cmds.setAttr(extra + ".visibility", True)
+        mtou_mayaapi.drain_deferred()
+        self.assertEqual(bind[1:], scene.snapshot().bind_world_inputs[1:])
+
+    def test_bind_world_fallback_preserves_both_instances_of_a_shared_branch(self):
+        root = cmds.createNode("joint", name="root")
+        self._skinned_outfit(root, "body")
+        outfit = self._skinned_outfit(root, "outfit")
+        cmds.setAttr(outfit + ".visibility", False)
+        branches = [cmds.createNode("transform", name=name, parent=root)
+                    for name in ("branchA", "branchB")]
+        cmds.setAttr(branches[1] + ".translateX", 50)
+        shared = cmds.createNode("transform", name="shared", parent=branches[0])
+        cmds.createNode("joint", name="leaf", parent=shared)
+        cmds.parent(shared, branches[1], addObject=True)
+
+        scene = mtou_scene.CharacterScene.capture(root)
+        self.addCleanup(scene.close)
+        previous = scene.snapshot()
+        leaves = [i for i, (name, _) in enumerate(previous.bones) if name == "leaf"]
+        self.assertEqual(2, len(leaves))
+        self.assertEqual([(0.0, 0.0), (50.0, 50.0)],
+                         [(previous.bind_world_inputs[i][0][12],
+                           previous.bind_world_inputs[i][1][12]) for i in leaves])
+        cmds.setAttr(branches[1] + ".translateX", 80)
+        cmds.setAttr(outfit + ".visibility", True)
+        mtou_mayaapi.drain_deferred()
+        self.assertEqual(previous.bind_world_inputs, scene.snapshot().bind_world_inputs)
 
     def test_visibility_matrix_includes_template_reference_and_excludes_hidden_curves(self):
         cases = [("normal", None, None, True)]
@@ -255,7 +668,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
                     self.assertEqual(expected, scene.snapshot().mesh_paths)
                     names = ("BodySmile", "OutfitSmile") if visible else ("BodySmile",)
                     self.assertEqual(names, scene.snapshot().curve_names)
-                    self.assertEqual((0.25,) * len(names), scene.sample().curves)
+                    self.assertEqual((0.25,) * len(names), values(scene.sample_world())[1])
                 finally:
                     scene.close()
 
@@ -275,7 +688,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         scene = mtou_scene.CharacterScene.capture(root, on_event=events.append)
         self.addCleanup(scene.close)
         self.assertEqual(("VisibleSmile",), scene.snapshot().curve_names)
-        self.assertEqual((0.25,), scene.sample().curves)
+        self.assertEqual((0.25,), values(scene.sample_world())[1])
         previous = scene.snapshot().mesh_identities
         visible_shape = cmds.listRelatives(first, shapes=True, noIntermediate=True,
                                            fullPath=True)[1]
@@ -312,7 +725,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         finally:
             cmds.undoInfo(closeChunk=True)
         with self.assertRaises(mtou_scene.CharacterSceneError) as caught:
-            scene.sample()
+            scene.sample_world()
         self.assertEqual("CHARACTER_SCENE_REFRESHING", caught.exception.code)
         self.assertEqual(["character_change_started"], [event.kind for event in events])
         mtou_mayaapi.drain_deferred()
@@ -321,7 +734,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         self.assertEqual(2, scene.snapshot().revision)
         self.assertEqual((second,), scene.snapshot().mesh_paths)
         self.assertEqual(("SecondSmile",), scene.snapshot().curve_names)
-        self.assertEqual((0.25,), scene.sample().curves)
+        self.assertEqual((0.25,), values(scene.sample_world())[1])
         cmds.undo()
         mtou_mayaapi.drain_deferred()
         self.assertEqual(3, scene.snapshot().revision)
@@ -344,10 +757,10 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         self.addCleanup(scene.close)
         with mock.patch.object(mtou_scene, "skinned_mesh_candidates",
                                side_effect=AssertionError("per-frame graph scan")):
-            scene.sample()
+            scene.sample_world()
             cmds.currentTime(2)
             with self.assertRaises(mtou_scene.CharacterSceneError) as caught:
-                scene.sample()
+                scene.sample_world()
         self.assertEqual("CHARACTER_SCENE_REFRESHING", caught.exception.code)
         mtou_mayaapi.drain_deferred()
         self.assertEqual((second,), scene.snapshot().mesh_paths)
@@ -366,7 +779,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
             cmds.setAttr(mesh + ".overrideEnabled", True)
             cmds.setAttr(mesh + ".overrideDisplayType", display_type)
             mtou_mayaapi.drain_deferred()
-            self.assertEqual(1, scene.sample().revision)
+            self.assertEqual(1, scene.sample_world().revision)
         cmds.setAttr(display + ".clothes", 1)
         mtou_mayaapi.drain_deferred()
         self.assertEqual("Clothes02", scene.snapshot().outfit)
@@ -386,7 +799,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         cmds.delete(display)
         mtou_mayaapi.drain_deferred()
         self.assertEqual(identity, scene.snapshot().mesh_identities)
-        self.assertEqual(1, scene.sample().revision)
+        self.assertEqual(1, scene.sample_world().revision)
         self.assertNotIn("character_change_started", [event.kind for event in events])
         callback_ids = list(scene._callback_ids + scene._input_callback_ids)
         self.assertTrue(callback_ids)
@@ -440,7 +853,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
                     mtou_mayaapi.drain_deferred()
                     self.assertEqual((second,), scene.snapshot().mesh_paths)
                     self.assertEqual(("SecondSmile",), scene.snapshot().curve_names)
-                    self.assertEqual(2, scene.sample().revision)
+                    self.assertEqual(2, scene.sample_world().revision)
                     self.assertEqual(["character_change_started", "outfit_changed"],
                                      [event.kind for event in events])
                 finally:
@@ -459,13 +872,13 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         cmds.rename(mesh, "renamedOutfit")
         cmds.rename("outfitBS", "renamedBS")
         mtou_mayaapi.drain_deferred()
-        self.assertEqual(original.bind_local_transforms, scene.snapshot().bind_local_transforms)
-        self.assertEqual(1, scene.sample().revision)
-        self.assertEqual((0.25,), scene.sample().curves)
+        self.assertEqual(original.bind_world_inputs, scene.snapshot().bind_world_inputs)
+        self.assertEqual(1, scene.sample_world().revision)
+        self.assertEqual((0.25,), values(scene.sample_world())[1])
         self.assertEqual("renamedOutfit", scene.snapshot().outfit)
         self.assertEqual(["display_changed"], [event.kind for event in events])
 
-    def test_unrelated_dag_edit_preserves_bind_locals_during_animation(self):
+    def test_unrelated_dag_edit_preserves_bind_inputs_during_animation(self):
         root = cmds.joint(name="root")
         self._skinned_outfit(root, "outfit", "Smile")
         middle = cmds.createNode("transform", name="middle", parent=root)
@@ -477,15 +890,15 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         scene = mtou_scene.CharacterScene.capture(root, on_event=events.append)
         self.addCleanup(scene.close)
         before = scene.snapshot()
-        old_frame = scene.sample()
+        old_frame = scene.sample_world()
 
         cmds.currentTime(2)
         cmds.spaceLocator(name="unrelated")
-        frame = scene.sample()
+        frame = scene.sample_world()
         mtou_mayaapi.drain_deferred()
 
-        self.assertNotEqual(old_frame.transforms, frame.transforms)
-        self.assertEqual(before.bind_local_transforms, scene.snapshot().bind_local_transforms)
+        self.assertNotEqual(old_frame.matrix_bytes, frame.matrix_bytes)
+        self.assertEqual(before.bind_world_inputs, scene.snapshot().bind_world_inputs)
         self.assertEqual(before.revision, frame.revision)
         self.assertEqual([], events)
 
@@ -503,13 +916,13 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         deformer = cmds.rename("aOutfitBS", "zOutfitBS")
         mtou_mayaapi.drain_deferred()
         self.assertEqual(before.curve_names, scene.snapshot().curve_names)
-        self.assertEqual((0.25, 0.75), scene.sample().curves)
+        self.assertEqual((0.25, 0.75), values(scene.sample_world())[1])
 
         cmds.setAttr(deformer + ".weight[0]", 0.5)
         cmds.spaceLocator(name="unrelated")
-        frame = scene.sample()
+        frame = scene.sample_world()
         self.assertEqual(before.curve_names, scene.snapshot().curve_names)
-        self.assertEqual((0.5, 0.75), frame.curves)
+        self.assertEqual((0.5, 0.75), values(frame)[1])
         self.assertEqual(before.revision, frame.revision)
         self.assertEqual([], events)
 
@@ -518,12 +931,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         self._skinned_outfit(root, "body", "Smile")
         scene = mtou_scene.CharacterScene.capture(root)
         self.addCleanup(scene.close)
-        session = mtou_session.StreamingSession(scene, 24.0, None)
-        session._revision = scene.snapshot().revision
-        session._phase = "ready"
-        session._worker = worker = mtou_session.SenderWorker(None)
-        worker._set_status("ready", "Connected")
-        self.addCleanup(session.stop)
+        session, worker = self._ready_pose_session(scene)
 
         def tick():
             session._last_sample_time = None  # Exercise the next eligible sample.
@@ -531,36 +939,35 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
             packet, _, _ = worker._pop_stream_packet()
             return packet
 
-        with mock.patch.object(mtou_scene, "validate_pose_values",
-                               wraps=mtou_scene.validate_pose_values) as validate, \
-                mock.patch.object(mtou_scene, "convert_pose_matrices",
-                                  wraps=mtou_scene.convert_pose_matrices) as convert:
-            self.assertIsNotNone(tick())
+        self.assertIsNotNone(tick())
+        self.assertIsNone(tick())
+        cmds.setAttr("bodyBS.weight[0]", 0.75)
+        with mock.patch.object(worker, "submit", return_value=False):
             self.assertIsNone(tick())
-            self.assertEqual((1, 1), (convert.call_count, validate.call_count))
-            cmds.setAttr("bodyBS.weight[0]", 0.75)
-            with mock.patch.object(worker, "submit", return_value=False):
-                self.assertIsNone(tick())
-            self.assertIn(b'"curves":[0.75]', tick())
-            self.assertIsNone(tick())
-            cmds.setAttr(root + ".translateY", 1.0e-12)
-            self.assertIsNotNone(tick())
-            self.assertIsNone(tick())
-            metrics = session.realtime_metrics()
-            self.assertEqual(3, metrics["stages"]["encoding"]["count"])
-            self.assertEqual(4, metrics["stages"]["validation"]["count"])
-            self.assertEqual(3, metrics["unchanged_samples"])
+        packet = pose_wire.decode_pose_payload(tick()[8:])
+        self.assertEqual((0.75,), pose_wire.pose_values(packet.objects[0])[1])
+        self.assertIsNone(tick())
+        cmds.setAttr(root + ".translateY", 1.0e-12)
+        self.assertIsNotNone(tick())
+        self.assertIsNone(tick())
+        metrics = session.realtime_metrics()
+        self.assertEqual(4, metrics["stages"]["encoding"]["count"])
+        self.assertEqual(4, metrics["stages"]["enqueue"]["count"])
+        self.assertEqual(3, metrics["unchanged_samples"])
 
-            for mode in (mtou_config.CACHED_MODE, mtou_config.LINKAGE_MODE):
-                lease = session.time_control.acquire(mode, self)
-                self.assertIsNone(tick())
-                self.assertEqual((0.75,), scene.sample().curves)
-                self.assertEqual((0.75,), scene.sample().curves)
-                self.assertTrue(lease.release())
-                self.assertIsNotNone(worker._pop_stream_packet()[0])
-                self.assertIsNone(tick())
+        for mode in (mtou_config.CACHED_MODE, mtou_config.LINKAGE_MODE):
+            lease = session.time_control.acquire(mode, self)
+            self.assertIsNone(tick())
+            first = scene.sample_world()
+            second = scene.sample_world()
+            self.assertIsNot(first, second)
+            self.assertEqual((0.75,), values(first)[1])
+            self.assertEqual((0.75,), values(second)[1])
+            self.assertTrue(lease.release())
+            self.assertIsNotNone(worker._pop_stream_packet()[0])
+            self.assertIsNone(tick())
 
-        self.assertEqual(5, session.realtime_metrics()["stages"]["encoding"]["count"])
+        self.assertEqual(6, session.realtime_metrics()["stages"]["encoding"]["count"])
         session.stop()
         self.assertIsNone(session.realtime_metrics())
 
@@ -574,25 +981,25 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         events = []
         scene = mtou_scene.CharacterScene.capture(root, on_event=events.append)
         self.addCleanup(scene.close)
-        before = scene.sample()
-        self.assertEqual((reference,), before.curves)
+        before = scene.sample_world()
+        self.assertEqual((reference,), values(before)[1])
 
         deformer = cmds.rename("aOutfitBS", "zOutfitBS")
         mtou_mayaapi.drain_deferred()
-        after_rename = scene.sample()
-        self.assertEqual((reference,), after_rename.curves)
+        after_rename = scene.sample_world()
+        self.assertEqual((reference,), values(after_rename)[1])
         self.assertEqual(before.revision, after_rename.revision)
 
         cmds.spaceLocator(name="unrelated")
-        refreshed = scene.sample()
-        self.assertEqual((reference,), refreshed.curves)
+        refreshed = scene.sample_world()
+        self.assertEqual((reference,), values(refreshed)[1])
         self.assertEqual(before.revision, refreshed.revision)
         self.assertEqual(("Smile",), scene.snapshot().curve_names)
         self.assertEqual([], events)
 
         cmds.setAttr(deformer + ".weight[0]", 0.5)
         with self.assertRaises(mtou_scene.CharacterSceneError) as caught:
-            scene.sample()
+            scene.sample_world()
         self.assertEqual("SAMPLING_FAILED", caught.exception.code)
         self.assertIn("conflicting values for BlendShape alias Smile", caught.exception.details)
 
@@ -640,8 +1047,8 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
                 session._worker.status.return_value = ("ready", "", None, None)
                 session._phase = "ready"
                 controller._session = session
-                with mock.patch.object(mtou_scene, "convert_pose_matrices",
-                                       side_effect=RuntimeError("bad evaluated pose")):
+                with mock.patch.object(scene, "sample_world", side_effect=mtou_scene.CharacterSceneError(
+                        "SAMPLING_FAILED", "bad evaluated pose")):
                     session._sample_and_submit(force=True)
                 mtou_mayaapi.drain_deferred()
                 self.assertIsNone(controller._scene)
@@ -790,12 +1197,12 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         mtou_mayaapi.drain_deferred()
         self.assertEqual(("Grin",), scene.snapshot().curve_names)
         self.assertEqual(2, scene.snapshot().revision)
-        previous_bind = scene.snapshot().bind_local_transforms
+        previous_bind = scene.snapshot().bind_world_inputs
         matrix = list(cmds.getAttr(root + ".bindPose"))
         matrix[12] = 2.0
         cmds.setAttr(root + ".bindPose", *matrix, type="matrix")
         mtou_mayaapi.drain_deferred()
-        self.assertNotEqual(previous_bind, scene.snapshot().bind_local_transforms)
+        self.assertNotEqual(previous_bind, scene.snapshot().bind_world_inputs)
         self.assertEqual(3, scene.snapshot().revision)
 
     def test_same_path_root_replacement_and_new_scene_invalidate_and_clean_observers(self):
@@ -814,7 +1221,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
                         cmds.file(new=True, force=True)
                     mtou_mayaapi.drain_deferred()
                     with self.assertRaises(mtou_scene.CharacterSceneError) as caught:
-                        scene.sample()
+                        scene.sample_world()
                     self.assertEqual("CHARACTER_ROOT_DESTROYED", caught.exception.code)
                     self.assertEqual(["character_invalidated"], [event.kind for event in events])
                     self.assertEqual([], scene._callback_ids + scene._input_callback_ids)
@@ -863,13 +1270,13 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         scene = mtou_scene.CharacterScene.capture(root)
         self.addCleanup(scene.close)
         snapshot = scene.snapshot()
-        frame = scene.sample()
+        frame = scene.sample_world()
 
         self.assertEqual((("root", -1), ("spine", 0)), snapshot.bones)
-        self.assertEqual((1.0, 3.0, 2.0), frame.transforms[0][:3])
-        self.assertEqual((0.0, 0.0, 3.0), frame.transforms[1][:3])
+        self.assertEqual((1.0, 2.0, 3.0), values(frame)[0][0][12:15])
+        self.assertEqual((1.0, 5.0, 3.0), values(frame)[0][1][12:15])
         self.assertEqual(("Smile",), snapshot.curve_names)
-        self.assertEqual((0.25,), frame.curves)
+        self.assertEqual((0.25,), values(frame)[1])
 
     def test_bind_pose_is_independent_of_current_frame_and_covers_non_influence_joint(self):
         group, root, unused_display = self._create_character_group()
@@ -885,16 +1292,16 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         scene = mtou_scene.CharacterScene.capture(root)
         self.addCleanup(scene.close)
         snapshot = scene.snapshot()
-        current = scene.sample()
+        current = scene.sample_world()
 
-        self.assertEqual((0.0, 0.0, 0.0), snapshot.bind_local_transforms[0][:3])
+        self.assertEqual((0.0, 0.0, 0.0), snapshot.bind_world_inputs[0][0][12:15])
         for actual, expected in zip(
-                snapshot.bind_local_transforms[1][:3], (1.0, 3.0, 5.0)):
+                snapshot.bind_world_inputs[1][0][12:15], (1.0, 5.0, 3.0)):
             self.assertAlmostEqual(expected, actual)
         for actual, expected in zip(
-                snapshot.bind_local_transforms[2][:3], (0.0, 0.0, 3.0)):
+                snapshot.bind_world_inputs[2][0][12:15], (1.0, 8.0, 3.0)):
             self.assertAlmostEqual(expected, actual)
-        self.assertNotEqual(snapshot.bind_local_transforms, current.transforms)
+        self.assertNotEqual(tuple(world for world, unused in snapshot.bind_world_inputs), values(current)[0])
         self.assertEqual("middle", snapshot.bones[1][0])
 
     def test_bind_and_evaluated_world_root_stay_in_centimetres_in_a_metre_scene(self):
@@ -910,14 +1317,14 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         def check_capture():
             with contextlib.closing(mtou_scene.CharacterScene.capture(root)) as scene:
                 snapshot = scene.snapshot()
-                evaluated = scene.sample()
+                evaluated = scene.sample_world()
                 self.assertEqual((("root", -1), ("child", 0)), snapshot.bones)
                 for transform, expected in (
-                        (snapshot.bind_local_transforms[0], (100, 300, 200)),
-                        (snapshot.bind_local_transforms[1], (0, 0, 50)),
-                        (evaluated.transforms[0], (400, 600, 500)),
-                        (evaluated.transforms[1], (0, 0, 50))):
-                    for wanted, actual in zip(expected, transform[:3]):
+                        (snapshot.bind_world_inputs[0][0], (100, 200, 300)),
+                        (snapshot.bind_world_inputs[1][0], (100, 250, 300)),
+                        (values(evaluated)[0][0], (400, 500, 600)),
+                        (values(evaluated)[0][1], (400, 550, 600))):
+                    for wanted, actual in zip(expected, transform[12:15]):
                         self.assertAlmostEqual(wanted, actual)
 
         check_capture()
@@ -941,14 +1348,14 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         scene = mtou_scene.CharacterScene.capture(root)
         self.addCleanup(scene.close)
         snapshot = scene.snapshot()
-        current = scene.sample()
+        current = scene.sample_world()
 
         bones = [name for name, _ in snapshot.bones]
         self.assertEqual(["root", "spine", "skirt"], bones)
         for actual, expected in zip(
-                snapshot.bind_local_transforms[2][:3], (0.0, 0.0, -2.0)):
+                snapshot.bind_world_inputs[2][0][12:15], (0.0, -2.0, 0.0)):
             self.assertAlmostEqual(expected, actual)
-        self.assertNotEqual(snapshot.bind_local_transforms, current.transforms)
+        self.assertNotEqual(tuple(world for world, unused in snapshot.bind_world_inputs), values(current)[0])
 
     def test_conflicting_bind_matrices_resolve_to_joint_dagpose(self):
         group, root, unused_display = self._create_character_group()
@@ -967,7 +1374,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
 
         self.assertEqual(1, snapshot.bind_conflict_count)
         for actual, expected in zip(
-                snapshot.bind_local_transforms[1][3:7], (0.0, 0.0, 0.0, 1.0)):
+                snapshot.bind_world_inputs[1][0], world_matrix(y=5)):
             self.assertAlmostEqual(expected, actual, places=5)
 
     def test_conflicting_bind_matrices_prefer_largest_skin_cluster_without_dagpose(self):
@@ -992,7 +1399,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
 
         self.assertEqual(1, snapshot.bind_conflict_count)
         self.assertAlmostEqual(
-            -0.2588, snapshot.bind_local_transforms[1][4], places=4)
+            0.5, snapshot.bind_world_inputs[1][0][1], places=4)
 
     def test_equal_size_conflicting_skin_clusters_without_dagpose_are_rejected(self):
         group, root, unused_display = self._create_character_group()
@@ -1047,7 +1454,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
 
         def matrix_attr(plug):
             if ".bindPreMatrix[" in plug:
-                return mtou_mayaapi.om.MMatrix([0.0] * 16)
+                return mtou_mayaapi.om.MMatrix([0.0] * 15 + [1.0])
             return original_matrix_attr(plug)
 
         with patch_global("matrix_attr", side_effect=matrix_attr):
@@ -1057,6 +1464,40 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         self.assertEqual("BIND_POSE_INVALID", caught.exception.code)
         self.assertIn("non-invertible bind matrix", caught.exception.details)
         self.assertIn("bodySkin.bindPreMatrix[0]", caught.exception.details)
+
+    def test_bind_capture_canonicalizes_roundoff_but_rejects_projective_input(self):
+        _, root, _ = self._create_character_group()
+        mesh = cmds.polyCube(name="body")[0]
+        skin = cmds.skinCluster(root, mesh, name="bodySkin")[0]
+        for pose in cmds.ls(type="dagPose"):
+            cmds.delete(pose)
+        plug = skin + ".bindPreMatrix[0]"
+        affine = [0.75, 0.5, 0.05, -6.78e-20,
+                  -0.5, 0.75, -0.05, -1.87e-19,
+                  0.0, 0.0, 1.0, -2.12e-18,
+                  17.75, 32.125, -5.25, 1.000000000000007]
+        cmds.setAttr(plug, *affine, type="matrix")
+        character = mtou_scene.CharacterScene.capture(root)
+        try:
+            snapshot = character.snapshot()
+            world, captured_parent = snapshot.bind_world_inputs[0]
+            self.assertEqual((0.0, 0.0, 0.0, 1.0), tuple(world[index] for index in (3, 7, 11, 15)))
+            self.assertIsNone(captured_parent)
+            canonical = list(affine)
+            canonical[3], canonical[7], canonical[11], canonical[15] = 0.0, 0.0, 0.0, 1.0
+            expected = tuple(mtou_mayaapi.om.MMatrix(canonical).inverse())
+            for index in (0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14):
+                self.assertAlmostEqual(expected[index], world[index], places=12)
+        finally:
+            character.close()
+
+        affine[3] = 0.25
+        cmds.setAttr(plug, *affine, type="matrix")
+        with self.assertRaises(mtou_scene.CharacterSceneError) as caught:
+            mtou_scene.CharacterScene.capture(root)
+        self.assertEqual("BIND_POSE_INVALID", caught.exception.code)
+        self.assertIn("non-affine bind matrix", caught.exception.details)
+        self.assertIn(plug, caught.exception.details)
 
     def test_ignore_bindpose_rebind_resolves_to_original_bind_pose(self):
         group, root, unused_display = self._create_character_group()
@@ -1074,7 +1515,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
 
         self.assertEqual(1, snapshot.bind_conflict_count)
         for actual, expected in zip(
-                snapshot.bind_local_transforms[0][:3], (0.0, 0.0, 0.0)):
+                snapshot.bind_world_inputs[0][0][12:15], (0.0, 0.0, 0.0)):
             self.assertAlmostEqual(expected, actual)
 
     def test_joint_added_after_bind_falls_back_to_capture_pose(self):
@@ -1092,10 +1533,10 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
 
         self.assertEqual("addedAfterBind", snapshot.bones[1][0])
         for actual, expected in zip(
-                snapshot.bind_local_transforms[1][:3], (0.0, 0.0, 5.0)):
+                snapshot.bind_world_inputs[1][0][12:15], (0.0, 5.0, 0.0)):
             self.assertAlmostEqual(expected, actual)
         for actual, expected in zip(
-                snapshot.bind_local_transforms[0][:3], (0.0, 0.0, 0.0)):
+                snapshot.bind_world_inputs[0][0][12:15], (0.0, 0.0, 0.0)):
             self.assertAlmostEqual(expected, actual)
 
     def test_late_joint_fallback_keeps_parent_bind_frame(self):
@@ -1114,13 +1555,13 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         self.addCleanup(scene.close)
         snapshot = scene.snapshot()
 
-        # spine deviates from its bind pose at capture; the fallback slider
-        # must anchor to spine's bind frame so its captured local offset
-        # stays its current local translation (1, -5, 0).
+        # Keep the raw slider and parent pair from the evaluated capture, so
+        # resolving the parent to its saved bind later does not alter that pair.
         self.assertEqual("slider", snapshot.bones[2][0])
-        for actual, expected in zip(
-                snapshot.bind_local_transforms[2][:3], (1.0, 0.0, -5.0)):
-            self.assertAlmostEqual(expected, actual, places=5)
+        child_world, captured_parent = snapshot.bind_world_inputs[2]
+        self.assertEqual(tuple(mtou_scene.dag_path(late).inclusiveMatrix()), child_world)
+        self.assertEqual(tuple(mtou_scene.dag_path(spine).inclusiveMatrix()), captured_parent)
+        self.assertNotEqual(snapshot.bind_world_inputs[1][0], captured_parent)
 
     def test_same_alias_on_multiple_mesh_parts_streams_one_curve(self):
         group, root, unused_display = self._create_character_group()
@@ -1139,10 +1580,10 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         scene = mtou_scene.CharacterScene.capture(root)
         self.addCleanup(scene.close)
         snapshot = scene.snapshot()
-        frame = scene.sample()
+        frame = scene.sample_world()
 
         self.assertEqual(("Smile",), snapshot.curve_names)
-        self.assertEqual((0.25,), frame.curves)
+        self.assertEqual((0.25,), values(frame)[1])
 
     def test_separately_named_head_part_publishes_its_own_blendshape(self):
         group, root, unused_display = self._create_character_group()
@@ -1172,12 +1613,12 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         scene = mtou_scene.CharacterScene.capture(root)
         self.addCleanup(scene.close)
         snapshot = scene.snapshot()
-        frame = scene.sample()
+        frame = scene.sample_world()
 
         # The Head's own name is transmitted once, and the name both meshes
         # own is transmitted once for every mesh that owns it.
         self.assertEqual(("Smile", "Jaw"), snapshot.curve_names)
-        self.assertEqual((0.25, 0.75), frame.curves)
+        self.assertEqual((0.25, 0.75), values(frame)[1])
 
     def test_same_alias_with_conflicting_values_is_rejected(self):
         group, root, unused_display = self._create_character_group()
@@ -1196,7 +1637,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         scene = mtou_scene.CharacterScene.capture(root)
         self.addCleanup(scene.close)
         with self.assertRaises(mtou_scene.CharacterSceneError) as caught:
-            scene.sample()
+            scene.sample_world()
         self.assertEqual("SAMPLING_FAILED", caught.exception.code)
         self.assertIn("conflicting values for BlendShape alias Smile", caught.exception.details)
 
@@ -1266,7 +1707,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         hello = mtou_protocol.recv_message(peer)
         self.assertEqual("hello", hello["type"])
         self._send_restart_reply(peer, {
-            "type": "hello_ack", "version": mtou_config.PROTOCOL_VERSION,
+            "type": "hello_ack", "pose_contract": "world_matrix_v1", "version": mtou_config.PROTOCOL_VERSION,
             "session_id": session_id, "source_instance_id": "source",
             "capabilities": dict(mtou_protocol.DEFAULT_CAPABILITIES), "targets": [],
             "space": level_world(),
@@ -1325,7 +1766,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
                 old_hello, init = self._restart_peer_init(old_session, old_peer, 19)
                 self._ready_restart_peer(old_session, old_peer, 19, init)
                 old_session._sample_and_submit(force=True)
-                self.assertEqual("frame", mtou_protocol.recv_message(old_peer)["type"])
+                self.assertEqual("realtime_pose", outgoing_type(recv_outgoing(old_peer)))
 
                 controller.set_workflow(mtou_config.WORKFLOW_MODEL)
                 cmds.setAttr(body + ".visibility", False)
@@ -1360,7 +1801,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
                 self.assertEqual("model", new_init["workflow"])
                 self._ready_restart_peer(fresh, new_peer, 20, new_init, ["MayaOnly"])
                 fresh._sample_and_submit(force=True)
-                self.assertEqual("frame", mtou_protocol.recv_message(new_peer)["type"])
+                self.assertEqual("realtime_pose", outgoing_type(recv_outgoing(new_peer)))
                 self.assertIsNone(controller._restart)
                 self.assertEqual("BLENDSHAPE_MISMATCH", controller._last_diagnostic["code"])
                 controller._show_warning.assert_not_called()
@@ -1393,7 +1834,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
                 self.assertEqual("secondary", secondary_init["object_id"])
                 self._ready_restart_peer(active, peer, 19, init, secondary_init=secondary_init)
                 active._sample_and_submit(force=True)
-                self.assertEqual("frame", mtou_protocol.recv_message(peer)["type"])
+                self.assertEqual("realtime_pose", outgoing_type(recv_outgoing(peer)))
 
                 deformer = edited_mesh + "BS"
                 cmds.aliasAttr(deformer + ".Smile", remove=True)
@@ -1446,7 +1887,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
                 self._ready_restart_peer(active, peer, 19, init)
                 active._sample_and_submit(force=True)
                 controller._cached_playback.enter()
-                while mtou_protocol.recv_message(peer)["type"] != "cache_enter":
+                while outgoing_type(recv_outgoing(peer)) != "cache_enter":
                     pass
                 peer.sendall(mtou_protocol.encode_message({
                     "type": "restart_state", "session_id": 19, "state": "ending",
@@ -1537,7 +1978,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
             original_frame = timeline.current_frame()
             snapshot = mtou_scene.CharacterSnapshot(
                 1, "|root", "Clothes01", [("root", -1)], [],
-                bind_local_transforms=[(0.0,) * 10])
+                bind_world_inputs=[(world_matrix(), None)])
 
             class FakeScene(object):
                 @staticmethod
@@ -1545,9 +1986,9 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
                     return snapshot
 
                 @staticmethod
-                def sample():
+                def sample_world():
                     value = float(cmds.currentTime(query=True))
-                    return mtou_scene.CharacterFrame(1, [[value] * 10], [])
+                    return pose_sample(1, (world_matrix(value),))
 
             class FakeStream(object):
                 is_ready = True
@@ -1606,8 +2047,8 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
                     disk_usage=lambda unused: (1, 1, 1 << 40), timer_api=timer)
                 holder["cached"] = cached
                 cached.enter()
-                cached.capture(24.0, lambda unused_size, unused_frames: True)
-                while cached.view.state == mtou_cache.CachedPlayback.CAPTURING:
+                cached.capture(lambda unused_size, unused_frames: True)
+                while cached.view.state in (cached.CAPTURING, cached.CLEARING):
                     timer.fire()
                 self.assertEqual([(1, 3), (2, 3)], progress)
                 self.assertFalse(timeline.is_playing())
@@ -1615,7 +2056,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
                 self.assertEqual(1, stream.resumed)
                 self.assertIsNone(cached.view.cache_summary)
                 self.assertEqual(mtou_cache.CachedPlayback.REALTIME, cached.view.state)
-                self.assertEqual([1, 2], sorted(timer.removed))
+                self.assertEqual({}, timer.callbacks)
                 cached.discard()
             self.assertFalse(playing["value"])
 
@@ -1627,7 +2068,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         play.assert_called_once_with(query=True, state=True)
         self.assertEqual(current_time, cmds.currentTime(query=True))
 
-    def test_structural_chain_preserves_trs_in_realtime_and_bind(self):
+    def test_structural_chain_preserves_world_matrices_and_bind_parents(self):
         group, root, unused_display = self._create_character_group()
         del group, unused_display
         mid = cmds.createNode("transform", name="mid_grp", parent=root)
@@ -1648,52 +2089,20 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         scene = mtou_scene.CharacterScene.capture(root)
         self.addCleanup(scene.close)
         snapshot = scene.snapshot()
-        frame = scene.sample()
+        frame = scene.sample_world()
 
         self.assertEqual(
             (("root", -1), ("mid_grp", 0), ("mid2_grp", 1), ("tip", 2)),
             snapshot.bones)
-        self.assertEqual(4, len(frame.transforms))
-        self.assertEqual(4, len(snapshot.bind_local_transforms))
-        # Structural transforms fall back to the capture-time local frame,
-        # so a static scene must agree between realtime and bind.
-        for index in (1, 2, 3):
-            for actual, expected in zip(
-                    snapshot.bind_local_transforms[index], frame.transforms[index]):
-                self.assertAlmostEqual(expected, actual, places=4)
-        # The tip local must be relative to its structural parent, not the
-        # nearest joint ancestor. Recompute both candidates from Maya world
-        # matrices and compare in the transmitted UE basis.
-        worlds = [bone["dag_path"].inclusiveMatrix()
-                  for bone in scene._subject["bones"]]
-        correct = worlds[3] * worlds[2].inverse()
-        wrong = worlds[3] * worlds[0].inverse()
-        expected = mtou_scene.sample_matrix(correct)
-        skipped = mtou_scene.sample_matrix(wrong)
-        for actual, wanted in zip(frame.transforms[3], expected):
-            self.assertAlmostEqual(wanted, actual, places=4)
-        self.assertTrue(
-            any(abs(actual - bad) > 1.0e-3
-                for actual, bad in zip(frame.transforms[3], skipped)))
+        worlds = values(frame)[0]
+        self.assertEqual(4, len(worlds))
+        self.assertEqual(4, len(snapshot.bind_world_inputs))
+        for index, bone in enumerate(scene._subject["bones"]):
+            self.assertEqual(tuple(bone["dag_path"].inclusiveMatrix()), worlds[index])
+        for index in (1, 2):
+            self.assertEqual((worlds[index], worlds[index - 1]), snapshot.bind_world_inputs[index])
 
-    def test_published_trs_reconstructs_bind_and_animated_worlds(self):
-        # Independent reconstruction: convert wire UE (X,Z,Y) back to Maya,
-        # build S*R*T from the transmitted quaternion, then multiply parents.
-        # Do not call _sample_matrix or convert_transform in the oracle.
-        om = mtou_mayaapi.om
-        def reconstruct(transforms, bones):
-            worlds = []
-            for values, (_, parent) in zip(transforms, bones):
-                tx, tz, ty, nx, nz, ny, qw, sx, sz, sy = values
-                scale = om.MMatrix([sx, 0, 0, 0, 0, sy, 0, 0,
-                                    0, 0, sz, 0, 0, 0, 0, 1])
-                rotation = om.MQuaternion(-nx, -ny, -nz, qw).asMatrix()
-                translation = om.MMatrix([1, 0, 0, 0, 0, 1, 0, 0,
-                                          0, 0, 1, 0, tx, ty, tz, 1])
-                local = scale * rotation * translation
-                worlds.append(local if parent < 0 else local * worlds[parent])
-            return worlds
-
+    def test_published_raw_matrices_match_maya_bind_and_animated_worlds(self):
         group, root, unused = self._create_character_group()
         mid = cmds.createNode("transform", name="offset", parent=root)
         inner = cmds.createNode("transform", name="inner", parent=mid)
@@ -1720,9 +2129,9 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         cmds.setAttr(tip + ".rotate", 30, -10, 45)
         current_worlds = [cmds.xform(path, q=True, ws=True, matrix=True) for path in paths]
         for label, transforms, expected in (
-                ("bind", snapshot.bind_local_transforms, bind_worlds),
-                ("animated", scene.sample().transforms, current_worlds)):
-            for path, actual, wanted in zip(paths, reconstruct(transforms, snapshot.bones), expected):
+                ("bind", tuple(world for world, unused in snapshot.bind_world_inputs), bind_worlds),
+                ("animated", values(scene.sample_world())[0], current_worlds)):
+            for path, actual, wanted in zip(paths, transforms, expected):
                 with self.subTest(pose=label, path=path):
                     self.assertLess(max(abs(a - b) for a, b in zip(actual, wanted)), 1.e-6)
 
@@ -1768,7 +2177,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
     def _linkage_host(self):
         from mtou_livelink import link_host
 
-        return link_host.MayaLinkageHost(None, ["character"], 24.0)
+        return link_host.MayaLinkageHost(None, ["character"])
 
     # Each evaluation mode keeps a different part of the last evaluated pose
     # until the scene is evaluated again: DG mode the bones, the Evaluation
@@ -1806,20 +2215,22 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         cmds.currentTime(0, edit=True)
         scene = mtou_scene.CharacterScene.capture(cmds.ls(root, long=True)[0])
         self.addCleanup(scene.close)
-        scene.sample()
-        host = link_host.MayaLinkageHost(scene, ["character"], 24.0)
+        scene.sample_world()
+        host = link_host.MayaLinkageHost(scene, ["character"])
         host.set_origin_frame(0.0)
         self.addCleanup(lambda: cmds.objExists(mtou_config.LINK_CAMERA_NAME)
                         and cmds.delete(mtou_config.LINK_CAMERA_NAME))
         for frame, weight, translate_x in ((50.0, 0.5, 5.0), (100.0, 1.0, 10.0)):
-            applied, unused_readback = host.apply_target(
+            applied, unused_readback, rate = host.apply_target(
                 {"display_frame": frame, "playback_range": {"start": 0, "end": 100},
                  "display_rate": {"numerator": 24, "denominator": 1}},
                 payloads.camera_payload(), payloads.gate_payload())
             self.assertEqual(frame, applied["maya_frame"])
             row = host.sample_group(["character"])[0]
-            self.assertAlmostEqual(weight, row["curves"][0], places=5)
-            self.assertAlmostEqual(translate_x, row["transforms"][0][0], places=4)
+            matrices, weights = pose_wire.pose_values(row)
+            self.assertEqual(24.0, rate)
+            self.assertAlmostEqual(weight, weights[0], places=5)
+            self.assertAlmostEqual(translate_x, matrices[0][12], places=4)
 
     def _foreign_scene_file(self):
         """A saved scene with its own MtoU_LinkCamera, gate and frame."""
@@ -1925,7 +2336,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         assert_refused(mtou_camera.CATEGORY_CAMERA_INPUT_DRIVEN)
         cmds.delete(driver)
 
-        applied, unused_readback = host.apply_target(
+        applied, unused_readback, rate = host.apply_target(
             time_payload, payloads.camera_payload(), payloads.gate_payload())
         self.assertEqual(49.0, applied["maya_frame"])
         self.assertEqual(49.0, cmds.currentTime(query=True))

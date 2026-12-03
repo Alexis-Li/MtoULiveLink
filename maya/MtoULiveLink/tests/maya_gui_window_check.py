@@ -1,7 +1,8 @@
 # ruff: noqa: E402
 """Opt-in window lifecycle, panel visuals and scene settings in real Maya 2024.
 
-Run with host Python and pass an initialized Maya 2024 preference template.
+Run with host Python and pass an initialized Maya 2024 preference template
+and the verified sampler stage from build_maya_sampler.py.
 Each lifecycle scenario opens the packaged panel in a fresh preference copy.
 The optional visual scenario records four pages and the complete diagnostics.
 The optional scene settings scenario reuses one isolated preference copy in
@@ -569,6 +570,7 @@ def main(argv):
 
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--maya", required=True)
+    parser.add_argument("--maya-native-stage", required=True, type=Path)
     parser.add_argument("--app-dir-template", required=True)
     parser.add_argument("--evidence", required=True)
     parser.add_argument("--step", action="append", choices=STEPS,
@@ -584,7 +586,7 @@ def main(argv):
     if evidence.exists():
         parser.error("--evidence must be a new folder: " + str(evidence))
     evidence.mkdir(parents=True)
-    archive = _build_package(evidence)
+    archive = _build_package(evidence, args.maya_native_stage.resolve())
     release = _extract(archive, evidence / "release" / "MtoULiveLink")
     summary["archive"] = archive.name
     for scenario in args.step or LIFECYCLE_STEPS:

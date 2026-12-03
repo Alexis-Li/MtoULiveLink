@@ -14,7 +14,9 @@ owns the time and playback state.
 
 from .camera import maya_time_for_frame
 from .mayaapi import cmds, om
+from .pose_wire import PoseObject
 from .scene import require_maya
+from .timeline import MayaTimeline
 
 # Scene replacement events after which a captured snapshot no longer describes
 # the open scene: restoring it would write the old values into the new scene.
@@ -37,7 +39,7 @@ def camera_module():
 class MayaLinkageHost(object):
     """Applies linkage targets in one Maya scene."""
 
-    def __init__(self, scene, object_ids, fps, camera=None, link_camera_name=None,
+    def __init__(self, scene, object_ids, camera=None, link_camera_name=None,
                  scenes=None):
         self._scene = scene
         self._object_ids = tuple(object_ids)
@@ -46,7 +48,7 @@ class MayaLinkageHost(object):
         self._scenes = dict(scenes or {})
         for object_id in self._object_ids:
             self._scenes.setdefault(object_id, scene)
-        self._fps = float(fps)
+        self._timeline = MayaTimeline()
         self._camera = camera
         self._link_camera_name = link_camera_name
         self._scene_replaced = False
@@ -111,10 +113,11 @@ class MayaLinkageHost(object):
             time_payload["display_frame"],
             time_payload["playback_range"]["start"],
             time_payload["display_rate"],
-            self._scene_fps(),
+            self._timeline.scene_rate(),
             self._origin_frame())
         self._set_time(maya_time)
-        return self._time_report(maya_time, time_payload), camera.readback()
+        applied, scene_fps = self._timeline.sample_time()
+        return self._time_report(applied, maya_time, time_payload), camera.readback(), scene_fps
 
     def sample_group(self, object_ids):
         """Sample the complete pose of every object of the current set.
@@ -124,17 +127,16 @@ class MayaLinkageHost(object):
         is read from its own scene, so same-name bones never cross objects.
         """
         rows = []
-        for object_id in object_ids:
+        for slot, object_id in enumerate(object_ids):
             scene = self._scenes.get(object_id)
             if scene is None:
                 raise ValueError(
                     "linkage object {0!r} has no Maya scene".format(object_id))
-            frame = scene.sample()
-            rows.append({
-                "object_id": object_id,
-                "transforms": [list(transform) for transform in frame.transforms],
-                "curves": list(frame.curves),
-            })
+            revision = scene.snapshot().revision
+            sample = scene.sample_world()
+            if sample.revision != revision:
+                raise ValueError("linkage object {0!r} changed during evaluation".format(object_id))
+            rows.append(PoseObject.from_sample(slot, sample))
         return rows
 
     def set_origin_frame(self, frame):
@@ -194,9 +196,6 @@ class MayaLinkageHost(object):
         origin = getattr(self, "_origin", None)
         return self._current_time() if origin is None else origin
 
-    def _scene_fps(self):
-        return self._fps
-
     def _camera_adapter(self):
         if self._camera is None:
             self._camera = camera_module().LinkCamera(self._link_camera_name)
@@ -212,8 +211,7 @@ class MayaLinkageHost(object):
         # the previous frame's evaluated values and the sample would show them.
         cmds.currentTime(float(maya_time), edit=True, update=True)
 
-    def _time_report(self, maya_time, time_payload):
-        applied = self._current_time()
+    def _time_report(self, applied, maya_time, time_payload):
         return {
             "maya_frame": applied,
             "ue_display_frame": float(time_payload["display_frame"]),

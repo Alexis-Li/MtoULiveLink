@@ -30,9 +30,12 @@ from mtou_livelink import protocol as mtou_protocol
 from mtou_livelink import scene as mtou_scene
 from mtou_livelink import session as mtou_session
 
+from pose_fixture import outgoing_type, read_outgoing, sample, world_matrix
+from mtou_livelink import pose_wire, timeline as mtou_timeline
+
 SESSION_ID = 4242
 REVISION = 7
-BIND = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]
+BIND = world_matrix()
 WAIT_SECONDS = 5.0
 ANSWER_SECONDS = 1.0
 
@@ -42,10 +45,10 @@ class FakeScene(object):
 
     def snapshot(self):
         return mtou_scene.CharacterSnapshot(
-            REVISION, "|root", "Clothes", [("root", -1)], ["Smile"], (), (), [BIND], 0)
+            REVISION, "|root", "Clothes", [("root", -1)], ["Smile"], (), (), [(BIND, None)], 0)
 
-    def sample(self, previous=None, timings=None):
-        return mtou_scene.CharacterFrame(REVISION, [list(BIND)], [0.0])
+    def sample_world(self, previous=None, timings=None):
+        return previous if previous is not None else sample(REVISION, (BIND,), (0.0,))
 
     def close(self):
         pass
@@ -62,7 +65,7 @@ class FakeHost(object):
         return []
 
     def sample_group(self, object_ids):
-        return [{"object_id": object_ids[0], "transforms": [BIND], "curves": [0.0]}]
+        return (pose_wire.PoseObject.from_sample(0, sample(REVISION, (BIND,), (0.0,))),)
 
 
 class UnrealSocket(object):
@@ -80,7 +83,7 @@ class UnrealSocket(object):
         # While set, cache clears are recorded but not yet confirmed.
         self.held_clears = None
         self.hung_up = False
-        self.push({"type": "hello_ack", "source_instance_id": "ue-source", "version": mtou_config.PROTOCOL_VERSION,
+        self.push({"type": "hello_ack", "pose_contract": "world_matrix_v1", "source_instance_id": "ue-source", "version": mtou_config.PROTOCOL_VERSION,
                    "session_id": SESSION_ID,
                    "capabilities": dict(mtou_protocol.DEFAULT_CAPABILITIES),
                    "targets": [],
@@ -119,11 +122,11 @@ class UnrealSocket(object):
         size_sent = len(packet)
         while packet:
             size = struct.unpack(">Q", packet[:8])[0]
-            message = json.loads(packet[8:8 + size].decode("utf-8"))
+            message = read_outgoing(packet[8:8 + size])
             packet = packet[8 + size:]
             with self._lock:
                 self.sent.append(message)
-            if message.get("type") == "cache_clear":
+            if outgoing_type(message) == "cache_clear":
                 if self.held_clears is not None:
                     self.held_clears.append(message["clear_id"])
                 else:
@@ -142,7 +145,7 @@ class UnrealSocket(object):
 
     def types(self):
         with self._lock:
-            return [message["type"] for message in self.sent]
+            return [outgoing_type(message) for message in self.sent]
 
 
 class ConnectionHarness(unittest.TestCase):
@@ -175,9 +178,15 @@ class ConnectionHarness(unittest.TestCase):
                 return ([], [], [])
             return real_select(readers, writers, errors, timeout)
 
+        def connect(worker):
+            worker._socket = harness.socket
+            return harness.socket
+
         for patcher in (
-                mock.patch.object(mtou_session.SenderWorker, "_connect",
-                                  lambda worker: harness.socket),
+                mock.patch.object(mtou_timeline.MayaTimeline, "scene_rate", return_value=24.0),
+                mock.patch.object(mtou_timeline.MayaTimeline, "sample_time",
+                                  lambda timeline: (float(timeline.current_frame()), 24.0)),
+                mock.patch.object(mtou_session.SenderWorker, "_connect", connect),
                 mock.patch.object(mtou_session.SenderWorker, "_send_initial",
                                   lambda worker, sock: True),
                 mock.patch.object(select, "select", fake_select),
@@ -208,7 +217,7 @@ class ConnectionHarness(unittest.TestCase):
         self.tick()
         self.wait_until(lambda: self.controller._cached_playback is not None,
                         "the panel to attach Cached Playback")
-        self.wait_until(lambda: "frame" in self.socket.types(), "the first live pose")
+        self.wait_until(lambda: "realtime_pose" in self.socket.types(), "the first live pose")
 
     def _stop(self):
         session = self.controller._session
@@ -221,6 +230,16 @@ class ConnectionHarness(unittest.TestCase):
         fake.control.return_value = False
         fake.currentUnit.side_effect = lambda **kwargs: "cm" if kwargs.get("linear") else "film"
         fake.about.return_value = False
+        frame = 1.0
+
+        def current_time(value=None, **options):
+            nonlocal frame
+            if options.get("query"):
+                return frame
+            frame = value
+            return frame
+
+        fake.currentTime.side_effect = current_time
         fake.evalDeferred.side_effect = self.deferred.append
         return fake
 
@@ -264,7 +283,7 @@ class ConnectionHarness(unittest.TestCase):
     def wait_until(self, predicate, what):
         deadline = time.monotonic() + WAIT_SECONDS
         while time.monotonic() < deadline:
-            self.flush()
+            self.fire_timers()
             if predicate():
                 return
             time.sleep(0.002)
@@ -307,7 +326,7 @@ class FourClickTests(ConnectionHarness):
         self.controller.enter_linkage()
         mark = self.wait_for_sent(start, ["mode"], "the linkage entry")
         self.controller.leave_linkage("realtime")
-        mark = self.wait_for_sent(mark, ["leave_linkage", "frame"], "the return to realtime")
+        mark = self.wait_for_sent(mark, ["leave_linkage", "realtime_pose"], "the return to realtime")
         self.mode(mtou_config.CACHED_MODE)
         mark = self.wait_for_sent(mark, ["cache_enter"], "the cached entry")
         self.controller.leave_linkage("end")
@@ -321,7 +340,7 @@ class FourClickTests(ConnectionHarness):
 
         self.mode(mtou_config.REALTIME_MODE)
         # The clear reaches Unreal first, then the first live pose.
-        self.wait_for_sent(mark, ["cache_clear", "frame"], "the cache clear and live pose")
+        self.wait_for_sent(mark, ["cache_clear", "realtime_pose"], "the cache clear and live pose")
         self.assertEqual(mtou_config.REALTIME_MODE, control.state)
         self.wait_until(lambda: not control.cache_holds_connection(),
                         "Unreal to confirm the clear")
@@ -346,6 +365,10 @@ class LinkageAfterCachedTests(ConnectionHarness):
         self.socket.held_clears = []
         self.mode(mtou_config.REALTIME_MODE)
         mark = self.wait_for_sent(mark, ["cache_clear"], "the cache clear")
+        self.tick()
+        self.assertEqual(mtou_config.CACHED_MODE, self.session.time_control.state)
+        self.assertEqual(mtou_config.CACHED_MODE, self.controller._mode)
+        self.assertEqual([], self.sent_after(mark))
         enabled, tooltip = self.enter_linkage_enabled()
         self.assertFalse(enabled)
         self.assertIn("确认清除缓存", tooltip)
@@ -356,12 +379,46 @@ class LinkageAfterCachedTests(ConnectionHarness):
         # No mode statement reached Unreal for either refused entry.
         self.assertNotIn("mode", self.socket.types())
 
-        self.socket.confirm_clear(self.socket.held_clears.pop())
+        clear_id = self.socket.held_clears.pop()
+        self.socket.confirm_clear(clear_id + 1)
+        self.fire_timers()
+        self.assertEqual(mtou_config.CACHED_MODE, self.session.time_control.state)
+        self.socket.confirm_clear(clear_id)
         self.wait_until(lambda: self.enter_linkage_enabled()[0],
                         "进入联动 to become available")
         self.controller.enter_linkage()
         self.assertEqual(mtou_config.LINKAGE_MODE, self.controller._mode)
         self.wait_until(lambda: "mode" in self.sent_after(mark), "the linkage entry")
+
+    def test_full_control_queue_disconnects_instead_of_resuming_realtime(self):
+        start = len(self.socket.types())
+        self.mode(mtou_config.CACHED_MODE)
+        mark = self.wait_for_sent(start, ["cache_enter"], "the cached entry")
+        worker = self.session._worker
+
+        with mock.patch.object(worker, "_pop_stream_packet", return_value=(None, None, False)):
+            for _ in range(mtou_config.MAX_CONTROL_QUEUE):
+                self.session.submit_cached(mtou_protocol.make_cache_enter_message())
+            self.assertEqual(mtou_config.MAX_CONTROL_QUEUE, worker.ordered_pending())
+            self.mode(mtou_config.REALTIME_MODE)
+            self.wait_until(lambda: self.socket.closed and self.controller._session is None,
+                            "Maya to close a connection whose cache cannot be cleared")
+
+        self.assertEqual([], self.sent_after(mark))
+        self.assertEqual("STREAM_INTERRUPTED", self.controller._last_diagnostic["code"])
+
+    def test_unconfirmed_clear_times_out_and_disconnects_without_a_live_pose(self):
+        start = len(self.socket.types())
+        self.mode(mtou_config.CACHED_MODE)
+        mark = self.wait_for_sent(start, ["cache_enter"], "the cached entry")
+        self.socket.held_clears = []
+        self.mode(mtou_config.REALTIME_MODE)
+        mark = self.wait_for_sent(mark, ["cache_clear"], "the cache clear")
+        self.controller._cached_playback._clear_wait_deadline = time.monotonic() - 1
+        self.wait_until(lambda: self.socket.closed and self.controller._session is None,
+                        "Maya to close the connection after the missing confirmation")
+        self.assertEqual([], self.sent_after(mark))
+        self.assertEqual("STREAM_INTERRUPTED", self.controller._last_diagnostic["code"])
 
     def test_a_confirmation_that_arrives_before_the_release_still_frees_the_entry(self):
         # The clear is queued before the cache releases its lease, so the
@@ -443,7 +500,7 @@ class DuringUploadTests(ConnectionHarness):
         self.mode(mtou_config.CACHED_MODE)
         self.wait_for_sent(start, ["cache_enter"], "the cached entry")
         cached = self.controller._cached_playback
-        cached.capture(24.0, capture_range=self.CAPTURE_RANGE)
+        cached.capture(capture_range=self.CAPTURE_RANGE)
         self.wait_until(lambda: (self.fire_timers() or "cache_end" in self.socket.types()),
                         "the upload to reach cache_end")
         self.assertEqual("uploading", cached._phase)
@@ -512,13 +569,13 @@ class UnrealErrorTests(ConnectionHarness):
         self.mode(mtou_config.CACHED_MODE)
         mark = self.wait_for_sent(start, ["cache_enter"], "the cached entry")
         self.mode(mtou_config.REALTIME_MODE)
-        mark = self.wait_for_sent(mark, ["cache_clear", "frame"], "the cache clear")
+        mark = self.wait_for_sent(mark, ["cache_clear", "realtime_pose"], "the cache clear")
         self.wait_until(lambda: not self.session.time_control.cache_holds_connection(),
                         "Unreal to confirm the clear")
         self.controller.enter_linkage()
         mark = self.wait_for_sent(mark, ["mode"], "the linkage entry")
         self.controller.leave_linkage("realtime")
-        mark = self.wait_for_sent(mark, ["leave_linkage", "frame"],
+        mark = self.wait_for_sent(mark, ["leave_linkage", "realtime_pose"],
                                   "the return to realtime")
         self.controller.leave_linkage("end")
         self.wait_for_sent(mark, ["leave_linkage"], "the end of the preview")
@@ -621,11 +678,11 @@ class UploadTimeoutTests(ConnectionHarness):
         cached._poll()
         self.flush()
 
-        self.wait_for_sent(mark, ["cache_clear", "frame"], "the clear and the live pose")
+        self.wait_for_sent(mark, ["cache_clear", "realtime_pose"], "the clear and the live pose")
         self.assertEqual(mtou_config.REALTIME_MODE, control.state)
         self.assertIs(self.session, self.controller._session)
         self.assertTrue(self.session.is_ready)
-        self.assertEqual("upload_failed", cached._phase)
+        self.assertEqual(cached.REALTIME, cached.view.state)
         # The panel stays connected and names the failure in its status line.
         self.assertEqual(mtou_cache.CachedPlayback.REALTIME, cached.view.state)
         self.assertEqual("CACHED_UPLOAD_TIMEOUT", self.controller._last_diagnostic["code"])
@@ -650,7 +707,7 @@ class UploadTimeoutTests(ConnectionHarness):
         cached._poll()
         self.flush()
 
-        self.wait_for_sent(mark, ["cache_clear", "frame"], "the clear and the live pose")
+        self.wait_for_sent(mark, ["cache_clear", "realtime_pose"], "the clear and the live pose")
         self.assertEqual(mtou_config.REALTIME_MODE, self.session.time_control.state)
         self.assertTrue(self.controller._session_ready())
         self.assertEqual("CACHED_UPLOAD_INTERRUPTED",
@@ -692,11 +749,13 @@ class MayaDisconnectTests(ConnectionHarness):
         self.assertNotIn("cache_clear", self.queued_by(self.controller.disconnect))
         self.assertEqual([], self.errors)
 
-    def test_during_cached_playback_the_cache_is_cleared(self):
+    def test_during_cached_playback_disconnect_closes_without_resuming(self):
         start = len(self.socket.types())
         self.mode(mtou_config.CACHED_MODE)
-        self.wait_for_sent(start, ["cache_enter"], "the cached entry")
-        self.assertIn("cache_clear", self.queued_by(self.controller.disconnect))
+        mark = self.wait_for_sent(start, ["cache_enter"], "the cached entry")
+        self.controller.disconnect()
+        self.wait_until(lambda: self.socket.closed, "the cached connection to close")
+        self.assertNotIn("realtime_pose", self.sent_after(mark))
 
     def test_an_error_arriving_after_the_disconnect_is_not_shown(self):
         self.enter_linkage()
