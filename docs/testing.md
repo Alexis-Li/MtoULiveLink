@@ -17,8 +17,8 @@ directory named by a Maya GUI fixture.
   required arguments fails and names them. Report any missing prerequisite
   (real Maya, fixture, preference template) as missing; never substitute a
   stand-in (such as an empty preference directory) or skip and claim a pass.
-- The two Maya GUI tests (`MtoUOptIn.Editor.Linkage.ProductionSequence`,
-  `MtoUOptIn.Editor.Workflow.GuiRegression`) fail on any unexpected Maya
+- The Maya GUI tests (`MtoUOptIn.Editor.Linkage.ProductionSequence`,
+  `MtoUOptIn.Editor.Linkage.WorldAlignment`, `MtoUOptIn.Editor.Workflow.GuiRegression`) fail on any unexpected Maya
   dialog; add a new expected dialog to the stage's list rather than skipping it.
 - Give Maya GUI tests `maya.app_dir_template` (never a reused `maya.app_dir`)
   and compare throughput only between runs with the same `pluginPrefs.mel`
@@ -26,7 +26,7 @@ directory named by a Maya GUI fixture.
 - After changing window or panel lifecycle, run `maya_gui_window_check.py`
   twice: default quit and `--quit title-bar`.
 - A test editor running beside a person's own uses `-MtoULiveLinkPort=<n>` so
-  it never takes 54321; the two Maya GUI tests forward it to Maya, and any
+  it never takes 54321; the Maya GUI tests forward it to Maya, and any
   other Maya gets the same port via `MTOU_LIVELINK_PORT`.
 - After a failure, rerun only the failing Unreal test (for example
   `Automation RunTests MtoULiveLink.Linkage.Session`) or Python module, then
@@ -53,6 +53,7 @@ or a long measurement. (Before 2026-10-19 they used the `MtoULiveLink.` prefix, 
 | `MtoUOptIn.Editor.Linkage.ProductionSequence` | [Linkage in a production Level Sequence copy](#productionsequence) or [Real-time Preview performance](#real-time-preview-performance) through a real Maya GUI |
 | `MtoUOptIn.Editor.ShotExport.WindowEntries` | [Both Level Sequence camera export buttons](#shotexportwindowentries) in a rendering editor |
 | `MtoUOptIn.Editor.ShotPackage.RoundTrip` | [Offline camera and scene round trip through Maya 2024](#shotpackageroundtrip) |
+| `MtoUOptIn.Editor.Linkage.WorldAlignment` | [Native Sequencer and live Maya world alignment](#worldalignment) with original character tracks |
 | `MtoUOptIn.Editor.Workflow.GuiRegression` | Real-time, cached playback, Model/Refresh/garment comparison and Animation after Model through the same Maya GUI driver; start the editor on `/Engine/Maps/Entry` |
 | `MtoUOptIn.Editor.Preview.RefreshBenchmark` | Preview refresh performance changes; `-MtoUBenchmarkCase=<case>` measures one case in a fresh process |
 
@@ -168,6 +169,52 @@ oracles, playback under lag and every exit.
   two increasing frames, `live_frames` at least two distinct frames, and every
   path ends in real time without takeover.
 
+### WorldAlignment
+
+Run this separately from the legacy ProductionSequence takeover test. It reads
+the original bound character from a native Level Sequence player before placing
+or connecting a transient MtoU Binding Actor. It loads the project's original
+character tracks and their real objects without editing or rebinding them. Work in
+a local copy of the test project and keep its assets, images and measurements out
+of the repository.
+
+Copy [world-alignment.json](acceptance-fixtures/world-alignment.json) locally and
+fill the original level, root Level Sequence, character binding name or GUID,
+and source Maya scene and joint paths. Replace the example frames with the fixed
+Maya-to-root-display-frame map for the actual animation. Use a source scene with
+its real references and no fixture keys or pose edits. The Maya driver opens it
+with script node execution disabled. The transient Binding uses the native
+character's Skeletal Mesh. To use an existing Binding of the same mesh, add
+`binding` with its asset path. If the original character has more than one
+skeletal component with the root bone, set `reference_component` to the exact
+component name. For a character bound in a subsequence, set `binding_sequence`
+to that asset and, if used more than once, set `sequence_instance_section_path`
+to the compiled subsection path within the root evaluation hierarchy.
+
+Use a new evidence directory, dedicated port and a rendered editor. Example
+PowerShell from the repository root:
+
+```powershell
+& '<UE5.7>/Engine/Binaries/Win64/UnrealEditor-Cmd.exe' '<Project.uproject>' /Engine/Maps/Entry `
+  '-ExecCmds=Automation RunTests MtoUOptIn.Editor.Linkage.WorldAlignment; Quit' `
+  '-MtoUWorldAlignmentFixture=<local-world-alignment.json>' '-MtoULiveLinkPort=<test-port>' `
+  -unattended -nopause -nosplash -RenderOffscreen '-ReportExportPath=<scratch>/world-alignment-report'
+```
+
+At the one frame marked `move_binding`, the test moves and turns the Binding
+with Maya stopped, checks the applied pose count and reads the display again.
+Subsequent frames keep the moved placement. For requested `picture` frames, set
+one fixed camera in the fixture, or remove `camera` to use the original Sequencer
+camera. Compare `view-<frame>-original.png` with `view-<frame>-live.png` and, at
+the movement frame, `view-<frame>-moved.png`. These use the same camera and display
+only the measured character in each picture. The report
+`world-alignment.json` keeps each original, Maya and live sample, raw world
+matrices, Binding placement, and the difference for each landmark. Position is
+compared directly in centimetres. It records absolute bone axes separately from
+the world rotation change measured relative to each host's first sample. The live
+root also checks its absolute Maya orientation in Unreal axes.
+
+
 ### Real-time Preview performance
 
 For the Maya-only synthetic benchmark, run the driver from the checkout against
@@ -273,7 +320,7 @@ python tools/background_updates_acceptance.py --editor '<UE>/Engine/Binaries/Win
 
 ## Maya GUI tests
 
-`ProductionSequence` and `GuiRegression` are the two Maya GUI tests.
+`ProductionSequence`, `WorldAlignment` and `GuiRegression` use a real Maya window.
 
 ### Rendering and expected dialogs
 

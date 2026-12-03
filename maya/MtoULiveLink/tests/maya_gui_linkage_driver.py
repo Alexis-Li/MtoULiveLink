@@ -84,6 +84,7 @@ import time
 import traceback
 from pathlib import Path
 
+import maya.api.OpenMaya as om
 import maya.cmds as cmds
 import maya.utils
 
@@ -457,6 +458,27 @@ def snapshot():
             "morphs": objects["character"]["morphs"], "objects": objects, "status": status}
 
 
+def world_snapshot():
+    """Read raw physical-centimetre joint matrices and the binding sent by Maya."""
+    root = FIXTURE["root"]
+    paths = [root] + (cmds.listRelatives(root, allDescendents=True, type="joint", fullPath=True) or [])
+    joints = {}
+    for short in FIXTURE["oracle_joints"]:
+        matches = [path for path in paths if path.rsplit(":", 1)[-1].rsplit("|", 1)[-1] == short]
+        if len(matches) != 1:
+            raise RuntimeError(f"Expected one Maya joint named {short}, found {len(matches)}")
+        selection = om.MSelectionList()
+        selection.add(matches[0])
+        path = selection.getDagPath(0)
+        matrix = list(path.inclusiveMatrix())
+        joints[short] = {"path": path.fullPathName(), "world": matrix[12:15],
+                         "axes": world_axes(matrix), "world_matrix_cm": matrix}
+
+    captured = CONTROLLER._scene.snapshot()
+    return {"time": cmds.currentTime(query=True), "unit": cmds.currentUnit(query=True, linear=True),
+            "root": root, "wire_bind_root": captured.bind_local_transforms[0], "joints": joints}
+
+
 def animated_morphs(namespace, now):
     """Every weight of the namespace's blendShapes at ``now`` that is at least 0.05."""
     weights = {}
@@ -679,6 +701,8 @@ def run_command(command):
     elif action == "snapshot":
         RESULT["snapshot"] = snapshot()
         record_plugins()
+    elif action == "world_snapshot":
+        RESULT["world_snapshot"] = world_snapshot()
     elif action == "sample_plugins":
         maya_prefs_template.record_plugin_sample(
             RESULT, command.get("name") or "sample", RESULT.get("stage", "startup"),

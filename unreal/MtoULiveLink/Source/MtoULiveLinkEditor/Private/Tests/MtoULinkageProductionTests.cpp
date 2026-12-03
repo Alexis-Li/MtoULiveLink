@@ -62,6 +62,7 @@
 #include "Tracks/MovieSceneSubTrack.h"
 #include "UObject/Package.h"
 #include "UObject/StrongObjectPtr.h"
+#include "UObject/UnrealType.h"
 #include "UniversalObjectLocatorResolveParams.h"
 
 /**
@@ -887,6 +888,13 @@ private:
         AMtoULiveLinkActor* Spawned = World->SpawnActor<AMtoULiveLinkActor>(
             Location, AnchorTransform.Rotator(), Params);
         Spawned->SetActorLabel(bSecondary ? TEXT("MtoU Second (unsaved)") : TEXT("MtoU Linkage Acceptance (unsaved)"));
+        // These scenarios exercise the original anchor and takeover contract.
+        FProperty* Space = FindFProperty<FProperty>(AMtoULiveLinkActor::StaticClass(), TEXT("CharacterSpace"));
+        if (!Test->TestNotNull(TEXT("the Binding has a character-space property"), Space))
+        {
+            return false;
+        }
+        *Space->ContainerPtrToValuePtr<EMtoUCharacterSpace>(Spawned) = EMtoUCharacterSpace::BindingOrigin;
         Spawned->SetBinding(bSecondary ? SecondaryBinding.Get() : Binding.Get());
         (bSecondary ? SecondaryActor : Actor) = Spawned;
         if (bRealtimePerformance)

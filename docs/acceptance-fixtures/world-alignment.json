@@ -1,0 +1,82 @@
+{
+  "evidence": "<scratch>/world-alignment",
+  "level": "<Level>",
+  "sequence": "<MainSequence>",
+  "reference_binding": "<OriginalCharacterBindingNameOrGuid>",
+  "root_bone": "<RootBone>",
+  "position_tolerance_cm": 0.1,
+  "rotation_tolerance_deg": 0.5,
+  "placement": {
+    "location_cm": [
+      360,
+      -150,
+      45
+    ],
+    "pitch_yaw_roll": [
+      0,
+      35,
+      0
+    ]
+  },
+  "moved_placement": {
+    "location_cm": [
+      -300,
+      240,
+      120
+    ],
+    "pitch_yaw_roll": [
+      -10,
+      -85,
+      5
+    ]
+  },
+  "camera": {
+    "location_cm": [
+      -300,
+      300,
+      200
+    ],
+    "pitch_yaw_roll": [
+      -10,
+      -30,
+      0
+    ],
+    "fov": 50
+  },
+  "frames": [
+    {
+      "sequence": 0,
+      "maya": 0,
+      "picture": true
+    },
+    {
+      "sequence": 25,
+      "maya": 25
+    },
+    {
+      "sequence": 50,
+      "maya": 50,
+      "move_binding": true,
+      "picture": true
+    },
+    {
+      "sequence": 100,
+      "maya": 100,
+      "picture": true
+    }
+  ],
+  "maya": {
+    "exe": "<Maya2024>/bin/maya.exe",
+    "driver": "<checkout>/maya/MtoULiveLink/tests/maya_gui_linkage_driver.py",
+    "scripts": "<checkout>/maya/MtoULiveLink/scripts",
+    "app_dir_template": "<fixtures>/maya-prefs-minimal",
+    "scene": "<MayaAnimationScene.ma>",
+    "root": "<MayaCharacterRootDagPath>",
+    "oracle_joints": [
+      "<RootBone>",
+      "<Landmark1>",
+      "<Landmark2>"
+    ],
+    "start_frame": 1
+  }
+}
