@@ -12,10 +12,11 @@ restored. It never opens or saves a production scene.
 Set MTOU_MAYA_SCRIPTS to the packaged scripts directory when testing a release.
 
 Fixture keys: `port`, optional `object_id` (default `character`), `targets`
-(number of applied groups to wait for), `timeout_seconds`, `fps`, optional
-`delay_seconds` (pause before the first answer), `synthetic_bones`.
+(last planned evaluation serial), `timeout_seconds` (per phase), `fps`,
+optional `delay_seconds` (pause before leaving), `synthetic_bones`.
 Result keys: `ok`, `phase`, `targets`, `groups`, `applied`, `converged`,
-`restore`, `errors`, `group_bytes`, `time_before`, `time_after`, `camera_after`.
+`final_eval_serial`, `final_eval_id`, `restore`, `errors`, `time_before`,
+`time_after`, `camera_after`.
 """
 
 import argparse
@@ -146,6 +147,8 @@ def main():
         session_events = []
         peer = {}
         status = {"targets": 0, "applied": [], "groups": 0, "errors": []}
+        final_eval_serial = max(1, int(fixture.get("targets", 5)))
+        timeout = float(fixture.get("timeout_seconds", 60.0))
         exit_revision = 2
 
         def follow_mode_state(link, reply):
@@ -168,6 +171,8 @@ def main():
                 if reply_type == "camera_time":
                     status["targets"] += 1
                     link.offer_target(reply)
+                    if reply.get("eval_serial") == final_eval_serial:
+                        status["final_eval_id"] = reply["eval_id"]
                 elif reply_type == "applied":
                     link.note_applied(reply)
                     status["applied"].append({
@@ -192,8 +197,8 @@ def main():
             scene, fps, on_event=session_events.append, object_id=object_id,
             scene_units=(linear_unit, mtou_space.centimeters_per_unit(linear_unit)),
             maya_version=cmds.about(version=True), on_statement=dispatch)
-        deadline = time.time() + float(fixture.get("timeout_seconds", 60.0))
-        while not session.is_ready and time.time() < deadline:
+        connect_deadline = time.monotonic() + timeout
+        while not session.is_ready and time.monotonic() < connect_deadline:
             if any(event.kind == "failed" for event in session_events):
                 break
             mtou_mayaapi.drain_deferred()  # mayapy has no idle loop
@@ -224,29 +229,32 @@ def main():
         result["phase"] = "linkage"
         write_json(args.result, result)
 
-        delay = float(fixture.get("delay_seconds", 0.0))
-        wanted = int(fixture.get("targets", 5))
-        group_bytes = 0
-        while time.time() < deadline:
-            pumped = link.pump()
-            if pumped:
-                status["groups"] += 1
-                group_bytes = max(group_bytes, session.ordered_pending())
-            if len(status["applied"]) >= wanted and link.settled():
+        linkage_deadline = time.monotonic() + timeout
+        while time.monotonic() < linkage_deadline:
+            status["groups"] += link.pump()
+            view = link.status()
+            # Unreal can coalesce intermediate targets while Maya is busy.
+            if view.converged and view.applied_eval_id == status.get("final_eval_id"):
                 break
             if status["errors"] and not status["applied"]:
                 break
             mtou_mayaapi.drain_deferred()  # mayapy has no idle loop
             time.sleep(0.005)
+        delay = float(fixture.get("delay_seconds", 0.0))
         if delay:
             time.sleep(delay)
-        # One more pump after the wait proves the waiting target is not lost.
-        link.pump()
+            status["groups"] += link.pump()
 
+        view = link.status()
+        final_eval_id = status.get("final_eval_id")
+        converged = view.converged and view.applied_eval_id == final_eval_id
+        if not converged:
+            status["errors"].append("Linkage did not converge on evaluation serial {0}.".format(
+                final_eval_serial))
         result.update(targets=status["targets"], groups=status["groups"],
                       applied=status["applied"], errors=status["errors"],
-                      converged=link.settled(),
-                      linkage_status=link.status().detail,
+                      converged=converged, final_eval_serial=final_eval_serial,
+                      final_eval_id=final_eval_id, linkage_status=view.detail,
                       recovery=list(link.recovery_records()),
                       events=[{"kind": event.kind, "detail": event.detail,
                                "diagnostic": event.diagnostic}
@@ -261,7 +269,8 @@ def main():
             raise ValueError("fixture exit must be 'realtime' or 'end'")
         result["exit"] = exit_target
         result["restore"] = list(link.leave(exit_target, exit_revision))
-        while (time.time() < deadline and not status["errors"]
+        exit_deadline = time.monotonic() + timeout
+        while (time.monotonic() < exit_deadline and not status["errors"]
                and "exit_reply" not in status):
             mtou_mayaapi.drain_deferred()
             time.sleep(0.005)
