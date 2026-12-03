@@ -1948,7 +1948,7 @@ uint32 FMtoULiveLinkSource::Run()
                             {
                                 SendLinkageError(TEXT("INVALID_MESSAGE"), TEXT("end_ack names no current linkage session."));
                             }
-                            else if (!CanAdmitLinkageControl())
+                            else if (!TryAdmitLinkageControl())
                             {
                                 SendLinkageError(TEXT("RESOURCE_LIMIT"), TEXT("The linkage control queue is full."));
                                 break;
@@ -1960,7 +1960,6 @@ uint32 FMtoULiveLinkSource::Run()
                                 Control.Kind = FMtoUPendingLinkageControl::EKind::EndAck;
                                 Control.IntakeOrder = Order;
                                 Control.EndAck = EndAck;
-                                AdmitLinkageControl();
                                 PendingLinkageControls.Enqueue(MoveTemp(Control));
                                 PublishedTimeControlOrder.Store(Order);
                             }
