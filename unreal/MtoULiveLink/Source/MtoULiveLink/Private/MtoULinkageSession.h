@@ -238,7 +238,7 @@ private:
     void EndForLostTakeover(const FString& Reason,
         const TCHAR* Code = TEXT("TARGET_UNKNOWN"));
     void RestoreBorrowedWriters(FString& OutResidual);
-    void EndPreview(FString& OutResidual);
+    bool EndPreview();
     void FenceExplicitExit(const FString& Target, int32 ExitRevision);
     // Writes what a restore could not hand back into the view and, the first
     // time it is reported, into the log.

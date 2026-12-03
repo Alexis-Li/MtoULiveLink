@@ -146,6 +146,16 @@ def main():
         session_events = []
         peer = {}
         status = {"targets": 0, "applied": [], "groups": 0, "errors": []}
+        exit_revision = 2
+
+        def follow_mode_state(link, reply):
+            try:
+                link.note_mode_state(reply)
+                if (reply.get("mode") == mtou_config.REALTIME_MODE
+                        and reply.get("mode_revision") == exit_revision):
+                    status["exit_reply"] = dict(reply)
+            except Exception as exc:
+                status["errors"].append("{0}: {1}".format(type(exc).__name__, exc))
 
         def dispatch(reply):
             # Statements reach it from the session; targets and receipts from
@@ -168,7 +178,10 @@ def main():
                         "reason": reply.get("reason"),
                     })
                 elif reply_type == "mode_state":
-                    link.note_mode_state(reply)
+                    # Like the panel, apply mode statements on Maya's main
+                    # thread. Ending can restore and sample the real scene.
+                    mtou_mayaapi.run_deferred(
+                        lambda: follow_mode_state(link, reply), cmds.evalDeferred)
                 elif reply_type == "error":
                     status["errors"].append(
                         "{0}: {1}".format(reply.get("code"), reply.get("message")))
@@ -247,8 +260,23 @@ def main():
         if exit_target not in ("realtime", "end"):
             raise ValueError("fixture exit must be 'realtime' or 'end'")
         result["exit"] = exit_target
-        result["restore"] = list(link.leave(exit_target, 2))
+        result["restore"] = list(link.leave(exit_target, exit_revision))
+        while (time.time() < deadline and not status["errors"]
+               and "exit_reply" not in status):
+            mtou_mayaapi.drain_deferred()
+            time.sleep(0.005)
+        exit_reply = status.get("exit_reply")
+        result["exit_reply"] = exit_reply
+        if exit_reply is None:
+            result["errors"].append("Unreal did not confirm exit revision {0}.".format(exit_revision))
+        elif (exit_reply.get("session_id") != result["session_id"]
+              or (session.supports_linkage_end_ack()
+                  and exit_reply.get("leave_target") != exit_target)):
+            result["errors"].append("Unreal confirmed a different linkage exit.")
+        # Allow Unreal to consume the acknowledgment while this peer is still
+        # connected; the Unreal side observes that its realtime gate opens.
         time.sleep(0.2)
+        mtou_mayaapi.drain_deferred()
         result["time_after"] = float(cmds.currentTime(query=True))
         result["camera_after"] = bool(cmds.objExists(mtou_config.LINK_CAMERA_NAME))
         result["ok"] = (not result["errors"] and result["groups"] > 0

@@ -240,7 +240,6 @@ class LinkageSession(object):
         self._awaiting_confirmation = False
         self._entered_at = None
         self._unconfirmed_realtime = None
-        self._pending_end_revision = None
         self._canceled_entry_revision = 0
         # The connection's time-control lease while linkage drives time.
         self._lease = None
@@ -465,10 +464,8 @@ class LinkageSession(object):
             self._issued = None
             self._awaiting_confirmation = False
             self._unconfirmed_realtime = None
-            if fenced_end:
-                self._pending_end_revision = revision
         if fenced_end:
-            self._session.fence_linkage_end()
+            self._session.fence_linkage_end(revision)
         residual = self._restore(state)
         if fenced_end and not residual:
             self._session.capture_linkage_end_baseline()
@@ -621,9 +618,9 @@ class LinkageSession(object):
                 "INVALID_MESSAGE", "mode_state requires an integer mode_revision")
         mode = message.get("mode")
         detail = str(message.get("detail") or "")
-        end_capability = getattr(self._session, "supports_linkage_end_ack", None)
-        leave_target = message.get("leave_target") if end_capability and end_capability() else None
-        end_confirmation = None
+        supports_end_ack = getattr(self._session, "supports_linkage_end_ack", None)
+        end_ack = supports_end_ack and supports_end_ack()
+        leave_target = message.get("leave_target") if end_ack else None
         with self._lock:
             if self._session_id is not None \
                     and exact_int(message.get("session_id")) != self._session_id:
@@ -633,13 +630,7 @@ class LinkageSession(object):
                         message.get("session_id"), self._session_id))
             active = self._mode == LINKAGE_MODE
             current = self._mode_revision
-            pending_end = self._pending_end_revision
-            if pending_end is not None and revision >= pending_end:
-                self._pending_end_revision = None
-                if mode == REALTIME_MODE and revision == pending_end:
-                    end_confirmation = "end" if leave_target == "end" else "legacy"
-                else:
-                    end_confirmation = "superseded"
+            remote_end = leave_target == "end" and revision > current
             previous_realtime = self._unconfirmed_realtime
             if mode == LINKAGE_MODE:
                 if active and revision == current:
@@ -674,15 +665,16 @@ class LinkageSession(object):
                 else:
                     # A stale statement after confirmation.
                     outcome = "noted"
+            elif remote_end:
+                # Unreal can end at a newer revision after Maya already
+                # restored itself. The new end still needs its own ack.
+                outcome = "left"
             else:
-                if revision > current:
-                    self._mode_revision = revision
+                self._mode_revision = max(current, revision)
                 self._detail = detail or self._detail
-                outcome = "left" if revision > current and leave_target == "end" and self._entered else "noted"
-        if end_confirmation is not None:
-            self._session.complete_linkage_end(
-                revision if end_confirmation == "end" else None,
-                republish=end_confirmation == "legacy")
+                outcome = "noted"
+        if end_ack and not remote_end:
+            self._session.note_linkage_end_state(revision, mode, leave_target)
         if outcome == "left":
             self._follow_remote_exit(revision, current, detail, leave_target=leave_target)
             return outcome
@@ -721,7 +713,7 @@ class LinkageSession(object):
                 self._entered = False
         fenced_end = leave_target == "end" and revision > current
         if fenced_end:
-            self._session.fence_linkage_end()
+            self._session.fence_linkage_end(revision)
         residual = self._restore(state)
         if fenced_end and not residual:
             self._session.capture_linkage_end_baseline()

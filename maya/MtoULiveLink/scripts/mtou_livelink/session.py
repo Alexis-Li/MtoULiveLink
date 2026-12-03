@@ -1239,7 +1239,7 @@ class StreamingSession(object):
         self._revision = None
         self._last_sample_time = None
         self._last_frames = (None, None)
-        self._linkage_end_fenced = False
+        self._linkage_end_revision = None
         self._sample_timings = StageTimings()
         self._samples = 0
         self._unchanged_samples = 0
@@ -1636,8 +1636,8 @@ class StreamingSession(object):
     def supports_linkage_end_ack(self):
         return self._worker is not None and self._worker.supports("linkage_end_ack")
 
-    def fence_linkage_end(self):
-        self._linkage_end_fenced = True
+    def fence_linkage_end(self, revision):
+        self._linkage_end_revision = revision
         self._worker.discard_pending_realtime()
 
     def capture_linkage_end_baseline(self):
@@ -1648,15 +1648,28 @@ class StreamingSession(object):
                 make_diagnostic("SAMPLING_FAILED", "The restored Maya pose could not be read."),
                 recapture_scene=False)
 
-    def complete_linkage_end(self, revision=None, *, republish=False):
-        if not self._linkage_end_fenced:
+    def note_linkage_end_state(self, revision, mode, leave_target):
+        """Resolve the current connection's wait from an Unreal mode statement."""
+        pending = self._linkage_end_revision
+        if pending is None or revision < pending:
             return
-        if revision is not None and self.is_ready:
+        if revision == pending and mode == REALTIME_MODE:
+            self.complete_linkage_end(revision, leave_target)
+        elif revision > pending:
+            self._linkage_end_revision = None
+
+    def complete_linkage_end(self, revision, leave_target="end"):
+        if revision != self._linkage_end_revision:
+            return
+        if leave_target == "end" and self.is_ready:
             self._worker.submit_control(make_linkage_end_ack(self._worker.session_id, revision),
                                         discard_latest=True)
-        self._linkage_end_fenced = False
-        if not self._sampling_paused and (revision is not None or republish):
-            self._sample_and_submit(force=republish, immediate=True)
+        self._linkage_end_revision = None
+        # A same-revision return to realtime can be Unreal's own transition.
+        # The restored baseline still applies; only a missing target gets the
+        # legacy forced refresh.
+        if not self._sampling_paused and leave_target != "realtime":
+            self._sample_and_submit(force=leave_target is None, immediate=True)
 
     def submit_linkage(self, message):
         """Queue one ordered linkage message; False when the worker is gone."""
@@ -1872,7 +1885,7 @@ class StreamingSession(object):
             self._emit(StreamingSessionEvent("ready", warning=warning, automatic=automatic))
             if not self.is_ready:
                 return
-        if self._linkage_end_fenced and not capture_only:
+        if self._linkage_end_revision is not None and not capture_only:
             return
         if self._removal_pending is not None:
             # The old set is closed; the new one starts with Unreal's answer.

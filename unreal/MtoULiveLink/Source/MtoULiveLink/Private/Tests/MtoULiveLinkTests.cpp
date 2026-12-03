@@ -12284,14 +12284,15 @@ TArray<FMatrix> ReferenceWorlds(const FReferenceSkeleton& Skeleton)
 }
 
 /** The greeting the Maya client opens a connection with. */
-TArray<uint8> LinkageHelloPacket(const FString& Permit = FString())
+TArray<uint8> LinkageHelloPacket(const FString& Permit = FString(), bool bEndAck = false)
 {
     const FString RestartField = Permit.IsEmpty() ? FString()
         : FString::Printf(TEXT(",\"restart_token\":\"%s\""), *Permit);
     return Packet(FString::Printf(
         TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_POSE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD ",\"maya_subject_id\":\"automation-subject\",\"host\":\"maya\",\"maya_version\":\"2024\","
              "\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1.0,\"fps\":24.0},"
-             "\"capabilities\":{\"linkage\":true,\"cache\":true,\"model\":true}%s}"), *RestartField));
+             "\"capabilities\":{\"linkage\":true,\"cache\":true,\"model\":true%s}%s}"),
+        bEndAck ? TEXT(",\"linkage_end_ack\":true") : TEXT(""), *RestartField));
 }
 
 /**
@@ -16027,6 +16028,7 @@ bool FMtoUMayaLinkageHostTest::RunTest(const FString& Parameters)
     TArray<TSharedPtr<FJsonValue>> DisplayedSamples;
     FString LastEvalId;
     bool bHeldWhileRealtime = false;
+    bool bAcceptedEndAckWhileConnected = false;
     const FName Tip = Mesh->GetRefSkeleton().GetBoneName(Mesh->GetRefSkeleton().GetNum() - 1);
     const bool bFinished = PollUntil([&]()
     {
@@ -16036,6 +16038,9 @@ bool FMtoUMayaLinkageHostTest::RunTest(const FString& Parameters)
         const FMtoULinkageView View = MtoUGetLinkageView();
         bHeldWhileRealtime |= !DisplayedSamples.IsEmpty() && View.Mode == TEXT("realtime")
             && View.bTakeoverHeld && Source->GetTimeControlView().bConnected;
+        bAcceptedEndAckWhileConnected |= View.Mode == TEXT("realtime")
+            && View.Identity.ModeRevision == 2 && View.bWritersRestored
+            && Source->GetTimeControlView().bConnected && !Source->GetLinkageSession().IsAwaitingEndAck();
         if (View.Mode == TEXT("linkage") && !View.AppliedEvalId.IsEmpty() && View.AppliedEvalId != LastEvalId)
         {
             LastEvalId = View.AppliedEvalId;
@@ -16124,6 +16129,10 @@ bool FMtoUMayaLinkageHostTest::RunTest(const FString& Parameters)
     if (FixtureObject->TryGetStringField(TEXT("exit"), ExitTarget) && ExitTarget == TEXT("end"))
     {
         TestTrue(TEXT("Maya ends the preview and returns the display while still connected"), bConnectedAtRestore);
+        TestTrue(TEXT("Maya negotiated the end acknowledgement"), HelloReply.IsValid()
+            && HelloReply->GetObjectField(TEXT("capabilities"))->GetBoolField(TEXT("linkage_end_ack")));
+        TestTrue(TEXT("Unreal accepted the matching end acknowledgment before Maya disconnected"),
+            bAcceptedEndAckWhileConnected);
     }
     else
     {
@@ -16145,6 +16154,7 @@ bool FMtoUMayaLinkageHostTest::RunTest(const FString& Parameters)
     Report->SetBoolField(TEXT("display_tick_at_restore"), bDisplayTickAtRestore);
     Report->SetBoolField(TEXT("connected_at_restore"), bConnectedAtRestore);
     Report->SetBoolField(TEXT("takeover_held_while_realtime"), bHeldWhileRealtime);
+    Report->SetBoolField(TEXT("accepted_end_ack_while_connected"), bAcceptedEndAckWhileConnected);
     Report->SetArrayField(TEXT("displayed_samples"), DisplayedSamples);
     WriteMtoUEvidence(FPaths::Combine(Evidence, TEXT("linkage-host-report.json")),
         Report.ToSharedRef());
@@ -17062,10 +17072,11 @@ struct FMtoUSessionEndMaya
             && JsonObjectFromBytes(Payload, Json);
     }
 
-    bool SendGreeting(FAutomationTestBase& Test, const FString& Permit = FString(), bool bLinkage = true)
+    bool SendGreeting(FAutomationTestBase& Test, const FString& Permit = FString(), bool bLinkage = true,
+        bool bEndAck = false)
     {
         Socket = ConnectLoopback(*Fixture.Sockets, Fixture.Port);
-        const TArray<uint8> Greeting = bLinkage ? LinkageHelloPacket(Permit) : Packet(
+        const TArray<uint8> Greeting = bLinkage ? LinkageHelloPacket(Permit, bEndAck) : Packet(
             TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_POSE_CONTRACT_FIELD ","
                  MTOU_PROTOCOL_VERSION_FIELD ",\"maya_subject_id\":\"automation-subject\","
                  "\"host\":\"maya\",\"maya_version\":\"2024\","
@@ -18168,6 +18179,68 @@ bool FMtoUSessionEndResidualTest::RunTest(const FString& Parameters)
     const FMtoULinkageView Closed = MtoUGetLinkageView();
     TestTrue(TEXT("a restored takeover closes the report"),
         Closed.RecoveryResidual.IsEmpty() && Closed.ErrorCode.IsEmpty() && Closed.bWritersRestored);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoULinkageEndAfterRealtimeFailureTest,
+    "MtoULiveLink.Linkage.SessionEnd.EndAfterRealtimeFailure",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoULinkageEndAfterRealtimeFailureTest::RunTest(const FString& Parameters)
+{
+    (void)Parameters;
+    AddExpectedMessagePlain(TEXT("could not be restored"), ELogVerbosity::Warning,
+        EAutomationExpectedMessageFlags::Contains, 2);
+    FMtoUSessionEndFixture F;
+    ON_SCOPE_EXIT { F.Close(); };
+    if (!F.Open(*this)) { return false; }
+
+    for (const bool bMayaEnds : {false, true})
+    {
+        const int32 PreviousRestores = F.Hooks.RestoreCalls;
+        FMtoUSessionEndMaya Maya(F);
+        FString Error;
+        FString Code;
+        TSharedPtr<FJsonObject> Reply;
+        if (!Maya.SendGreeting(*this, FString(), true, true) || !Maya.ReceiveGreeting(*this)
+            || !Maya.Negotiate(*this)
+            || !TestTrue(TEXT("the panel enters linkage"), MtoURequestLinkageEnter(1, Error, Code))
+            || !Maya.ReadReply(TEXT("mode_state"), Reply) || !Maya.ConfirmLinkage(*this, 1)
+            || !Maya.ReadReply(TEXT("mode_state"), Reply)
+            || !TestTrue(TEXT("the panel returns to realtime"),
+                MtoURequestLinkageLeave(TEXT("realtime"), 2, Error, Code))
+            || !Maya.ReadReply(TEXT("mode_state"), Reply)) { return false; }
+        TestEqual(TEXT("the peer sees a negotiated return to realtime"),
+            Reply->GetStringField(TEXT("leave_target")), FString(TEXT("realtime")));
+        TestTrue(TEXT("returning to realtime keeps the same connection and the borrowed writers"),
+            MtoUGetTimeControlView().bTakeoverHeld && MtoUGetTimeControlView().bConnected);
+
+        F.Hooks.bRestoreSucceeds = false;
+        if (bMayaEnds)
+        {
+            TestTrue(TEXT("Maya sends end at revision 3"), Maya.Send(Packet(FString::Printf(
+                TEXT("{\"type\":\"leave_linkage\",\"session_id\":%d,\"mode_revision\":3,"
+                     "\"target\":\"end\",\"detail\":\"\"}"), Maya.SessionId))));
+        }
+        else
+        {
+            TestFalse(TEXT("the panel returns failure when it cannot end the preview"),
+                MtoURequestEndPreview(Error, Code));
+            TestEqual(TEXT("the panel retains the specific error"), Error, F.Hooks.RestoreResidual);
+            TestEqual(TEXT("the panel returns the recovery error code"), Code, FString(TEXT("RECOVERY_REFUSED")));
+        }
+        TestTrue(TEXT("a failed hand-back closes this Maya connection"), Maya.PeerClosed());
+        TestTrue(TEXT("the failed session releases its actors"), F.WaitSessionOver());
+        const FMtoUDiagnosticRecord EndReason = MtoUGetPanelSessionView().LastEndReason;
+        TestEqual(TEXT("the end reason names the failed session"), EndReason.SessionId,
+            static_cast<uint64>(Maya.SessionId));
+        TestEqual(TEXT("the end is classified as a recovery failure"), EndReason.Code, FString(TEXT("RECOVERY_REFUSED")));
+        TestEqual(TEXT("the end reason retains what failed"), EndReason.RawDetails, F.Hooks.RestoreResidual);
+        const FMtoULinkageView View = MtoUGetLinkageView();
+        TestEqual(TEXT("the linkage view retains what failed"), View.RecoveryResidual, F.Hooks.RestoreResidual);
+        TestFalse(TEXT("the failure never claims the original writers returned"), View.bWritersRestored);
+        TestEqual(TEXT("each end tried to restore exactly once"), F.Hooks.RestoreCalls, PreviousRestores + 1);
+    }
     return true;
 }
 

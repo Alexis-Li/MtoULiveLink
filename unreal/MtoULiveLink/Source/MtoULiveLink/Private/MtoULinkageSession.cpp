@@ -707,6 +707,12 @@ void FMtoULinkageSession::NoteLeaveLinkage(
             FString::Printf(TEXT("message session %d, current session %d"), Message.SessionId, SessionId));
         return;
     }
+    if (SessionEndRequestedFor != 0)
+    {
+        // A queued repeat cannot overwrite the failed restoration while the
+        // source is still draining this session's controls.
+        return;
+    }
     if (Mode != TEXT("linkage"))
     {
         // Linkage already left (Unreal's own 返回实时 or 结束预览, or a refused
@@ -714,26 +720,27 @@ void FMtoULinkageSession::NoteLeaveLinkage(
         // still borrowed; both targets adopt Maya's newer revision and confirm
         // the current mode instead of failing an exit that already happened.
         const bool bNewExit = Message.ModeRevision > ModeRevision;
-        FString Residual;
+        bool bRestored = true;
         if (bNewExit || !bLinkageEndAck)
         {
             FenceExplicitExit(Message.Target, Message.ModeRevision);
             if (Message.Target == TEXT("end"))
             {
-                EndPreview(Residual);
+                bRestored = EndPreview();
             }
         }
         ModeRevision = FMath::Max(ModeRevision, Message.ModeRevision);
-        Error = Residual.IsEmpty() ? FString() : Residual;
-        ErrorCode = Residual.IsEmpty() ? FString() : TEXT("RECOVERY_REFUSED");
-        Detail = !Residual.IsEmpty()
-            ? Residual
-            : Message.Target == TEXT("end")
+        if (bRestored)
+        {
+            Error.Reset();
+            ErrorCode.Reset();
+            Detail = Message.Target == TEXT("end")
                 ? TEXT("The preview ended and the original writers were restored.")
                 : TEXT("Maya restored its own state; Unreal already follows Maya's time.");
+        }
         SendControl(FMtoUProtocol::EncodeModeState(
             SessionId, ModeRevision, Mode, Control, Detail, CharacterSpace,
-            bNewExit && bLinkageEndAck && Residual.IsEmpty() ? Message.Target : FString()));
+            bNewExit && bLinkageEndAck && bRestored ? Message.Target : FString()));
         PublishView();
         return;
     }
@@ -752,24 +759,11 @@ void FMtoULinkageSession::NoteLeaveLinkage(
     bTransitioning = false;
     bConverged = false;
 
-    FString Residual;
     FenceExplicitExit(Message.Target, ModeRevision);
-    if (Message.Target == TEXT("end"))
-    {
-        EndPreview(Residual);
-    }
+    const bool bRestored = Message.Target != TEXT("end") || EndPreview();
     Mode = TEXT("realtime");
     Control = TEXT("maya");
-    if (!Residual.IsEmpty())
-    {
-        // A failed restore ends the session and reports the residual instead
-        // of hiding it behind a successful disconnect.
-        Detail = Residual;
-        Error = Residual;
-        ErrorCode = TEXT("RECOVERY_REFUSED");
-        SessionEndRequestedFor = SessionId;
-    }
-    else
+    if (bRestored)
     {
         Detail = Message.Target == TEXT("end")
             ? TEXT("Preview ended; every borrowed writer was restored.")
@@ -777,7 +771,7 @@ void FMtoULinkageSession::NoteLeaveLinkage(
     }
     SendControl(FMtoUProtocol::EncodeModeState(
         SessionId, ModeRevision, Mode, Control, Detail, CharacterSpace,
-        bLinkageEndAck && Residual.IsEmpty() ? Message.Target : FString()));
+        bLinkageEndAck && bRestored ? Message.Target : FString()));
     PublishView();
 }
 
@@ -954,20 +948,27 @@ bool FMtoULinkageSession::RequestLeave(
         {
             return Refuse(TEXT("MODE_CONFLICT"), TEXT("The end requires a newer mode revision."));
         }
-        FString Residual;
         FenceExplicitExit(Target, InModeRevision);
-        EndPreview(Residual);
+        const bool bRestored = EndPreview();
         ModeRevision = InModeRevision;
         Mode = TEXT("realtime");
         Control = TEXT("maya");
-        Error = Residual.IsEmpty() ? FString() : Residual;
-        ErrorCode = Residual.IsEmpty() ? FString() : TEXT("RECOVERY_REFUSED");
-        Detail = TEXT("The preview ended and the original writers were restored.");
+        if (bRestored)
+        {
+            Error.Reset();
+            ErrorCode.Reset();
+            Detail = TEXT("The preview ended and the original writers were restored.");
+        }
+        else
+        {
+            OutError = Error;
+            OutErrorCode = ErrorCode;
+        }
         SendControl(FMtoUProtocol::EncodeModeState(
             SessionId, ModeRevision, Mode, Control, Detail, CharacterSpace,
-            bLinkageEndAck && Residual.IsEmpty() ? Target : FString()));
+            bLinkageEndAck && bRestored ? Target : FString()));
         PublishView();
-        return true;
+        return bRestored;
     }
     if (bTransitioning)
     {
@@ -986,29 +987,18 @@ bool FMtoULinkageSession::RequestLeave(
     bTransitioning = false;
     bConverged = false;
 
-    FString Residual;
     FenceExplicitExit(Target, InModeRevision);
-    if (Target == TEXT("end"))
-    {
-        EndPreview(Residual);
-    }
+    const bool bRestored = Target != TEXT("end") || EndPreview();
     Mode = TEXT("realtime");
     Control = TEXT("maya");
-    if (!Residual.IsEmpty())
-    {
-        Detail = Residual;
-        Error = Residual;
-        ErrorCode = TEXT("RECOVERY_REFUSED");
-        SessionEndRequestedFor = SessionId;
-    }
-    else
+    if (bRestored)
     {
         Detail = Target == TEXT("end")
             ? TEXT("Preview ended; every borrowed writer was restored.")
             : TEXT("Returned to realtime; Unreal keeps its takeover.");
     }
     SendControl(FMtoUProtocol::EncodeModeState(SessionId, ModeRevision, Mode, Control, Detail, CharacterSpace,
-        bLinkageEndAck && Residual.IsEmpty() ? Target : FString()));
+        bLinkageEndAck && bRestored ? Target : FString()));
     PublishView();
     return true;
 }
@@ -1320,17 +1310,24 @@ bool FMtoULinkageSession::NoteEndAck(const FMtoULinkageEndAck& Ack)
     return true;
 }
 
-void FMtoULinkageSession::EndPreview(FString& OutResidual)
+bool FMtoULinkageSession::EndPreview()
 {
     if (bWritersBorrowed && ReturnPreviewDisplay)
     {
         ReturnPreviewDisplay();
     }
-    RestoreBorrowedWriters(OutResidual);
-    if (!OutResidual.IsEmpty())
+    FString Residual;
+    RestoreBorrowedWriters(Residual);
+    if (Residual.IsEmpty())
     {
-        CancelEndAck();
+        return true;
     }
+    CancelEndAck();
+    Detail = Residual;
+    Error = Residual;
+    ErrorCode = TEXT("RECOVERY_REFUSED");
+    SessionEndRequestedFor = SessionId;
+    return false;
 }
 
 void FMtoULinkageSession::RestoreBorrowedWriters(FString& OutResidual)

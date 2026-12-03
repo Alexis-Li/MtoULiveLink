@@ -498,6 +498,46 @@ class LinkageEndAckTests(ConnectionHarness):
         self.tick()
         self.assertEqual([], self.sent_after(mark))
 
+    def test_confirmed_local_reentry_clears_the_wait_for_the_previous_end(self):
+        self.answer_unreal_entry(len(self.socket.types()))
+        mark = len(self.socket.types())
+        self.controller.leave_linkage("end")
+        mark = self.wait_for_sent(mark, ["leave_linkage"], "the explicit end")
+        self.controller.enter_linkage()
+        mark = self.wait_for_sent(mark, ["mode"], "the new entry on the same connection")
+        self.socket.push(mode_state(3))
+        self.wait_until(lambda: not self.controller._linkage._awaiting_confirmation,
+                        "Unreal to accept the new entry")
+        self.controller.leave_linkage("realtime")
+        mark = self.wait_for_sent(mark, ["leave_linkage", "realtime_pose"],
+                                  "the realtime pose after reentry")
+        self.confirm(2)
+        self.confirm(4, target="realtime")
+        self.edit_at_same_frame()
+        self.wait_for_sent(mark, ["realtime_pose"], "a same-frame edit after reentry")
+        self.assertEqual(["realtime_pose"], self.sent_after(mark))
+        self.assertIs(self.session, self.controller._session)
+
+    def test_crossed_exits_acknowledge_the_newer_end_without_republishing_the_old_pose(self):
+        self.answer_unreal_entry(len(self.socket.types()))
+        mark = len(self.socket.types())
+        self.controller.leave_linkage("end")
+        mark = self.wait_for_sent(mark, ["leave_linkage"], "Maya's end at revision 2")
+        self.confirm(2, target="realtime")
+        self.confirm(3)
+        self.wait_until(lambda: self.controller._linkage.mode_revision() == 3,
+                        "Unreal's newer end at revision 3")
+        mark = self.wait_for_sent(mark, ["extension"], "the acknowledgment for revision 3")
+        ack = self.socket.sent[mark - 1]
+        self.assertEqual("end_ack", ack["name"])
+        self.assertEqual({"session_id": SESSION_ID, "mode_revision": 3}, ack["payload"])
+        self.confirm(2)
+        self.confirm(3)
+        self.edit_at_same_frame()
+        self.wait_for_sent(mark, ["realtime_pose"], "a same-frame edit after the newer end")
+        self.assertEqual(["realtime_pose"], self.sent_after(mark))
+        self.assertIs(self.session, self.controller._session)
+
     def test_remote_end_keeps_the_restored_pose_silent_until_the_next_edit(self):
         self.answer_unreal_entry(len(self.socket.types()))
         mark = len(self.socket.types())
