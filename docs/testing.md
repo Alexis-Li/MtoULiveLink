@@ -216,6 +216,16 @@ Unreal orientation check uses world rotation changes relative to each host's fir
 sample to account for fixed bone-axis differences. The raw axes are kept in the
 report.
 
+For the structural root regression, run the same source scene, mapped frames
+and landmarks against two native Unreal imports. In one, import the mesh in
+its bind pose and then import the animation onto that skeleton. In the other,
+import mesh and animation together. Use a case where the bind-to-reference
+correction differs between the imported root and its directly skinned
+descendants. Use each native sequence as the reference and keep separate
+evidence directories. Check the
+held-frame Binding move and the same position, rotation and image comparisons
+in both cases.
+
 
 ### Real-time Preview performance
 

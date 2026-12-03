@@ -599,11 +599,10 @@ observed, never assumes its peer received the same text.
 - `level_world` is the default for existing and newly placed Actors. It
   declares the identity anchor (`location_cm` and all angles zero, `scale`
   all ones). The displayed root takes its world position from the converted
-  Maya world root. Its rotation and scale retain the target reference basis
-  and follow the motion relative to the Maya bind pose. This preserves the
-  imported bone axes and mesh size. Descendants use their retargeted local
-  transforms. The display stays in that world space when an Actor or
-  its parent moves, rotates or scales.
+  Maya world root. Its rotation and scale follow the evaluated Maya motion
+  relative to the bind pose, in the target basis described below. The
+  display stays in that world space when an Actor or its parent moves,
+  rotates or scales.
 - `binding_origin` declares the primary Actor’s world placement at greeting,
   including scale. The displayed skeleton uses the historical retargeted root
   and descendants, under each object’s Binding Actor. The two Actors must
@@ -623,6 +622,47 @@ observed, never assumes its peer received the same text.
   refuses a target parented at a socket during linkage (`MOVING_SOCKET`).
   `gate.pixel_aspect_ratio` describes one pixel (1 for Unreal). Offline shot
   packages retain level-world camera placement.
+
+### Level World root correction
+
+Mesh and animation can be imported together or separately. An Unreal import
+can produce a wrong reference transform for a structural root that carries
+no skin weight, even when its skinned descendants keep their reference poses.
+After successful bone mapping and composition validation, Unreal decides
+once per `level_world` object at init whether the skinned bones establish a
+consistent correction for that root. Unreal uses the Maya bind pose already
+sent in `init` and the Unreal asset reference poses.
+
+- Read direct positive vertex skin weights in every render LOD of the Primary
+  Driver, each enabled Additional Part and, in Model preview, the Generated
+  Preview Skeletal Mesh. Every participating mesh must have readable weights
+  and yield evidence. Ancestors included only to preserve the skeleton's
+  hierarchy do not count as direct influences. A root with positive weight in
+  any participating mesh or LOD is ineligible.
+- In Unreal component space and row-vector order, each directly weighted bone
+  contributes `C = R × inverse(B)`, where `R` is that mesh's reference transform
+  for the bone and `B` is the mapped Maya bind transform. Deduplicate the same
+  bone across LODs within a mesh. Keep each mesh's own reference when a bone
+  appears in several meshes. These references each participate in the check,
+  and together must cover at least two distinct mapped Maya bones.
+- Use the first weighted bone in the negotiated target skeleton's order as the
+  representative, using the Primary Driver, enabled parts and generated
+  preview order to break a tie. Every candidate must agree with the
+  representative to within 0.01 cm in translation, 0.01° in rotation and
+  `1e-4` relative scale per axis. The candidate matrices and the imported root
+  correction must be finite, invertible and orientation-preserving, with no
+  near-zero scale or shear beyond `1e-4` in the dot products of normalized
+  axes. Unreal keeps the ordinary retargeting for a weighted root, invalid,
+  missing or inconsistent evidence, or an imported root correction already
+  within the same tolerances. The existing admission checks decide whether to
+  accept the connection.
+- With sufficient evidence and a disagreeing imported root, use the common
+  correction on the evaluated Maya root. Each descendant keeps its own
+  component-space retargeted pose. Derive its published local transform
+  against its evaluated target parent, including the corrected root. Publish
+  the root's world translation directly from Maya in centimetres. This applies
+  to realtime, cache and linkage poses. `binding_origin` uses the historical
+  retargeting for both root and descendants.
 
 ## Message reference
 

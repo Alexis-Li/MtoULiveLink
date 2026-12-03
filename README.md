@@ -152,6 +152,11 @@ preview in place. Choose **以 Binding 为原点** to preview origin-based anima
 at the Actor’s placement, as in earlier releases. The level saves this choice
 on the Actor and the primary controls it for the whole connected set.
 
+In **关卡坐标**, you can import the mesh and its animation together or import
+the mesh in its bind pose and add the animation separately. If Unreal imports
+an unweighted root in the wrong pose, MtoU corrects it when the skinned bones
+across the character agree, while keeping the character in its Maya position.
+
 You can dock, close, and reopen the Unreal panel. Its position is saved with the
 editor layout. Closing it leaves the connection and cached playback running.
 Use the Binding Actor's Details panel for asset settings, garment comparison,

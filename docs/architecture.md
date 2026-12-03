@@ -51,9 +51,9 @@ Maya 与 Unreal 分别安装，通过线上协议和离线相机包协作，各�
 | `MtoULiveLink` / `MtoUPanelState.*` | Runtime 的公开面板快照与会话级缓存、结束预览接口。监听、连接阶段、诊断修订号和上次结束原因由 Source 提供 |
 | `MtoULiveLink` / `MtoUPreviewRemapAsset.*` | 实时预览的骨骼求值与完成回报；Source 聚合同一姿势的显示组件完成事件 |
 | `MtoULiveLink` / `MtoUConnectionNegotiator.*` | Character snapshot 与目标的连接协商 |
-| `MtoULiveLink` / `MtoULiveLinkProtocol.*` | UE 端线上消息与验证 |
+| `MtoULiveLink` / `MtoULiveLinkProtocol.*` | UE 端线上消息与验证、骨骼姿势换算和关卡坐标的根骨骼校核 |
 | `MtoULiveLink` / `MtoULiveLinkBinding.cpp`、`MtoULiveLinkActor.cpp` | Binding 资产配置，以及关卡 Actor 的角色坐标选项、摆放根、整组显示节点和恢复生命周期 |
-| `MtoULiveLink` / `MtoUCharacterComposition.cpp` | Primary Driver 与 Additional Parts 的角色组成 |
+| `MtoULiveLink` / `MtoUCharacterComposition.cpp` | Primary Driver 与 Additional Parts 的角色组成，提供各实际网格与各 LOD 的根骨骼校核证据 |
 | `MtoULiveLink` / `MtoUCacheSession.*`、`MtoULinkageSession.*` | 缓存播放与联动会话状态 |
 | `MtoULiveLinkEditor` / `MtoULiveLinkPreview.cpp`、`MtoUDriverGarmentSurface.*` | 编辑器预览生成及 Driver garment surface 解析 |
 | `MtoULiveLinkEditor` / `MtoULinkageEditor.*` | 编辑器联动边界和临时联动相机按主 Actor 实际摆放的换算 |
