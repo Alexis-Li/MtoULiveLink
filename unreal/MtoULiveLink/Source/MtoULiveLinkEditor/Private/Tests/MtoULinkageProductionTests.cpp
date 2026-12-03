@@ -7,6 +7,7 @@
 #include "MtoULiveLinkSource.h"
 #include "MtoULinkageSession.h"
 #include "MtoUGuiAcceptance.h"
+#include "MtoUCharacterSpaceMenu.h"
 #include "MtoULinkageEditor.h"
 #include "MtoUCachePlayback.h"
 #include "MtoULiveLinkActorDetails.h"
@@ -1381,6 +1382,11 @@ private:
             }
             return true;
         });
+        if (Scenario == TEXT("character_space_switch"))
+        {
+            AddSpaceSwitchDuringLinkage(Tag);
+            return;
+        }
         if (Scenario == TEXT("composition_reconnect"))
         {
             const TArray<TSharedPtr<FJsonValue>>* Swaps = nullptr;
@@ -1482,6 +1488,62 @@ private:
      * otherwise the step only logs that it was skipped. Every text that cannot
      * wrap and is painted narrower than it needs is logged as clipped.
      */
+    void AddSpaceSwitchDuringLinkage(const FString& Tag)
+    {
+        Add(Tag + TEXT("render the primary and verify the secondary Details while linkage is held"), 60.0, [this]()
+        {
+            if (!FApp::CanEverRender())
+            {
+                Test->AddError(TEXT("The Details acceptance requires -RenderOffscreen"));
+                bAbort = true;
+                return true;
+            }
+            if (HasSecondary())
+            {
+                bool bReadOnly = false;
+                if (!SpaceMenu.FindReadOnlyFollower(*SecondaryActor, bReadOnly))
+                {
+                    return false;
+                }
+                Test->TestTrue(TEXT("the secondary displays the primary's character space without an editable menu"), bReadOnly);
+                Test->TestTrue(TEXT("both targets display the original character space before the switch"),
+                    SecondaryActor->GetDisplayedCharacterSpace() == EMtoUCharacterSpace::BindingOrigin);
+            }
+            return RenderDetails(TEXT("linkage-character-space-before"));
+        });
+        Add(Tag + TEXT("select level world in Details while the sequence holds linkage"), 60.0, [this]()
+        {
+            if (SpaceSession == 0)
+            {
+                SpaceSession = MtoUGetLinkageView().Identity.SessionId;
+            }
+            return SpaceMenu.Select(*Actor, EMtoUCharacterSpace::LevelWorld);
+        });
+        Add(Tag + TEXT("the old session releases linkage and the new session follows Maya"), 120.0, [this]()
+        {
+            const auto View = MtoUGetLinkageView();
+            if (!SetConnected() || !LinkageEnded() || View.Identity.SessionId == 0
+                || View.Identity.SessionId == SpaceSession)
+            {
+                return false;
+            }
+            Test->TestTrue(TEXT("the original Sequencer writers are restored"), WritersMuted(false, TEXT("after coordinate switch")));
+            Test->TestTrue(TEXT("the new session displays level world"),
+                Actor->GetDisplayedCharacterSpace() == EMtoUCharacterSpace::LevelWorld);
+            if (HasSecondary())
+            {
+                Test->TestTrue(TEXT("the secondary displays the new primary mode"),
+                    SecondaryActor->GetDisplayedCharacterSpace() == EMtoUCharacterSpace::LevelWorld);
+            }
+            auto Record = MakeShared<FJsonObject>();
+            Record->SetNumberField(TEXT("old_session_id"), SpaceSession);
+            Record->SetNumberField(TEXT("new_session_id"), View.Identity.SessionId);
+            Record->SetStringField(TEXT("mode"), View.Mode);
+            Evidence->SetObjectField(TEXT("character_space_switch"), Record);
+            return RenderDetails(TEXT("linkage-character-space-after"));
+        });
+    }
+
     bool RenderDetails(const FString& State)
     {
         const TArray<TSharedPtr<FJsonValue>>* Widths = nullptr;
@@ -4806,6 +4868,7 @@ private:
                  {TEXT("set_refusals"), TEXT("ANCHOR_MISMATCH")},
                  {TEXT("wrong_skeleton"), TEXT("SKELETON_MISMATCH")},
                  {TEXT("wrong_skeleton"), TEXT("BLENDSHAPE_MISMATCH")},
+                 {TEXT("character_space_switch"), TEXT("BLENDSHAPE_MISMATCH")},
                  {TEXT("arms"), TEXT("STREAM_INTERRUPTED")},
                  {TEXT("arms"), TEXT("BLENDSHAPE_MISMATCH")},
                  {TEXT("set_injections"), TEXT("INVALID_MESSAGE")},
@@ -4832,6 +4895,8 @@ private:
     TSharedPtr<FJsonObject> Fixture, MayaResult, Evidence;
     TSharedPtr<FJsonObject> Performance;
     bool bRealtimePerformance = false;
+    int32 SpaceSession = 0;
+    MtoUGuiAcceptance::FCharacterSpaceMenu SpaceMenu;
     double PerformanceNextSample = 0.0;
     double PerformanceCommandSent = 0.0;
     TArray<FStep> Steps;

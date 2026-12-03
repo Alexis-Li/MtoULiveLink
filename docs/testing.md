@@ -324,6 +324,28 @@ python tools/background_updates_acceptance.py --editor '<UE>/Engine/Binaries/Win
 
 `ProductionSequence`, `WorldAlignment` and `GuiRegression` use a real Maya window.
 
+### Character coordinates in the GUI
+
+Run `GuiRegression` twice with local copies of the same fixture, setting
+`character_space` to `level_world` and then `binding_origin`. Keep the garment,
+at least one enabled Additional Part, and a cache range long enough to play and
+pause it. Use a new evidence directory for each run and render with
+`-RenderOffscreen`. The fixture starts with the Binding placed away from the
+Maya character. The checks read the displayed bones in real time, after seeking
+the uploaded cache, after returning to real time, and while comparing original
+and generated garments. The Model checks read the generated mesh, its original
+Driver follower and the enabled parts. The Details menu is also used to switch
+while a cache is Ready, then Undo and Redo. The run records both session IDs,
+cleared cache state and whether the generated asset was retained.
+
+For the same menu during a legacy camera linkage takeover, use a local two-object
+ProductionSequence fixture with `scenarios` set to `["character_space_switch"]`
+and set `details_widths` (for example `[500]`). The run renders the primary and
+secondary Details, checks that the secondary follows the primary, then selects
+level world in the primary's menu while linkage is held. It verifies that the
+old session restores the sequence writers and that a new real-time session
+displays the new setting.
+
 ### Rendering and expected dialogs
 
 - **Rendering**: Binding Actor Details render at `details_widths` only with
