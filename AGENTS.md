@@ -106,7 +106,7 @@ or both hosts when protocol, shared fixtures or cross-host behavior changes.
 | Scope | Command |
 | --- | --- |
 | Maya, pure Python | `python -m unittest discover -s maya/MtoULiveLink/tests -p "test_*.py"` |
-| Maya, host | `<mayapy> -m unittest discover -s maya/MtoULiveLink/tests -p maya_host_tests.py` |
+| Maya, host | [Set `MTOU_MAYA_SCRIPTS` to the packaged scripts](docs/testing.md#mayapy-and-peers), then run `<mayapy> -m unittest discover -s maya/MtoULiveLink/tests -p maya_host_tests.py` |
 | Protocol corpus | `python protocol/generate_unreal_corpus.py --check` (when `protocol/` or the corpus changes) |
 | Unreal | Build stock UE 5.7.4, then `UnrealEditor-Cmd <project> -ExecCmds="Automation RunTests MtoULiveLink; Quit" -unattended -nopause -nosplash -NullRHI -ReportExportPath=<scratch>` |
 | Project files | `python tools/validate_project.py` and `python -m unittest discover -s tests` (tools, versions, protocol, CI or repository layout) |

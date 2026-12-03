@@ -361,11 +361,11 @@ comparison work without it.
    display a complete pose, Maya shows 应用失败 and retries. For a persistent
    failure, open **诊断** > **完整诊断** in Maya. Linkage readings also appear in
    Unreal's **高级设置与诊断**, where **复制完整诊断** copies the full report.
-4. **返回实时** restores Maya's timeline, view and camera gate and leaves Maya
-   paused while Unreal keeps its takeover. Resume Maya playback when ready.
-   To return the original animation tracks to Sequencer, use **结束联动** in
-   Maya or **结束预览** in Unreal. This remains available after **返回实时**
-   until Unreal returns the tracks.
+4. **返回实时** restores Maya's timeline, view and camera gate, leaves Maya
+   paused and immediately displays its current pose in Unreal. To resume the
+   original animation in Sequencer, click **结束联动** in Maya or **结束预览**
+   in Unreal. You can also do this after **返回实时**. The original animation
+   keeps playing until the pose changes again in Maya.
 
 **开始联动** uses the currently open Level Sequence. The character follows
 the primary Actor’s **角色坐标** setting. The live linkage camera still uses

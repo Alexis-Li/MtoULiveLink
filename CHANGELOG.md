@@ -27,6 +27,7 @@ repository's issues.
 ### Changed
 
 - MtoU drives Binding Actor previews directly. Unreal's Live Link panel, sources and presets operate independently of the **MtoU Live Link** panel and connection. (#49)
+- Ending linkage restores the original animation until the pose changes in Maya. **返回实时** immediately displays the current Maya pose. (#49)
 - Moved Unreal's cache controls to the **MtoU Live Link** panel. The panel and Binding Actor Details show Chinese diagnostics with error codes, and **复制完整诊断** includes the original technical details. (#48)
 - Reorganized the Maya panel into **连接**, **预览**, **相机** and **诊断** pages, with 15/20/24/30/60 fps **传输上限** in **预览** and selectable/copyable text in **完整诊断**. Follow Unreal's Level Sequence from **相机**. (#47)
 - Real-time Preview skips duplicate poses while the character is stationary. (#45)

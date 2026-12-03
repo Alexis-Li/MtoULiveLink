@@ -15,9 +15,10 @@ in the [wire protocol](../../protocol/README.md) and its corpus, not duplicated 
 Morph acceptance is defined by [ADR 0011](0011-activate-only-current-outfit-morphs.md).
 
 The product runs one streaming session over localhost. Animation may stream
-the primary character (`MtoU_Character`) and one independently paired skeletal
-object (`MtoU_Secondary`), each negotiated against its own Binding Actor; Model
-and Cached Playback keep a single character. Additional Parts remain components
+the primary character and one independently paired skeletal object. Each has
+its own Binding Actor and receives poses as defined in
+[ADR 0016](0016-apply-complete-world-matrix-pose-groups.md).
+Model and Cached Playback keep a single character. Additional Parts remain components
 of one character sharing a Skeleton asset; independent props or different
 skeleton targets must not bypass pairing by being classified as parts.
 

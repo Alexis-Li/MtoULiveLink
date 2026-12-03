@@ -5,7 +5,9 @@
 经旧版 `scene.build_hierarchy` 和 `scene.read_world_matrices` 取得实际层级与求值矩阵，
 再用旧版 `scene.convert_pose_matrices` → `scene.sample_matrix` → `space.convert_transform`
 取出旧发送端交给 UE 的 10 个局部变换数。独立的 `check.py` 只读取固定 JSON，
-可以用普通 Python 执行。本次已跑 Maya 和 Python，UE 的实现与最终显示留待后续批次验证。
+可以用普通 Python 执行。UE 的 `MtoUOptIn.Runtime.PoseMath.MayaReference` 使用
+`-MtoUPoseMatrixReference=<checkout>/protocol/pose_matrix_reference/cases.json`
+核对同一组换算结果。制作角色的最终显示见[逐骨与表情验收](../../docs/testing.md#full-pose-evidence)。
 
 `cases.json` 每组按父节点优先排列。每骨的 `world` 包含 16 个双精度数，
 按连续四行存储，行向量右乘，末行前三项为厘米平移。`parent` 是同组的父序号，

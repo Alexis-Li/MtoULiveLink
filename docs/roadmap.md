@@ -17,7 +17,7 @@
   （[ADR 0016](adr/0016-apply-complete-world-matrix-pose-groups.md)）。
 - **角色坐标**：默认让 Maya 的角色世界坐标对齐 UE 关卡。需要沿用旧摆放时，
   可在主 Binding Actor 选择 **以 Binding 为原点**（[#41](https://github.com/Alexis-Li/MtoULiveLink/issues/41)）。
-- **缓存播放**：Maya 捕获并完整上传单角色缓存，由 UE Binding Actor 播放、
+- **缓存播放**：Maya 捕获并完整上传单角色缓存。在 UE 的 MtoU 面板中可以播放、
   暂停、定位、循环和停止（[ADR 0013](adr/0013-upload-the-cache-before-local-replay.md)）。
 - **服装比较**：同一 Model 会话中切换原始服装与生成服装。
 - **镜头联动**：Maya 跟随 UE Level Sequence 的时间与求值相机，互斥时间控制，
@@ -52,9 +52,9 @@
 
 ## 1.2 开发计划
 
-姿势传输重做（#49）处于两端集成验收。接下来是由 Maya 控制时间的镜头联动（#50）
-和交付收尾（#52）。直接驱动关卡角色的调研（#51）
-排在 1.2 之后。各项需求、依赖和验收入口见[产品方向总工单 #43](https://github.com/Alexis-Li/MtoULiveLink/issues/43)。
+姿势传输的八项验收已通过，改动已合入开发分支（[PR #66](https://github.com/Alexis-Li/MtoULiveLink/pull/66)）。
+下一项是[由 Maya 控制时间的镜头联动 #50](https://github.com/Alexis-Li/MtoULiveLink/issues/50)，先用原型验证序列求值与角色替换，再评审设计。
+随后做交付收尾（#52）。直接驱动关卡角色的调研（#51）排在 1.2 之后。各项需求和依赖见[产品方向总工单 #43](https://github.com/Alexis-Li/MtoULiveLink/issues/43)。
 
 ## 下一阶段候选
 
