@@ -16,36 +16,30 @@ Git history.
 
 ## Version pairing
 
-- This **unreleased** v12 development contract requires subject identities and
-  character space negotiation and includes coordinated restart and opt-in
-  realtime metrics. A v12 peer may omit realtime metrics and stream once it
-  meets the required contract. A change to a released protocol increments its
-  version.
-- Both hosts declare `version: 12`: Maya's `PROTOCOL_VERSION` and the Unreal
-  plugin report the same value.
-- The Maya client opens with `hello`. A peer that cannot answer with the same
-  version returns `error` with `code: "PROTOCOL_VERSION_MISMATCH"` and closes
-  the connection **before** it discovers a target, borrows a camera or mutes a
-  writer. The same code answers any message whose
-  `version` differs, including an `init` from an earlier version.
-- Maya refuses a `hello_ack` whose `version` differs the same way: it reports
-  `PROTOCOL_VERSION_MISMATCH`, ends the connection and sends nothing more.
-- After the version check, Unreal refuses a same-v12 `hello` without
-  `space_contract: "character_space_v1"` with `INVALID_MESSAGE` and closes
-  before discovering a target. Maya refuses a same-v12 `hello_ack` without a
-  valid `space` declaration before sending any `init`. Both diagnostics direct
-  users to update the two components together.
-- So that Maya can name both releases, the refusal carries the refuser's. Three
-  optional fields hold them: `hello.plugin_version` (the Maya component's
-  release) and, on an `error` with `code: "PROTOCOL_VERSION_MISMATCH"` only,
-  `protocol_version` (the protocol version the refuser implements, an integer;
-  an `error` has no `version`) and `plugin_version` (the refuser's release). Both are the versions the host has loaded, not those on disk, and
-  a host omits an item it cannot name. They are for display: no host decides
-  anything by them, a missing item is shown as unknown, and the text of
-  `details` is never read for a version. A value of the wrong type is
-  `INVALID_MESSAGE` like any known field, but only after the version check: a
-  `hello` whose `version` differs is always answered with
-  `PROTOCOL_VERSION_MISMATCH`, whatever else it holds.
+- Both components declare `version: 12`. This unreleased contract requires
+  character space, world-matrix poses, the greeting identities and coordinated
+  restart. Optional capabilities can all be absent. A change to a released
+  protocol increments its version.
+- The first exchange is JSON `hello` / `hello_ack`. Each receiver checks the
+  protocol version before any other greeting field. A different version is
+  `PROTOCOL_VERSION_MISMATCH` even when other fields are missing or malformed.
+  Unreal refuses before target discovery or scene writes. Maya reports the
+  refusal, ends the connection and sends no init or pose. Other control
+  messages that carry a mismatching `version` use the same code.
+- A same-v12 greeting requires `pose_contract: "world_matrix_v1"` in **both**
+  directions. The hello also requires `space_contract: "character_space_v1"`
+  and `maya_subject_id`. The acknowledgement requires the negotiated
+  `space` declaration and `source_instance_id`. Missing or invalid fields
+  are `INVALID_MESSAGE` with a diagnostic to update both components together.
+- To display both installed releases upon version refusal, `hello.plugin_version`
+  optionally names the loaded Maya release. An `error` with
+  `PROTOCOL_VERSION_MISMATCH` optionally carries the refuser's
+  `protocol_version` (integer) and `plugin_version` (string). A different-version
+  acknowledgement supplies its `version` and, when present, `ue_plugin_version`.
+  Maya displays its own loaded versions and the peer fields available, showing
+  an absent value as unknown. Version strings and diagnostic text are for
+  display. A wrongly typed known version field is `INVALID_MESSAGE` after
+  the protocol version check.
 
 ## Subject identities and greeting barrier
 
@@ -56,7 +50,7 @@ three distinct layers:
 | Field | Owner and lifetime |
 | --- | --- |
 | `hello.maya_subject_id` | Maya scene/character subject, including the complete object set; changes when the scene or any captured subject changes |
-| `hello_ack.source_instance_id` | One Unreal Source instance; a replacement Source or restarted Editor has another identity |
+| `hello_ack.source_instance_id` | The Unreal listener instance, independent of the editor panel and map; unloading and restarting the service replaces it |
 | `ready.target_instance_id` | One actual target object, including its World, Actor, Binding instance, object slot and pairing generation; replacing any of these invalidates the identity, including the otherwise unpaired unique Actor |
 
 Every `hello`, ordinary and automatic, requires `maya_subject_id`. Every
@@ -66,70 +60,117 @@ requires a known `object_id` and non-empty `target_instance_id`. Greeting
 actual target identity in `ready`. Unknown or duplicate object ids and duplicate
 actual target identities are `INVALID_MESSAGE`. All objects of the negotiated
 set must be Ready before Unreal applies the selected character space or either
-host begins sampling or publication.
+host begins sampling or display takeover.
 
 Maya sends **only hello**, receives and validates a legal hello acknowledgement,
 and only then sends the complete ordered init set. Missing, empty or wrongly
 typed identities in a same-v12 peer cause `INVALID_MESSAGE` with a diagnostic
-to update both hosts together: missing Source identity prevents sending init;
-missing target identity prevents sampling/publication; missing Maya identity
+to update both hosts together: missing listener identity prevents sending init;
+missing target identity prevents sampling and display takeover; missing Maya identity
 closes before negotiation or any Actor/scene mutation. An earlier version is
 still rejected by the existing version check first. There is no legacy mode
 that bypasses this barrier.
 
 For an automatic hello Maya additionally sends the single-use `restart_token`
-from the old Source. Unreal validates that token **on the game thread** against
+from the old listener. Unreal validates that token **on the game thread** against
 the pinned old subject references and pairing generation before admitting init.
-Maya compares `source_instance_id` with the old Source before sending any init.
+Maya compares `source_instance_id` with the old listener before sending any init.
 Unreal checks the pinned actual targets again at each init, the complete Ready
-commit and publication, so replacement after hello cannot gain authority.
+commit and display submission, so replacement after hello cannot gain authority.
 
 ## Transport and framing
 
-- TCP on `127.0.0.1`, port 54321. Unreal listens; Maya connects. The test
-  switch `-MtoULiveLinkPort=<n>` moves the Unreal listener and
+- TCP on `127.0.0.1`, port 54321. Unreal's runtime module owns the listener
+  independently of the editor panel, map and engine Live Link. The test switch
+  `-MtoULiveLinkPort=<n>` moves the Unreal listener and
   `MTOU_LIVELINK_PORT` moves the Maya client.
-- One client at a time: a second connection is answered with
-  `SECOND_CLIENT_REJECTED` and closed.
-- Every message is one UTF-8 JSON object preceded by its byte length as an
-  unsigned 64-bit big-endian integer. The length counts the JSON only.
-- Every message has a string `type`. Receivers ignore unknown fields, so
-  additive diagnostic fields need no new version; any structural or semantic
-  change does. A known field with a value the protocol does not define is not
-  an unknown field: an unknown `mode`, `control` or `error.kind`, a `mode`
-  that its `control` does not pair with, or a `plugin_version` or
-  `protocol_version` of the wrong type (see [Version pairing](#version-pairing)),
-  is `INVALID_MESSAGE`.
-- A message whose `type` the protocol does not define, a retired one included,
-  is refused with `INVALID_MESSAGE` and the receiver closes the connection,
-  whatever state the connection is in.
-- Numbers must be finite. Transforms are
-  `[tx, ty, tz, qx, qy, qz, qw, sx, sy, sz]`: translation in centimetres, a
-  normalised rotation quaternion and scale, already converted to Unreal axes
-  (see [Space](#space)). A root bone carries its world transform relative to the
-  Maya origin; every other bone is relative to its transmitted parent.
+- One client at a time. Unreal answers a second connection with
+  `SECOND_CLIENT_REJECTED` and closes it.
+- Each packet starts with an eight-byte unsigned big-endian payload length.
+  Check `1 <= length <= 33554432` before reading or allocating the payload.
+  TCP can split or join packets arbitrarily. A complete packet consumes
+  exactly its own payload. An incomplete header or payload at EOF is a
+  structural error.
+- A payload whose first four bytes are ASCII `M2UP` is binary. All other
+  payloads must be UTF-8 JSON objects using the existing JSON whitespace rules.
+  A receiver sends only the declared payload to its parser. Binary matrix and
+  curve bytes are never scanned as UTF-8 or JSON.
+- A JSON control has a string `type`. Ignore unknown ordinary fields while
+  validating every known field and enum. Invalid UTF-8, malformed JSON,
+  unknown core types and the retired JSON `frame`, `cache_frame` and `group`
+  close the connection with `INVALID_MESSAGE`. This also applies before
+  negotiation. The only optional notification form is `extension`.
+- Structural errors close the connection with `INVALID_MESSAGE`; send the
+  diagnostic where the connection is still writable. An illegal `mode`
+  statement keeps the existing refusal behavior in [Camera linkage](#camera-linkage).
+
+## Capabilities and optional notifications
+
+The core contract includes the greeting, identity and reconnect, Animation
+realtime, space, the object set and removal, and diagnostic errors. A peer
+with only that core can connect and stream.
+
+| Optional capability | Messages and entry points |
+| --- | --- |
+| `cache` | Cached Playback commands and outcomes, including binary kind 2 |
+| `model` | Model init and the corresponding Model negotiation result |
+| `linkage` | Mode, target, binary kind 3, applied and leave messages |
+| `realtime_metrics` | Realtime performance snapshots |
+
+An omitted capability or `false` means unsupported. Capability values are
+JSON booleans. Hello advertises the local set. The acknowledgement advertises
+the intersection, and Maya refuses an acknowledgement enabling a known
+capability it did not offer. Each host uses that same intersection at its
+feature entry points and on send and receive. An unsupported local request
+reports the reason without taking time ownership. Unknown capability names
+do not imply support.
+
+Once the intersection is set, a structurally complete known optional message
+without its capability is rejected before it changes scene state or time
+ownership. The receiver replies once with the core diagnostic
+`{"type":"error","code":"CAPABILITY_NOT_NEGOTIATED","kind":"failure","message":"Capability not negotiated","details":"realtime_metrics"}`.
+Message and details are diagnostic strings. Details identifies the refused
+capability. This diagnostic carries no linkage, cache or version reply fields.
+Both hosts consume it before checking optional capabilities or handling
+ordinary errors, including while Maya waits for init results or Ready. The
+recipient records it and keeps the connection, current authority and feature
+state. It sends no reply and does not use it as a disconnect reason. Before
+the capability intersection exists, errors follow the greeting-phase rules.
+
+An optional notification uses
+`{"type":"extension","capability":"…","name":"…","payload":{…}}`,
+with nonempty capability and name strings and an object payload. A sender
+uses it only after the greeting and with that capability negotiated. After
+the greeting a receiver skips a structurally valid notification it does not
+recognize, with no state change or acknowledgement. A known optional
+notification with an unnegotiated capability follows the diagnostic rule
+above. A malformed notification or one received during the greeting closes
+with `INVALID_MESSAGE`. A new operation that must be executed needs a
+capability of its own.
 
 ## Limits
 
-These budgets are frozen; the `limits` block of the corpus is their single
-source of truth and both hosts assert their constants against it. A budget
-changes only with a recorded reason, never to make a failing run pass.
+The corpus `limits` block pins the budgets. Each host asserts the constants
+it uses. Changes require a recorded reason.
 
 | Limit | Value | Enforced where |
 | --- | --- | --- |
-| `max_message_bytes` | 33,554,432 (32 MiB) | both hosts at the length header, before any JSON parse or allocation; a longer frame closes the connection |
-| `max_linkage_group_bytes` | 33,554,432 (32 MiB) measured over the **whole** group message, not per object | Unreal rejects an oversized group with `RESOURCE_LIMIT` and keeps the last complete display |
-| `max_control_queue` | 16 undelivered control messages per direction | both hosts; overflow is an error, never an unbounded backlog |
-| `max_set_objects` | 2 (one primary character + one independent object) | both hosts at negotiation |
-| `max_cache_frame_count` | 20,000 frames | Maya before capture, Unreal at `cache_begin` |
-| `max_cache_payload_bytes` | 1,073,741,824 (1 GiB) of encoded `cache_frame` JSON | Maya during capture, Unreal metered at the framing boundary |
+| `max_message_bytes` | 33,554,432 (32 MiB) | outer header, applies to every JSON and binary payload |
+| `max_control_queue` | 16 undelivered control messages per direction | both hosts, refused at overflow |
+| `max_set_objects` | 2 (primary character and optional independent object) | negotiation and binary fixed header |
+| `max_cache_frame_count` | 20,000 frames | Maya before capture and Unreal at `cache_begin` |
+| `max_cache_payload_bytes` | 1,073,741,824 (1 GiB) of complete kind-2 payloads | Maya preflight and Unreal at declaration and receipt; excludes outer TCP lengths |
+| `max_cache_intake_frames` | 512 queued frames | Unreal intake, with TCP backpressure |
+| `max_cache_intake_bytes` | 67,108,864 (64 MiB) | Unreal intake, with TCP backpressure |
+| `max_cache_memory_bytes` | 1,610,612,736 (1,536 MiB) | Unreal preflight and allocation; the total bound below |
 
-Unreal also holds fixed budgets that are not wire values: at most one linkage
-target in flight plus one replaceable pending target, 1,536 MiB of predicted
-parsed cache memory (preflighted from the `init` transform and curve
-counts before allocation), a captured cache rate of 1–60 fps, and a bounded
-intake queue between its network worker and game thread that applies TCP
-backpressure instead of growing. There is no fixed bone or curve count.
+Unreal preflights the cache's resident binary records, input queue, current
+worker packet, index and the maximum additional bytes for the current playback
+group, previous complete group and display staging using checked arithmetic
+and actual storage capacity bounds. It moves ownership through the pipeline.
+At most one linkage target is issued plus one replaceable pending target.
+The common pose rate is 1–60 fps. Bone and curve counts have no separate
+numeric quota beyond complete fitting records and the negotiated manifests.
 
 ## Roles and authority
 
@@ -146,8 +187,8 @@ backpressure instead of growing. There is no fixed bone or curve count.
 
 | Field | Owner | Meaning |
 | --- | --- | --- |
-| `revision` | Maya | the character snapshot revision `init` establishes and `ready` echoes; cache uploads must name it |
-| `session_id` | Unreal | positive integer for one TCP connection; every later linkage and removal message repeats it |
+| `revision` | Maya | the positive character snapshot revision `init` establishes and `ready` echoes; cache uploads and binary row `snapshot_revision` name it |
+| `session_id` | Unreal | positive int32 for one TCP connection; every binary packet and later linkage and removal messages repeat it |
 | `set_revision` | Maya | the object set's revision: 1 for the set a connection negotiates, +1 for every accepted removal |
 | `set_objects` | Maya | the ordered object ids of the negotiated set, primary first |
 | `object_id` | both | stable object identifier, never a display name, bone short name or list position: `character` for the primary character, `secondary` for the independent object |
@@ -164,8 +205,8 @@ with its specific code and changes no host state.
 
 ## Connection and negotiation
 
-1. Maya sends `hello` with the character space contract, display units, rate
-   and capabilities. Unreal resolves the explicitly paired primary Actor or the
+1. Maya sends `hello` with the pose and character space contracts, display units, rate
+   and capabilities. After those checks, Unreal resolves the explicitly paired primary Actor or the
    unique eligible placed Actor and pins the target on the game thread. An
    automatic hello uses the target fixed by the permit. A missing or ambiguous
    primary, or an invalid explicit pairing, fails before `init`. `hello_ack`
@@ -176,7 +217,7 @@ with its specific code and changes no host state.
 2. Maya validates the greeting and sends one `init` per object in `set_objects`
    order. Each carries the acknowledged space revision, selected `workflow`
    (`animation` or `model`), whether BlendShapes are transmitted, the
-   parent-first bone list with bind-local transforms and the ordered curves.
+   parent-first bone list with the [bind matrix records](#bind-pose) and ordered curves.
 3. Unreal validates the acknowledged space revision, the actual targets, the
    workflow's readiness and the skeleton and Morph pairing. It answers each
    `init` with `ready` (including the acknowledged space revision, accepted
@@ -184,8 +225,9 @@ with its specific code and changes no host state.
    A failed object ends the whole set. Maya checks the space revision on every
    `ready` before starting the stream.
 
-`blendshapes_enabled: false` still sends the complete `curves` manifest, while
-`ready.accepted_morph_count` and the published curve list stay empty. In the
+`blendshapes_enabled: false` still sends the complete `curves` manifest and
+all its curve values in poses. `ready.accepted_morph_count` stays zero and
+Unreal applies no transferred curves. In the
 Model workflow the accepted Morph set is the intersection of the Maya manifest
 with the union of Morph names on the Generated Preview, the Primary Driver and
 the enabled Additional Parts, so a name only the Driver or a part owns is
@@ -202,32 +244,147 @@ needs an explicit pairing (`MULTIPLE_BINDING_ACTORS`) and none is
 `NO_BINDING_ACTOR`. Model additionally needs a ready generated preview
 (`PREVIEW_NOT_READY`).
 
+## Bind pose
+
+Each entry in `init.bones` is `[name, parent_index, bind]`. Entries are
+parent-first. The root has parent index `-1`. The bind object has exactly
+one of the two matrix forms below. Each matrix uses the same finite
+16-number Maya world layout as a binary pose matrix.
+
+- `{"world":[...]}` holds the authoritative saved bind world matrix selected
+  using the existing dagPose/skinCluster evidence. Maya inverts a
+  `bindPreMatrix` to obtain this saved world matrix. Unreal derives the
+  local bind matrix using the resolved parent's inverse bind world.
+- `{"capture_world":[...],"capture_parent_world":[...]}` holds the initial
+  capture's world matrix and its actual parent's world matrix at that
+  instant. A root uses the identity parent. Unreal derives the local bind
+  from this captured pair and combines it with the resolved parent's bind
+  world. A repeat negotiation preserves the captured pair by node and parent
+  identity, so the current animated pose does not replace the fallback bind.
+
+Unreal freezes the negotiated parents, source bind local and component
+matrices and their needed inverses, target reference matrices, source indices
+and mesh mappings at Ready. A matrix required for inversion that is singular
+is `BIND_POSE_INVALID`. A finite nonzero scale such as `1e-12` is valid.
+
+## Binary pose packets
+
+Binary pose data travel from Maya to Unreal only after complete Ready and in
+the applicable mode. Every packet contains the full sample. There is no
+padding, compression or incremental record. Offsets below refer to the
+payload following the outer eight-byte length. All payload integers and
+floats use little-endian byte order. `u8`, `u16` and `u32` are unsigned
+integers; `f32` and `f64` are IEEE 754.
+
+| Byte offset | Field |
+| --- | --- |
+| 0–3 | ASCII `M2UP` (`4d 32 55 50`). |
+| 4 | `layout:u8`, always 1. |
+| 5 | `kind:u8`, 1 realtime, 2 cache frame, 3 linkage group. |
+| 6–7 | `object_count:u16`, either 1 or 2. |
+| 8–19 | In order, `session_id:u32`, `set_revision:u32`, `space_revision:u32`, each positive int32. |
+| 20–23 | `metadata_bytes:u32`, the size of the metadata slice. |
+| 24–39 | In order, `maya_frame:f64` and `scene_fps:f64`. Both finite; rate in [1, 60]. |
+| 40 onward | The metadata slice, then exactly `object_count` consecutive object records. |
+
+| Kind | Metadata |
+| --- | --- |
+| 1 | Empty, so `metadata_bytes = 0`. |
+| 2 | Exactly 8 bytes, `upload_id:u32` then `index:u32`. Upload identity is positive int32. The zero-based index increases by one per cache frame. |
+| 3 | One UTF-8 JSON object occupying the slice. Required fields are `mode_revision`, `eval_id`, `transport_serial`, `sample_serial`, `camera` and `time`. Mode revision is positive int32, evaluation identity is a nonempty string and serials are nonnegative int32. `camera` is the existing linkage camera object. `time` has finite numeric `maya_frame` and `ue_display_frame`; its Maya frame must equal the binary header. |
+
+Each object starts with four `u32` values in order, `slot`,
+`snapshot_revision`, `bone_count`, `curve_count`. It then carries
+`bone_count × 16` `f64` matrix elements and `curve_count` `f32` weights.
+The record width is exactly `16 + 128 × bone_count + 4 × curve_count` bytes.
+The negotiated slots are 0 = `character` and 1 = `secondary`, in that order.
+Every current set packet has precisely those rows, with the snapshot
+revisions and counts from their init messages. A cache packet has one row,
+slot 0. Bone-name mappings, accepted Morphs and disabled BlendShape transfer
+leave the transmitted counts and ordering unchanged. A zero-curve object
+carries no weight bytes.
+
+Each matrix is Maya's evaluated world matrix at the sampled time, emitted row
+0 through 3, and within each row column 0 through 3. Maya uses row-vector
+multiplication. The last row starts with the three translations in
+centimetres. The last column is `(0,0,0,1)`. Maya checks each curve's alias
+values, finiteness and float representability before conversion to
+single precision. Double precision preserves small but nonzero axes and
+positions far from the origin through local conversion.
+
+Maya reads back the actual UI frame once per evaluated sample and derives
+the scene rate as the number of frames in one second in that UI time unit.
+All objects share this time. Negative frames, subframes and fractional rates
+such as 23.976 are valid. The UI length unit, wall clock, send-rate cap and
+Unreal frame counter have no effect on these fields.
+
+### Validation order
+
+1. Validate the outer length and the packet's own fixed header, metadata
+   shape and row boundaries. Use checked 64-bit arithmetic for row widths and
+   section ends. Read each row header and skip its declared matrix and curve
+   bytes. Require exact exhaustion. A missing byte, bad layout or kind,
+   invalid fixed header or metadata shape, or trailing bytes is
+   `INVALID_MESSAGE` and closes the connection. Read individual fields from
+   bytes without alignment or struct layout assumptions.
+2. Check any required capability before dispatching the complete packet.
+   Check the session. For linkage, then check mode transition, time owner and
+   mode revision, in that order. Next, check the set revision. A complete
+   realtime packet of an older set in the same session is discarded without
+   reply. An older linkage group that reaches this check answers
+   `SET_REVISION_STALE` with `kind: "scheduling"` and the original
+   `eval_id` and `sample_serial`. These refusals preserve the connection
+   and the last complete display. A structurally incomplete old packet
+   still closes at step 1.
+3. For a structurally complete kind-2 packet, check its `upload_id` before
+   comparing its rows with the active upload. Silently drop packets for
+   an already refused `cache_begin`. For any other non-active ID, reply
+   `CACHE_INVALID_STATE` with the packet's `upload_id` and preserve the
+   active upload. Only a packet matching the active upload proceeds to its
+   row, space, index and content checks.
+
+   Compare the packet's object count, slot order, snapshot revisions,
+   bone counts and curve counts with the negotiated state. Realtime
+   current-set mismatch is `INVALID_MESSAGE` and closes. For linkage it
+   is a whole-group `INVALID_MESSAGE` failure with the original reply
+   identities and an open connection. For a matching cache upload it is
+   `CACHE_FRAME_CONTENTS_INVALID` and discards that upload. Check the
+   applicable space, evaluation identity and index before allocating or
+   decoding matrices and curves. Linkage uses the five
+   [scheduling gates](#error-kinds) and checks space before evaluation.
+4. Validate decoded values before applying any object. Realtime nonfinite,
+   nonaffine or out-of-output-range values drop the whole sample with an
+   `INVALID_MESSAGE` diagnostic identifying the object and index, keeping
+   the connection. Check each required result in its output type. World
+   matrix elements themselves use the double-precision input range. A finite affine matrix whose required parent inverse is
+   singular ends realtime with `BIND_POSE_INVALID`. Cache content, order
+   and capacity failures discard the upload and cannot produce
+   `cache_ready`. Refused or failed linkage preserves the last complete
+   display with its existing failure and applied-reply rules.
+
 ## Realtime preview
 
-`frame` carries one evaluated sample at one Maya time: `transforms` for every
-bone of that object's `init` list and `curves` for every name of its `init`
-curve list, each complete and in the `init` order. The accepted bone and Morph
-sets, the bone remaps and a disabled BlendShape transfer only decide what
-Unreal publishes from those lists: Maya never trims or reorders them, and
-`blendshapes_enabled: false` keeps the full curve count on the wire. The same
-rule holds for every object row of a `frame` or `group` and for `cache_frame`.
-A two-object set adds `objects[{object_id, transforms, curves}]` with the other
-object's row in the same message. The transform and curve counts must equal
-the object's `init` counts; a wrong count or transform width, or an unnormalised
-quaternion, is a structural error that closes the connection. A frame with a
-non-finite value or a number outside the Unreal float range, or one naming an
-object the set no longer holds, is dropped, the exact bone or curve is
-reported and the connection stays open.
+Maya samples every object once during one main-thread evaluation and sends
+binary kind 1. It sends the first pose, any changed pose and explicit forced
+refreshes. Normal realtime suppresses a duplicate based on the complete
+pose content and snapshot identities. Unchanged content remains a duplicate
+during playback, reverse scrubbing and rate changes. An edit at the same
+time sends a new packet. A sample whose object invalidates during capture is
+discarded as a whole.
+
+Unreal may replace older pending realtime with the newest complete valid
+group. The current session holds a group after it leaves the transport. If
+any participating component is temporarily unable to show it, Unreal
+keeps the last complete display and retries the pending group on later
+ticks without waiting for Maya. A newer valid group supersedes it. A
+successful group is cleared and counted once. Leaving realtime, disconnecting
+or invalidating the session, set, space, snapshot or target clears the
+affected pending group in both transport and session.
 
 ### Realtime metrics
 
-The optional Boolean `capabilities.realtime_metrics` is negotiated per
-connection. Maya declares `true` in `hello` when it supports the message.
-Unreal declares `true` in `hello_ack` only if it supports the message and
-Maya also declared support. Absence or `false` disables metrics. Old Maya
-peers close on an unknown reply type, so Unreal sends `realtime_metrics`
-only after this exchange and after sending Ready for every object in the
-set. The capability and version fields have no effect on ordinary preview.
+The optional `realtime_metrics` capability must be negotiated. Unreal
+starts sending these snapshots after Ready for every object in the set.
 
 While Maya controls time in realtime, Unreal sends the latest snapshot
 about once a second. The optional snapshot uses one replaceable outgoing
@@ -239,8 +396,8 @@ set to finish applying a realtime pose. Unreal omits it until such an
 application completes. An explicit zero is a measurement.
 
 Switching time authority, changing the set, disconnecting or restarting
-clears the old snapshot and any pending send. Maya ignores a snapshot
-without negotiation, with an old session or set revision, or received
+clears the old snapshot and any pending send. Maya ignores a negotiated snapshot
+with an old session or set revision, or received
 while another mode owns time or its return to realtime is unconfirmed.
 A malformed snapshot with the wrong field type or range is
 `INVALID_MESSAGE`.
@@ -251,8 +408,7 @@ A malformed snapshot with the wrong field type or range is
   same `set_objects`, `set_revision: 1` and `space_revision`. The first object
   is always `character`; a second one is always `secondary`.
 - Each object is paired with its own placed Binding Actor, negotiates its own
-  skeleton and Morph set and is published as its own Live Link subject
-  (`MtoU_Character` for the primary, `MtoU_Secondary` for the second object).
+  skeleton and Morph set and drives only its own display components.
   Same-name bones and Morph Targets of two objects never route to each other;
   Additional Parts belong to the character composition of their own Binding.
 - A target serves one object (`TARGET_ALREADY_PAIRED`), and the second object
@@ -277,14 +433,12 @@ A malformed snapshot with the wrong field type or range is
 The removal is a set transition inside one connection, in any mode:
 
 1. The side that removes closes the old set's submission: Maya stops sending
-   frames and groups of set N once it sends `remove_object`; Unreal refuses any
-   later group of set N with `SET_REVISION_STALE` (a `scheduling` error, see
-   [Error kinds](#error-kinds))
-   and cancels a published group that is not confirmed yet, returning the
-   primary to its last complete display.
+   poses of set N once it sends `remove_object`. Unreal cancels pending
+   old-set poses and keeps the primary on its last complete display. After
+   the transition, incoming packets follow [Validation order](#validation-order).
 2. Unreal restores the removed object: while it holds the object's writers it
    hands back exactly that target's writers and re-evaluates the sequence; it
-   removes the object's subject so its displays leave the stream.
+   stops driving the removed object's displays.
 3. Unreal raises its set revision to N + 1 and answers `object_removed` N + 1.
    When the Unreal user removed the object, the same `object_removed` is
    unsolicited and Maya adopts it.
@@ -309,12 +463,14 @@ playback-segment semantics are in
 2. Maya captures an inclusive integer range at a rate frozen at capture start,
    then uploads it without a real-time deadline: `cache_begin` declares
    `upload_id`, `revision`, `fps`, `start_frame`, `end_frame`, `frame_count` and
-   `payload_size` (the exact encoded byte count of all `cache_frame` messages);
-   `cache_frame` messages carry a zero-based `index` with `transforms` and
-   `curves`; `cache_end` finishes the upload.
+   `payload_size` (the exact byte count of all kind-2 payloads); kind-2
+   packets name the upload and sequential zero-based index. The header
+   frame must equal `start_frame + index` and the rate must equal the
+   captured rate. A rate change during capture aborts it and restores Maya
+   time. `cache_end` finishes the upload.
 3. Unreal validates the whole upload atomically and answers `cache_ready`. A
    partial or rejected upload is discarded entirely and never becomes playable;
-   cache validation errors keep the connection.
+   semantic cache validation errors keep the connection.
 4. The user plays, pauses, resumes, seeks, loops and stops in Unreal. Unreal
    applies at most one pose per game-thread update on its own monotonic clock,
    never bursts overdue frames, and stops with `CACHED_PLAYBACK_PERFORMANCE`
@@ -332,9 +488,13 @@ carries an identity, and only a positive one:
 
 - a refused `cache_begin` with a valid `upload_id` (`CACHE_METADATA_INVALID`,
   `CACHE_PAYLOAD_TOO_LARGE`, `CACHE_REVISION_MISMATCH`) and the semantic
-  `cache_frame` and `cache_end` errors of the upload being received carry that
+  kind-2 and `cache_end` errors of the upload being received carry that
   `upload_id`; after a refused `cache_begin`, the frames and end of that upload
   are dropped without further answers;
+- a complete kind-2 packet from an upload other than the active one is
+  `CACHE_INVALID_STATE` with the packet's `upload_id`. The active upload
+  stays intact and Maya ignores the diagnostic when the identity is stale.
+  Packets of an already refused begin remain suppressed as described above;
 - a refused play start and `CACHED_PLAYBACK_PERFORMANCE` carry the attempt's
   `play_id` and the `upload_id` of the cache it plays;
 - a refused pause, resume or seek carries the active `play_id` when an attempt
@@ -344,12 +504,17 @@ carries an identity, and only a positive one:
   no current operation (only an accepted clear reports identities, in
   `cache_cleared`).
 
-Structural cache errors, such as a `cache_begin` without a valid `upload_id`
-or a `cache_frame` without an integer `index`, are `INVALID_MESSAGE` without an
-identity and close the connection. While Maya uploads it acts only on an error
-whose `upload_id` equals the current upload; while a cache is ready, playing or
-stopping only on one whose `play_id` equals the current attempt; in its other
-cache states it acts on no cache error. Any other cache error, with an older
+A `cache_begin` whose `upload_id` is missing or is not a JSON number exactly
+representable as a signed 32-bit integer is `INVALID_MESSAGE` without an
+identity and closes the connection. A zero or negative signed 32-bit
+`upload_id` is `CACHE_METADATA_INVALID` without an identity and keeps the
+connection. A truncated kind-2 packet is `INVALID_MESSAGE` without an
+identity and closes the connection at structural validation.
+
+While Maya uploads it acts only on an error whose `upload_id` equals the
+current upload. While a cache is ready, playing or stopping it acts only on
+an error whose `play_id` equals the current attempt. In its other cache states,
+Maya acts on no cache error. Any other cache error, with an older
 identity or none, is ignored, so a stale `cache_clear` refusal arriving during
 a new upload never fails or clears that upload.
 
@@ -359,6 +524,29 @@ seek or a completed loop round it is `segment` with that segment's range and
 count. Playback is started, paused, resumed, sought, looped and stopped from
 the Unreal Binding Actor only: Maya sends no playback command, and `cache_play`
 and `cache_stop` are not protocol messages.
+
+### Cache record storage and budgets
+
+The exact wire payload per single-object packet is
+`64 + 128 × bone_count + 4 × curve_count` bytes. Multiply by the inclusive
+frame count using checked arithmetic before capture and before allocation.
+The 1,399-bone, 108-curve sample is 179,568 bytes per packet, allowing
+5,979 frames under the wire-byte ceiling. The frame limit and the receiver's
+memory limit are enforced independently. Unreal retains validated binary
+records and decodes the current playback frame. It does not expand a whole
+upload into matrices, transforms or JSON.
+
+Maya's local cache format 2 stores JSON metadata (snapshot, inclusive range,
+captured rate, frame count, fixed record width and completion marker).
+Its data file uses fixed-width records in index order with little-endian
+`maya_frame:f64`, `scene_fps:f64`, then the full matrix and curve bytes.
+The record width is `16 + 128 × bone_count + 4 × curve_count`. Upload wraps
+the same sample bytes in the current session, upload identity, index and
+object headers. It stores no session identity between uploads. The cache
+becomes complete only after its exact size is validated and completion is
+published atomically. Damage, truncation, an invalid index, cancellation
+and interruption cannot leave a playable partial cache. Data from an older
+local format must be recaptured.
 
 ## Camera linkage
 
@@ -434,26 +622,25 @@ refuses an illegal `mode_state` with `INVALID_MESSAGE` and ends the connection.
 ### Targets, groups and application
 
 Unreal sends `camera_time` for the target it wants answered; heartbeats repeat
-an unchanged target. Maya applies the time and camera, samples every object of
-the set at that time and answers one `group` naming the target's `eval_id`.
-`group.objects` carries one row per object of the current set, each with the
-complete transform and curve lists of that object's `init`, in its order. A
-partial set is never sent; a duplicated or unknown `object_id` is
-`INVALID_MESSAGE`.
+an unchanged target. Maya applies its time and camera, samples the full set
+at that evaluated time and answers with one binary kind-3 group naming the
+target's `eval_id` and carrying the camera and time with the pose.
 
-Unreal publishes a group only when every display of every object of the set
-(each primary display and each enabled Additional Part) can show it. Every
-object's subject receives the group under one generation; once all of them
-hold it, every display evaluates it into a scratch pose and verifies its bones
-and Morph values against its own object; only when all displays hold the group
-do they commit it together in one game-thread step before the frame renders.
-While linkage owns time the displays change only through this barrier.
-`applied` reports the outcome for the **whole set** with one component row per
-object; `false` names the missing or disagreeing display, or a subject that did
-not receive the group within 2 s, and then no display of any object has
-changed. A refused, failed or cancelled group returns every object to the last
-complete group and never replaces the reported latest complete application.
-One group is published at a time.
+Unreal prepares all poses and curves of all actual components from the same
+sample first. It submits them together on the game thread of the target
+editor world before render submission, at most once per engine frame. A
+missing or invalid component, mapping or sample leaves the last complete
+display. A failure during application restores every surviving component to
+that display before render submission, or to its original state on the first
+application. The same preparation and submission boundary applies to
+realtime and cache.
+
+`applied` reports the result for the whole set with one component row per
+object. Success requires reading the actual bones and Morph values of all
+participating displays. Failure names a missing or disagreeing display and
+preserves the last complete application. One group is in application at a
+time. The linkage continues using its existing time ownership and camera
+target; the pose header does not change how Sequencer is driven.
 
 ### Scheduling (Unreal side)
 
@@ -500,7 +687,7 @@ A restart ends the old streaming session and opens a genuinely new TCP
 connection with a new `session_id` and full negotiation. No pose, cache,
 `camera_time` or group traffic is accepted or sent once ending starts. The old
 TCP remains briefly for coordination alone; a new client never displaces it.
-The Source owns at most one bounded operation and one unconsumed permission.
+The listener owns at most one bounded operation and one unconsumed permission.
 The Maya controller owns one existing connection intent, never a fresh choice
 of subject. Both sides merge concurrent input changes into that operation.
 Changing the primary Actor’s character space uses this path, including Undo or
@@ -547,7 +734,7 @@ are structural `INVALID_MESSAGE` and close the connection.
 4. After permission Maya makes exactly one new TCP attempt with the latest
    snapshot, workflow, BS choice and full set. All objects must become Ready.
    No rejection, EOF, timeout, protocol failure or failed connect is retried.
-   Subject replacement, manual cancellation, Source exit or recovery failure
+   Subject replacement, manual cancellation, listener exit or recovery failure
    revokes any unconsumed permission and dominates later input changes.
 
 Coordination messages name the old session. A structurally valid message from
@@ -586,7 +773,7 @@ observed, never assumes its peer received the same text.
 
 ## Space
 
-- Pose translations are in centimetres and Maya converts the axes using
+- Pose translations are in centimetres and Unreal converts the axes using
   `C(x, y, z) = (x, z, y)`. The Maya API supplies bind and evaluated matrices
   in centimetres, including the world root and any motion from its parents.
   `hello.scene.linear_unit` and `unit_scale_cm` describe Maya’s display unit at
@@ -622,6 +809,20 @@ observed, never assumes its peer received the same text.
   refuses a target parented at a socket during linkage (`MOVING_SOCKET`).
   `gate.pixel_aspect_ratio` describes one pixel (1 for Unreal). Offline shot
   packages retain level-world camera placement.
+
+### Pose conversion
+
+Unreal derives each nonroot source local matrix as
+`Wchild × inverse(Wparent)` in Maya row-vector order, using the full world
+matrices. A root uses its own world matrix. Unreal decomposes each local
+matrix in the Maya basis, dropping shear and preserving Maya's reflection and
+scale conventions. It maps translation as `(x,z,y)`, rotation as
+`(-qx,-qz,-qy,qw)` normalized, and exchanges Y/Z scales. It rebuilds current
+source component matrices from the converted local transforms. The retargeted
+target component matrix is target reference component × inverse source bind
+component × current source component. Derive each target local matrix against
+its evaluated target parent. Required inverses use double precision and
+preserve finite nonzero axes.
 
 ### Level World root correction
 
@@ -677,21 +878,24 @@ bind pose already sent in `init` and the Unreal asset reference poses.
 
 ## Message reference
 
+Pose packets use the binary kinds defined above. The tables list the JSON
+controls. Both directions also support `extension` and the
+`CAPABILITY_NOT_NEGOTIATED` error described under
+[Capabilities and optional notifications](#capabilities-and-optional-notifications).
+Other Unreal errors use the row below.
+
 ### Maya → Unreal
 
 | `type` | Payload | Notes |
 | --- | --- | --- |
-| `hello` | `version`, `host`, `maya_version`, `scene{linear_unit, unit_scale_cm, fps}`, `capabilities{linkage, cache, model[, realtime_metrics]}`, `maya_subject_id`, `space_contract`; optional `plugin_version`, `restart_token` | first message of a connection; `plugin_version` is the Maya component's release, shown when a protocol version is refused |
+| `hello` | `version`, `host`, `maya_version`, `scene{linear_unit, unit_scale_cm, fps}`, `capabilities`, `maya_subject_id`, `space_contract`, `pose_contract`; optional `plugin_version`, `restart_token` | first message of a connection; `plugin_version` is the Maya component's release, shown when a protocol version is refused |
 | `restart_request`, `restart_prepared`, `restart_cancel` | see [Coordinated restart](#coordinated-restart-after-an-input-change) | old-session coordination only |
-| `init` | `version`, `revision`, `workflow`, `blendshapes_enabled`, `bones[[name, parent_index, transform]]` parent first (root parent `-1`), `curves[name]`, `object_id`, `set_revision`, `space_revision`, `set_objects` | one per object of the set, in `set_objects` order; an existing pairing must name the placed Binding Actor |
-| `frame` | `transforms`, `curves` for the primary, plus `objects[{object_id, transforms, curves}]` for the other object of a two-object set | one realtime sample of the whole set at one Maya time |
+| `init` | `version`, `revision`, `workflow`, `blendshapes_enabled`, `bones[[name, parent_index, bind]]` (see [Bind pose](#bind-pose)), `curves[name]`, `object_id`, `set_revision`, `space_revision`, `set_objects` | one per object of the set, in `set_objects` order; an existing pairing must name the placed Binding Actor |
 | `cache_enter` | — | the connection enters cached ownership before capture |
 | `cache_begin` | `upload_id`, `revision`, `fps`, `start_frame`, `end_frame`, `frame_count`, `payload_size` | starts one upload |
-| `cache_frame` | `index`, `transforms`, `curves` | one captured pose, zero-based index |
 | `cache_end` | — | finishes the upload |
 | `cache_clear` | `clear_id` | releases the cache; answered by `cache_cleared` |
 | `mode` | `session_id`, `mode_revision`, `mode`, `control`, `transition`, `detail` | Maya's authority statement after a transition; `transition` is `ready` or `failed`; the combinations are in [Legal statements](#legal-statements) |
-| `group` | `session_id`, `set_revision`, `mode_revision`, `space_revision`, `eval_id`, `transport_serial`, `sample_serial`, `objects[{object_id, transforms, curves}]`, `camera{...}`, `time{maya_frame, ue_display_frame}` | one complete sample of the whole set answering one `camera_time` target |
 | `leave_linkage` | `session_id`, `mode_revision`, `target` (`realtime` or `end`), `detail` | Maya confirms it restored its own state |
 | `remove_object` | `session_id`, `object_id`, `set_revision`, `detail` | the user removes the second object; `set_revision` is the new set's revision (current + 1) and `object_id` must be `secondary` |
 
@@ -699,7 +903,8 @@ bind pose already sent in `init` and the Unreal asset reference poses.
 
 | `type` | Payload | Notes |
 | --- | --- | --- |
-| `hello_ack` | `version`, `session_id`, `source_instance_id`, `capabilities`, `targets[{object_id, kind, binding_path, generation}]`, `space{mode, space_revision, anchor{location_cm[3], rotation_deg{roll, pitch, yaw}, scale[3]}}`; optional `ue_host_version`, `ue_plugin_version` | `targets` lists the explicitly paired targets, primary first; empty until the user pairs |
+| `restart_state` | see [Coordinated restart](#coordinated-restart-after-an-input-change) | old-session coordination only |
+| `hello_ack` | `version`, `session_id`, `source_instance_id`, `pose_contract`, `capabilities`, `targets[{object_id, kind, binding_path, generation}]`, `space{mode, space_revision, anchor{location_cm[3], rotation_deg{roll, pitch, yaw}, scale[3]}}`; optional `ue_host_version`, `ue_plugin_version` | `targets` lists the explicitly paired targets, primary first; empty until the user pairs |
 | `realtime_metrics` | `session_id`, `set_revision`, `editor_fps`; optional `apply_ms` | optional negotiated snapshot for realtime preview |
 | `ready` | `revision`, `workflow`, `missing_in_unreal`, `missing_in_maya`, `bone_name_remaps`, `target_morph_count`, `accepted_morph_count`, `session_id`, `object_id`, `set_revision`, `space_revision`, `target_instance_id` | negotiation result for one object |
 | `error` | `code`, `message`, `details`, `kind`; `eval_id` and `sample_serial` for a refused `group`; `upload_id` and/or `play_id` for a cache error; `protocol_version` and `plugin_version` for `PROTOCOL_VERSION_MISMATCH` | a stable code from the table below; text is diagnostic only. `kind` is `scheduling` or `failure` (see [Error kinds](#error-kinds)). A recoverable cache error carries the positive identity of the upload or play attempt it belongs to; each field is omitted when the error has none, including a refused stale `cache_clear` and structural errors (see [Cached playback](#cached-playback)). The routing by `upload_id` and `play_id` does not depend on `kind`, `eval_id` or `sample_serial`. `protocol_version` and `plugin_version` name the refusing release (see [Version pairing](#version-pairing)) |
@@ -722,13 +927,14 @@ bind pose already sent in `init` and the Unreal asset reference poses.
 
 Codes are stable; the message text is diagnostic only. Unless a row says
 otherwise, a negotiation or structural failure closes the connection, while
-linkage, removal and cache refusals answer that one message and keep
-it. A message whose `type` is not defined is always a structural failure.
+linkage, removal and semantic cache refusals answer that one message and
+keep it. Unknown core types are structural failures.
 
 | Code | Trigger |
 | --- | --- |
 | `PROTOCOL_VERSION_MISMATCH` | version field or `hello` version differs, or Maya receives a `hello_ack` of another `version`; the `error` Unreal sends names its `protocol_version` and `plugin_version` |
-| `INVALID_MESSAGE` | malformed shape or framing, invalid UTF-8, non-finite number, wrong length, duplicate id, partial or unknown object set, an undefined `type`, a value the protocol does not define for a known field, a missing or invalid character space declaration, a character space declaration or revision that disagrees with the greeting, a `mode` that its `control` or `transition` does not pair with; a dropped realtime frame keeps the connection, and so does an illegal `mode` |
+| `INVALID_MESSAGE` | malformed framing, JSON, binary header, metadata or record boundaries; unknown core type; an invalid known field, greeting declaration or identity; current realtime row identity/count mismatch. Realtime data value refusals and illegal Maya `mode` statements keep the connection |
+| `CAPABILITY_NOT_NEGOTIATED` | a structurally complete known optional message arrived after greeting without its negotiated capability; sends one diagnostic and keeps the connection |
 | `SUBJECT_CHANGED` | automatic permission or a fixed subject no longer matches, including an unknown, consumed or expired restart token; closes without fallback target discovery |
 | `RESTART_TIMEOUT` | immutable coordination or total restart deadline expired; stops and revokes permission |
 | `RESTART_CANCELLED` | explicit user disconnect/cancellation stopped the automatic operation; revokes permission |
@@ -736,7 +942,7 @@ it. A message whose `type` is not defined is always a structural failure.
 | `NO_BINDING_ACTOR`, `MULTIPLE_BINDING_ACTORS` | no placed Binding Actor, or several without an explicit pairing |
 | `INVALID_BINDING` | the selected Actor lacks a usable Binding or character composition, such as an enabled Additional Part with no Skeletal Mesh; the diagnostic identifies the invalid input |
 | `SKELETON_MISMATCH` | the Maya bones cannot drive the required Unreal bones of every enabled display |
-| `BIND_POSE_INVALID` | a bind or pose transform needed for retargeting cannot be inverted |
+| `BIND_POSE_INVALID` | a bind or a finite affine pose matrix needed for retargeting cannot be inverted; a required singular realtime parent closes the connection |
 | `PREVIEW_NOT_READY`, `PREVIEW_MORPH_MISMATCH` | Model needs a ready generated preview; a non-empty BlendShape manifest shares no name with the Morphs of the Generated Preview, Primary Driver and enabled Additional Parts together |
 | `PAIRING_REQUIRED` | linkage requested (Unreal entry or Maya `mode`) for an object the user has not paired, or a second object without a pairing |
 | `TARGET_UNKNOWN` | paired target no longer resolves (destroyed, level unloaded) |
@@ -748,27 +954,27 @@ it. A message whose `type` is not defined is always a structural failure.
 | `OBJECT_SET_UNSUPPORTED` | the set is larger than `max_set_objects`, or the workflow (Model, Cached Playback) keeps the single-character contract |
 | `MODE_CONFLICT` | the requested transition contradicts the current mode or revision |
 | `CACHE_NOT_CLEARED` | linkage requested while a cache is still owned |
-| `SET_REVISION_STALE` | message names another object set than the current one; an older group of a set a removal closed is `scheduling`, a newer one or a wrongly numbered `remove_object` is a `failure` |
+| `SET_REVISION_STALE` | message names another object set than the current one; an older linkage group of a set a removal closed is `scheduling`, a newer one or a wrongly numbered `remove_object` is a `failure`. A complete old realtime packet of the same session is discarded silently |
 | `SPACE_REVISION_STALE` | message names an older common space |
 | `EVAL_STALE` | group answers a cancelled or superseded target |
 | `LINKAGE_APPLY_FAILED` | Unreal could not display a group on every display of the set |
 | `LINKAGE_NOT_ACTIVE` | a linkage-only message arrived in another mode |
-| `RESOURCE_LIMIT` | message or group exceeds a frozen budget |
+| `RESOURCE_LIMIT` | a control queue or bounded operation exceeds a resource budget. An oversized outer length is structurally invalid |
 | `RECOVERY_REFUSED` | a previous writer state cannot be restored safely; for a removal it ends the connection |
-| `CACHE_METADATA_INVALID` | `cache_begin` declares an invalid range, rate, count or size |
-| `CACHE_PAYLOAD_TOO_LARGE` | declared or metered bytes, or predicted parsed memory, exceed the budget |
-| `CACHE_FRAME_INDEX_INVALID` | a `cache_frame` index is negative or not the next expected index |
-| `CACHE_FRAME_CONTENTS_INVALID` | a `cache_frame` has wrong counts or non-finite values |
-| `CACHE_INVALID_STATE` | a cache command arrives in a state that cannot accept it |
+| `CACHE_METADATA_INVALID` | `cache_begin` declares a nonpositive upload ID or an invalid range, rate, count or size |
+| `CACHE_PAYLOAD_TOO_LARGE` | declared or metered payload bytes, frame count or preflighted cache memory exceed the budget |
+| `CACHE_FRAME_INDEX_INVALID` | a kind-2 index differs from the next expected index or exceeds the declared range |
+| `CACHE_FRAME_CONTENTS_INVALID` | a kind-2 packet has wrong object content, malformed matrix values or time/rate inconsistent with the declared capture |
+| `CACHE_INVALID_STATE` | a cache command arrives in a state that cannot accept it or a complete kind-2 packet names an upload other than the active one |
 | `CACHE_NOT_READY` | playback requested without a complete cache |
 | `CACHE_REVISION_MISMATCH` | the upload names another character revision |
 | `CACHE_SEEK_INVALID`, `CACHE_SEEK_FAILED` | the requested source frame was not sampled; the sampled frame could not be displayed |
 | `CACHED_PLAYBACK_PERFORMANCE` | a pose missed its window or the run exceeded its duration bound |
-| `INTERNAL_ERROR` | the Unreal Live Link client is unavailable |
+| `INTERNAL_ERROR` | an internal Unreal streaming operation cannot be completed |
 
 ### Error kinds
 
-Every `error` Unreal sends names its `kind`, and a receiver decides between
+Every `error` a current peer sends names its `kind`, and a receiver decides between
 the two values by this field alone: neither `code` nor the text decides.
 
 | `kind` | Meaning | Maya |
@@ -776,13 +982,12 @@ the two values by this field alone: neither `code` nor the text decides.
 | `scheduling` | Unreal refused a `group` that its own scheduling made obsolete. Exactly five gates are scheduling: a group that arrives during a mode transition (`MODE_CONFLICT`), a group that arrives while another host owns time (`LINKAGE_NOT_ACTIVE`), a group of an older mode revision (`MODE_CONFLICT`), a group of an older set revision (`SET_REVISION_STALE`) and a group answering a cancelled or superseded target (`EVAL_STALE`). It never closes the connection | counts the refusal, shows no error and does not record it as the reason a connection ends; frees the issued sample when `eval_id` and `sample_serial` name it |
 | `failure` | every other error, including the same codes where the group is ahead of the session (a newer mode or set revision) | reports it, and a failure that closes the connection is the reason the connection ended |
 
-An error that refuses a parsed `group` also carries that group's `eval_id`
+A linkage refusal after structural and capability checks carries the group's `eval_id`
 (string) and `sample_serial` (integer), whatever its kind. Maya's issued sample
 is released only when both match it. A missing `kind` reads as `failure` (an
 earlier peer's `PROTOCOL_VERSION_MISMATCH` carries neither `kind` nor the
 release fields); a `kind` that is neither value, or is not a string, is
-`INVALID_MESSAGE` and ends the connection. Unreal only sends `kind`, `eval_id`
-and `sample_serial`.
+`INVALID_MESSAGE` and ends the connection. Only Unreal sends linkage refusal identities.
 
 ## Shot package file contract
 
@@ -917,36 +1122,36 @@ both generated Unreal test files.
 
 ## Conformance corpus
 
-`conformance.json` (`schema_version` 1, `protocol_version` 12) is executed by
-the Maya unit tests and, through the generated `.inl`, by the Unreal
-Automation tests. Each case names its `operation`, the hosts it `applies_to`,
-exactly one input (`payload`, `payloads`, `raw_utf8` or `raw_hex`), any
-pre-state it runs against (`linkage`, `negotiated_set`, `negotiated_revision`,
-`session`) and the `expected` outcome: `accepted`, `close`, the stable
-`error_code` of a rejection, the `kind` of the `error` Unreal answers a
-rejected `group` with, and diagnostic `keywords`. The operation `unknown_type`
-is a message whose `type` the protocol does not define. Unreal judges a
-`group` case with a real linkage session over paired Binding actors and
-captures the `error` it sends. A case may add `expected.peer_versions`, the
-release Maya shows of the peer: `plugin_version` (string) and
-`protocol_version` (integer), each `null` when the message does not provide
-it. Only Maya judges it, on an accepted `PROTOCOL_VERSION_MISMATCH` `error` or
-a refused `hello_ack`; the generator rejects it anywhere else. The corpus holds
-no value that depends on the product version: Unreal judges the `error` that
-refuses an earlier-version `hello`, `init` or `cache_begin` by the protocol it
-implements and the plugin version it loaded. A resource case names
-one `limits` key and a measured size above it instead of carrying the
-oversized payload. The corpus covers framing, negotiation, realtime frames,
-the cache upload and its outcomes, identity staleness, the object set and its
-removal, linkage transitions, groups and applied evidence, required greeting
-identities, restart message shapes and invalid stages/codes/tokens, complete
-Ready identity sets (`ready_set`), resources, an
-earlier-version `hello`, `init`, `frame`, `cache_begin` and `hello_ack`.
-The corpus also covers successful-version fields, optional realtime metrics
-negotiation and snapshots, required character space declarations, and invalid
-field types and ranges.
-The cancelled-target and paused-resample refusals are pinned by the linkage
-unit tests on both hosts rather than by a corpus case.
+`conformance.json` uses schema 1 and protocol 12. The Maya tests read the
+source corpus. The Unreal tests read its generated private include. The
+test files do not ship with either product.
+
+- `cases` holds control messages, ordinary framing checks and resource
+  limits. A case gives the operation, its hosts, one of `payload`,
+  `payloads`, `raw_utf8` or `raw_hex`, any pre-state and the expected result
+  including a stable rejection code when applicable. `expected.peer_versions`
+  pins the loaded release Maya displays on version refusal, with `null` for
+  a missing field. A cache error expectation with `upload_id` or `play_id`
+  set to `null` requires that field to be absent from the reply.
+- `pose_wire_cases` holds complete wire bytes including the 8-byte length.
+  Literal `wire_hex` examples use spaces only for readability. For a
+  derived case, `base` and `edits` can replace byte ranges, append bytes or
+  truncate a literal to keep the reference bytes visible once. The
+  generator applies these edits directly to bytes. Tests
+  consume the expanded `wire_hex`. Each case states the negotiated
+  identities, row shapes and any cache or linkage context. The expectations
+  state acceptance, connection, display and upload outcome, any reply
+  identity and selected decoded values. `chunk_sizes` gives TCP delivery
+  splits; `eof` closes the input after the listed bytes.
+- `wire_scenarios` refers to the same bytes and real control messages for
+  stateful checks. It covers pending display, removing the second object,
+  linkage refusal identity, cache upload isolation, and the handshake and
+  capability diagnostics on both sides of a connection.
+
+The generator's `--check` verifies both Unreal projections, including the
+independent shot package corpus. The frozen Maya decomposition evidence in
+[`pose_matrix_reference/`](pose_matrix_reference/) is separate from this
+wire corpus.
 
 ## Changing the protocol
 

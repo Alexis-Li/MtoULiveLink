@@ -3,6 +3,8 @@
 import importlib.util
 import json
 import pathlib
+import re
+import struct
 import sys
 import tempfile
 import unittest
@@ -92,18 +94,115 @@ class ProjectToolTests(unittest.TestCase):
         self.assertEqual(
             [
                 "protocol_version must equal 12",
-                "limits.max_linkage_group_bytes must be a positive integer",
                 "limits.max_control_queue must be a positive integer",
                 "limits.max_set_objects must be a positive integer",
+                "limits.max_cache_intake_frames must be a positive integer",
+                "limits.max_cache_intake_bytes must be a positive integer",
+                "limits.max_cache_memory_bytes must be a positive integer",
                 "case 1 id is duplicated: duplicate",
                 "case 1 operation is unsupported",
                 "case 1 applies_to must contain maya and/or unreal",
                 "case 1 must define exactly one input source",
                 "case 1 rejected case needs a stable error_code",
                 "shot_package_cases must be a non-empty array",
+                "pose_wire_cases must be a non-empty array",
             ],
             module.validate_corpus(invalid),
         )
+
+    def test_pose_wire_projection_keeps_the_literal_and_edited_bytes(self):
+        module = _load_generator("generate_mtou_unreal_corpus_pose")
+        corpus = module.load_corpus()
+        expected = module.pose_wire_case_inputs(corpus)
+        generated_array = module.generated_text().split("{", 1)[1]
+        projected = json.loads(bytes(map(int, re.findall(r"[0-9]+", generated_array))))
+        self.assertEqual(expected, projected["pose_wire_cases"])
+        self.assertEqual(corpus["wire_scenarios"], projected["wire_scenarios"])
+
+        cases = {case["id"]: case for case in expected}
+
+        def data(case_id):
+            return bytes.fromhex(cases[case_id]["wire_hex"])
+
+        self.assertEqual(data("realtime-dual") + data("realtime-dual-changed-same-frame"),
+                         data("framing-two-complete-binary-packets"))
+        for case in expected:
+            decoded = case["expected"].get("decoded")
+            if decoded is None:
+                continue
+            with self.subTest(case=case["id"]):
+                wire = data(case["id"])
+                self.assertEqual(len(wire) - 8, int.from_bytes(wire[:8], "big"))
+                header = struct.unpack_from("<4sBBHIIIIdd", wire, 8)
+                metadata_bytes = header[7]
+                self.assertEqual(
+                    (b"M2UP", 1, decoded["kind"], len(decoded["objects"]),
+                     decoded["session_id"], decoded["set_revision"], decoded["space_revision"],
+                     decoded["maya_frame"], decoded["scene_fps"]),
+                    header[:7] + header[8:],
+                )
+                if decoded["kind"] == 2:
+                    self.assertEqual(8, metadata_bytes)
+                    metadata = decoded["metadata"]
+                    self.assertEqual((metadata["upload_id"], metadata["index"]),
+                                     struct.unpack_from("<II", wire, 48))
+                elif decoded["kind"] == 3:
+                    self.assertEqual(decoded["metadata"], json.loads(wire[48:48 + metadata_bytes]))
+                else:
+                    self.assertEqual(0, metadata_bytes)
+                offset = 48 + metadata_bytes
+                for row in decoded["objects"]:
+                    fields = ("slot", "snapshot_revision", "bone_count", "curve_count")
+                    self.assertEqual(tuple(row[key] for key in fields),
+                                     struct.unpack_from("<IIII", wire, offset))
+                    offset += 16
+                    for matrix in row["matrices"]:
+                        self.assertEqual(tuple(matrix), struct.unpack_from("<16d", wire, offset))
+                        offset += 128
+                    self.assertEqual(tuple(row["curves"]),
+                                     struct.unpack_from(f'<{row["curve_count"]}f', wire, offset))
+                    offset += 4 * row["curve_count"]
+                self.assertEqual(len(wire), offset)
+
+    def test_replaced_cache_upload_samples_preserve_kind2_structure(self):
+        module = _load_generator("generate_mtou_unreal_corpus_cache")
+        cases = {case["id"]: bytes.fromhex(case["wire_hex"])
+                 for case in module.pose_wire_case_inputs(module.load_corpus())}
+        current = cases["cache-index-one"]
+        for suffix, expected_row in (
+            ("wrong-slot", (1, 7, 1, 0)),
+            ("wrong-snapshot", (0, 8, 1, 0)),
+        ):
+            with self.subTest(sample=suffix):
+                late = cases[f"cache-replaced-upload-frame-{suffix}"]
+                self.assertEqual(192, int.from_bytes(late[:8], "big"))
+                self.assertEqual(current[:48], late[:48])
+                self.assertEqual((4, 1), struct.unpack_from("<II", late, 48))
+                self.assertEqual(expected_row, struct.unpack_from("<IIII", late, 56))
+                self.assertEqual(current[72:], late[72:])
+        truncated = cases["cache-replaced-upload-frame-truncated"]
+        self.assertEqual(len(truncated) - 8, int.from_bytes(truncated[:8], "big"))
+        self.assertEqual(cases["cache-replaced-upload-frame-wrong-slot"][8:-1], truncated[8:])
+
+    def test_pose_wire_edits_reject_unknown_base_and_out_of_bounds_changes(self):
+        module = _load_generator("generate_mtou_unreal_corpus_pose_invalid")
+        corpus = module.load_corpus()
+        base = corpus["pose_wire_cases"][0]
+        for case in (
+            {"id": "unknown-base", "base": "missing", "edits": [{"truncate": 1}]},
+            {"id": "bad-replacement", "base": base["id"],
+             "edits": [{"offset": 200, "replace": "ff"}]},
+        ):
+            with self.subTest(case=case["id"]):
+                with self.assertRaisesRegex(ValueError, "invalid wire input"):
+                    module.pose_wire_case_inputs(dict(corpus, pose_wire_cases=[base, case]))
+        with self.assertRaisesRegex(ValueError, "unknown pose case"):
+            module.validate_wire_scenarios(
+                {"wire_scenarios": [{"id": "bad-scenario", "steps": [
+                    {"action": "send_pose", "pose_case": "missing"},
+                ]}]},
+                {base["id"]},
+            )
 
     def test_shot_corpus_edits_use_a_known_case_path_and_error_category(self):
         module = _load_generator("generate_mtou_unreal_corpus_shots")
