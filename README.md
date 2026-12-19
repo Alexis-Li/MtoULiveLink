@@ -2,13 +2,15 @@
 
 [中文说明](README_CN.md)
 
-MtoU_LiveLink connects Maya to Unreal Editor on the same computer so you can
-preview character animation, BlendShapes, and garment changes in Unreal while
-working in Maya. It supports real-time preview and cached animation playback,
-follows a Level Sequence's camera and time in Maya, and adds a second skeletal
-object beside the main character, without creating animation or preview assets.
-You can also import an Unreal camera package and optional scene geometry into
-Maya offline.
+MtoU_LiveLink connects Maya and Unreal Editor on the same computer. Adjust
+character animation, BlendShapes and garments in Maya and preview the results
+in Unreal in real time. As you scrub or play in Maya, a Level Sequence in
+Unreal can follow the same frame and switch cameras at each cut.
+
+You can also cache animation for playback and preview a second skeletal object
+alongside your character without creating animation or preview assets. Update
+cameras in Maya directly from Unreal, or import a camera package and optional
+scene geometry offline.
 
 This guide covers [unreleased changes](CHANGELOG.md#unreleased). For a published
 release, follow the guide for its tag.
@@ -65,7 +67,9 @@ When working from source, install the Maya archive built with the
 
 Maya and Unreal components upgrade and roll back as a pair. Use both components
 from the same release or development build, including when moving between
-unreleased protocol v12 builds. End the current session first.
+unreleased protocol v12 builds. End the current session first. After upgrading,
+[drive the sequence from Maya](#drive-a-level-sequence-from-maya) and use
+**相机** to update the cameras when needed.
 
 - **Upgrade.** Close Unreal Editor, replace the plugin, rebuild the project and
   reopen the editor. Drag the new Maya component's `install.mel` into Maya and
@@ -146,9 +150,9 @@ on the Binding. All enabled parts pose and display under one connection:
    Skeletal Mesh**, add any **Additional Parts**, and drag the asset from the
    Content Browser into the level. Use **选中** to select a Binding Actor or
    **定位** to frame it. Automatic single-character connection requires exactly
-   one Binding Actor. If the level contains several, pair the primary
-   character under **镜头联动** in its Details panel. Pair the secondary actor
-   there too if you use a second object.
+   one Binding Actor. If the level contains several, select the main
+   character's Actor and click **配对为主角色** under **Maya 对象配对** in Details.
+   For a second object, click **配对为副对象** on its Actor.
 3. In Maya, click the **MtoU** shelf button. On the **连接** page, select the
    deformation root joint and click **设置角色**. Use **重设** when choosing a new
    root. This page shows the character, outfit, root path, and bone, BlendShape
@@ -183,9 +187,9 @@ The header stays visible on all four pages (**连接**, **预览**, **相机**, 
 It shows the connection state, who controls time, the character and outfit,
 and the scene frame rate or current frame. In live preview, the link from M
 (Maya) to U (Unreal) shows how many frames were sent in the last second.
-During Cached Playback and Sequence linkage, look for **UE 播放** and
-**UE 控制时间**. Use **连接** or **断开** from any page. Hover a disabled button
-to see why it is unavailable.
+During Cached Playback the header reads **UE 播放**. When the sequence follows
+Maya it reads **Maya 控制时间**. Use **连接** or **断开** from any page. Hover a
+disabled button to see why it is unavailable.
 
 ### Settings per scene
 
@@ -205,7 +209,7 @@ Open **诊断** to see **最近一次操作**, with the error code, full message
 recovery steps when available. **此前的连接差异** shows earlier BlendShape
 differences or bone-name mappings. **完整诊断** opens a
 resizable window with the same latest result at the top and the connection,
-character, performance, camera and linkage details below. It refreshes as
+character, performance, camera and sequence status below. It refreshes as
 results arrive. Scroll long messages and select text to copy it with Ctrl+C.
 **出错时弹窗提示** controls popups for connection warnings, failed connections
 and unexpected disconnections. Repeated warnings appear once per connection,
@@ -240,9 +244,10 @@ outfit mesh set, **动画** / **模型**, **传递 BS**, **Additional Parts**,
 or the primary Actor’s **角色坐标** ends the old session and automatically
 negotiates the latest inputs. This
 also applies to Undo/Redo and relevant Driver or Preview input/reimport changes.
-The old cache is cleared and camera linkage resources are restored; a successful
-new session returns to realtime preview. Capture the cache again for Cached
-Playback and re-enter linkage when needed. A **角色坐标** change reuses the generated garment preview.
+Reconnecting clears the old cache and stops the sequence from following Maya.
+A successful connection returns to real-time preview. Capture the cache again
+for Cached Playback or click **开始联动** to resume following Maya.
+A **角色坐标** change reuses the generated garment preview.
 A label-only rename, a part reorder, a Template/Reference style change with the
 same visible mesh set, and garment comparison keep the current session.
 
@@ -257,8 +262,8 @@ deleting or unloading its root, opening or creating a scene, closing the Maya
 panel, changing or closing the Unreal level, deleting or replacing a
 participating Actor, changing its Binding instance, or changing
 pairing stops the connection. Recreating an object with the same name does not
-resume it. Manual disconnect, transport loss, refused negotiation and resource
-restoration failure also stop it; later edits do not connect a stopped tool.
+resume it. After a manual disconnect, network interruption or failed reconnection,
+further edits leave the tool disconnected.
 Inspect the reason in the Maya panel, the MtoU Live Link panel or Actor Details,
 correct the input and click **连接** explicitly. An Unreal restart requires
 that explicit connection too.
@@ -312,22 +317,42 @@ failure retains the complete UE cache for another attempt.
 
 ## Import cameras from Unreal
 
+Use a Maya scene set to centimeters. Update cameras directly while connected.
+Use a file to include scene geometry or work offline.
+
+### Update while connected
+
+1. Open the Level Sequence in Unreal. On Maya's **相机** page, check the level
+   (**关卡**), loaded sublevels (**子关卡**) and sequence (**序列**). Pause Maya
+   playback and wait for any cache capture to finish.
+2. Click **更新相机** to get the current sequence's cameras. The first import
+   creates them at the default resolution shown in Unreal's export window.
+   Subsequent updates from the same sequence reuse the imported resolution,
+   update cameras in place and keep any imported geometry. Cameras from another
+   sequence are never overwritten. Open their source sequence in Unreal to update them.
+3. When shots or cuts in the same sequence change, Maya displays
+   **UE 相机有更新**. Click **更新相机** when you want to apply the changes.
+   Undoing the edits in Unreal to match the last import clears the notice.
+
+### Import from a file
+
 1. Open the Level Sequence in Unreal and click **导出相机到 Maya** in Sequencer.
    You can also open **Tools > MtoU Live Link** and click **导出相机到 Maya…**.
    Choose a destination and output resolution. To include scene geometry,
    enable **同时导出场景** and check the objects you want.
-2. In a Maya scene that uses centimeters, open **相机 > 从文件导入相机…**.
-   Choose the package directory or its `shot_package.json`. Keep `scene.fbx`
-   beside the JSON when the package includes geometry. You can export and
-   import without a connection or Binding Actor. If camera linkage is active,
-   click **返回实时** or **结束联动** before importing.
-3. Look through the master camera (`MtoU_MasterCamera`) for continuous
-   playback across cuts, or choose an individual shot camera from the
-   `MtoU_Cameras` group. Maya uses the Unreal display frame numbers and sets
-   the scene frame rate and render resolution to the package values. Check
-   the before and after values, the largest framing difference, and the
-   approximate effects in **相机** or **诊断 > 完整诊断**. A difference
-   above 2 px is highlighted and the import still succeeds.
+2. In Maya, open **相机 > 从文件导入相机…**. Choose the package directory or its
+   `shot_package.json`. Keep `scene.fbx` beside the JSON when the package
+   includes geometry. You can export and import without a connection or
+   Binding Actor.
+
+### Check the result
+
+In Maya, look through `MtoU_MasterCamera` in the `MtoU_Cameras` group to play
+through cuts, or choose an individual shot camera. Both import methods use the
+Unreal display frame numbers and set the scene frame rate and render resolution
+to the package values. Check the before and after values, the largest framing
+difference and approximate effects in **相机** or **诊断 > 完整诊断**. Maya
+highlights differences above 2 px and still imports the cameras.
 
 Reimport a package from the same Level Sequence to update the existing
 cameras in place. The result lists any shots retained from a previous import.
@@ -340,67 +365,51 @@ Use **显示导入场景** or **隐藏导入场景** to switch its visibility, o
 **移除导入场景** to remove it after confirming. Save the Maya scene to keep the
 imported cameras and geometry.
 
-## Camera linkage preview
+## Drive a Level Sequence from Maya
 
-Use this workflow to check Maya animation under the Unreal sequence camera and
-its timeline. It is optional: realtime preview, Cached Playback and garment
-comparison work without it.
+Use the Maya timeline to check animation and camera cuts in the Unreal level
+viewport. Following Maya leaves its camera, views, resolution gate, playback
+state, playback range and undo history unchanged.
 
-1. In Unreal, select the Binding Actor, click **配对为主角色** under **镜头联动**
-   (the row then reads 已配对为主角色), and open the Level Sequence you want to
-   follow.
-2. In Maya, connect the character as usual. Open **相机** and click **开始联动**
-   under **Sequence 联动**, or click **进入联动** in the Unreal Details panel.
-   Maya pauses its own playback, follows the evaluated Unreal camera and
-   Sequence time, and sends back the character's complete pose. The Maya
-   header and **相机** page show **UE 控制时间** during linkage.
-3. Watch the linkage status on the **相机** page and in Unreal's **镜头联动**.
-   When Maya cannot keep up, it shows Maya 跟不上 with the lag. Pause Sequencer
-   to let Maya catch up, or close programs that load the machine. If it
-   happens often, see [Common problems](#common-problems). If Unreal cannot
-   display a complete pose, Maya shows 应用失败 and retries. For a persistent
-   failure, open **诊断** > **完整诊断** in Maya. Linkage readings also appear in
-   Unreal's **高级设置与诊断**, where **复制完整诊断** copies the full report.
-4. **返回实时** restores Maya's timeline, view and camera gate, leaves Maya
-   paused and immediately displays its current pose in Unreal. To resume the
-   original animation in Sequencer, click **结束联动** in Maya or **结束预览**
-   in Unreal. You can also do this after **返回实时**. The original animation
-   keeps playing until the pose changes again in Maya.
+1. [Connect the character](#first-connection). Keep the Binding Actor in the level
+   and out of the sequence. Open the Level Sequence in Unreal, stop playback
+   and scrubbing, and keep a perspective level viewport open with cinematic
+   control allowed. Match the Maya frame rate to the sequence display rate.
+   After Cached Playback, select **实时** on Maya's **预览** page and wait for
+   Unreal to clear the cache.
+2. If the character already appears in the shot, open **Maya 对象配对** in
+   the Binding Actor's Details. Click **替换角色（可选）** and choose the
+   original character from **当前序列中的角色** or **关卡中的角色**. While
+   following Maya, the level viewport hides only that character. Choose
+   **不替换角色** to keep the original visible. The choice lasts for this
+   editor session. It leaves the level, sequence and original tracks unchanged.
+3. On Maya's **相机** page, verify the Unreal level, loaded sublevels,
+   sequence and character to replace. To compare framing, use **关卡坐标**,
+   [import or update the cameras](#import-cameras-from-unreal) and look
+   through `MtoU_MasterCamera` in Maya.
+4. Click **开始联动** under **相机 > Sequence 联动** in Maya, or **开始跟随 Maya**
+   under **Tools > MtoU Live Link > 序列跟随** in Unreal. When the status reads
+   **Maya 控制时间**, scrub or play in Maya. Unreal shows the character pose
+   and sequence on the same frame and follows the sequence's camera cuts.
+   Frame numbers match directly, including negative and fractional frames.
+   There is no offset for the sequence start.
+5. Click **结束联动** in Maya or **停止跟随** in Unreal. The original character
+   returns to its usual visibility and your Maya character stays in real-time preview.
+   Click **断开** in Maya to end the connection.
 
-**开始联动** uses the currently open Level Sequence. The character follows
-the primary Actor’s **角色坐标** setting. The live linkage camera still uses
-the primary Actor’s placement to aim in Maya. To check framing in **关卡坐标**,
-use the camera from [Import cameras from Unreal](#import-cameras-from-unreal).
-For file-based updates, export and import the package again.
-
-While linkage is active, a camera edit, a pause, a cut or an explicit jump
-cancels the old target. During continuous camera movement, poses already on
-their way can finish. Unreal names the reason if it cannot safely take over
-a target's tracks. During Cached Playback, **开始联动** in Maya and
-**进入联动** in Unreal are unavailable. Choose **实时** on Maya's **预览** page
-and wait for Unreal to confirm that it cleared the cache. If restoration
-fails, Maya shows 恢复失败 and Unreal shows 恢复未完成. Open Maya's **诊断** >
-**完整诊断** or Unreal's **高级设置与诊断** to see what needs restoring. Follow the
-report, for example by unlocking the camera or resetting the time range in
-Maya, checking the track in Sequencer, or reopening the level. If Maya cannot
-restore its previous state when Unreal starts linkage again, the connection
-ends. Resolve the items in **完整诊断** and then reconnect.
-
-Closing or switching the Level Sequence, closing its level or deleting the
-paired actor ends linkage: Unreal returns the writers and Maya restores itself.
-Opening or creating another Maya scene ends the connection after linkage
-restored the scene it was started in.
-If the Maya camera linkage drives is deleted or its camera shape replaced while
-linkage runs, Maya refuses the next target and writes no other camera; end the
-preview and start linkage again to use the current camera.
+If you scrub or play the sequence in Unreal, both hosts show
+**已停止跟随，UE 正在控制序列**. Stop scrubbing or playing in Unreal and click
+**开始联动** to resume on the same connection. Switching or closing the sequence
+or changing the replacement also stops following. Check the current sequence and
+character before starting again.
 
 ## Second object
 
 Preview one independent skeletal prop or a second character together with the
-main character, in realtime preview and in camera linkage. Without a second
-object, every workflow stays as described above.
+main character in real-time preview and while the sequence follows Maya.
+Without a second object, every workflow stays as described above.
 
-1. Place a second Binding Actor and click **配对为副对象** under **镜头联动**.
+1. Place a second Binding Actor and click **配对为副对象** under **Maya 对象配对** in Details.
    Pair the main character’s Actor with **配对为主角色**. Both use the primary
    Actor’s **角色坐标**. With **关卡坐标**, you can place the two Actors anywhere
    and each object follows its own Maya root. With **以 Binding 为原点**,
@@ -408,12 +417,12 @@ object, every workflow stays as described above.
 2. In Maya, select the object's root joint. In **连接**, click **设为副对象**
    under **副对象**. You can select its Display controller with the root to
    supply an outfit label.
-3. Connect as usual. Unreal shows both objects from the same Maya time; in
-   camera linkage it shows a new pose only when every display of both objects
-   holds it.
-4. To continue with the main character only, click **移除副对象** in Maya's
-   **连接** page or in the second actor's Details. Unreal returns the object's
-   tracks to the sequence, and the main character continues without reconnecting.
+3. Connect as usual. Unreal shows both objects on the same Maya frame. To
+   replace two original characters in the sequence, choose a different
+   **替换角色** for each Binding Actor.
+4. To continue with the main character only, click **移除副对象** on Maya's
+   **连接** page or in the second Actor's Details. The sequence stops following
+   Maya and the main character continues in real-time preview without reconnecting.
 
 Setting a different second object, replacing either Actor's Binding instance,
 pairing or unpairing an Actor of the connected set, or deleting a paired Actor
@@ -421,11 +430,10 @@ stops the connection; connect again. Input changes on the same objects end the
 old set and may automatically negotiate a new realtime session as described
 under [Changes while connected](#changes-while-connected). Other Binding Actors
 in the level do not follow Maya. With **以 Binding 为原点**, each preview
-follows its own Actor during regular realtime playback. Linkage requires the
-two placements to match at entry and throughout. Cached Playback and the Model
-workflow support one character. Remove the second object first. If removing
-the object cannot restore its tracks, the connection ends and both hosts name
-what to restore by hand.
+follows its own Actor during regular real-time playback. Keep both Actors at the
+same location, rotation and scale before and while the sequence follows Maya.
+Cached Playback and the Model workflow support one character. Remove the
+second object first.
 
 ## Garment model preview
 
@@ -458,7 +466,9 @@ what to restore by hand.
 | Preview refresh fails | Check mesh alignment and separate garment/body material slots. Correct the reported issue and refresh again. |
 | Auto garment selection rejects an intentionally reduced mesh | Inspect the source for duplicates or mixed garment/body slots. If the reduction is intentional, set **Driver Garment Slot Override** on the Binding to the garment's separate slots, then refresh and inspect the result. |
 | BlendShapes do not appear | Check **传递 BS** on Maya's **连接** page, matching names, the selected outfit, and **诊断**. Refresh the Model preview after changing its source assets. |
-| Camera linkage often shows Maya 跟不上 with a lag | In Maya open **Windows > Settings/Preferences > Plug-in Manager** (Chinese UI: **窗口 > 设置/首选项 > 插件管理器**), clear **Auto load** for the plug-ins you do not use, for example MASH, XGen (`xgenToolkit`), GPU Cache, Scene Assembly, LookdevX and Type, then restart Maya. Plug-ins a scene needs are still loaded when you open it. |
+| The sequence cannot start following Maya or stops on one frame | Match the frame rates, allow cinematic control in a perspective level viewport and confirm the sequence has a camera at this frame. Check the Camera Cuts track and camera binding, then click **开始联动** again. |
+| The camera package is too large for **更新相机** | Use **导出相机到 Maya** in Unreal, then [import the package from a file](#import-from-a-file) in Maya. |
+| The same character appears twice in Unreal | Choose the original character to replace under **Maya 对象配对** on the Binding Actor, then start following again. See [Drive a Level Sequence from Maya](#drive-a-level-sequence-from-maya). |
 | Connection stops after a change | Same-subject input changes normally negotiate automatically; read the stopped reason if they fail. Model requires a ready Preview: refresh after changing or reimporting its inputs, then click **连接**. Explicit Refresh, subject replacement, manual disconnect and failures require **连接**; later edits do not resume them. See [Changes while connected](#changes-while-connected). |
 
 Keep the Binding Actor that takes part in the connection and its level loaded
