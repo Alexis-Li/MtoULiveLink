@@ -7,6 +7,7 @@
 
 #include "Bindings/MovieSceneCustomBinding.h"
 #include "Bindings/MovieSceneSpawnableBinding.h"
+#include "Components/ChildActorComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/BlueprintGeneratedClass.h"
 #include "Engine/SCS_Node.h"
@@ -104,27 +105,52 @@ bool IsCharacter(const AActor* Actor)
         && !TInlineComponentArray<USkeletalMeshComponent*>(Actor, true).IsEmpty();
 }
 
-bool IsCharacterTemplate(const AActor* Actor)
+bool IsCharacterTemplate(const AActor* Root)
 {
-    if (IsCharacter(Actor))
+    // No child actors are instantiated in a spawn gap. Follow the same component
+    // hierarchy as the live view filter, visiting each spawn template only once.
+    TArray<const AActor*, TInlineAllocator<4>> Templates;
+    Templates.Add(Root);
+    for (int32 Index = 0; Index < Templates.Num(); ++Index)
     {
-        return true;
-    }
-    if (!Actor || Actor->IsA<AMtoULiveLinkActor>())
-    {
-        return false;
-    }
-    // Blueprint components are constructed on spawn and may be absent on the template.
-    for (UClass* Class = Actor->GetClass(); Class; Class = Class->GetSuperClass())
-    {
-        const auto* Blueprint = Cast<UBlueprintGeneratedClass>(Class);
-        if (Blueprint && Blueprint->SimpleConstructionScript)
+        const AActor* Actor = Templates[Index];
+        if (!IsValid(Actor) || Actor->IsA<AMtoULiveLinkActor>())
         {
-            for (const USCS_Node* Node : Blueprint->SimpleConstructionScript->GetAllNodes())
+            continue;
+        }
+        if (IsCharacter(Actor))
+        {
+            return true;
+        }
+        for (const auto* Part : TInlineComponentArray<UChildActorComponent*>(Actor))
+        {
+            Templates.AddUnique(Part->GetSpawnableChildActorTemplate());
+        }
+        // Blueprint components are constructed on spawn. A derived Blueprint
+        // can override the child class on an inherited component.
+        auto* Actual = Cast<UBlueprintGeneratedClass>(Actor->GetClass());
+        for (auto* Class = Actual; Class; Class = Cast<UBlueprintGeneratedClass>(Class->GetSuperClass()))
+        {
+            if (!Class->SimpleConstructionScript)
             {
-                if (Node && Node->ComponentClass && Node->ComponentClass->IsChildOf<USkeletalMeshComponent>())
+                continue;
+            }
+            for (const USCS_Node* Node : Class->SimpleConstructionScript->GetAllNodes())
+            {
+                if (!Node || !Node->ComponentClass)
+                {
+                    continue;
+                }
+                if (Node->ComponentClass->IsChildOf<USkeletalMeshComponent>())
                 {
                     return true;
+                }
+                if (Node->ComponentClass->IsChildOf<UChildActorComponent>())
+                {
+                    if (const auto* Part = Cast<UChildActorComponent>(Node->GetActualComponentTemplate(Actual)))
+                    {
+                        Templates.AddUnique(Part->GetSpawnableChildActorTemplate());
+                    }
                 }
             }
         }
