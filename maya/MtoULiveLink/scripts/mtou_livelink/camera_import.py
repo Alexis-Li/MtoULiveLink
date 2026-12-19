@@ -771,6 +771,21 @@ def _validate_summary(summary):
     return {key: summary[key] for key in fields}
 
 
+def _require_editable_resolution():
+    _editable("defaultResolution")
+    for plug in _RESOLUTION:
+        if not cmds.getAttr(plug, settable=True) or _incoming(plug):
+            raise ShotPackageError(_MODIFIED, f"{plug} is locked or driven by a scene connection")
+
+
+def camera_update_settings():
+    """Read the live settings an incoming camera package would replace."""
+    _require_editable_resolution()
+    return (cmds.currentUnit(query=True, time=True),
+            tuple(cmds.getAttr(plug) for plug in _RESOLUTION),
+            cmds.getAttr("defaultResolution.lockDeviceAspectRatio"))
+
+
 def imported_camera_identity():
     """Identify the owned nodes during a pending update, including a recreated camera."""
     if cmds is None or not _owned_group():
@@ -862,10 +877,7 @@ def _preflight(package):
             "SHOT_IMPORT_UNSUPPORTED_SCENE_UNIT",
             f"Maya linear unit is {linear!r}; the shot package uses centimetres",
         )
-    _editable("defaultResolution")
-    for plug in _RESOLUTION:
-        if not cmds.getAttr(plug, settable=True) or _incoming(plug):
-            raise ShotPackageError(_MODIFIED, f"{plug} is locked or driven by a scene connection")
+    _require_editable_resolution()
     if package.scene_path is not None:
         try:
             with package.scene_path.open("rb") as source:

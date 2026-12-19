@@ -457,16 +457,38 @@ class CameraUpdateTests(ConnectionHarness):
         cls.source = json.loads(cls.manifest)["source"]
 
     def setUp(self):
-        self.host = mock.Mock()
+        from mtou_livelink import camera_import
+
+        self.host = camera_import
+        for name in ("read_imported_camera_state", "imported_camera_identity",
+                     "apply_shot_package", "import_shot_package"):
+            patcher = mock.patch.object(self.host, name)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.host.read_imported_camera_state.return_value = {}
         self.host.imported_camera_identity.return_value = ()
-        patcher = mock.patch.dict(sys.modules, {"mtou_livelink.camera_import": self.host})
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.imported = dict(self.source, camera_count=3)
+        self.host.apply_shot_package.return_value = types.SimpleNamespace(
+            state=self.imported, previous_time_unit="film", time_unit="23.976fps", scene_replaced=False,
+            retained_shots=(), previous_resolution=(640, 480), resolution=(1920, 1080))
+        self.unit = "film"
+        self.output = {"width": 640, "height": 480, "pixelAspect": 1.0,
+                       "deviceAspectRatio": 4 / 3, "lockDeviceAspectRatio": False}
+        self.locked = set()
         super().setUp()
+        self.fake_cmds.currentUnit.side_effect = lambda **kw: "cm" if kw.get("linear") else self.unit
+        self.fake_cmds.referenceQuery.return_value = False
+        self.fake_cmds.lockNode.return_value = [False]
+        self.fake_cmds.connectionInfo.return_value = ""
+        self.fake_cmds.getAttr.side_effect = self.read_output
         self.selection = sequence_scene(2, self.source["sequence_path"])
         self.socket.push(self.selection)
         self.wait_until(lambda: self.view()["selection_revision"] == 2, "camera source")
+
+    def read_output(self, plug, settable=False):
+        node, attr = plug.split(".")
+        self.assertEqual("defaultResolution", node)
+        return attr not in self.locked if settable else self.output[attr]
 
     def request(self, number=1):
         mark = self.socket.types().count("camera_request")
@@ -483,18 +505,14 @@ class CameraUpdateTests(ConnectionHarness):
     def respond(self, reply, code):
         self.socket.push(reply)
         self.wait_until(lambda: not self.view()["camera_pending"], "request completed")
-        self.assertEqual(code, self.controller.snapshot()["diagnostic"]["code"])
+        self.assertEqual(code, self.controller.snapshot()["diagnostic"].get("code"))
 
     def test_explicit_request_and_changed_reference_only_after_success(self):
         self.enter_sequence()
         self.host.apply_shot_package.side_effect = ShotPackageError("SHOT_IMPORT_APPLY_FAILED", "failed")
         self.respond(self.request(), "SHOT_IMPORT_APPLY_FAILED")
         self.assertEqual({}, self.controller.snapshot()["camera_import"])
-        state = dict(self.source, camera_count=3)
         self.host.apply_shot_package.side_effect = None
-        self.host.apply_shot_package.return_value = types.SimpleNamespace(
-            state=state, previous_time_unit="film", time_unit="23.976fps", scene_replaced=False,
-            retained_shots=(), previous_resolution=(640, 480), resolution=(1920, 1080))
         reply = self.request(2)
         self.socket.push(dict(reply, request_id=1))
         self.socket.push(dict(reply, session_id=SESSION_ID + 1))
@@ -510,7 +528,7 @@ class CameraUpdateTests(ConnectionHarness):
             SESSION_ID, self.source["sequence_path"], 1920, 1080, self.source["shots_digest"]), reference)
         self.assertTrue(self.view()["enabled"])
         self.assertTrue(self.view()["camera_update_available"])
-        self.host.read_imported_camera_state.return_value = dict(state, last_imported_at="new")
+        self.host.read_imported_camera_state.return_value = dict(self.imported, last_imported_at="new")
         self.controller._on_undo_redo()
         self.socket.push(sequence_scene(3, "/Game/Other.Other", shots_digest="b" * 64))
         self.wait_until(lambda: self.view()["selection_revision"] == 3, "other source")
@@ -556,6 +574,52 @@ class CameraUpdateTests(ConnectionHarness):
         self.host.apply_shot_package.assert_not_called()
         self.assertTrue(self.controller.actions()["update_camera"][0])
 
+    def test_actual_render_settings_and_frame_rate_must_still_match_on_reply(self):
+        self.host.read_imported_camera_state.return_value = dict(self.source, camera_count=3)
+        self.host.apply_shot_package.side_effect = ShotPackageError("SHOT_IMPORT_APPLY_FAILED", "stale")
+        fields = ("time", "width", "height", "pixelAspect", "deviceAspectRatio", "lockDeviceAspectRatio")
+        for number, field in enumerate(fields, 1):
+            with self.subTest(field=field):
+                reply = self.request(number)
+                if field == "time":
+                    self.unit = "ntsc"
+                else:
+                    self.output[field] += 1
+                self.respond(reply, "CAMERA_UPDATE_EXPIRED")
+                self.assertTrue(self.controller.actions()["update_camera"][0])
+                self.host.apply_shot_package.assert_not_called()
+        # A deliberate retry may replace the settings the animator just chose.
+        self.host.apply_shot_package.side_effect = None
+        self.socket.push(self.request(len(fields) + 1))
+        self.wait_until(lambda: not self.view()["camera_pending"], "retry completed")
+        self.assertEqual("success", self.controller.snapshot()["diagnostic"]["outcome"])
+        self.assertEqual(1, self.host.apply_shot_package.call_count)
+
+    def test_locked_or_driven_resolution_blocks_the_request_and_any_late_reply(self):
+        self.locked.add("width")
+        self.controller.update_camera()
+        self.assertFalse(self.view()["camera_pending"])
+        self.assertEqual("SHOT_IMPORT_SCENE_MODIFIED", self.controller.snapshot()["diagnostic"]["code"])
+        self.locked.clear()
+        self.fake_cmds.connectionInfo.return_value = "external.output"
+        self.controller.update_camera()
+        self.assertFalse(self.view()["camera_pending"])
+        self.fake_cmds.connectionInfo.return_value = ""
+        self.fake_cmds.lockNode.return_value = [True]
+        self.controller.update_camera()
+        self.assertFalse(self.view()["camera_pending"])
+        self.assertNotIn("camera_request", self.socket.types())
+        self.fake_cmds.lockNode.return_value = [False]
+        reply = self.request()
+        self.locked.add("pixelAspect")
+        self.respond(reply, "CAMERA_UPDATE_EXPIRED")
+        self.locked.clear()
+        reply = self.request(2)
+        self.fake_cmds.connectionInfo.return_value = "external.output"
+        self.respond(reply, "CAMERA_UPDATE_EXPIRED")
+        self.host.apply_shot_package.assert_not_called()
+        self.assertTrue(self.controller.actions()["update_camera"][0])
+
     def test_selection_reopened_even_when_its_callback_is_behind_the_package(self):
         reply = self.request()
         # The sender has seen both messages before Maya runs its main-thread queue.
@@ -580,13 +644,60 @@ class CameraUpdateTests(ConnectionHarness):
         self.assertFalse(self.view()["camera_pending"])
         self.session._route_reply(reply)
         self.flush()
+        self.mode(mtou_config.REALTIME_MODE)
+        self.wait_until(lambda: not self.session.time_control.cache_holds_connection(), "cache clear")
         reply = self.request(2)
+        # Exercise the capture observer independently of the panel's mode action.
+        self.controller._cached_playback.enter()
         self.controller._cached_playback.capture(capture_range=(1, 3))
         self.assertFalse(self.view()["camera_pending"])
         self.assertFalse(self.controller.actions()["update_camera"][0])
         self.session._route_reply(reply)
         self.flush()
         self.host.apply_shot_package.assert_not_called()
+
+    def test_online_update_waits_for_cache_clear_but_file_import_and_follow_remain_independent(self):
+        def assert_blocked():
+            enabled, reason = self.controller.actions()["update_camera"]
+            self.assertFalse(enabled)
+            self.assertIn("实时", reason)
+            self.assertIn("清除", reason)
+            self.controller.update_camera()
+            self.assertFalse(self.view()["camera_pending"])
+            self.assertEqual("CACHE_NOT_CLEARED", self.controller.snapshot()["diagnostic"]["code"])
+            self.assertNotIn("camera_request", self.socket.types())
+
+        self.mode(mtou_config.CACHED_MODE)
+        assert_blocked()
+        self.assertTrue(self.controller.actions()["import_camera"][0])
+        self.host.import_shot_package.side_effect = ShotPackageError("SHOT_PACKAGE_INVALID_FIELD", "invalid")
+        self.controller.import_shot_package("offline")
+        self.host.import_shot_package.assert_called_once_with("offline")
+        self.socket.held_clears = []
+        self.mode(mtou_config.REALTIME_MODE)
+        self.wait_until(lambda: self.socket.held_clears, "the pending cache clear")
+        assert_blocked()
+        self.socket.confirm_clear(self.socket.held_clears.pop())
+        self.wait_until(lambda: self.controller.actions()["update_camera"][0]
+                        and self.socket.types()[-1] == "realtime_pose", "online update and live pose restored")
+        self.assertEqual({}, self.socket.sent[-1].metadata)
+        self.enter_sequence()
+        response = self.request()
+        self.respond(dict(response, manifest="", code="CACHE_NOT_CLEARED", message="busy"), "CACHE_NOT_CLEARED")
+        self.assertTrue(self.view()["enabled"])
+        self.assertTrue(self.controller.actions()["update_camera"][0])
+
+    def test_late_camera_reply_during_cache_entry_and_capture_cannot_apply(self):
+        reply = self.request()
+        self.controller._cached_playback.enter()
+        self.respond(reply, "CACHE_NOT_CLEARED")
+        self.host.apply_shot_package.assert_not_called()
+        self.controller._cached_playback.capture(capture_range=(1, 3))
+        self.assertFalse(self.controller.actions()["update_camera"][0])
+        self.controller.update_camera()
+        self.assertFalse(self.view()["camera_pending"])
+        self.assertEqual("CACHE_NOT_CLEARED", self.controller.snapshot()["diagnostic"]["code"])
+        self.assertEqual(1, self.socket.types().count("camera_request"))
 
     def test_disconnect_before_the_main_thread_runs_fences_the_reply(self):
         self.session._route_reply(self.request())
