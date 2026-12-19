@@ -943,7 +943,7 @@ class StreamingSessionTests(unittest.TestCase):
                                     for value in (1, 2)]
 
         with patch_global("om", fake_om), \
-             patch_global("cmds", mock.Mock(evalDeferred=deferred.append)), \
+             mock.patch.object(mtou_session, "cmds", mock.Mock(evalDeferred=deferred.append)), \
              patch_global("SenderWorker", return_value=worker), \
              mock.patch.object(
                  time, "time",

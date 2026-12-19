@@ -1186,6 +1186,7 @@ class StreamingSession(object):
         self._callback_ids = []
         self._timer_id = None
         self._timer_generation = 0
+        self._time_sample_queued = False
         self._revision = None
         self._last_sample_time = None
         self._last_frames = (None, None)
@@ -1445,7 +1446,7 @@ class StreamingSession(object):
                 om.MSceneMessage.addCallback(message, self._on_scene_change))
         self._callback_ids.append(
             om.MEventMessage.addEventCallback(
-                "timeChanged", self._on_time_changed))
+                "timeChanged", self._queue_time_sample))
         condition_message = getattr(om, "MConditionMessage", None)
         if condition_message is not None:
             self._callback_ids.append(
@@ -1706,9 +1707,17 @@ class StreamingSession(object):
         self._update_playback_state()
         self._sample_and_submit()
 
-    def _on_time_changed(self, *unused):
-        del unused
-        if self._sampling_paused:
+    def _queue_time_sample(self, *unused):
+        # During the time change even directly keyed expressions and constrained
+        # joints can belong to different frames. Read once Maya returns control.
+        if self._sampling_paused or self._time_sample_queued or self._outcome is not None:
+            return
+        self._time_sample_queued = True
+        mayaapi.run_deferred(self._on_time_changed, cmds.evalDeferred)
+
+    def _on_time_changed(self):
+        self._time_sample_queued = False
+        if self._sampling_paused or self._outcome is not None:
             return
         self._update_playback_state()
         self._sample_and_submit()
