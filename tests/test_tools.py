@@ -149,10 +149,16 @@ class ProjectToolTests(unittest.TestCase):
                     metadata = decoded["metadata"]
                     self.assertEqual((metadata["upload_id"], metadata["index"]),
                                      struct.unpack_from("<II", wire, 48))
-                elif decoded["kind"] == 3:
-                    self.assertEqual(decoded["metadata"], json.loads(wire[48:48 + metadata_bytes]))
                 else:
-                    self.assertEqual(0, metadata_bytes)
+                    self.assertEqual(1, decoded["kind"])
+                    if "metadata" in decoded:
+                        self.assertEqual(4, metadata_bytes)
+                        revision, = struct.unpack_from("<I", wire, 48)
+                        self.assertTrue(1 <= revision <= 2**31 - 1)
+                        self.assertEqual({"mode_revision": revision}, decoded["metadata"])
+                        self.assertEqual(case["state"]["mode_revision"], revision)
+                    else:
+                        self.assertEqual(0, metadata_bytes)
                 offset = 48 + metadata_bytes
                 for row in decoded["objects"]:
                     fields = ("slot", "snapshot_revision", "bone_count", "curve_count")
