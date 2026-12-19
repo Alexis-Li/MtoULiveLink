@@ -247,6 +247,7 @@ public:
 #endif
 
 private:
+    friend void MtoUNotifyEditorWorldCleanup(UWorld*, bool, bool);
 #if WITH_DEV_AUTOMATION_TESTS
     friend class FMtoUSessionIsolationTestAccess;
     friend class FMtoUControlBudgetTestAccess;
