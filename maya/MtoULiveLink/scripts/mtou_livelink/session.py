@@ -219,15 +219,30 @@ class _RestartInterrupted(Exception):
 class _DeadlineReader(object):
     """Keep the framing reader inside one phase budget, including partial reads."""
 
-    def __init__(self, worker, sock, deadline, awaiting):
+    def __init__(self, worker, sock, deadline, awaiting, stream):
         self._worker = worker
         self._socket = sock
         self._deadline = deadline
         self._awaiting = awaiting
+        self._stream = stream
 
     def recv(self, size):
         while True:
-            timeout = self._worker._remaining(self._deadline, self._awaiting)
+            try:
+                timeout = self._worker._remaining(self._deadline, self._awaiting)
+            except socket.timeout:
+                # Maya can hold the interpreter across the header/body split
+                # during camera import. Only an ordinary stream read may take
+                # an already queued remainder. Never wait again at expiry.
+                if not self._stream:
+                    raise
+                try:
+                    chunk = self._socket.recv(size)
+                except (BlockingIOError, socket.timeout):
+                    chunk = None
+                if chunk is not None and len(chunk) == size:
+                    return chunk
+                raise
             try:
                 return self._socket.recv(size)
             except (BlockingIOError, socket.timeout):
@@ -659,8 +674,9 @@ class SenderWorker(threading.Thread):
                 return False
         return True
 
-    def _receive(self, sock, deadline, awaiting):
-        reply = validate_reply(recv_message(_DeadlineReader(self, sock, deadline, awaiting)))
+    def _receive(self, sock, deadline, awaiting, *, stream=False):
+        reader = _DeadlineReader(self, sock, deadline, awaiting, stream)
+        reply = validate_reply(recv_message(reader))
         kind = reply["type"]
         capabilities = self._peer_capabilities
         if capabilities is None:
@@ -926,7 +942,7 @@ class SenderWorker(threading.Thread):
                             pending.task_done()
             if not select.select([sock], [], [], min(0.01, remaining))[0]:
                 continue
-            reply = self._receive(sock, time.monotonic() + 0.25, "receiving streaming data")
+            reply = self._receive(sock, time.monotonic() + 0.25, "receiving streaming data", stream=True)
             if reply is None:
                 continue
             if reply["type"] == "restart_state":
