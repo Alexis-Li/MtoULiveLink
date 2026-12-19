@@ -460,6 +460,7 @@ class CameraUpdateTests(ConnectionHarness):
         from mtou_livelink import camera_import
 
         self.host = camera_import
+        self.apply_package = camera_import.apply_shot_package
         for name in ("read_imported_camera_state", "imported_camera_identity",
                      "apply_shot_package", "import_shot_package"):
             patcher = mock.patch.object(self.host, name)
@@ -637,6 +638,44 @@ class CameraUpdateTests(ConnectionHarness):
         self.flush()
         self.host.apply_shot_package.assert_not_called()
         self.assertTrue(self.controller.actions()["update_camera"][0])
+
+    def test_selection_reopened_while_building_camera_keys_cannot_start_an_edit(self):
+        reply = self.request()
+        self.host.apply_shot_package.side_effect = self.apply_package
+        self.fake_cmds.upAxis.return_value = "y"
+        self.fake_cmds.undoInfo.return_value = False
+        self.fake_cmds.objExists.return_value = False
+        self.fake_cmds.ls.return_value = []
+        self.fake_om.MGlobal = mock.Mock()
+        received = threading.Event()
+        build = self.host.build_import_plan
+
+        def defer(callback):
+            self.deferred.append(callback)
+            if self.session.latest_selection_revision == 3:
+                received.set()
+
+        def build_keys(*args, **kwargs):
+            plan = build(*args, **kwargs)
+            self.socket.push(dict(self.selection, selection_revision=3))
+            self.assertTrue(received.wait(WAIT_SECONDS))
+            self.assertEqual(2, self.view()["selection_revision"])
+            return plan
+
+        self.fake_cmds.evalDeferred.side_effect = defer
+        with mock.patch.object(self.host, "build_import_plan", build_keys):
+            self.socket.push(reply)
+            self.wait_until(lambda: self.view()["selection_revision"] == 3, "reopened sequence")
+        self.fake_cmds.createNode.assert_not_called()
+        self.fake_cmds.setAttr.assert_not_called()
+        self.assertTrue(all(call.kwargs.get("query") for call in self.fake_cmds.undoInfo.call_args_list))
+        self.assertEqual("CAMERA_UPDATE_EXPIRED", self.controller.snapshot()["diagnostic"]["code"])
+        self.assertFalse(self.view()["camera_pending"])
+        self.assertTrue(self.controller.actions()["update_camera"][0])
+        self.host.apply_shot_package.side_effect = None
+        self.socket.push(self.request(2))
+        self.wait_until(lambda: not self.view()["camera_pending"], "retry completed")
+        self.assertEqual("success", self.controller.snapshot()["diagnostic"]["outcome"])
 
     def test_switching_to_cache_or_starting_capture_cancels_an_inflight_update(self):
         reply = self.request()

@@ -943,7 +943,7 @@ def import_shot_package(package_or_json_path):
     return apply_shot_package(load_and_validate_shot_package(package_or_json_path))
 
 
-def apply_shot_package(package):
+def apply_shot_package(package, *, before_edit=None):
     """Apply a validated local or in-memory package in one Maya operation."""
     if cmds is None:
         raise ShotPackageError(_APPLY_FAILED, "shot packages must be imported inside Maya")
@@ -1005,6 +1005,10 @@ def apply_shot_package(package):
         _delete_nodes(scene_members.values())
         return report
 
+    # Planning and checking the targets can outlive an online request. Reject
+    # it before even opening the undo chunk or entering the rollback path.
+    if before_edit is not None:
+        before_edit()
     try:
         if package.scene_path is not None:
             with _fbx_defaults():
