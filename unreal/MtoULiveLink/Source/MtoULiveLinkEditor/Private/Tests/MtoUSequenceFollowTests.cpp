@@ -33,6 +33,7 @@
 #include "Sections/MovieSceneBoolSection.h"
 #include "Sections/MovieSceneCameraCutSection.h"
 #include "Sections/MovieSceneSubSection.h"
+#include "Slate/SceneViewport.h"
 #include "Tracks/MovieScene3DTransformTrack.h"
 #include "Tracks/MovieSceneCameraCutTrack.h"
 #include "Tracks/MovieSceneSpawnTrack.h"
@@ -49,7 +50,7 @@ struct FFixture
     UWorld* World = UWorld::CreateWorld(EWorldType::EditorPreview, false);
     UPackage* Package = CreatePackage(*FString::Printf(TEXT("/Temp/MtoUSequence/%s"),
         *FGuid::NewGuid().ToString(EGuidFormats::Digits)));
-    TUniquePtr<FLevelEditorViewportClient> Viewport;
+    TUniquePtr<FLevelEditorViewportClient> Viewport, OtherViewport;
     ULevelSequence* Root = nullptr;
     TSharedPtr<ISequencer> Sequencer;
     ACameraActor* First = nullptr;
@@ -67,16 +68,25 @@ struct FFixture
         Preview.End();
     }};
 
-    FFixture()
+    explicit FFixture(bool bTwoViewports = false)
     {
         GEngine->CreateNewWorldContext(EWorldType::EditorPreview).SetCurrentWorld(World);
-        // A real editor viewport client in an isolated world, without a window or GPU.
-        Viewport = MakeUnique<FLevelEditorViewportClient>(nullptr);
-        Viewport->RemoveReferenceToWorldContext(GEditor->GetEditorWorldContext());
-        Viewport->SetReferenceToWorldContext(GEngine->GetWorldContextFromWorldChecked(World));
-        Viewport->VisibilityDelegate.BindLambda([] { return true; });
-        Viewport->SetViewportType(LVT_Perspective);
-        Viewport->SetAllowCinematicControl(true);
+        // Real editor viewport clients in an isolated world, without a window or GPU.
+        const auto CreateViewport = [this]()
+        {
+            auto Client = MakeUnique<FLevelEditorViewportClient>(nullptr);
+            Client->RemoveReferenceToWorldContext(GEditor->GetEditorWorldContext());
+            Client->SetReferenceToWorldContext(GEngine->GetWorldContextFromWorldChecked(World));
+            Client->VisibilityDelegate.BindLambda([] { return true; });
+            Client->SetViewportType(LVT_Perspective);
+            Client->SetAllowCinematicControl(true);
+            return Client;
+        };
+        Viewport = CreateViewport();
+        if (bTwoViewports)
+        {
+            OtherViewport = CreateViewport();
+        }
         Root = MakeSequence(TEXT("Root"), -2000, 6000);
         First = World->SpawnActor<ACameraActor>();
         Second = World->SpawnActor<ACameraActor>(FVector(120, 50, 80), FRotator::ZeroRotator);
@@ -90,9 +100,15 @@ struct FFixture
     {
         Preview.End();
         Close();
-        Viewport->RemoveReferenceToWorldContext(GEngine->GetWorldContextFromWorldChecked(World));
-        Viewport->SetReferenceToWorldContext(GEditor->GetEditorWorldContext());
-        Viewport.Reset();
+        for (auto* Client : {&OtherViewport, &Viewport})
+        {
+            if (*Client)
+            {
+                (*Client)->RemoveReferenceToWorldContext(GEngine->GetWorldContextFromWorldChecked(World));
+                (*Client)->SetReferenceToWorldContext(GEditor->GetEditorWorldContext());
+                Client->Reset();
+            }
+        }
         World->DestroyWorld(false);
         GEngine->DestroyWorldContext(World);
     }
@@ -181,17 +197,27 @@ struct FFixture
     }
 
     /** Run only the newly registered world extension, with the engine's actual view object. */
-    TSet<FPrimitiveComponentId> Exclusions(const TArray<FSceneViewExtensionRef>& Baseline, bool bCapture = false)
+    enum class EView { Level, Capture, Thumbnail };
+    TSet<FPrimitiveComponentId> Exclusions(const TArray<FSceneViewExtensionRef>& Baseline, EView Kind = EView::Level)
     {
-        const FSceneViewExtensionContext Context(World->Scene);
+        FSceneViewport LevelTarget(Viewport.Get(), nullptr);
+        TGuardValue<FViewport*> ActiveTarget(Viewport->Viewport, &LevelTarget);
+        struct FThumbnailTarget final : FRenderTarget
+        {
+            FIntPoint GetSizeXY() const override { return FIntPoint(128, 128); }
+        } Thumbnail;
+        const bool bThumbnail = Kind == EView::Thumbnail;
+        const FSceneViewExtensionContext Context = bThumbnail
+            ? FSceneViewExtensionContext(World->Scene) : FSceneViewExtensionContext(&LevelTarget);
+        FRenderTarget* Target = bThumbnail ? static_cast<FRenderTarget*>(&Thumbnail) : &LevelTarget;
         FSceneViewFamilyContext Family(FSceneViewFamily::ConstructionValues(
-            nullptr, World->Scene, FEngineShowFlags(ESFIM_Editor)).SetTime(FGameTime()));
+            Target, World->Scene, FEngineShowFlags(bThumbnail ? ESFIM_Game : ESFIM_Editor)).SetTime(FGameTime()));
         FSceneViewInitOptions Options;
         Options.ViewFamily = &Family;
         Options.SetViewRectangle(FIntRect(0, 0, 128, 128));
         Options.ViewRotationMatrix = FMatrix::Identity;
         Options.ProjectionMatrix = FReversedZPerspectiveMatrix(0.6f, 1.0f, 1.0f, 1.0f);
-        Options.bIsSceneCapture = bCapture;
+        Options.bIsSceneCapture = Kind == EView::Capture;
         FSceneView View(Options);
         for (const auto& Extension : GEngine->ViewExtensions->GatherActiveExtensions(Context))
         {
@@ -254,7 +280,13 @@ bool FPreviewOwnership::RunTest(const FString&)
     const auto Hidden = F.Exclusions(OriginalExtensions);
     TestTrue(TEXT("all parts of the chosen original are excluded from the level view"),
         Hidden.Contains(CharacterId) && Hidden.Contains(ExtraId) && !Hidden.Contains(OtherId));
-    TestTrue(TEXT("scene captures do not participate"), F.Exclusions(OriginalExtensions, true).IsEmpty());
+    TestTrue(TEXT("scene captures do not participate"),
+        F.Exclusions(OriginalExtensions, FFixture::EView::Capture).IsEmpty());
+    const uint64 BeforeThumbnail = F.Preview.GetView().FilteredViews;
+    TestTrue(TEXT("a normal view for a Sequencer thumbnail in the same world retains the actor"),
+        F.Exclusions(OriginalExtensions, FFixture::EView::Thumbnail).IsEmpty());
+    TestEqual(TEXT("thumbnail drawing does not count as a filtered level view"),
+        F.Preview.GetView().FilteredViews, BeforeThumbnail);
     TestFalse(TEXT("editor visibility is untouched"), Character->IsTemporarilyHiddenInEditor() || Character->IsHidden());
     Editor.ForceEvaluate();
     TestTrue(TEXT("same-time notifications are not scrubbing"), F.Preview.Active());
@@ -307,6 +339,48 @@ bool FPreviewOwnership::RunTest(const FString&)
     TestTrue(TEXT("closing releases the view filter"), F.Exclusions(OriginalExtensions).IsEmpty());
     TestFalse(TEXT("does not mark sequence dirty"), F.Package->IsDirty());
     TestEqual(TEXT("level dirty flag is preserved"), F.World->GetPackage()->IsDirty(), bDirtyLevel);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FViewportTakeover, "MtoULiveLink.Editor.Sequence.ViewportTakeover", Flags)
+bool FViewportTakeover::RunTest(const FString&)
+{
+    FFixture F(true);
+    auto* Manual = F.World->SpawnActor<ACameraActor>();
+    F.AddMotion(*F.Root, F.Bind(*F.Root, *Manual));
+    F.Open();
+    F.OtherViewport->SetActorLock(F.First);
+    F.OtherViewport->bLockedCameraView = true;
+    if (!TestTrue(TEXT("start following camera B in both viewports"), F.Begin() && F.Follow(3.0)))
+    {
+        AddError(F.Error);
+        return false;
+    }
+    for (auto* Client : {F.Viewport.Get(), F.OtherViewport.Get()})
+    {
+        TestTrue(TEXT("the cut temporarily replaces the manual lock"),
+            Client->GetCinematicActorLock().GetLockedActor() == F.Second && !Client->GetActorLock().HasValidLockedActor());
+    }
+
+    // LockCameraBinding on a transform track changes the global cut preference but
+    // releases the cinematic lock on the active viewport only, without seeking.
+    F.Sequencer->SetPerspectiveViewportCameraCutEnabled(false);
+    F.Viewport->SetCinematicActorLock(nullptr);
+    F.Viewport->SetActorLock(Manual);
+    F.Viewport->bLockedCameraView = true;
+    F.Viewport->UpdateViewForLockedActor();
+    F.Viewport->Invalidate();
+    TestTrue(TEXT("the other viewport still has our cut before cleanup"),
+        F.OtherViewport->GetCinematicActorLock().GetLockedActor() == F.Second);
+    F.Preview.Check(F.Sequencer.Get());
+    TestTrue(TEXT("the idle preview stops when the user takes over a viewport"),
+        !F.Preview.Active() && F.Code == TEXT("SEQUENCE_USER_CONTROL"));
+    TestTrue(TEXT("the new manual lock on C survives"),
+        F.Viewport->GetActorLock().GetLockedActor() == Manual && !F.Viewport->IsLockedToCinematic()
+        && F.Viewport->bLockedCameraView);
+    TestTrue(TEXT("the other viewport returns to its original lock on A"),
+        !F.OtherViewport->IsLockedToCinematic() && F.OtherViewport->GetActorLock().GetLockedActor() == F.First
+        && F.OtherViewport->bLockedCameraView);
     return true;
 }
 
