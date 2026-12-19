@@ -29,6 +29,7 @@ from mtou_livelink import controller as mtou_controller
 from mtou_livelink import protocol as mtou_protocol
 from mtou_livelink import scene as mtou_scene
 from mtou_livelink import session as mtou_session
+from mtou_livelink import shot_package
 
 from pose_fixture import outgoing_type, read_outgoing, sample, world_matrix
 from mtou_livelink import timeline as mtou_timeline
@@ -64,7 +65,8 @@ class FakeScene(object):
 def sequence_scene(selection=1, path="/Game/Scene.Scene", **fields):
     return dict({"type": "sequence_scene", "session_id": SESSION_ID, "selection_revision": selection,
                  "level": "Main", "sublevels": ["Stage", "Props"], "sequence_path": path,
-                 "sequence_name": path.rsplit(".", 1)[-1], "target": "Hero", "shots_digest": ""},
+                 "sequence_name": path.rsplit(".", 1)[-1], "target": "Hero", "shots_digest": "",
+                 "digest_width": 0, "digest_height": 0},
                 **fields)
 
 
@@ -517,7 +519,7 @@ class CameraUpdateTests(ConnectionHarness):
         reply = self.request(2)
         self.socket.push(dict(reply, request_id=1))
         self.socket.push(dict(reply, session_id=SESSION_ID + 1))
-        self.socket.push(dict(self.selection, shots_digest="a" * 64))
+        self.socket.push(dict(self.selection, shots_digest="a" * 64, digest_width=1920, digest_height=1080))
         self.wait_until(lambda: self.view()["shots_digest"] == "a" * 64, "digest before import")
         self.assertTrue(self.view()["camera_pending"])
         self.assertFalse(self.view()["camera_update_available"])
@@ -531,7 +533,8 @@ class CameraUpdateTests(ConnectionHarness):
         self.assertTrue(self.view()["camera_update_available"])
         self.host.read_imported_camera_state.return_value = dict(self.imported, last_imported_at="new")
         self.controller._on_undo_redo()
-        self.socket.push(sequence_scene(3, "/Game/Other.Other", shots_digest="b" * 64))
+        self.socket.push(sequence_scene(3, "/Game/Other.Other", shots_digest="b" * 64,
+                                        digest_width=1920, digest_height=1080))
         self.wait_until(lambda: self.view()["selection_revision"] == 3, "other source")
         self.assertFalse(self.view()["camera_update_available"])
         self.assertFalse(self.controller.actions()["update_camera"][0])
@@ -541,6 +544,91 @@ class CameraUpdateTests(ConnectionHarness):
         self.assertEqual(2, self.socket.types().count("camera_reference"))
         self.assertEqual(2, self.socket.types().count("camera_request"))
         self.assertEqual(2, self.host.apply_shot_package.call_count)
+
+    def camera_variant(self, width_scale, height_scale, focal_delta=0):
+        manifest = json.loads(self.manifest)
+        source = manifest["source"]
+        source["output_resolution"]["width"] *= width_scale
+        source["output_resolution"]["height"] *= height_scale
+        for frame in manifest["frames"]:
+            for size in ("output_resolution", "aperture_resolution"):
+                frame["gate"][size]["x"] *= width_scale
+                frame["gate"][size]["y"] *= height_scale
+        manifest["frames"][1]["camera"]["focal_length_mm"] += focal_delta
+        digests, source["shots_digest"] = shot_package._content_digests(
+            source, manifest["shots"], manifest["frames"])
+        for shot in manifest["shots"]:
+            shot["content_digest"] = digests[shot["shot_id"]]
+        return dict(shot_package.validate_shot_package(manifest).source, camera_count=3)
+
+    def restore_camera(self, camera):
+        mark = self.socket.types().count("camera_reference")
+        self.host.read_imported_camera_state.return_value = camera
+        self.controller._on_undo_redo()
+        self.wait_until(lambda: self.socket.types().count("camera_reference") > mark, "camera reference")
+
+    def describe_camera(self, camera, **fields):
+        digest = camera["shots_digest"]
+        resolution = camera["output_resolution"]
+        self.socket.push(dict(self.selection, shots_digest=digest, digest_width=resolution["width"],
+                              digest_height=resolution["height"], **fields))
+        self.wait_until(lambda: self.view()["shots_digest"] == digest, "scene comparison")
+
+    def test_camera_comparison_tracks_the_imported_resolution_through_undo_and_redo(self):
+        large = self.camera_variant(2, 2)
+        edited = self.camera_variant(2, 2, focal_delta=10)
+        self.restore_camera(self.imported)
+        self.describe_camera(self.imported)
+        self.assertFalse(self.view()["camera_update_available"])
+        result = self.host.apply_shot_package.return_value
+        self.host.import_shot_package.return_value = types.SimpleNamespace(
+            **dict(vars(result), state=large, resolution=(3840, 2160)))
+        self.controller.import_shot_package("large")
+        self.assertFalse(self.view()["camera_update_available"])
+        self.describe_camera(self.imported, sublevels=["Props"])
+        self.wait_until(lambda: self.view()["sublevels"] == ("Props",), "repeated old comparison")
+        self.assertFalse(self.view()["camera_update_available"])
+        self.describe_camera(edited)
+        self.assertTrue(self.view()["camera_update_available"])
+        self.restore_camera(edited)
+        self.assertFalse(self.view()["camera_update_available"])
+        self.restore_camera(large)
+        self.assertTrue(self.view()["camera_update_available"])
+        self.restore_camera(self.imported)
+        self.assertFalse(self.view()["camera_update_available"])
+        self.describe_camera(self.imported)
+        self.assertFalse(self.view()["camera_update_available"])
+        self.restore_camera({})
+        self.assertFalse(self.view()["camera_update_available"])
+        self.restore_camera(large)
+        self.assertFalse(self.view()["camera_update_available"])
+        self.describe_camera(large)
+        self.assertFalse(self.view()["camera_update_available"])
+
+    def test_delayed_comparison_after_rapid_undo_must_not_mask_a_live_edit(self):
+        self.enter_sequence()
+        self.restore_camera(self.imported)
+        self.describe_camera(self.imported)
+        self.restore_camera(self.camera_variant(2, 2))
+        self.restore_camera(self.imported)
+        # Both replies describe the same previously unseen edit at different resolutions.
+        with self.subTest(reply="late 4K"):
+            self.describe_camera(self.camera_variant(2, 2, focal_delta=10), sublevels=["Props"])
+            self.assertEqual(("Props",), self.view()["sublevels"])
+            self.assertFalse(self.view()["camera_update_available"])
+        with self.subTest(reply="current HD"):
+            self.describe_camera(self.camera_variant(1, 1, focal_delta=10))
+            self.assertTrue(self.view()["camera_update_available"])
+        self.assertTrue(self.view()["enabled"])
+        self.controller.disconnect()
+        self.assertFalse(self.view()["camera_update_available"])
+
+    def test_matching_only_one_camera_dimension_cannot_trigger_an_update(self):
+        self.restore_camera(self.imported)
+        for scale in ((2, 1), (1, 2)):
+            with self.subTest(scale=scale):
+                self.describe_camera(self.camera_variant(*scale))
+                self.assertFalse(self.view()["camera_update_available"])
 
     def test_malformed_wrong_source_attachment_and_refusal_can_be_retried(self):
         wrong = json.loads(self.manifest)

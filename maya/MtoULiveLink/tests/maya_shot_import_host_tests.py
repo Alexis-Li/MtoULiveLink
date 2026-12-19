@@ -869,7 +869,8 @@ class ShotImportHostTests:
         source = original["source"]
         selection = {"type": "sequence_scene", "session_id": 71, "selection_revision": 1,
                      "level": "Map", "sublevels": [], "sequence_name": source["sequence_name"],
-                     "sequence_path": source["sequence_path"], "target": "Character", "shots_digest": ""}
+                     "sequence_path": source["sequence_path"], "target": "Character", "shots_digest": "",
+                     "digest_width": 0, "digest_height": 0}
         panel._receive_sequence(session, selection)
         response = {"type": "camera_package", "session_id": 71, "selection_revision": 1,
                     "request_id": 1, "sequence_path": source["sequence_path"],
@@ -885,7 +886,8 @@ class ShotImportHostTests:
         edited = json.loads(response["manifest"])
         edited["frames"][1]["camera"]["focal_length_mm"] = 70.0
         body = _write(self._shot_directory(), edited).read_text(encoding="utf-8")
-        panel._receive_sequence(session, dict(selection, shots_digest=edited["source"]["shots_digest"]))
+        panel._receive_sequence(session, dict(selection, shots_digest=edited["source"]["shots_digest"],
+                                              digest_width=1920, digest_height=1080))
 
         def increase(attr, amount):
             plug = "defaultResolution." + attr
@@ -940,7 +942,8 @@ class ShotImportHostTests:
         revised["frames"][1]["camera"]["focal_length_mm"] = 70.0
         body = _write(self._shot_directory(), revised).read_text(encoding="utf-8")
         changed = revised["source"]["shots_digest"]
-        panel._receive_sequence(session, dict(selection, shots_digest=changed))
+        panel._receive_sequence(session, dict(selection, shots_digest=changed, digest_width=1920,
+                                              digest_height=1080))
         self.assertTrue(panel.snapshot()["sequence"]["camera_update_available"])
         panel.update_camera()
         panel._receive_sequence(session, dict(response, request_id=2, manifest=body))

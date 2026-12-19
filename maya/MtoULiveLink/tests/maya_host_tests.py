@@ -2227,7 +2227,8 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         controller._receive_sequence(session, {
             "type": "sequence_scene", "session_id": 71, "selection_revision": 1,
             "level": "Map", "sublevels": [], "sequence_name": "Clip",
-            "sequence_path": "/Game/Clip.Clip", "target": "Hero", "shots_digest": ""})
+            "sequence_path": "/Game/Clip.Clip", "target": "Hero", "shots_digest": "",
+            "digest_width": 0, "digest_height": 0})
 
         def untouched():
             return (cmds.currentTime(query=True), tuple(cmds.ls(type="camera", long=True)),
