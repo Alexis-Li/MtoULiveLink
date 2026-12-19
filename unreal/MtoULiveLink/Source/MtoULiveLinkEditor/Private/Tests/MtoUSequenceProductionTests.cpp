@@ -17,6 +17,7 @@
 #include "MtoULiveLinkBinding.h"
 #include "MtoUCharacterComposition.h"
 #include "MtoULiveLinkEditorTestFixtures.h"
+#include "AssetCompilingManager.h"
 #include "Camera/CameraComponent.h"
 #include "Camera/CameraTypes.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -59,10 +60,12 @@
 #include "HAL/PlatformApplicationMisc.h"
 #include "Engine/Level.h"
 #include "ImageUtils.h"
+#include "Rendering/SkeletalMeshRenderData.h"
 #include "SceneView.h"
 #include "Settings/LevelEditorViewportSettings.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
+#include "SkeletalMeshAttributes.h"
 #include "Subsystems/AssetEditorSubsystem.h"
 #include "UObject/Package.h"
 #include "UObject/StrongObjectPtr.h"
@@ -3095,6 +3098,51 @@ private:
         return Out;
     }
 
+    bool BuildArmsMorphs(const TArray<FName>& MorphNames)
+    {
+        // Build the target lookup and GPU buffers together. Registering extra
+        // targets on the compiled mesh leaves the renderer with the old count.
+        FMeshDescription* Description = ArmsMesh->GetMeshDescription(0);
+        if (!Test->TestNotNull(TEXT("[arms] the temporary mesh has LOD0 source geometry"), Description))
+        {
+            return false;
+        }
+        FSkeletalMeshAttributes Attributes(*Description);
+        for (const FName Name : MorphNames)
+        {
+            if (!Test->TestTrue(*FString::Printf(TEXT("[arms] add Morph '%s' to LOD0"), *Name.ToString()),
+                Attributes.RegisterMorphTargetAttribute(Name, false)))
+            {
+                return false;
+            }
+            auto Deltas = Attributes.GetVertexMorphPositionDelta(Name);
+            for (const FVertexID Vertex : Description->Vertices().GetElementIDs())
+            {
+                Deltas[Vertex] = FVector3f(0.0f, 0.0f, 0.5f);
+            }
+        }
+        if (!Test->TestTrue(TEXT("[arms] commit the synthetic Morphs"), ArmsMesh->CommitMeshDescription(0)))
+        {
+            return false;
+        }
+        ArmsMesh->Build();
+        FAssetCompilingManager::Get().FinishCompilationForObjects({ArmsMesh.Get()});
+        for (const FName Name : MorphNames)
+        {
+            const UMorphTarget* Morph = ArmsMesh->FindMorphTarget(Name);
+            if (!Test->TestTrue(*FString::Printf(TEXT("[arms] compiled Morph '%s' has LOD0 deltas"), *Name.ToString()),
+                Morph && Morph->HasDataForLOD(0)))
+            {
+                return false;
+            }
+        }
+        const FSkeletalMeshRenderData* Render = ArmsMesh->GetResourceForRendering();
+        const int32 RenderMorphs = Render && Render->LODRenderData.IsValidIndex(0)
+            ? int32(Render->LODRenderData[0].MorphTargetVertexInfoBuffers.GetNumMorphs()) : INDEX_NONE;
+        return Test->TestEqual(TEXT("[arms] LOD0 GPU Morph count matches the compiled mesh"),
+            RenderMorphs, ArmsMesh->GetMorphTargets().Num());
+    }
+
     bool BuildArmsTarget()
     {
         const TSharedPtr<FJsonObject> Arms = Fixture->GetObjectField(TEXT("arms"));
@@ -3200,17 +3248,11 @@ private:
         // A /Temp package: the writer refuses the engine's transient package. Nothing saves it.
         UPackage* ArmsPackage = CreatePackage(TEXT("/Temp/MtoUSequenceArmsTarget"));
         ArmsMesh.Reset(MtoUEditorTest::WriteTransientDriver(*ArmsPackage, *Body, Mesh, {FName(TEXT("Arms"))}));
-        if (!Test->TestNotNull(TEXT("[arms] the arms target is written"), ArmsMesh.Get()))
+        if (!Test->TestNotNull(TEXT("[arms] the arms target is written"), ArmsMesh.Get())
+            || !BuildArmsMorphs(MorphNames))
         {
             bAbort = true;
             return true;
-        }
-        UE::Geometry::FAxisAlignedBox3d Bounds = Mesh.GetBounds();
-        Bounds.Expand(1.0);
-        for (const FName Name : MorphNames)
-        {
-            Test->TestTrue(*FString::Printf(TEXT("[arms] Morph Target '%s' is added"), *Name.ToString()),
-                MtoUEditorTest::AddBoxMorph(*ArmsMesh, Name, Bounds, FVector3f(0.0f, 0.0f, 0.5f)));
         }
 
         // The required bones negotiation resolves for each target.
