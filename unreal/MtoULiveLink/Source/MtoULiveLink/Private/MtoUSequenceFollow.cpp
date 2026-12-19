@@ -271,7 +271,19 @@ void FMtoULiveLinkSource::HandleSequenceMessage(const FMtoUSequenceMessage& Mess
             if (Code.IsEmpty()) { Code = TEXT("SEQUENCE_EVALUATION_FAILED"); }
             if (Error.IsEmpty()) { Error = TEXT("The camera could not be exported."); }
         }
-        if (!IsSessionPublishableOnGameThread(GameThreadSession))
+        if (!Manifest.IsEmpty())
+        {
+            // Evaluation can synchronously change the root or replacement.
+            // Publish that change first and never return the old manifest.
+            RefreshSequenceScene();
+            if (Message.SelectionRevision != Sequence.SelectionRevision)
+            {
+                Manifest.Reset();
+                Code = TEXT("SEQUENCE_UNAVAILABLE");
+                Error = TEXT("The selected sequence changed during export.");
+            }
+        }
+        if (!IsSessionPublishableOnGameThread(static_cast<uint64>(Message.SessionId)))
         {
             return;
         }
