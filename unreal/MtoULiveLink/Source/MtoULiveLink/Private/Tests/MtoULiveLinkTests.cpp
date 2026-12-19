@@ -13683,7 +13683,8 @@ public:
     }
     static int32 Greeting(const FMtoULiveLinkSource& Source)
     {
-        return static_cast<int32>(Source.GreetedSession);
+        // The numeric ID also protects subjects between a restart and its next hello.
+        return Source.NegotiatedHello.MayaSubjectId.IsEmpty() ? 0 : static_cast<int32>(Source.GreetedSession);
     }
     static void QueueSequence(FMtoULiveLinkSource& Source, int32 SessionId, int32 ModeRevision, bool bEnabled)
     {
