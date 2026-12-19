@@ -33,18 +33,24 @@ def exercise_header(panel, capture=None):
 
     class WatchStyle(QtCore.QObject):
         def eventFilter(self, widget, event):
-            if event.type() == QtCore.QEvent.StyleChange:
-                changed.append(widget.objectName())
+            if event.type() in (QtCore.QEvent.StyleChange, QtCore.QEvent.FontChange):
+                changed.append((widget.objectName(), event.type()))
             return False
 
     watcher = WatchStyle()
     marks = (panel._from, panel._toward)
     watched = [child for mark in marks for child in (mark, *mark.findChildren(QtWidgets.QLabel))]
+    holder = control(panel, "beamRate").parentWidget()
+    readouts = [w for w in holder.findChildren(QtWidgets.QLabel)
+                if w.objectName() in ("beamRate", "beamMode")]
+    watched.extend(readouts)
     for widget in watched:
         widget.installEventFilter(watcher)
 
-    def check_readout(expected):
-        rate = control(panel, "beamRate")
+    def check_readout(expected, timed):
+        rate, = [w for w in readouts if w.isVisible()]
+        assert rate.font().pixelSize() == (15 if timed else 21)
+        assert panel._beam_unit.isVisible() == (not timed)
         # Deliver nested layout requests from the readout outwards before grabbing.
         # A full event loop would let the live refresh timer replace the test state.
         parent = rate.parentWidget()
@@ -87,8 +93,8 @@ def exercise_header(panel, capture=None):
                      "realtime", "cached", "realtime", "sequence"):
             connection, mode, authority, title, readout, maya, unreal = states[name]
             panel.render(dict(baseline, connection=connection, mode=mode, authority=authority))
-            check_readout(readout)
-            assert not changed, ("mark style reset during " + name, changed)
+            assert not changed, ("header style or font reset during " + name, changed)
+            check_readout(readout, mode != "realtime")
             assert control(panel, "timeAuthority").text() == title
             check_mark(marks[0], "M", "Maya", maya)
             check_mark(marks[1], "U", "Unreal", unreal)

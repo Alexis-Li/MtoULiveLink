@@ -90,13 +90,16 @@ class PanelWindow(QtWidgets.QDialog):
 
         self.beam = LinkBeam()
         self._beam_rate = numeric(label(name="beamRate"), 21)
-        self._beam_rate.setAlignment(Qt.AlignCenter)
-        self._beam_rate.setMinimumWidth(28)
+        self._beam_mode = numeric(label(name="beamMode"), 15)
+        for field in (self._beam_rate, self._beam_mode):
+            field.setAlignment(Qt.AlignCenter)
+            field.setMinimumWidth(28)
+        self._beam_mode.hide()
         self._beam_unit = label("Hz", tone="dim")
         self._beam_unit.setAlignment(Qt.AlignVCenter)
         readout = QtWidgets.QFrame()
         readout.setStyleSheet("QFrame { background: #1C1E20; border: 0; }")
-        readout_layout = row(self._beam_rate, self._beam_unit, spacing=4)
+        readout_layout = row(self._beam_rate, self._beam_unit, self._beam_mode, spacing=4)
         readout_layout.setContentsMargins(7, 0, 7, 0)
         readout.setLayout(readout_layout)
         holder = QtWidgets.QWidget()
@@ -392,15 +395,17 @@ class PanelWindow(QtWidgets.QDialog):
         connected = connection == "connected"
         self._from.set_state(connected and driving != CONTROL_UNREAL, mode != REALTIME_MODE)
         self._toward.set_state(connected and driving == CONTROL_UNREAL, mode != REALTIME_MODE)
-        if mode == CACHED_MODE or mode == SEQUENCE_MODE:
-            self._beam_rate.setText(text("ue_playback") if mode == CACHED_MODE else
+        # Maya's Qt can crash while releasing fonts on a live readout.
+        # Keep both sizes fixed, even while the cache updates every frame.
+        timed = mode in (CACHED_MODE, SEQUENCE_MODE)
+        if timed:
+            self._beam_mode.setText(text("ue_playback") if mode == CACHED_MODE else
                                     text("maya_controls_time"))
-            numeric(self._beam_rate, 15)
-            self._beam_unit.hide()
         else:
             self._beam_rate.setText(metric_value(state["metrics"].get("sent_hz"), digits=0))
-            numeric(self._beam_rate, 21)
-            self._beam_unit.show()
+        self._beam_rate.setVisible(not timed)
+        self._beam_unit.setVisible(not timed)
+        self._beam_mode.setVisible(timed)
 
         root = state["root"]
         character = self._character_name(root)
