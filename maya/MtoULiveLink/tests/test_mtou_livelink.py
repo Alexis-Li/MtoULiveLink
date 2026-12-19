@@ -2,7 +2,6 @@
 import contextlib
 import errno
 import json
-import math
 import pathlib
 import re
 import select
@@ -20,7 +19,7 @@ if str(SCRIPTS) not in sys.path:
 
 import MtoULiveLink as MODULE  # noqa: E402
 from character_space_fixture import level_world
-from pose_fixture import outgoing_type, read_outgoing, realtime_packet, recv_outgoing, sample as pose_sample, values, world_matrix
+from pose_fixture import outgoing_type, realtime_packet, sample as pose_sample, values, world_matrix
 from mtou_livelink import pose_wire
 from mtou_livelink import (  # noqa: E402
     cache as mtou_cache,

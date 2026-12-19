@@ -52,6 +52,28 @@ class CameraPageRulesTests(unittest.TestCase):
         fps_patch.start()
         self.addCleanup(fps_patch.stop)
 
+    def test_ready_reads_the_actual_scene_and_undo_sends_only_changed_references(self):
+        panel = self.controller
+        panel._camera_import = dict(self.camera, sequence_path="/Game/Old.Old")
+        self.camera.update(sequence_path="/Game/New.New", camera_count=3,
+                           shots_digest="b" * 64, output_resolution={"width": 1920, "height": 1080})
+        session = SimpleNamespace(
+            is_ready=True, secondary_scene=object(), submit_sequence=mock.Mock(),
+            hello_reply={"session_id": 7, "capabilities": {"sequence_follow": True}})
+        panel._session = session
+        panel._on_streaming_session_event(session, StreamingSessionEvent("ready"))
+        session.submit_sequence.assert_called_once_with({
+            "type": "camera_reference", "session_id": 7, "sequence_path": "/Game/New.New",
+            "width": 1920, "height": 1080, "shots_digest": "b" * 64})
+        self.host.read_imported_camera_state.return_value = dict(self.camera, scene_visible=False)
+        panel._on_undo_redo()
+        session.submit_sequence.assert_called_once()
+        self.host.read_imported_camera_state.return_value = {}
+        panel._on_undo_redo()
+        session.submit_sequence.assert_called_with({
+            "type": "camera_reference", "session_id": 7, "sequence_path": "",
+            "width": 0, "height": 0, "shots_digest": ""})
+
     def test_offline_import_reports_settings_retained_shots_and_threshold(self):
         for error, outcome in ((2.0, "success"), (2.01, "warning")):
             with self.subTest(error=error):

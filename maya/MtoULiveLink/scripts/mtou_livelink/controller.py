@@ -21,9 +21,7 @@ from .config import (
     REALTIME_MODE,
     PROTOCOL_VERSION,
     __version__,
-    SECONDARY_OBJECT_ID,
     WORKFLOW_ANIMATION,
-    WORKFLOW_MODEL,
     WORKFLOWS,
 )
 from .diagnostics import (
@@ -457,8 +455,7 @@ class Controller:
         state = read_imported_camera_state()
         changed = state != self._camera_import
         self._camera_import = state
-        if changed:
-            self._send_camera_reference()
+        self._send_camera_reference()
         return changed
 
     def _on_undo_redo(self, *unused):
@@ -1353,8 +1350,10 @@ class Controller:
             self._last_warning = warning
             self._hello = dict(getattr(session, "hello_reply", None) or {})
             self._connection = "connected"
+            if self._supports_sequence():
+                # The animator may have edited the scene since the panel was opened.
+                self._refresh_camera_import()
             self._set_connected(True, text("connected_realtime"))
-            self._send_camera_reference()
             if warning.get("has_warning"):
                 diagnostic = self._warning_diagnostic(warning)
                 self._difference = diagnostic
