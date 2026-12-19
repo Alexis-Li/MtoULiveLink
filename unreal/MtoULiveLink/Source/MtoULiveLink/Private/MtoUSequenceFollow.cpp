@@ -123,7 +123,12 @@ void FMtoULiveLinkSource::ChangeSequenceState(bool bEnabled, const FString& Erro
         return;
     }
     ++Sequence.ModeRevision;
-    ClearRealtimeApplications();
+    // Ordinary poses carry no revision. A refused or cancelled start leaves
+    // them valid, and Maya will not resend an unchanged stationary pose.
+    if (bEnabled || bRelease)
+    {
+        ClearRealtimeApplications();
+    }
     if (bRelease)
     {
         SequenceHooks.End();
