@@ -9,6 +9,7 @@
 #include "Camera/CameraActor.h"
 #include "Camera/CameraComponent.h"
 #include "Editor.h"
+#include "Evaluation/MovieSceneEvaluationState.h"
 #include "Evaluation/MovieSceneEvaluationTemplateInstance.h"
 #include "ISequencer.h"
 #include "LevelSequence.h"
@@ -26,9 +27,36 @@
 #include "Tracks/MovieSceneCameraShakeTrack.h"
 #include "Tracks/MovieSceneSubTrack.h"
 #include "Tracks/MovieSceneTimeWarpTrack.h"
+#include "UniversalObjectLocatorResolveParams.h"
 
 namespace MtoUSequence
 {
+namespace
+{
+TArray<UObject*, TInlineAllocator<1>> CameraObjects(ISequencer& Sequencer,
+    UMovieSceneSequence& Sequence, FMovieSceneSequenceID Id, const FGuid& Guid)
+{
+    auto Objects = BoundObjects(Sequencer, Sequence, Id, Guid);
+    // In a shot that hasn't played yet, a component locator is relative to its
+    // owning actor. The world alone can only resolve the top-level binding.
+    const auto* State = Sequencer.GetEvaluationState();
+    if (Objects.IsEmpty() && State && !State->FindSequence(Id))
+    {
+        const auto* Possessed = Sequence.GetMovieScene()->FindPossessable(Guid);
+        const auto* Refs = Sequence.GetBindingReferences();
+        if (Possessed && Possessed->GetParent().IsValid() && Refs && !Refs->GetCustomBinding(Guid, 0))
+        {
+            for (UObject* Parent : BoundObjects(Sequencer, Sequence, Id, Possessed->GetParent()))
+            {
+                const UE::UniversalObjectLocator::FResolveParams Params(Parent);
+                Sequence.LocateBoundObjects(Guid, Params, Sequencer.GetSharedPlaybackState(), Objects);
+            }
+        }
+    }
+    return Objects;
+}
+}
+
 FCameras::FCameras()
 {
     Changed = FCoreUObjectDelegates::OnObjectPropertyChanged.AddLambda([this](UObject* Object, FPropertyChangedEvent&)
@@ -122,6 +150,7 @@ void FCameras::Watch(ISequencer& Sequencer)
     TArray<FTiming> Rates;
     TArray<FGuid> CameraInputs;
     TArray<uint32> Locators;
+    TSet<USceneComponent*> Mounts;
     CameraBindings.Reset();
     Actors.Reset();
     VisitInstances(Sequencer, [&](UMovieSceneSequence& Sequence, FMovieSceneSequenceID Id)
@@ -157,13 +186,16 @@ void FCameras::Watch(ISequencer& Sequencer)
             if (Class && (Class->IsChildOf<ACameraActor>() || Class->IsChildOf<UCameraComponent>()))
             {
                 CameraBindings.Add(Guid);
-                for (UObject* Bound : BoundObjects(Sequencer, Sequence, Id, Guid))
+                for (UObject* Bound : CameraObjects(Sequencer, Sequence, Id, Guid))
                 {
-                    const auto* Component = Cast<USceneComponent>(Bound);
-                    AActor* Actor = Component ? Component->GetOwner() : Cast<AActor>(Bound);
-                    for (; Actor && !Actors.Contains(Actor); Actor = Actor->GetAttachParentActor())
+                    USceneComponent* Mount = MovieSceneHelpers::CameraComponentFromRuntimeObject(Bound);
+                    for (; Mount && !Mounts.Contains(Mount); Mount = Mount->GetAttachParent())
                     {
-                        Actors.Add(Actor);
+                        Mounts.Add(Mount);
+                        if (AActor* Owner = Mount->GetOwner())
+                        {
+                            Actors.Add(Owner);
+                        }
                     }
                 }
             }
@@ -203,17 +235,20 @@ void FCameras::Watch(ISequencer& Sequencer)
         {
             const FGuid Guid = Binding.GetObjectGuid();
             const auto* Possessed = Movie->FindPossessable(Guid);
-            if (!CameraBindings.Contains(Guid) && (!Possessed || !CameraBindings.Contains(Possessed->GetParent())))
+            const bool bCamera = CameraBindings.Contains(Guid)
+                || (Possessed && CameraBindings.Contains(Possessed->GetParent()));
+            if (!bCamera && (!Possessed || (Possessed->GetParent().IsValid() && Mounts.IsEmpty())))
             {
-                // A level actor can animate the whole camera rig while owning no camera component.
-                if (!Possessed || Possessed->GetParent().IsValid()
-                    || !BoundObjects(Sequencer, Sequence, Id, Guid).ContainsByPredicate([this](UObject* Object)
-                    {
-                        return Actors.Contains(Cast<AActor>(Object));
-                    }))
+                continue;
+            }
+            const auto Objects = CameraObjects(Sequencer, Sequence, Id, Guid);
+            // A rig can animate multiple arms. Follow the actual attachment chain.
+            if (!bCamera && !Objects.ContainsByPredicate([&](UObject* Object)
                 {
-                    continue;
-                }
+                    return Actors.Contains(Cast<AActor>(Object)) || Mounts.Contains(Cast<USceneComponent>(Object));
+                }))
+            {
+                continue;
             }
             CameraInputs.Add(Guid);
             for (const auto* Track : Binding.GetTracks())
@@ -230,7 +265,7 @@ void FCameras::Watch(ISequencer& Sequencer)
                     Locators.Add(GetTypeHash(Reference.Locator));
                 }
             }
-            for (UObject* Bound : BoundObjects(Sequencer, Sequence, Id, Guid))
+            for (UObject* Bound : Objects)
             {
                 const auto* Component = Cast<USceneComponent>(Bound);
                 if (auto* Actor = Component ? Component->GetOwner() : Cast<AActor>(Bound))
