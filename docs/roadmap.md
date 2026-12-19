@@ -54,7 +54,8 @@
 
 ## 1.2 开发计划
 
-[Sequence 联动 #50](https://github.com/Alexis-Li/MtoULiveLink/issues/50) 在现有的世界坐标、相机包和整组姿势显示基础上提供过场预览。
+[Sequence 联动 #50](https://github.com/Alexis-Li/MtoULiveLink/issues/50) 已合入开发分支，尚未发布。
+两端已验证原过场的切换与恢复。测试项目的导演事件由 [#68](https://github.com/Alexis-Li/MtoULiveLink/issues/68) 单独验收。
 [交付收尾 #52](https://github.com/Alexis-Li/MtoULiveLink/issues/52) 涵盖官方引擎预编译安装包和配套文档。
 [直接驱动关卡角色 #51](https://github.com/Alexis-Li/MtoULiveLink/issues/51) 属于 1.2 之后的调研。
 各项需求与依赖见[产品方向总工单 #43](https://github.com/Alexis-Li/MtoULiveLink/issues/43)。
