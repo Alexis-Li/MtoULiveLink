@@ -398,6 +398,8 @@ private:
         const auto& Requested = Fixture->GetArrayField(TEXT("scenarios"));
         bRealtimeReference = bPoseEvidence && Requested.Num() == 1
             && Requested[0]->AsString() == TEXT("pose_reference_realtime");
+        bSequenceReference = bPoseEvidence && Requested.Num() == 1
+            && Requested[0]->AsString() == TEXT("pose_reference_sequence");
         bSpaceSwitch = Requested.Num() == 1 && Requested[0]->AsString() == TEXT("character_space_switch");
         for (const auto& Frame : Fixture->GetArrayField(TEXT("oracle_frames")))
         {
@@ -795,7 +797,7 @@ private:
             return false;
         }
         Spawned->SetActorLabel(bSecondary ? TEXT("MtoU second") : TEXT("MtoU character"), false);
-        if (bRealtimeReference || bStandalonePoseCache || bRealtimePerformance || bSpaceSwitch)
+        if (bRealtimeReference || bSequenceReference || bStandalonePoseCache || bRealtimePerformance || bSpaceSwitch)
         {
             // Preserve the placement used for the reference measurements.
             FProperty* Space = FindFProperty<FProperty>(AMtoULiveLinkActor::StaticClass(), TEXT("CharacterSpace"));
@@ -1754,7 +1756,8 @@ private:
     }
 
     void WritePoseEvidence(const FString& Label, double Frame, const TSharedPtr<FJsonObject>& Realtime = nullptr,
-        const TCHAR* Prefix = TEXT("ue-"), const TSharedPtr<FJsonObject>& SequenceMorphVerdict = nullptr)
+        const TCHAR* Prefix = TEXT("ue-"), const TSharedPtr<FJsonObject>& SequenceMorphVerdict = nullptr,
+        const TSharedPtr<FJsonObject>& SequenceSample = nullptr)
     {
         auto Row = MakeShared<FJsonObject>();
         Row->SetNumberField(TEXT("frame"), Frame);
@@ -1773,6 +1776,10 @@ private:
         if (SequenceMorphVerdict)
         {
             Row->SetObjectField(TEXT("morph_check"), SequenceMorphVerdict);
+        }
+        if (SequenceSample)
+        {
+            Row->SetObjectField(TEXT("sequence_sample"), SequenceSample);
         }
         auto Objects = MakeShared<FJsonObject>();
         Objects->SetObjectField(TEXT("character"), MtoUPoseEvidence::Actor(*Actor));
@@ -2073,6 +2080,7 @@ private:
                 auto Compared = MakeShared<FJsonObject>();
                 Record->SetStringField(TEXT("object"), ObjectId);
                 Record->SetStringField(TEXT("component"), Display->GetName());
+                Record->SetStringField(TEXT("mesh"), Mesh->GetPathName());
                 Record->SetNumberField(TEXT("lod"), Display->GetPredictedLODLevel());
                 Record->SetObjectField(TEXT("weights"), Compared);
                 Check.Displays.Add(MakeShared<FJsonValueObject>(Record));
@@ -2335,6 +2343,78 @@ private:
         return bSecondary ? nullptr : Snapshot;
     }
 
+    struct FReferenceSample
+    {
+        int32 Sent = 0;
+        uint64 Epoch = 0, Generation = 0, Applied = 0;
+        FString Content;
+        TSharedRef<FJsonObject> Record = MakeShared<FJsonObject>();
+
+        bool Follows(const FReferenceSample& Previous, bool bReuse) const
+        {
+            const int32 Delta = bReuse ? 0 : 1;
+            return Epoch == Previous.Epoch && Sent == Previous.Sent + Delta
+                && Applied == Previous.Applied + Delta && Generation == Previous.Generation + Delta;
+        }
+    };
+
+    TOptional<FReferenceSample> ReferenceSample(double Frame, bool bFollow) const
+    {
+        const auto Source = MtoUGetActiveSource().Pin();
+        const auto* Display = Source ? Source->GetLastDisplayedSampleForTest(TEXT("character")) : nullptr;
+        const auto Panel = MtoUGetPanelSessionView();
+        const auto& Mode = Panel.TimeControl;
+        const TSharedPtr<FJsonObject>* Delivery = nullptr;
+        if (!Display || !Panel.bConnected || Panel.PrimarySessionId != uint64(EntrySession)
+            || !SetConnected() || !MayaReadyOn(EntrySession) || !MayaFollowing(bFollow)
+            || (bFollow ? !AtFrame(Frame) : !Released())
+            || Mode.Authority != EMtoUTimeAuthority::Maya || Mode.bFollowing != bFollow
+            || !MayaResult->TryGetObjectField(TEXT("pose_delivery"), Delivery)
+            || (*Delivery)->GetIntegerField(TEXT("mode_revision")) != (bFollow ? Mode.ModeRevision : 0)
+            || !FMath::IsNearlyEqual((*Delivery)->GetNumberField(TEXT("frame")), Frame, 0.0001)
+            || !FMath::IsNearlyEqual(MayaResult->GetNumberField(TEXT("maya_time")), Frame, 0.0001)
+            || !FMath::IsNearlyEqual(Display->Group.SampleTime, Frame, 0.0001)
+            || Display->Group.Session != Panel.PrimarySessionId || Display->Group.Rows.Num() != (HasSecondary() ? 2 : 1)
+            || Source->FindNegotiatedActorOnGameThread(TEXT("character")) != Actor.Get()
+            || !ShowsComposition(*Actor, *Binding)
+            || (HasSecondary() && (Source->GetLastDisplayedSampleForTest(SecondaryObjectId) != Display
+                || Source->FindNegotiatedActorOnGameThread(SecondaryObjectId) != SecondaryActor.Get()
+                || !ShowsComposition(*SecondaryActor, *SecondaryBinding))))
+        {
+            return {};
+        }
+        const auto Metrics = MtoUGetRealtimeMetrics(*Actor);
+        if (!Metrics.IsSet())
+        {
+            return {};
+        }
+        FReferenceSample Sample;
+        Sample.Sent = (*Delivery)->GetIntegerField(TEXT("sent"));
+        Sample.Content = (*Delivery)->GetStringField(TEXT("sha256"));
+        Sample.Applied = Metrics->Apply.Count;
+        Sample.Epoch = Display->Group.Epoch;
+        Sample.Generation = Display->Group.Generation;
+        if (Sample.Sent <= 0 || Sample.Content.IsEmpty() || Sample.Applied == 0)
+        {
+            return {};
+        }
+        Sample.Record->SetObjectField(TEXT("delivery"), *Delivery);
+        Sample.Record->SetNumberField(TEXT("session"), Display->Group.Session);
+        Sample.Record->SetNumberField(TEXT("epoch"), Sample.Epoch);
+        Sample.Record->SetNumberField(TEXT("generation"), Sample.Generation);
+        Sample.Record->SetNumberField(TEXT("engine_frame"), Display->EngineFrame);
+        Sample.Record->SetNumberField(TEXT("applied"), Sample.Applied);
+        Sample.Record->SetNumberField(TEXT("objects"), Display->Group.Rows.Num());
+        Sample.Record->SetNumberField(TEXT("maya_frame"), Display->Group.SampleTime);
+        Sample.Record->SetNumberField(TEXT("components"), 1 + Actor->GetCharacterPartComponents().Num()
+            + (HasSecondary() ? 1 + SecondaryActor->GetCharacterPartComponents().Num() : 0));
+        if (bFollow)
+        {
+            Sample.Record->SetNumberField(TEXT("root_frame"), Samples.Last()->AsObject()->GetNumberField(TEXT("root_frame")));
+        }
+        return Sample;
+    }
+
     void AddOracle(int32 Index, bool bArms = false, bool bFull = false)
     {
         const FString Label = bArms ? TEXT("arms") : FString::Printf(TEXT("sequence-%d"), Index);
@@ -2344,12 +2424,29 @@ private:
         if (bFull)
         {
             ExpectPoseEvidence(Label);
-            Add(Label + TEXT(" verify every negotiated Morph and save both displays"), 120.0, [this, Label, Index]()
+            Add(Label + TEXT(" verify every negotiated Morph and save both displays"), 120.0, [this, Label, Index, Frame]()
             {
                 if (!RequestPoseEvidence(Label))
                 {
                     return false;
                 }
+                const auto Sample = ReferenceSample(Frame, true);
+                const bool bRepeat = Index > 0 && Frame == OracleFrames[Index - 1];
+                if (!Sample.IsSet() || (Index > 0 && !Sample->Follows(LastReference, bRepeat)))
+                {
+                    return Fail(Label + TEXT(": the completed Maya send and the displayed group did not advance together."));
+                }
+                if (Index == 0)
+                {
+                    ReferenceHashes.Reset();
+                }
+                if (const FString* Prior = ReferenceHashes.Find(Frame); Prior && *Prior != Sample->Content)
+                {
+                    return Fail(Label + TEXT(": returning to the same frame changed the pose payload."));
+                }
+                ReferenceHashes.Add(Frame, Sample->Content);
+                Sample->Record->SetBoolField(TEXT("reused"), bRepeat);
+                LastReference = *Sample;
                 const bool bInject = Index == OracleFrames.Num() - 1
                     && FParse::Param(FCommandLine::Get(), TEXT("MtoUPoseNegativeMorph"));
                 const FSequenceMorphCheck Check = CheckSequenceMorphs(bInject);
@@ -2364,7 +2461,7 @@ private:
                 Verdict->SetStringField(TEXT("negative_control_curve"), Check.InjectedCurve);
                 Test->TestTrue(*FString::Printf(TEXT("%s actual Morph delta %.7f (limit %.6f), %d coverage errors"),
                     *Label, Check.MaxError, Tolerance, Check.Errors.Num()), bOK);
-                WritePoseEvidence(Label, OracleFrames[Index], nullptr, bOK ? TEXT("ue-") : TEXT("failed-ue-"), Verdict);
+                WritePoseEvidence(Label, Frame, nullptr, bOK ? TEXT("ue-") : TEXT("failed-ue-"), Verdict, Sample->Record);
                 if (USkeletalMeshComponent* Display = NegativeMorphDisplay.Get())
                 {
                     Display->ActiveMorphTargets.Remove(NegativeMorphTarget);
@@ -2383,6 +2480,99 @@ private:
             }
             const FString File = bArms ? TEXT("oracle-arms.json") : FString::Printf(TEXT("oracle-%d.json"), Index);
             return InspectOracle(Index, Frame, File, bArms, MakeShared<FJsonObject>());
+        });
+    }
+
+    /** Keep the reference exports and their exit check untouched. This second
+     * follow uses a key the driver created in the unsaved test scene. */
+    void AddSameFrameEdit(const FString& Curve)
+    {
+        const double Frame = OracleFrames.Last();
+        const auto Proof = MakeShared<FJsonObject>();
+        AddMayaTime(Frame);
+        AddButton(TEXT("sequence_start"));
+        Add(TEXT("return to the same complete pose before editing"), 60.0, [this, Frame, Curve, Proof]()
+        {
+            const auto Sample = ReferenceSample(Frame, true);
+            if (!Sample.IsSet())
+            {
+                return false;
+            }
+            const auto Weights = MtoUGuiAcceptance::DisplayedMorphWeights(*Actor, FName(*Curve));
+            if (Weights.IsEmpty() || Sample->Content != LastReference.Content)
+            {
+                return Fail(TEXT("The edit needs the original pose and a visible keyed Morph."));
+            }
+            LastReference = *Sample;
+            Proof->SetObjectField(TEXT("before"), Sample->Record);
+            Proof->SetNumberField(TEXT("weight_before"), Weights[0]);
+            return true;
+        });
+        AddButton(TEXT("end_pose_edit"));
+        AddButton(TEXT("snapshot"));
+        Add(TEXT("one edit updates the complete displayed group without moving time"), 60.0,
+            [this, Frame, Curve, Proof]()
+        {
+            const auto Sample = ReferenceSample(Frame, true);
+            if (!Sample.IsSet() || Sample->Sent <= LastReference.Sent || Sample->Applied <= LastReference.Applied)
+            {
+                return false;
+            }
+            const auto Edit = MayaResult->GetObjectField(TEXT("end_pose_edit"));
+            const double Before = Edit->GetNumberField(TEXT("before"));
+            const double Value = Edit->GetNumberField(TEXT("value"));
+            const double Tolerance = Fixture->GetNumberField(TEXT("morph_tolerance"));
+            const auto Check = CheckSequenceMorphs(false);
+            const auto Weights = MtoUGuiAcceptance::DisplayedMorphWeights(*Actor, FName(*Curve));
+            if (!Sample->Follows(LastReference, false) || Sample->Content == LastReference.Content
+                || Edit->GetStringField(TEXT("curve")) != Curve || Edit->GetNumberField(TEXT("time")) != Frame
+                || FMath::Abs(Before - Proof->GetNumberField(TEXT("weight_before"))) >= Tolerance
+                || FMath::Abs(Value - Before) <= Tolerance || Weights.IsEmpty()
+                || Weights.ContainsByPredicate([Value, Tolerance](double Weight)
+                    { return !FMath::IsFinite(Weight) || FMath::Abs(Weight - Value) >= Tolerance; })
+                || !Check.Errors.IsEmpty() || Check.MaxError >= Tolerance)
+            {
+                return Fail(TEXT("The same-frame edit did not produce one matching Maya and Unreal pose."));
+            }
+            LastReference = *Sample;
+            Proof->SetObjectField(TEXT("edit"), Edit);
+            Proof->SetObjectField(TEXT("edited"), Sample->Record);
+            Proof->SetArrayField(TEXT("displays"), Check.Displays);
+            Proof->SetNumberField(TEXT("weight_after"), Weights[0]);
+            Proof->SetNumberField(TEXT("max_morph_error"), Check.MaxError);
+            return true;
+        });
+        // The key itself changes undo history. Stopping must leave that exact
+        // history, the playhead, and the artist's edited pose in place.
+        AddButton(TEXT("scene_state"));
+        Add(TEXT("record Maya immediately before ending the edited preview"), 15.0, [this, Proof]()
+        {
+            Proof->SetObjectField(TEXT("maya_before_stop"), MayaResult->GetObjectField(TEXT("scene_state")));
+            return true;
+        });
+        AddButton(TEXT("sequence_stop"));
+        AddReturnedToRealtime();
+        AddButton(TEXT("scene_state"));
+        Add(TEXT("ordinary realtime retains the edit after releasing the sequence"), 60.0, [this, Frame, Curve, Proof]()
+        {
+            const auto Sample = ReferenceSample(Frame, false);
+            if (!Sample.IsSet() || Sample->Applied <= LastReference.Applied)
+            {
+                return false;
+            }
+            const auto Current = MayaResult->GetObjectField(TEXT("scene_state"));
+            const auto Weights = MtoUGuiAcceptance::DisplayedMorphWeights(*Actor, FName(*Curve));
+            if (!Sample->Follows(LastReference, false) || Sample->Content != LastReference.Content
+                || Weights.IsEmpty() || Weights[0] != Proof->GetNumberField(TEXT("weight_after"))
+                || !FJsonValue::CompareEqual(FJsonValueObject(Proof->GetObjectField(TEXT("maya_before_stop"))),
+                    FJsonValueObject(Current)))
+            {
+                return Fail(TEXT("Ending follow changed the edited pose or Maya interaction state."));
+            }
+            Proof->SetObjectField(TEXT("realtime"), Sample->Record);
+            Proof->SetObjectField(TEXT("maya_after_stop"), Current);
+            WriteJsonFile(FPaths::Combine(EvidenceDir, TEXT("same-frame-edit.json")), Proof);
+            return true;
         });
     }
 
@@ -3552,6 +3742,13 @@ private:
                 AddOracle(Index, false, bFull);
             }
             AddStop(false);
+            const TArray<TSharedPtr<FJsonValue>>* Keyed = nullptr;
+            if (bSequenceReference && HasSecondary()
+                && Fixture->GetObjectField(TEXT("maya"))->TryGetArrayField(TEXT("keyed_morphs"), Keyed)
+                && !Keyed->IsEmpty())
+            {
+                AddSameFrameEdit((*Keyed)[0]->AsString());
+            }
         }
         else if (Name == TEXT("camera") || Name == TEXT("camera_edit"))
         {
@@ -3846,6 +4043,9 @@ private:
     bool bAbort = false;
     bool bOrdinary = FParse::Param(FCommandLine::Get(), TEXT("MtoUSequenceOrdinary"));
     bool bRealtimeReference = false;
+    bool bSequenceReference = false;
+    FReferenceSample LastReference;
+    TMap<double, FString> ReferenceHashes;
     bool bSpaceSwitch = false;
     MtoUGuiAcceptance::FCharacterSpaceMenu SpaceMenu;
     bool bInitiallyLocked = false;
