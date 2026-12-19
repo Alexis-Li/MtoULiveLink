@@ -110,6 +110,18 @@ struct FCharacterFilter final : FWorldSceneViewExtension
         ++FilteredViews;
     }
 
+    bool IsActiveThisFrame_Internal(const FSceneViewExtensionContext& Context) const override
+    {
+        // Sequencer renders ordinary views into thumbnail targets using the
+        // same scene. Only editor level viewports should lose the character.
+        return IsInGameThread() && GEditor && Context.Viewport
+            && FWorldSceneViewExtension::IsActiveThisFrame_Internal(Context)
+            && GEditor->GetLevelViewportClients().ContainsByPredicate([&](FLevelEditorViewportClient* Client)
+            {
+                return Client && Client->Viewport == Context.Viewport;
+            });
+    }
+
     void SetupView(FSceneViewFamily& Family, FSceneView& View) override
     {
         if (IsInGameThread() && !View.bIsSceneCapture && !View.bIsReflectionCapture && GetWorld()
@@ -336,7 +348,10 @@ void FPreview::End()
         Pinned->OnGlobalTimeChanged().Remove(Previous->Evaluate);
         Pinned->OnCameraCut().Remove(Previous->Cut);
         Pinned->OnCloseEvent().Remove(Previous->Close);
-        if (Previous->bAcquired && Pinned->IsPerspectiveViewportCameraCutEnabled())
+        // Locking a camera track disables the global preference but releases
+        // only the active viewport. Native restore skips that manual lock and
+        // releases our remaining cinematic locks in the other viewports.
+        if (Previous->bAcquired)
         {
             if (Previous->bClosed)
             {
