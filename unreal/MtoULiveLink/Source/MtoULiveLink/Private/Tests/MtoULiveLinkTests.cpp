@@ -13821,17 +13821,6 @@ struct FMtoUSessionEndFixture
         {
             return false;
         }
-        FSocket* Reservation = BindLoopback(*Sockets, 0, true);
-        Test.TestNotNull(TEXT("test port can be reserved"), Reservation);
-        if (!Reservation)
-        {
-            return false;
-        }
-        TSharedRef<FInternetAddr> ReservedAddress = Sockets->CreateInternetAddr();
-        Reservation->GetAddress(*ReservedAddress);
-        Port = static_cast<uint16>(ReservedAddress->GetPort());
-        DestroySocket(*Sockets, Reservation);
-
         World = UWorld::CreateWorld(EWorldType::Editor, false);
         Test.TestNotNull(TEXT("editor world is created"), World);
         if (!World || !GEngine)
@@ -13852,7 +13841,8 @@ struct FMtoUSessionEndFixture
         Bones = ReferenceSkeletonBonesJson(Mesh->GetRefSkeleton());
         CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
 
-        Source = MakeShared<FMtoULiveLinkSource>(Port);
+        // Keep the actual listener bound from allocation through the last peer.
+        Source = MakeShared<FMtoULiveLinkSource>(0);
         PreviousSource = MtoUSetActiveSource(Source);
         bSourceActive = true;
         if (bPairActor)
@@ -13860,8 +13850,13 @@ struct FMtoUSessionEndFixture
             Test.TestTrue(TEXT("the actor is paired with the Maya object"), PairTestTarget(Actor));
         }
         MtoUSetSequenceHooks(Hooks.Hooks);
-        return Test.TestTrue(TEXT("source reaches listening state"),
-            WaitForStatus(Source.ToSharedRef(), TEXT("Listening on")));
+        if (!Test.TestTrue(TEXT("source reaches listening state"),
+            WaitForStatus(Source.ToSharedRef(), TEXT("Listening on"))))
+        {
+            return false;
+        }
+        Port = Source->GetPanelSessionView().Port;
+        return Test.TestTrue(TEXT("the active listener has an assigned port"), Port != 0);
     }
 
     /** Places another Binding actor in the fixture's world. */
