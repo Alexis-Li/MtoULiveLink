@@ -1729,6 +1729,8 @@ TArray<uint8> FMtoUProtocol::EncodeSequenceScene(int32 SessionId, int32 Selectio
     Object->SetStringField(TEXT("sequence_path"), Scene.SequencePath);
     Object->SetStringField(TEXT("target"), Scene.Target);
     Object->SetStringField(TEXT("shots_digest"), Scene.ShotsDigest);
+    Object->SetNumberField(TEXT("digest_width"), Scene.DigestSize.X);
+    Object->SetNumberField(TEXT("digest_height"), Scene.DigestSize.Y);
     return EncodeObject(Object);
 }
 

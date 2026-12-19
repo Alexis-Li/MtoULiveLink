@@ -5176,7 +5176,9 @@
         "sequence_name": "过场",
         "sequence_path": "/Game/Scenes/LS_One.LS_One",
         "target": "Hero",
-        "shots_digest": "ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01"
+        "shots_digest": "ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01",
+        "digest_width": 1920,
+        "digest_height": 1080
       },
       "expected": {
         "accepted": true,
@@ -5198,7 +5200,9 @@
         "sequence_name": "",
         "sequence_path": "",
         "target": "",
-        "shots_digest": ""
+        "shots_digest": "",
+        "digest_width": 0,
+        "digest_height": 0
       },
       "expected": {
         "accepted": true,
@@ -5223,7 +5227,9 @@
         "sequence_name": "过场",
         "sequence_path": "/Game/Scenes/LS_One.LS_One",
         "target": "Hero",
-        "shots_digest": "wrong"
+        "shots_digest": "wrong",
+        "digest_width": 1920,
+        "digest_height": 1080
       },
       "expected": {
         "accepted": false,
@@ -5249,7 +5255,9 @@
         "sequence_name": "过场",
         "sequence_path": "/Game/Scenes/LS_One.LS_One",
         "target": "Hero",
-        "shots_digest": "ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01"
+        "shots_digest": "ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01",
+        "digest_width": 1920,
+        "digest_height": 1080
       },
       "expected": {
         "accepted": false,
@@ -5274,7 +5282,231 @@
         "sequence_name": "过场",
         "sequence_path": "/Game/Scenes/LS_One.LS_One",
         "target": "Hero",
-        "shots_digest": "ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01"
+        "shots_digest": "ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01",
+        "digest_width": 1920,
+        "digest_height": 1080
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "error_code": "INVALID_MESSAGE"
+      }
+    },
+    {
+      "id": "sequence-scene-comparison-unavailable",
+      "operation": "sequence_scene",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "sequence_scene",
+        "session_id": 4242,
+        "selection_revision": 7,
+        "level": "Main",
+        "sublevels": [
+          "Town",
+          "Lighting"
+        ],
+        "sequence_name": "过场",
+        "sequence_path": "/Game/Scenes/LS_One.LS_One",
+        "target": "Hero",
+        "shots_digest": "",
+        "digest_width": 0,
+        "digest_height": 0
+      },
+      "expected": {
+        "accepted": true,
+        "close": false
+      }
+    },
+    {
+      "id": "sequence-scene-missing-width",
+      "operation": "sequence_scene",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "sequence_scene",
+        "session_id": 4242,
+        "selection_revision": 7,
+        "level": "Main",
+        "sublevels": [
+          "Town",
+          "Lighting"
+        ],
+        "sequence_name": "过场",
+        "sequence_path": "/Game/Scenes/LS_One.LS_One",
+        "target": "Hero",
+        "shots_digest": "ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01",
+        "digest_height": 1080
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "error_code": "INVALID_MESSAGE"
+      }
+    },
+    {
+      "id": "sequence-scene-empty-digest-with-size",
+      "operation": "sequence_scene",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "sequence_scene",
+        "session_id": 4242,
+        "selection_revision": 7,
+        "level": "Main",
+        "sublevels": [
+          "Town",
+          "Lighting"
+        ],
+        "sequence_name": "过场",
+        "sequence_path": "/Game/Scenes/LS_One.LS_One",
+        "target": "Hero",
+        "shots_digest": "",
+        "digest_width": 1920,
+        "digest_height": 1080
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "error_code": "INVALID_MESSAGE"
+      }
+    },
+    {
+      "id": "sequence-scene-incomplete-size",
+      "operation": "sequence_scene",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "sequence_scene",
+        "session_id": 4242,
+        "selection_revision": 7,
+        "level": "Main",
+        "sublevels": [
+          "Town",
+          "Lighting"
+        ],
+        "sequence_name": "过场",
+        "sequence_path": "/Game/Scenes/LS_One.LS_One",
+        "target": "Hero",
+        "shots_digest": "ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01",
+        "digest_width": 1920,
+        "digest_height": 0
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "error_code": "INVALID_MESSAGE"
+      }
+    },
+    {
+      "id": "sequence-scene-boolean-size",
+      "operation": "sequence_scene",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "sequence_scene",
+        "session_id": 4242,
+        "selection_revision": 7,
+        "level": "Main",
+        "sublevels": [
+          "Town",
+          "Lighting"
+        ],
+        "sequence_name": "过场",
+        "sequence_path": "/Game/Scenes/LS_One.LS_One",
+        "target": "Hero",
+        "shots_digest": "ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01",
+        "digest_width": 1920,
+        "digest_height": true
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "error_code": "INVALID_MESSAGE"
+      }
+    },
+    {
+      "id": "sequence-scene-size-out-of-range",
+      "operation": "sequence_scene",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "sequence_scene",
+        "session_id": 4242,
+        "selection_revision": 7,
+        "level": "Main",
+        "sublevels": [
+          "Town",
+          "Lighting"
+        ],
+        "sequence_name": "过场",
+        "sequence_path": "/Game/Scenes/LS_One.LS_One",
+        "target": "Hero",
+        "shots_digest": "ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01",
+        "digest_width": 2147483648,
+        "digest_height": 1080
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "error_code": "INVALID_MESSAGE"
+      }
+    },
+    {
+      "id": "sequence-scene-negative-size",
+      "operation": "sequence_scene",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "sequence_scene",
+        "session_id": 4242,
+        "selection_revision": 7,
+        "level": "Main",
+        "sublevels": [
+          "Town",
+          "Lighting"
+        ],
+        "sequence_name": "过场",
+        "sequence_path": "/Game/Scenes/LS_One.LS_One",
+        "target": "Hero",
+        "shots_digest": "ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01",
+        "digest_width": 1920,
+        "digest_height": -1
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "error_code": "INVALID_MESSAGE"
+      }
+    },
+    {
+      "id": "sequence-scene-missing-source",
+      "operation": "sequence_scene",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "sequence_scene",
+        "session_id": 4242,
+        "selection_revision": 7,
+        "level": "Main",
+        "sublevels": [
+          "Town",
+          "Lighting"
+        ],
+        "sequence_name": "过场",
+        "sequence_path": "",
+        "target": "Hero",
+        "shots_digest": "ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01",
+        "digest_width": 1920,
+        "digest_height": 1080
       },
       "expected": {
         "accepted": false,

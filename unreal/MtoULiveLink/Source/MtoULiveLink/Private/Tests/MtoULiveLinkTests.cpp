@@ -14582,13 +14582,15 @@ bool FMtoUSequenceCameraTest::RunTest(const FString&)
     {
         return false;
     }
-    const auto Reference = [&](const FString& Imported)
+    TestTrue(TEXT("no dimensions before a camera comparison"),
+        Reply->GetNumberField(TEXT("digest_width")) == 0 && Reply->GetNumberField(TEXT("digest_height")) == 0);
+    const auto Reference = [&](const FString& Imported, int32 Width = 1920, int32 Height = 1080)
     {
         const FString Digest = Imported.IsEmpty() ? FString() : FString::ChrN(64, 'a');
         return Maya.Send(Packet(FString::Printf(
             TEXT("{\"type\":\"camera_reference\",\"session_id\":%d,\"sequence_path\":\"%s\","
                 "\"width\":%d,\"height\":%d,\"shots_digest\":\"%s\"}"),
-            Maya.SessionId, *Imported, Imported.IsEmpty() ? 0 : 1920, Imported.IsEmpty() ? 0 : 1080, *Digest)));
+            Maya.SessionId, *Imported, Imported.IsEmpty() ? 0 : Width, Imported.IsEmpty() ? 0 : Height, *Digest)));
     };
     int32 RequestId = 0;
     const auto Request = [&](const FString& Requested, int32 Selection, const FString& Code)
@@ -14627,7 +14629,18 @@ bool FMtoUSequenceCameraTest::RunTest(const FString&)
     TestTrue(TEXT("a new digest changes the scene without invalidating the selection"),
         Maya.ReadReply(TEXT("sequence_scene"), Reply)
         && Reply->GetStringField(TEXT("shots_digest")) == F.Hooks.Selection.ShotsDigest
+        && Reply->GetNumberField(TEXT("digest_width")) == 1920
+        && Reply->GetNumberField(TEXT("digest_height")) == 1080
         && Reply->GetNumberField(TEXT("selection_revision")) == 1.0);
+    TestTrue(TEXT("a change of comparison size alone is visible on the same selection"),
+        Reference(Path, 3840, 2160) && Maya.ReadReply(TEXT("sequence_scene"), Reply)
+        && Reply->GetNumberField(TEXT("digest_width")) == 3840
+        && Reply->GetNumberField(TEXT("digest_height")) == 2160
+        && Reply->GetNumberField(TEXT("selection_revision")) == 1.0);
+    F.Hooks.Selection.ShotsDigest.Reset();
+    TestTrue(TEXT("a lost comparison clears both dimensions"),
+        Maya.ReadReply(TEXT("sequence_scene"), Reply) && Reply->GetStringField(TEXT("shots_digest")).IsEmpty()
+        && Reply->GetNumberField(TEXT("digest_width")) == 0 && Reply->GetNumberField(TEXT("digest_height")) == 0);
     TestEqual(TEXT("camera comparisons do not cause automatic export"), F.Hooks.ExportCalls, 2);
 
     ++F.Hooks.Selection.SelectionId;

@@ -594,10 +594,15 @@ zero dimensions and an empty digest, or a nonempty sequence asset path,
 positive int32 width and height and the imported `shots_digest`. A digest is
 exactly 64 lowercase hexadecimal digits. Compare the current Unreal sequence
 at those dimensions using the [shot fingerprints](#fingerprints) when the
-path matches. The digest in `sequence_scene` is empty when comparison is
-unavailable. Only two valid, different digests for the same source warrant
-an update notice. Sampling a whole range is tied to comparison, edits and
-explicit requests. Ordinary timeline movement needs no full-range sampling.
+path matches. In `sequence_scene`, a valid `shots_digest` requires a nonempty
+sequence path and the positive int32 pixel dimensions `digest_width` and
+`digest_height` used for that comparison. When unavailable, send an empty
+digest and two zeros. A change in dimensions leaves `selection_revision`
+unchanged. Show a notice only when the source and dimensions match the
+current Maya reference and both digests are valid and different. A late
+comparison for another resolution can still carry current level information.
+Sampling a whole range is tied to comparison, edits and explicit requests.
+Ordinary timeline movement needs no full-range sampling.
 
 A button click sends `camera_request` with the observed selection and a
 nonempty sequence path. Only one request may be outstanding. Unreal checks
@@ -851,7 +856,7 @@ Other Unreal errors use the row below.
 | `cache_cleared` | `upload_id`, `play_id`, `clear_id` | echoes the identities that were dropped |
 | `sequence_prompt` | `session_id`, `selection_revision`, `mode_revision` | request the same start as the Maya button |
 | `sequence_state` | `session_id`, `mode_revision`, `enabled`, `code`, `message` | accepted, refused or interrupted following |
-| `sequence_scene` | `session_id`, `selection_revision`, `level`, `sublevels` (array of strings), `sequence_name`, `sequence_path`, `target`, `shots_digest` | current scene and comparison |
+| `sequence_scene` | `session_id`, `selection_revision`, `level`, `sublevels` (array of strings), `sequence_name`, `sequence_path`, `target`, `shots_digest`, `digest_width`, `digest_height` | current scene and comparison |
 | `camera_package` | `session_id`, `selection_revision`, `request_id`, `sequence_path`, `manifest`, `code`, `message` | camera-only package or refusal |
 | `object_removed` | `session_id`, `object_id`, `set_revision`, `detail` | Unreal confirms the new set after either host removed the secondary object |
 

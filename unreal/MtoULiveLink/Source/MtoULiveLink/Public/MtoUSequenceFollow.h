@@ -46,6 +46,7 @@ struct MTOULIVELINK_API FMtoUSequenceScene
     FString SequencePath;
     FString Target;
     FString ShotsDigest;
+    FIntPoint DigestSize = FIntPoint::ZeroValue;
 
     bool operator==(const FMtoUSequenceScene&) const = default;
 };

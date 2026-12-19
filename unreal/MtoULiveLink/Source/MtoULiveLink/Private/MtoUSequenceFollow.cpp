@@ -159,8 +159,13 @@ void FMtoULiveLinkSource::RefreshSequenceScene()
     {
         return;
     }
+    const FMtoUCameraReference& Reference = Sequence.Reference;
     FMtoUSequenceScene Scene = SequenceHooks.Scene
-        ? SequenceHooks.Scene(Sequence.Reference) : FMtoUSequenceScene();
+        ? SequenceHooks.Scene(Reference) : FMtoUSequenceScene();
+    if (!Scene.ShotsDigest.IsEmpty())
+    {
+        Scene.DigestSize = FIntPoint(Reference.Width, Reference.Height);
+    }
     if (!IsSessionPublishableOnGameThread(GameThreadSession))
     {
         return;
