@@ -377,8 +377,15 @@ def _validate_sequence_reply(reply):
         sublevels = reply.get("sublevels")
         if not isinstance(sublevels, list) or any(not isinstance(item, str) for item in sublevels):
             raise ValueError("sublevels must be a list of names")
-        if reply["shots_digest"] and not valid_shots_digest(reply["shots_digest"]):
-            raise ValueError("invalid shots_digest")
+        if reply["shots_digest"]:
+            _opaque_identity(reply["sequence_path"], "sequence_path")
+            _positive_int(reply.get("digest_width"), "digest_width")
+            _positive_int(reply.get("digest_height"), "digest_height")
+            if not valid_shots_digest(reply["shots_digest"]):
+                raise ValueError("invalid shots_digest")
+        elif (exact_int(reply.get("digest_width")) != 0
+              or exact_int(reply.get("digest_height")) != 0):
+            raise ValueError("an empty shots_digest requires zero digest_width and digest_height")
     if kind in ("sequence_state", "camera_package"):
         code, message = reply.get("code"), reply.get("message")
         if not isinstance(code, str) or not isinstance(message, str) or bool(code) != bool(message):

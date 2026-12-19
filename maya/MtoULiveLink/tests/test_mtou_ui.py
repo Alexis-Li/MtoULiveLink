@@ -271,7 +271,8 @@ class SequenceOperationTests(unittest.TestCase):
     def enter_sequence(self):
         self._route({"type": "sequence_scene", "session_id": 7, "selection_revision": 1,
                      "level": "Level", "sublevels": [], "sequence_path": "/Game/A.A",
-                     "sequence_name": "A", "target": "Hero", "shots_digest": ""})
+                     "sequence_name": "A", "target": "Hero", "shots_digest": "",
+                     "digest_width": 0, "digest_height": 0})
         with self.bindings:
             self.controller.start_sequence()
         self._route({"type": "sequence_state", "session_id": 7, "mode_revision": 1,

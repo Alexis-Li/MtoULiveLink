@@ -34,11 +34,14 @@ class MockUnrealPeer:
         sock.sendall(encode_message(message))
 
     def describe(self, sock, digest=""):
+        resolution = self.source["output_resolution"]
         self._send(sock, {
             "type": "sequence_scene", "session_id": self.session_id,
             "selection_revision": 1, "level": "Set", "sublevels": ["Lights", "Garden"],
             "sequence_name": self.source["sequence_name"], "sequence_path": self.source["sequence_path"],
             "target": "Hero", "shots_digest": digest,
+            "digest_width": resolution["width"] if digest else 0,
+            "digest_height": resolution["height"] if digest else 0,
         })
 
     def serve(self, sock):
@@ -126,7 +129,9 @@ class MockUnrealPeer:
                 "mode_revision": self.mode_revision, "code": "", "message": "",
             })
         elif kind == "camera_reference":
-            match = message["sequence_path"] == self.source["sequence_path"]
+            resolution = self.source["output_resolution"]
+            match = (message["sequence_path"] == self.source["sequence_path"]
+                     and message["width"] == resolution["width"] and message["height"] == resolution["height"])
             self.describe(sock, self.source["shots_digest"] if match else "")
             self.references.append(message)
         elif kind == "camera_request":

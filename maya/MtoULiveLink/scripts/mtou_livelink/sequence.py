@@ -41,7 +41,7 @@ class SequenceFollow:
 
     def __init__(self):
         self.scene = dict(selection_revision=0, level="", sublevels=(), sequence_name="",
-                          sequence_path="", target="", shots_digest="")
+                          sequence_path="", target="", shots_digest="", digest_width=0, digest_height=0)
         self.revision = 0
         self.enabled = False
         self.pending = False
@@ -61,6 +61,8 @@ class SequenceFollow:
         reference = self.reference or {}
         changed = bool(digest and reference.get("shots_digest")
                        and reference["sequence_path"] == self.scene["sequence_path"]
+                       and reference["width"] == self.scene["digest_width"]
+                       and reference["height"] == self.scene["digest_height"]
                        and reference["shots_digest"] != digest)
         return dict(self.scene, enabled=self.enabled, pending=self.pending,
                     mode_revision=self.revision, code=self.code, message=self.message,
