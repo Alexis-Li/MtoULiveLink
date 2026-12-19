@@ -820,6 +820,13 @@ bool FMtoUPanelConsistency::RunTest(const FString&)
         };
         CheckTooltip(Panel, TEXT("Standalone panel"));
         CheckTooltip(DetailsView, TEXT("Details view"));
+
+        const TSharedPtr<SButton> Unpair = FindButton(DetailsView, TEXT("解除配对"));
+        const TSharedPtr<IToolTip> UnpairTip = Unpair ? Unpair->GetToolTip() : nullptr;
+        TestTrue(TEXT("the visible unpair action warns about disconnection and reconnecting"),
+            Unpair && Unpair->GetVisibility().IsVisible() && UnpairTip
+                && FindText(UnpairTip->GetContentWidget(), TEXT("断开"))
+                && FindText(UnpairTip->GetContentWidget(), TEXT("重新连接")));
     }
     const FText FirstTitle = Details.Get().Summary;
     const FText FirstNextStep = Details.Get().NextStep;

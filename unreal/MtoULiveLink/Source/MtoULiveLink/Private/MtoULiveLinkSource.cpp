@@ -2039,8 +2039,7 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
     check(IsInGameThread());
     const uint64 SessionId = GameThreadSession;
     if (IsRestartBlocked(SessionId)) { return false; }
-    // Automatic reconnect requires a permit granted after successful recovery.
-    // A manual connection carries the previous recovery report into the new session.
+    // Recheck the greeted targets in case a pairing changed before init.
     if (GreetedSession != SessionId || (!ProtectedSubjects.IsEmpty() && !ValidateSubjectsOnGameThread()))
     {
         EnqueueErrorOnGameThread(TEXT("SUBJECT_CHANGED"), TEXT("The greeted target instance changed before init."));

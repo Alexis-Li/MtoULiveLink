@@ -43,8 +43,7 @@ struct FMtoUInitMessage
     // Authoritative character snapshot revision established by Maya during
     // connection negotiation; echoed in the ready outcome.
     int32 Revision = 0;
-    // v10 identity: the explicitly paired Maya object, its object-set revision
-    // and the common-space revision both adapters must agree on.
+    // The Maya object and the set and space revisions shared by both hosts.
     FString ObjectId;
     int32 SetRevision = 0;
     int32 SpaceRevision = 0;

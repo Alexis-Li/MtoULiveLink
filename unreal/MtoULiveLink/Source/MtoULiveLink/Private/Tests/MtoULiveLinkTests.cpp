@@ -1774,8 +1774,7 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
                     TestEqual(*(Id + TEXT(" actual target identity")),
                         Encoded->GetStringField(TEXT("target_instance_id")),
                         Source->GetStringField(TEXT("target_instance_id")));
-                    // v10 echoes the negotiated identity so a peer can refuse
-                    // a reply that belongs to another session or object set.
+                    // Ready must identify the negotiated session, set and space.
                     for (const TCHAR* IdentityField : {TEXT("session_id"), TEXT("set_revision"),
                             TEXT("space_revision")})
                     {
@@ -8006,10 +8005,6 @@ bool FMtoUSessionTerminationBoundaryTest::RunTest(const FString& Parameters)
     MtoURequestStreamingSessionEnd(*Actor);
     FSocket* AfterDestroyClient = ConnectGreetedLoopback(*SocketSubsystem, Port);
     TestNotNull(TEXT("post-destruction client connects"), AfterDestroyClient);
-    // A destroyed target is refused before any pose work starts. The v10
-    // handshake refuses an unpaired or unresolvable object before it looks for
-    // a placed actor, so the diagnostic is one of those codes rather than the
-    // v9 NO_BINDING_ACTOR alone.
     const FString DeletedReply = NegotiateModelReady(AfterDestroyClient, false);
     TestTrue(TEXT("a deleted Binding actor leaves no streaming target"),
         DeletedReply.Contains(TEXT("NO_BINDING_ACTOR"))
@@ -8324,8 +8319,6 @@ bool FMtoUWorldUnloadTerminationTest::RunTest(const FString& Parameters)
     CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
     FSocket* AfterUnloadClient = ConnectGreetedLoopback(*SocketSubsystem, Port);
     TestNotNull(TEXT("post-unload client connects"), AfterUnloadClient);
-    // Same v10 refusal order as the deleted-actor case: an unresolvable or
-    // unpaired object is refused before actor discovery.
     const FString UnloadedReply = NegotiateModelReady(AfterUnloadClient, false);
     TestTrue(TEXT("an unloaded world leaves no stale streaming target"),
         UnloadedReply.Contains(TEXT("NO_BINDING_ACTOR"))

@@ -452,10 +452,7 @@ bool FMtoUProtocol::ParseInit(
     OutMessage.Workflow = Workflow;
     OutMessage.bBlendshapesEnabled = bBlendshapesEnabled;
 
-    // v10 identity: the explicitly paired object, its set revision and the
-    // common space both adapters agreed on. A message that cannot name them
-    // is structurally invalid, because a v10 group or mode message that later
-    // answers this negotiation could not be matched to it.
+    // Bind this snapshot to one object in the negotiated set and common space.
     if (!GetStringField(Object, TEXT("object_id"), OutMessage.ObjectId, OutError)
         || OutMessage.ObjectId.IsEmpty())
     {
@@ -1535,8 +1532,7 @@ TArray<uint8> FMtoUProtocol::EncodeReady(
     Object->SetStringField(TEXT("type"), TEXT("ready"));
     Object->SetStringField(TEXT("target_instance_id"), TargetInstanceId);
     Object->SetNumberField(TEXT("revision"), NegotiatedRevision);
-    // v10 echoes the negotiated identity so a peer can refuse a reply that
-    // belongs to another session, object set or common space.
+    // Echo the identity so Maya can reject a reply for a different session, set or space.
     if (SessionId != INDEX_NONE)
     {
         Object->SetNumberField(TEXT("session_id"), SessionId);

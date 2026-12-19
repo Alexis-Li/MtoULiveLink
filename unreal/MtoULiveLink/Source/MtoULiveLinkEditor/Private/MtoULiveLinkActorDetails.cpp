@@ -148,7 +148,9 @@ FText PairTooltip(TWeakObjectPtr<AMtoULiveLinkActor> Actor, const FString& Objec
     }
     if (!PairedObjectOf(Actor).IsEmpty())
     {
-        return LOCTEXT("PairPaired", "解除配对只影响下次连接。");
+        return LOCTEXT("PairPaired",
+            "解除已连接对象的配对会断开整个连接，需手动重新连接。"
+            "只想停止副对象预览并保留主角色时，请用“移除副对象”。");
     }
     return ObjectId == TEXT("secondary")
         ? LOCTEXT("PairSecondaryReady",

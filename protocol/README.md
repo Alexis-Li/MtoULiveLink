@@ -666,9 +666,10 @@ are structural `INVALID_MESSAGE` and close the connection.
    starts with `restart_request`; an Unreal change may start with `ending`.
 2. Unreal sends `permitted` only after its old resources are restored and a
    matching latest `restart_prepared` has arrived, then closes the old TCP.
-   Capture/restoration failure sends cancel or stopped with its concrete code;
-   restoration failure never grants a permit. Explicit Refresh remains a
-   separate stop, requiring user action rather than automatic reconnection.
+   If Maya cannot restore cached playback state or capture the new snapshot,
+   it cancels the restart with the specific failure code. Unreal cannot grant
+   permission without successful preparation. Explicit Refresh remains a
+   separate stop and requires user action.
 3. Permission fixes all old actual subjects, pairing identities, old session
    and the one new intent. It is consumed once when the new automatic hello
    is admitted. Unknown, stale, consumed or expired tokens and changed subject
@@ -678,8 +679,9 @@ are structural `INVALID_MESSAGE` and close the connection.
 4. After permission Maya makes exactly one new TCP attempt with the latest
    snapshot, workflow, BS choice and full set. All objects must become Ready.
    No rejection, EOF, timeout, protocol failure or failed connect is retried.
-   Subject replacement, manual cancellation, listener exit or recovery failure
-   revokes any unconsumed permission and dominates later input changes.
+   Subject replacement, manual cancellation, listener exit or failure to
+   restore Maya's cache state revokes any unconsumed permission and takes
+   precedence over later input changes.
 
 Coordination messages name the old session. A structurally valid message from
 another or already terminated session is harmlessly discarded and never
@@ -710,10 +712,10 @@ callbacks or UI timers. Expiry atomically stops with `RESTART_TIMEOUT`, clears
 intent/permission, closes the operation's active TCP and releases client
 occupancy. A cancel/stopped reason is attempted once without blocking; sending
 it cannot delay shutdown. Local diagnostics keep the timed-out phase and what
-it awaited. Late work is discarded; mandatory resource restoration still runs
-when the host thread resumes, and a residual recovery failure stays a failure
-and keeps publication fenced. A host reports only the reason it actually
-observed, never assumes its peer received the same text.
+it awaited. Late work is discarded. Required cleanup still runs when the
+host thread resumes. A failed cache restoration on Maya still blocks
+publication. Each host reports only the reason it observed and cannot assume
+its peer received the same text.
 
 ## Space
 
@@ -871,7 +873,7 @@ is `INVALID_MESSAGE` and closes the connection.
 | Code | Trigger |
 | --- | --- |
 | `PROTOCOL_VERSION_MISMATCH` | version field or `hello` version differs, or Maya receives a `hello_ack` of another `version`; the `error` Unreal sends names its `protocol_version` and `plugin_version` |
-| `INVALID_MESSAGE` | malformed framing, JSON, binary header, metadata or record boundaries; unknown core type; an invalid known field, greeting declaration or identity; current realtime row identity/count mismatch. Realtime data value refusals and illegal Maya `mode` statements keep the connection |
+| `INVALID_MESSAGE` | Close on malformed framing, JSON, binary headers, metadata or record boundaries, unknown core types, invalid known fields, greeting declarations or identities, or current realtime row identity or count mismatches. Invalid decoded realtime values drop the sample and keep the connection open. |
 | `CAPABILITY_NOT_NEGOTIATED` | a structurally complete known optional message arrived after greeting without its negotiated capability; sends one diagnostic and keeps the connection |
 | `SUBJECT_CHANGED` | automatic permission or a fixed subject no longer matches, including an unknown, consumed or expired restart token; closes without fallback target discovery |
 | `RESTART_TIMEOUT` | immutable coordination or total restart deadline expired; stops and revokes permission |
