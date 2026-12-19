@@ -1113,6 +1113,7 @@ bool FMtoUPanelSequenceStatus::RunTest(const FString&)
     const auto Check = [&](const TCHAR* Label, bool bEnabled)
     {
         FMtoUPanel::RefreshWidgetForTesting(*Panel);
+        Panel->SlatePrepass(1.0f);
         const auto Button = FindButton(Panel, Label, TEXT("MtoUSequenceFollow"));
         return Button && Button->IsEnabled() == bEnabled;
     };
