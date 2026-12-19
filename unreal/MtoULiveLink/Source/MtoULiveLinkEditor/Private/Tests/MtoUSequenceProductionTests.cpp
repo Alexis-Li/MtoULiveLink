@@ -171,6 +171,7 @@ public:
     {
         FCoreDelegates::OnEndFrame.Remove(FrameHandle);
         FWorldDelegates::OnWorldCleanup.Remove(CleanupHandle);
+        RestorePictureViews();
         Driver.Terminate();
     }
 
@@ -426,6 +427,11 @@ private:
             && Requested[0]->AsString() == TEXT("pose_reference_realtime");
         bSequenceReference = bPoseEvidence && Requested.Num() == 1
             && Requested[0]->AsString() == TEXT("pose_reference_sequence");
+        bCompositionEvidence = Requested.ContainsByPredicate([](const TSharedPtr<FJsonValue>& Scenario)
+        {
+            const FString Name = Scenario->AsString();
+            return Name == TEXT("composition_swaps") || Name == TEXT("composition_reconnect") || Name == TEXT("arms");
+        });
         bSpaceSwitch = Requested.Num() == 1 && Requested[0]->AsString() == TEXT("character_space_switch");
         for (const auto& Frame : Fixture->GetArrayField(TEXT("oracle_frames")))
         {
@@ -864,6 +870,7 @@ private:
     {
         const auto Maya = Fixture->GetObjectField(TEXT("maya"));
         Maya->SetBoolField(TEXT("pose_evidence"), bPoseEvidence);
+        Maya->SetBoolField(TEXT("morph_evidence"), bCompositionEvidence);
         bMayaStarted = Driver.Start(*Test, Maya, EvidenceDir);
         return bMayaStarted;
     }
@@ -1545,6 +1552,21 @@ private:
         AddCameraUpdate();
     }
 
+    void RestorePictureViews()
+    {
+        if (GEditor && !PictureViews.IsEmpty())
+        {
+            for (auto* View : GEditor->GetLevelViewportClients())
+            {
+                if (PictureViews.Contains(View) && View->IsInGameView())
+                {
+                    View->SetGameView(false);
+                }
+            }
+        }
+        PictureViews.Reset();
+    }
+
     void SaveViewport(FLevelEditorViewportClient& Client, const FString& Name)
     {
         auto* VP = Client.Viewport;
@@ -2045,7 +2067,7 @@ private:
         FString InjectedCurve;
     };
 
-    FSequenceMorphCheck CheckSequenceMorphs(bool bInject)
+    FSequenceMorphCheck CheckDisplayMorphs(bool bInject, bool bFollow = true)
     {
         FSequenceMorphCheck Check;
         const auto Error = [&Check](const FString& Message)
@@ -2057,7 +2079,8 @@ private:
         double SnapshotTime = 0.0;
         if (!MayaResult || !MayaResult->TryGetObjectField(TEXT("snapshot"), Snapshot)
             || !(*Snapshot)->TryGetObjectField(TEXT("objects"), Objects)
-            || !(*Snapshot)->TryGetNumberField(TEXT("time"), SnapshotTime) || !AtFrame(SnapshotTime))
+            || !(*Snapshot)->TryGetNumberField(TEXT("time"), SnapshotTime)
+            || (bFollow && !AtFrame(SnapshotTime)))
         {
             Error(TEXT("The displayed set differs from the evaluated Maya snapshot time."));
             return Check;
@@ -2083,6 +2106,11 @@ private:
             {
                 Error(ObjectId + TEXT(" lacks the negotiated Maya Morph snapshot or an Unreal target"));
                 continue;
+            }
+            int32 Session = 0;
+            if (!(*Agreement)->TryGetNumberField(TEXT("session"), Session) || Session != EntrySession)
+            {
+                Error(ObjectId + TEXT(" has a Morph snapshot from a different connection"));
             }
             TSet<FName> ManifestNames;
             TSet<FName> AcceptedNames;
@@ -2135,20 +2163,25 @@ private:
                 for (const UMorphTarget* Morph : Mesh->GetMorphTargets())
                 {
                     const FName Name = Morph->GetFName();
-                    if (!ManifestNames.Contains(Name))
-                    {
-                        continue;
-                    }
-                    ShownAgreement.Add(Name);
+                    const bool bSent = ManifestNames.Contains(Name);
                     double MayaWeight = 0.0;
-                    if (!AcceptedNames.Contains(Name)
-                        || !(*Weights)->TryGetNumberField(Morph->GetName(), MayaWeight) || !FMath::IsFinite(MayaWeight))
+                    if (bSent)
                     {
-                        Error(ObjectId + TEXT(" lacks a negotiated Maya value for ") + Morph->GetName());
+                        ShownAgreement.Add(Name);
+                        if (!AcceptedNames.Contains(Name)
+                            || !(*Weights)->TryGetNumberField(Morph->GetName(), MayaWeight) || !FMath::IsFinite(MayaWeight))
+                        {
+                            Error(ObjectId + TEXT(" lacks a negotiated Maya value for ") + Morph->GetName());
+                            continue;
+                        }
+                    }
+                    else if (!bCompositionEvidence)
+                    {
                         continue;
                     }
-                    // Verify that the comparison sees an incorrect zero weight.
-                    if (bInject && Check.InjectedCurve.IsEmpty() && MayaWeight == 0.0)
+                    // A mesh introduced by a swap can have its own undeclared
+                    // targets. They must stay zero even if a hidden rig animates.
+                    if (bInject && bSent && Check.InjectedCurve.IsEmpty() && MayaWeight == 0.0)
                     {
                         Display->HandleExistingParallelEvaluationTask(true, true);
                         int32 MeshIndex = INDEX_NONE;
@@ -2250,7 +2283,10 @@ private:
         // verification reads them.
         const TSharedPtr<FJsonObject>* Morphs = nullptr;
         TSharedRef<FJsonObject> MorphRecord = MakeShared<FJsonObject>();
-        if (Row->TryGetObjectField(TEXT("morphs"), Morphs))
+        // Keep the unfiltered rig values in the snapshot (and the arms input).
+        // For a swap the active contract, including zeros, supplies expectations.
+        const auto Source = bCompositionEvidence ? Row->GetObjectField(TEXT("morph_agreement")) : Row;
+        if (Source->TryGetObjectField(bCompositionEvidence ? TEXT("weights") : TEXT("morphs"), Morphs))
         {
             for (const TPair<FString, TSharedPtr<FJsonValue>>& Morph : (*Morphs)->Values)
             {
@@ -2270,6 +2306,15 @@ private:
                     Entry->SetArrayField(TEXT("displays"), Shown);
                     MorphRecord->SetObjectField(Morph.Key, Entry);
                 }
+            }
+        }
+        const TArray<TSharedPtr<FJsonValue>>* Keyed = nullptr;
+        if (!bSecondary && Fixture->GetObjectField(TEXT("maya"))->TryGetArrayField(TEXT("keyed_morphs"), Keyed))
+        {
+            for (const auto& Name : *Keyed)
+            {
+                Test->TestTrue(*FString::Printf(TEXT("the keyed Morph %s reached a display"), *Name->AsString()),
+                    MorphRecord->HasField(Name->AsString()));
             }
         }
         Record->SetObjectField(TEXT("morphs"), MorphRecord);
@@ -2497,7 +2542,7 @@ private:
                 LastReference = *Sample;
                 const bool bInject = Index == OracleFrames.Num() - 1
                     && FParse::Param(FCommandLine::Get(), TEXT("MtoUPoseNegativeMorph"));
-                const FSequenceMorphCheck Check = CheckSequenceMorphs(bInject);
+                const FSequenceMorphCheck Check = CheckDisplayMorphs(bInject);
                 const double Tolerance = Fixture->GetNumberField(TEXT("morph_tolerance"));
                 const bool bOK = Check.Errors.IsEmpty() && Check.MaxError < Tolerance;
                 const auto Verdict = MakeShared<FJsonObject>();
@@ -2570,7 +2615,7 @@ private:
             const double Before = Edit->GetNumberField(TEXT("before"));
             const double Value = Edit->GetNumberField(TEXT("value"));
             const double Tolerance = Fixture->GetNumberField(TEXT("morph_tolerance"));
-            const auto Check = CheckSequenceMorphs(false);
+            const auto Check = CheckDisplayMorphs(false);
             const auto Weights = MtoUGuiAcceptance::DisplayedMorphWeights(*Actor, FName(*Curve));
             if (!Sample->Follows(LastReference, false) || Sample->Content == LastReference.Content
                 || Edit->GetStringField(TEXT("curve")) != Curve || Edit->GetNumberField(TEXT("time")) != Frame
@@ -2624,12 +2669,24 @@ private:
         });
     }
 
-    bool InspectOracle(int32 Index, double Frame, const FString& File, bool bArms, const TSharedRef<FJsonObject>& Record)
+    bool InspectOracle(int32 Index, double Frame, const FString& File, bool bArms,
+        const TSharedRef<FJsonObject>& Record, bool bFollow = true)
     {
         const auto Snapshot = MayaResult->GetObjectField(TEXT("snapshot"));
         if (!FMath::IsNearlyEqual(Snapshot->GetNumberField(TEXT("time")), Frame, 0.0001))
         {
             return Fail(TEXT("The Maya snapshot is for a different frame."));
+        }
+        if (bCompositionEvidence)
+        {
+            // For realtime the caller has already matched the displayed
+            // generation and both objects to Frame on this connection.
+            const auto Check = CheckDisplayMorphs(false, bFollow);
+            Record->SetArrayField(TEXT("display_morphs"), Check.Displays);
+            Record->SetArrayField(TEXT("morph_errors"), Check.Errors);
+            Record->SetNumberField(TEXT("max_display_error"), Check.MaxError);
+            Test->TestTrue(TEXT("the current displays show all agreed Morphs and no residual weights"),
+                Check.Errors.IsEmpty() && Check.MaxError < Fixture->GetNumberField(TEXT("morph_tolerance")));
         }
         for (bool bSecondary : {false, true})
         {
@@ -2758,7 +2815,7 @@ private:
                 const FString File = FString::Printf(TEXT("oracle-realtime-%02d.json"), RealtimeOracleIndex++);
                 Log(FString::Printf(TEXT("%s: session %d generation %llu -> %llu, %s"),
                     *Stage, EntrySession, GenerationBeforeDrag, Display->Group.Generation, *File));
-                return InspectOracle(1 - Index, Frame, File, false, Record);
+                return InspectOracle(1 - Index, Frame, File, false, Record, false);
             });
         }
     }
@@ -3846,6 +3903,22 @@ private:
                 return false;
             }
             AddCameraUpdate();
+            if (FParse::Param(FCommandLine::Get(), TEXT("MtoUSequencePictures")))
+            {
+                Add(TEXT("hide editor icons for all three visual comparisons"), 10.0, [this]()
+                {
+                    for (auto* View : GEditor->GetLevelViewportClients())
+                    {
+                        if (View && View->GetWorld() == WorldPtr.Get() && View->IsVisible()
+                            && View->IsPerspective() && !View->IsInGameView())
+                        {
+                            PictureViews.Add(View);
+                            View->SetGameView(true);
+                        }
+                    }
+                    return true;
+                });
+            }
             AddNativePictures(Frames, TEXT("native"));
             AddStart(true);
             Add(TEXT("record comparison count"), 10.0, [this]()
@@ -4028,6 +4101,7 @@ private:
     void Finish()
     {
         FCoreDelegates::OnEndFrame.Remove(FrameHandle);
+        RestorePictureViews();
         if (EditSection.IsValid())
         {
             EditCamera(true);
@@ -4138,11 +4212,13 @@ private:
     bool bOrdinary = FParse::Param(FCommandLine::Get(), TEXT("MtoUSequenceOrdinary"));
     bool bRealtimeReference = false;
     bool bSequenceReference = false;
+    bool bCompositionEvidence = false;
     FReferenceSample LastReference;
     TMap<double, FString> ReferenceHashes;
     bool bSpaceSwitch = false;
     MtoUGuiAcceptance::FCharacterSpaceMenu SpaceMenu;
     bool bInitiallyLocked = false;
+    TArray<FLevelEditorViewportClient*> PictureViews;
     bool bMeasuringPlay = false;
     bool bDisconnectSent = false;
     FString LastSecondaryStatus;

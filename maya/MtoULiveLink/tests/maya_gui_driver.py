@@ -141,7 +141,8 @@ def install_pose_wire_recorder():
     def record_reply(worker, socket, expected):
         reply = read_reply(worker, socket, expected)
         if expected == "ready" and reply is not None:
-            POSE_READY[reply["object_id"]] = reply
+            with POSE_LOCK:
+                POSE_READY[reply["object_id"]] = reply
         return reply
 
     SenderWorker._read_handshake_reply = record_reply
@@ -150,6 +151,8 @@ def install_pose_wire_recorder():
         global POSE_DELIVERY, POSE_SEND_DELAY
         payload = packet[8:]
         binary = payload[:4] == b"M2UP"
+        if binary and not FIXTURE.get("pose_evidence"):
+            return send_packet(worker, socket, packet, deadline, *args, **kwargs)
         kind = payload[5] if binary else None
         if kind == pose_wire.REALTIME:
             with POSE_LOCK:
@@ -186,6 +189,7 @@ def install_pose_wire_recorder():
                 name = message["type"]
                 if name == "hello":
                     POSE_WIRE.clear()
+                    POSE_READY.clear()
                     POSE_DELIVERY = {"sent": 0}
                     POSE_SEND_DELAY = 0.0
                 elif name in ("init", "model_init"):
@@ -658,7 +662,8 @@ def snapshot():
         if namespace:
             morphs.update(animated_morphs(namespace, now))
         objects[object_id] = {"joints": joints, "morphs": morphs}
-        if FIXTURE.get("pose_evidence") and RESULT.get("stage") == "pose_reference_sequence":
+        if (FIXTURE.get("morph_evidence") or
+                (FIXTURE.get("pose_evidence") and RESULT.get("stage") == "pose_reference_sequence")):
             scene = CONTROLLER._scene if object_id == "character" else CONTROLLER._secondary_scene
             objects[object_id]["morph_agreement"] = negotiated_morph_snapshot(object_id, scene, now)
     status = CONTROLLER.snapshot()["sequence"]
@@ -668,10 +673,11 @@ def snapshot():
 
 def negotiated_morph_snapshot(object_id, scene, now):
     """Read raw Maya weights at this exact time for all negotiated curve names."""
-    init = POSE_WIRE["init_" + object_id]
+    with POSE_LOCK:
+        init = POSE_WIRE["init_" + object_id]
+        ready = POSE_READY[object_id]
     if isinstance(init, bytes):
         init = json.loads(init)
-    ready = POSE_READY[object_id]
     manifest = init["curves"]
     if (init["workflow"] != "animation" or ready["revision"] != init["revision"]
             or tuple(manifest) != tuple(scene.snapshot().curve_names)):
@@ -684,7 +690,8 @@ def negotiated_morph_snapshot(object_id, scene, now):
     weights = {name: cmds.getAttr(plugs[name], time=now) for name in accepted}
     if any(not math.isfinite(weight) for weight in weights.values()):
         raise RuntimeError(f"Maya returned a nonfinite Morph weight for {object_id}")
-    return {"manifest": manifest, "accepted": accepted, "weights": weights}
+    return {"manifest": manifest, "accepted": accepted, "weights": weights,
+            "revision": init["revision"], "session": CONTROLLER._session_id_of(CONTROLLER._session)}
 
 
 def world_snapshot():
@@ -1255,7 +1262,7 @@ def start():
         open_scene()
         CALLBACKS = gui.CallbackCensus.install()
         install_session_census()
-        if FIXTURE.get("pose_evidence") is True:
+        if FIXTURE.get("pose_evidence") is True or FIXTURE.get("morph_evidence") is True:
             install_pose_wire_recorder()
         launch_panel()
         if FIXTURE.get("legacy_display"):
