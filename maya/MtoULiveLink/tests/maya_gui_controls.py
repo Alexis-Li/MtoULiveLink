@@ -43,6 +43,21 @@ def exercise_header(panel, capture=None):
     for widget in watched:
         widget.installEventFilter(watcher)
 
+    def check_readout(expected):
+        rate = control(panel, "beamRate")
+        # Deliver nested layout requests from the readout outwards before grabbing.
+        # A full event loop would let the live refresh timer replace the test state.
+        parent = rate.parentWidget()
+        while parent is not None:
+            QtCore.QCoreApplication.sendPostedEvents(parent, QtCore.QEvent.LayoutRequest)
+            if parent is panel:
+                break
+            parent = parent.parentWidget()
+        assert rate.isVisible() and rate.text() == expected, (rate.text(), expected)
+        needed = rate.fontMetrics().horizontalAdvance(expected)
+        available = rate.contentsRect().width()
+        assert available >= needed, (expected, available, needed)
+
     def check_mark(mark, letter, tip, colors):
         assert mark.isVisible() and mark.size() == QtCore.QSize(38, 38)
         assert mark.toolTip() == tip
@@ -60,18 +75,19 @@ def exercise_header(panel, capture=None):
     live = ("#3ddc97", "#3b3f44")
     owner = ("#3ddc97", "#3ddc97")
     states = {
-        "idle": ("idle", "realtime", "maya", "", dim, dim),
-        "realtime": ("connected", "realtime", "maya", "实时", live, dim),
-        "sequence": ("connected", "sequence", "maya", "Sequence 联动", owner, dim),
-        "cached": ("connected", "cached", "unreal", "缓存播放", dim, owner),
+        "idle": ("idle", "realtime", "maya", "", "—", dim, dim),
+        "realtime": ("connected", "realtime", "maya", "实时", "—", live, dim),
+        "sequence": ("connected", "sequence", "maya", "Sequence 联动", "Maya 控制时间", owner, dim),
+        "cached": ("connected", "cached", "unreal", "缓存播放", "UE 播放", dim, owner),
     }
     baseline = panel.controller.snapshot()
     saved = set()
     try:
         for name in ("idle", "realtime", "sequence", "realtime", "sequence",
                      "realtime", "cached", "realtime", "sequence"):
-            connection, mode, authority, title, maya, unreal = states[name]
+            connection, mode, authority, title, readout, maya, unreal = states[name]
             panel.render(dict(baseline, connection=connection, mode=mode, authority=authority))
+            check_readout(readout)
             assert not changed, ("mark style reset during " + name, changed)
             assert control(panel, "timeAuthority").text() == title
             check_mark(marks[0], "M", "Maya", maya)
