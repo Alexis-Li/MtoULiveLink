@@ -24,6 +24,11 @@ QLabel[tone="amber"] { color: #F2B84B; }
 QLabel[tone="coral"] { color: #FF8A7E; }
 QLabel[role="section"] { color: #9AA1A9; font-size: 11px; }
 QLabel[role="wordmark"] { color: #9AA1A9; font-size: 11px; font-weight: bold; }
+QLabel[role="host"] {
+    background: #26282B; border: 1px solid #3B3F44; border-radius: 10px;
+    font-size: 15px; font-weight: bold;
+}
+QLabel[role="host"][tone="owner"] { color: #3DDC97; border-color: #3DDC97; }
 QLabel[role="large"] { font-size: 16px; font-weight: bold; }
 QLabel[role="chip"] {
     border: 1px solid #3B3F44; border-radius: 8px; padding: 2px 7px;

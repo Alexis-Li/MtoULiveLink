@@ -130,6 +130,26 @@ def scroll_page():
     return scroll, layout
 
 
+class HostMark(QtWidgets.QStackedWidget):
+    """Switch fixed labels so a mode change never repolishes a Maya Qt 5 font."""
+
+    def __init__(self, letter, host):
+        super().__init__()
+        self.setFixedSize(38, 38)
+        self.setToolTip(host)
+        self.setAccessibleName(host)
+        self._idle = label(letter, role="host", tone="dim")
+        self._live = label(letter, role="host", tone="mint")
+        self._owner = label(letter, role="host", tone="owner")
+        for face in (self._idle, self._live, self._owner):
+            face.setAlignment(Qt.AlignCenter)
+            self.addWidget(face)
+
+    def set_state(self, active, outlined):
+        face = self._owner if outlined else self._live
+        self.setCurrentWidget(face if active else self._idle)
+
+
 class Segments(QtWidgets.QFrame):
     def __init__(self, choices, change, monospace=False):
         super().__init__()

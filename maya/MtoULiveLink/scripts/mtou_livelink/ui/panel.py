@@ -15,7 +15,7 @@ from ..qt_compat import QtCore, QtGui, QtWidgets
 from . import style
 from .details import DiagnosticWindow, metric_value
 from .widgets import (
-    CameraStrip, ElidedLabel, LinkBeam, PerformanceBar, Segments, WrappingNote, button, card,
+    CameraStrip, ElidedLabel, HostMark, LinkBeam, PerformanceBar, Segments, WrappingNote, button, card,
     label, named, numeric, refresh_style, row, scroll_page, section,
 )
 
@@ -86,11 +86,7 @@ class PanelWindow(QtWidgets.QDialog):
         content.addLayout(row(label("MTOU LIVE LINK", role="wordmark"), None,
                               self._connection_status, self._authority))
 
-        self._from, self._toward = label("M"), label("U")
-        for mark, tip in ((self._from, "Maya"), (self._toward, "Unreal")):
-            mark.setFixedSize(38, 38)
-            mark.setAlignment(Qt.AlignCenter)
-            mark.setToolTip(tip)
+        self._from, self._toward = HostMark("M", "Maya"), HostMark("U", "Unreal")
 
         self.beam = LinkBeam()
         self._beam_rate = numeric(label(name="beamRate"), 21)
@@ -393,15 +389,9 @@ class PanelWindow(QtWidgets.QDialog):
         self._authority.setText(time_mode if connection == "connected" else "")
         self._authority.setToolTip(state["status"])
         self.beam.set_state(connection, driving)
-        for mark, controlled in ((self._from, driving != CONTROL_UNREAL),
-                                 (self._toward, driving == CONTROL_UNREAL)):
-            active = controlled and connection == "connected"
-            color = style.MINT if active else style.DIM
-            outline = color if active and mode != REALTIME_MODE else style.BORDER
-            mark_style = "QLabel {{ color:{0}; background:{1}; border:1px solid {2}; "                 "border-radius:10px; font-size:15px; font-weight:bold; }}".format(
-                    color, style.BACKGROUND, outline)
-            if mark.styleSheet() != mark_style:
-                mark.setStyleSheet(mark_style)
+        connected = connection == "connected"
+        self._from.set_state(connected and driving != CONTROL_UNREAL, mode != REALTIME_MODE)
+        self._toward.set_state(connected and driving == CONTROL_UNREAL, mode != REALTIME_MODE)
         if mode == CACHED_MODE or mode == SEQUENCE_MODE:
             self._beam_rate.setText(text("ue_playback") if mode == CACHED_MODE else
                                     text("maya_controls_time"))
