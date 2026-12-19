@@ -38,6 +38,7 @@
 #include "Tracks/MovieSceneSpawnTrack.h"
 #include "Tracks/MovieSceneSubTrack.h"
 #include "Tracks/MovieSceneVisibilityTrack.h"
+#include "UObject/UnrealType.h"
 
 namespace MtoUSequence::Tests
 {
@@ -410,6 +411,9 @@ bool FReplacementTargets::RunTest(const FString&)
         }
         else if (TestNotNull(TEXT("named sequence character is alive"), Bound))
         {
+            const bool bAuthoredHidden = (Frame % 4) == 1;
+            TestEqual(TEXT("the authored visibility channel still controls the actor"), Bound->IsHidden(), bAuthoredHidden);
+            TestEqual(TEXT("editor visibility follows the same channel"), Bound->IsTemporarilyHiddenInEditor(), bAuthoredHidden);
             auto* Skin = Bound->FindComponentByClass<USkeletalMeshComponent>();
             TestTrue(TEXT("only the requested hierarchy instance is filtered"),
                 Skin && Hidden.Contains(Skin->GetPrimitiveSceneId()) == (Frame < 4));
@@ -571,6 +575,24 @@ bool FCameraUpdates::RunTest(const FString&)
     F.First->SetActorLocation(Before);
     GEditor->BroadcastEndObjectMovement(*F.First);
     TestEqual(TEXT("returning the camera restores content"), Digest(), Reference.ShotsDigest);
+
+    auto* Lens = F.First->GetCameraComponent();
+    const float PreviousFov = Lens->FieldOfView;
+    const auto EditLens = [Lens](float Fov)
+    {
+        FProperty* Property = UCameraComponent::StaticClass()->FindPropertyByName(
+            GET_MEMBER_NAME_CHECKED(UCameraComponent, FieldOfView));
+        Lens->PreEditChange(Property);
+        Lens->SetFieldOfView(Fov);
+        FPropertyChangedEvent Event(Property);
+        Lens->PostEditChangeProperty(Event);
+    };
+    EditLens(PreviousFov - 10.0f);
+    const FString EditedLens = Digest();
+    TestTrue(TEXT("editing the camera component changes the digest without moving the actor"),
+        !EditedLens.IsEmpty() && EditedLens != Reference.ShotsDigest);
+    EditLens(PreviousFov);
+    TestEqual(TEXT("restoring the lens clears the notification"), Digest(), Reference.ShotsDigest);
 
     Reference.SequencePath = Child->GetPathName();
     TestTrue(TEXT("unrelated imports show no notification"), Digest().IsEmpty());
