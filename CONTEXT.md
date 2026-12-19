@@ -99,7 +99,7 @@ _Avoid_: Source mesh, final mesh, binding mesh
 **Character composition**:
 The one character a Binding describes: its Primary Driver together with the
 enabled Additional Parts. Its meshes pose and display together under one
-Streaming session, with one pose per character in the Pose group.
+Streaming session, with one pose per character in each Pose sample.
 _Avoid_: Multi-character setup, mesh list, attachment list
 
 **Additional Part**:
@@ -286,7 +286,7 @@ display frame. Maya uses the same point on the master and active shot cameras
 to report the largest framing difference in output pixels.
 _Avoid_: Locator, tracking marker, anchor
 
-**Pose group**:
+**Pose sample**:
 One evaluated Maya sample with the actual source frame and scene rate, and
 the complete ordered world matrices and BlendShape values of each participating
 object. Real-time Preview carries the current set. Cached Playback records the
@@ -295,7 +295,7 @@ sample to the current run.
 _Avoid_: Frame bundle, batch, multi-frame
 
 **Displayed sample**:
-A complete Pose group whose bones and Morph weights have been checked on
+A complete Pose sample whose bones and Morph weights have been checked on
 every participating component in the same target-world update. This is the
 point at which Cached Playback can advance or the Level Sequence can follow.
 _Avoid_: Receipt, network acknowledgement

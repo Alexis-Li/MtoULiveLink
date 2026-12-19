@@ -807,7 +807,7 @@ EMtoUPoseApplyResult FMtoUPoseDisplay::TryApply(const FMtoUDisplayGroup& Group,
     }
     if (Poses.Num() != Targets.Num())
     {
-        OutReason = TEXT("A pose group did not prepare every display.");
+        OutReason = TEXT("The pose sample did not prepare every display.");
         return EMtoUPoseApplyResult::Rejected;
     }
 
