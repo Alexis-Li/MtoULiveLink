@@ -909,8 +909,9 @@ class StreamingSessionTests(unittest.TestCase):
         self.assertEqual(2, scene.sample_world.call_count)
         self.assertEqual(2, len(FakeWorker.instance.submitted))
 
-    def test_time_changed_event_streams_without_idle_timer_and_caps_burst(self):
-        time_callbacks = []
+    def test_scrub_only_sends_evaluated_poses_without_idle_and_caps_bursts(self):
+        early_callbacks = []
+        evaluated_callbacks = []
         timer_callbacks = []
         worker = mock.Mock(session_id=71, space_revision=1)
         worker.status.return_value = (
@@ -925,8 +926,11 @@ class StreamingSessionTests(unittest.TestCase):
             }),
             "MEventMessage": type("FakeEventMessage", (), {
                 "addEventCallback": staticmethod(
-                    lambda event, callback: time_callbacks.append(
-                        (event, callback)) or 30),
+                    lambda event, callback: early_callbacks.append(callback) or 29),
+            }),
+            "MDGMessage": type("FakeDGMessage", (), {
+                "addForceUpdateCallback": staticmethod(
+                    lambda callback: evaluated_callbacks.append(callback) or 30),
             }),
             "MTimerMessage": type("FakeTimerMessage", (), {
                 "addTimerCallback": staticmethod(
@@ -948,11 +952,14 @@ class StreamingSessionTests(unittest.TestCase):
                  time, "time",
                  side_effect=[100.0, 100.001, 100.01, 100.05]):
             session = mtou_session.StreamingSession.start(scene, 30.0, None)
-            self.assertEqual(1, len(time_callbacks))
-            if time_callbacks:
-                self.assertEqual("timeChanged", time_callbacks[0][0])
-                for unused in range(4):
-                    time_callbacks[0][1](None)
+            # The clock and directly keyed expressions are already current
+            # when timeChanged fires. Constrained joints can still be stale.
+            for early in early_callbacks:
+                early(None)
+            worker.submit.assert_not_called()
+            self.assertEqual(1, len(evaluated_callbacks))
+            for unused in range(4):
+                evaluated_callbacks[0](None, None)
             session.stop()
 
         self.assertEqual(2, scene.sample_world.call_count)
