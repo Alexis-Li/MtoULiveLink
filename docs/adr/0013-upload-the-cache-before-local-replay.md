@@ -54,9 +54,9 @@ rather than counted as lateness. Complete upload, bounded resources,
 stale-command isolation, and no silent frame dropping during sequential
 playback remain required.
 
-This clock ownership is scoped to Cached Playback. Camera linkage is a separate
-mode with its own time authority, and entering it requires the cache to be
-cleared first; mutually exclusive time control is decided in
+Unreal drives time only for Cached Playback. Maya can start Sequence follow
+after Unreal confirms the clear. The two operations share an exclusive
+time-control lease as described in
 [ADR 0014](0014-one-time-authority-and-staged-pose-groups.md).
 
 The protocol binds `init`, each upload, each UE play attempt, each

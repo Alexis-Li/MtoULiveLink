@@ -416,8 +416,10 @@ The removal is a set transition inside one connection, in any mode:
    poses of set N once it sends `remove_object`. Unreal cancels pending
    old-set poses and keeps the primary on its last complete display. After
    the transition, incoming packets follow [Validation order](#validation-order).
-2. Unreal stops driving the removed object's displays and releases its
-   replacement filter if active.
+2. Unreal stops driving the removed object's displays. If Sequence follow
+   is active or starting, Unreal ends it, releases the preview's filters
+   and camera lock, and reports the new mode revision. The primary stays
+   connected in ordinary Real-time Preview.
 3. Unreal raises its set revision to N + 1 and answers `object_removed` N + 1.
    When the Unreal user removed the object, the same `object_removed` is
    unsolicited and Maya adopts it.

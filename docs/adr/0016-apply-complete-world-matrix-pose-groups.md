@@ -3,19 +3,19 @@
 Large characters spent Maya's preview time on repeated host reads, pose
 conversion and encoding. In Unreal, publishing several Live Link updates
 gave each display component its own evaluation boundary. Real-time preview,
-Cached Playback and camera linkage need the same definition of a complete pose.
+Cached Playback and Sequence follow need the same definition of a complete pose.
 
 ## Decision
 
 Maya reads the full hierarchy and BlendShapes on its main thread using the
 native sampler. It freezes the actual scene frame and rate with the ordered
 world matrices and curve values. The sender works with this immutable sample.
-Real-time duplicate detection compares pose content, so moving the playhead
-across a held pose does not produce another update.
+Ordinary realtime duplicate detection compares pose content. Sequence follow
+also compares the frame and rate so the camera can move across a held pose.
 
 Use the [binary pose contract](../../protocol/README.md#binary-pose-packets)
-for all three modes, with the camera and target identity in the linkage
-group. Control messages and negotiation use JSON. Both sides require the
+for realtime and cache samples. Sequence follow adds the current mode revision
+to the realtime sample. Control messages and negotiation use JSON. Both sides require the
 pose contract during the greeting before target discovery, init or scene
 takeover. The offline shot package has its own
 [file contract](../../protocol/README.md#shot-package-file-contract).
@@ -43,11 +43,11 @@ object set, space or time authority cannot apply its pending group.
 
 Cached Playback keeps bounded, validated binary records and decodes the
 current frame for display. The playback position advances after confirmed display.
-Linkage advances its applied target on the same evidence and keeps the
-Level Sequence's time authority. Ending preview restores the prior
-animation writers, pose and Morph state, and update settings for the
-affected components. Cache and linkage release their own time control
-and linkage restores its temporary camera and Sequencer resources.
+Sequence follow evaluates the root sequence at the displayed sample's time
+in the same editor update. Stopping follow releases its view filter and
+camera lock while realtime display continues. Ending the connection restores
+the Binding components' prior animation writers, poses, Morph weights and
+update settings.
 
 ## Consequences
 
@@ -65,4 +65,4 @@ describe the SDK and tools used to produce the package.
 [ADR 0012](0012-preserve-the-complete-skeleton-for-every-garment.md) governs
 required bones and projection, [ADR 0013](0013-upload-the-cache-before-local-replay.md)
 governs local replay, and [ADR 0014](0014-one-time-authority-and-staged-pose-groups.md)
-governs the exclusive time authority and linkage targets.
+governs time control and Sequence follow.

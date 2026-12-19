@@ -52,7 +52,7 @@ The placement rule the primary Binding Actor selects for the connected object se
 Level World displays each object at its evaluated Maya world root. Binding Origin
 uses the historical reference-pose offset and the placement of each Binding Actor.
 The level saves the Actor’s choice. One streaming session uses one agreed rule,
-including realtime preview, Cached Playback and the poses returned during linkage.
+including Real-time Preview, Sequence follow and Cached Playback.
 _Avoid_: Camera space, asset import space, retargeting mode
 
 **Connection negotiation**:
@@ -236,39 +236,37 @@ _Avoid_: Protocol fixtures, golden files
 One input and its expected protocol outcome, including successful messages and rejected messages with their stable category and connection-closing semantics.
 _Avoid_: Test vector, sample payload
 
-**Preview linkage**:
-The third time-control state, beside realtime preview and Cached Playback, in
-which Unreal owns the Level Sequence time and the evaluated camera and Maya
-follows: Maya sets its time, applies the camera, samples the complete object set
-and answers with one pose group per target. It is not a fourth preview workflow
-and it does not replace the realtime pose stream.
+**Sequence follow**:
+The optional Real-time Preview behavior in which Unreal evaluates the open
+root Level Sequence at each displayed Maya sample's frame, using its camera
+cuts. Playback and scrubbing originate in Maya. The two hosts must agree on
+the display rate. The Maya scene's cameras and viewports stay under user control.
 _Avoid_: Camera mode, Sequencer streaming, timeline sync
 
+**Replacement target**:
+The original character a Binding Actor stands in for during Sequence follow.
+It is identified by a sequence instance and binding, or by a live level Actor.
+The editor excludes that character from the level view during preview.
+_Avoid_: Replacement mesh, muted track
+
 **Time control authority**:
-The one host that currently drives time. Realtime preview and Cached Playback
-name Maya and the Unreal cache clock; linkage names Unreal. The authority is
-stated by both adapters and refuses work that contradicts it.
-_Avoid_: Time owner, clock owner, master
+The host that drives time. Maya drives Real-time Preview including Sequence
+follow. The Unreal cache clock drives Cached Playback.
+_Avoid_: Time owner, master
 
 **Time-control lease**:
-On the Maya side, the claim Cached Playback or linkage holds on one connection's
-time control. While it is held, live sampling pauses, delivery is ordered and
-the results of that state reach the holder; only the holder's release returns
-to realtime. Linkage is refused while the cache holds the connection, which
-lasts until Unreal confirms the clear that released the cache's lease.
+The exclusive claim on a Maya connection that prevents Cached Playback and
+Sequence follow from starting together. Sequence follow keeps realtime
+sampling active. Cached Playback pauses it and retains the claim until Unreal
+confirms the clear.
 _Avoid_: Mode flag, pause token
 
-**Camera/time target**:
-One evaluated request from Unreal: the sequence time, the cut, the evaluated
-camera and the output gate, identified by an evaluation identity that changes
-with time, cut or camera content. Heartbeats repeat an unchanged target.
-_Avoid_: Camera frame, sync packet, keyframe
-
 **Shot package**:
-A versioned directory containing one Unreal Level Sequence's evaluated cameras
-at every root display frame and an optional scene FBX. The frame numbers carry
-directly into Maya, and camera positions use the Unreal level's world space.
-_Avoid_: Scene reference, camera FBX, linkage cache
+A versioned description of a Level Sequence's evaluated cameras at every
+root display frame. A directory can also include scene FBX. A connected
+camera update sends only the camera manifest. Frame numbers carry directly
+into Maya, and camera positions use the Unreal level's world space.
+_Avoid_: Scene reference, camera FBX
 
 **Shot identity**:
 The stable combination of the full nested sequence instance path, camera cut
@@ -280,7 +278,7 @@ _Avoid_: Camera name, shot label, content fingerprint
 **Master camera**:
 The Maya camera that follows the active shot on every display frame of a shot
 package. At cut boundaries its keyed transform and framing jump together.
-_Avoid_: Linkage camera, combined shot
+_Avoid_: Combined shot
 
 **Checkpoint**:
 A world-space point paired with its location on Unreal's output canvas at one
@@ -292,18 +290,12 @@ _Avoid_: Locator, tracking marker, anchor
 One evaluated Maya sample with the actual source frame and scene rate, and
 the complete ordered world matrices and BlendShape values of each participating
 object. Real-time Preview carries the current set. Cached Playback records the
-primary character. Preview linkage carries the current set and the camera
-and target identity in the same group.
+primary character. During Sequence follow a mode revision ties the realtime
+sample to the current run.
 _Avoid_: Frame bundle, batch, multi-frame
 
-**Applied evidence**:
-Confirmation from the displayed bones and Morph weights of every participating
-component in one update of the target Unreal world. This records a complete
-Pose group on the game thread and advances playback or linkage when active.
-_Avoid_: Acknowledgement, receipt, publish confirmation
-
-**Convergence**:
-The state in which nothing is in flight, no newer target waits, and the last
-group was applied. Lagging but complete groups are shown as lagging and are not
-convergence.
-_Avoid_: Sync, lock, in-step
+**Displayed sample**:
+A complete Pose group whose bones and Morph weights have been checked on
+every participating component in the same target-world update. This is the
+point at which Cached Playback can advance or the Level Sequence can follow.
+_Avoid_: Receipt, network acknowledgement

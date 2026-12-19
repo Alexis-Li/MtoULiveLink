@@ -25,8 +25,8 @@ directory named by a Maya GUI fixture.
 - Apply the [Real-time Preview performance](#real-time-preview-performance)
   gate from #45 on the C04 reference setup. Check both Maya sends and Unreal
   pose applications during motion and after the pose settles.
-- The Maya GUI tests (`MtoUOptIn.Editor.Linkage.ProductionSequence`,
-  `MtoUOptIn.Editor.Linkage.WorldAlignment`, `MtoUOptIn.Editor.Workflow.GuiRegression`) fail on any unexpected Maya
+- The Maya GUI tests (`MtoUOptIn.Editor.Sequence.ProductionSequence`,
+  `MtoUOptIn.Editor.Sequence.WorldAlignment`, `MtoUOptIn.Editor.Workflow.GuiRegression`) fail on any unexpected Maya
   dialog; add a new expected dialog to the stage's list rather than skipping it.
 - Give Maya GUI tests `maya.app_dir_template` (never a reused `maya.app_dir`)
   and compare throughput only between runs with the same `pluginPrefs.mel`
@@ -37,7 +37,7 @@ directory named by a Maya GUI fixture.
   it never takes 54321; the Maya GUI tests forward it to Maya, and any
   other Maya gets the same port via `MTOU_LIVELINK_PORT`.
 - After a failure, rerun only the failing Unreal test (for example
-  `Automation RunTests MtoULiveLink.Linkage.Session`) or Python module, then
+  `Automation RunTests MtoULiveLink.Sequence.ObjectSet`) or Python module, then
   rerun each affected default suite once the change stabilizes.
 - Inspect new Unreal warnings; declare intentional test warnings with
   `AddExpectedMessagePlain` so only unexpected warnings appear in the report.
@@ -57,12 +57,12 @@ or a long measurement. (Before 2026-10-19 they used the `MtoULiveLink.` prefix, 
 | --- | --- |
 | `MtoUOptIn.Actor.CharacterPartsAsset`, `.LoadedCharacterParts`, `.LoadedCharacterPartTransactions` | Split-character composition of a production Binding, and part transactions in a saved, loaded map |
 | `MtoUOptIn.Editor.Actor.LegacyBlueprintPlacement` | [Absolute placement on an upgraded Binding Blueprint](#legacyblueprintplacement) |
-| `MtoUOptIn.Source.MayaCacheReconnect`, `.MayaInteractivePlayback`, `.MayaCharacterPartsHost`, `.MayaLinkageHost` | Cross-host acceptance of cache, playback, character parts and linkage |
+| `MtoUOptIn.Source.MayaCacheReconnect`, `.MayaInteractivePlayback`, `.MayaCharacterPartsHost`, `.MayaSequenceHost` | Cross-host acceptance of cache, playback, character parts and Sequence follow |
 | `MtoUOptIn.Editor.Preview.MayaRefreshPeer`, `.CharacterAcceptance` | Real Maya Preview refresh and complete-character acceptance |
-| `MtoUOptIn.Editor.Linkage.ProductionSequence` | [Linkage in a production Level Sequence copy](#productionsequence) or [Real-time Preview performance](#real-time-preview-performance) through a real Maya GUI |
+| `MtoUOptIn.Editor.Sequence.ProductionSequence` | [Maya-driven production sequence](#productionsequence) or [Real-time Preview performance](#real-time-preview-performance) through a real Maya GUI |
 | `MtoUOptIn.Editor.ShotExport.WindowEntries` | [Both Level Sequence camera export buttons](#shotexportwindowentries) in a rendering editor |
 | `MtoUOptIn.Editor.ShotPackage.RoundTrip` | [Offline camera and scene round trip through Maya 2024](#shotpackageroundtrip) |
-| `MtoUOptIn.Editor.Linkage.WorldAlignment` | [Native Sequencer and live Maya world alignment](#worldalignment) with original character tracks |
+| `MtoUOptIn.Editor.Sequence.WorldAlignment` | [Native Sequencer and live Maya world alignment](#worldalignment) with original character tracks |
 | `MtoUOptIn.Editor.Workflow.GuiRegression` | Real-time, cached playback, Model/Refresh/garment comparison and Animation after Model through the same Maya GUI driver; start the editor on `/Engine/Maps/Entry` |
 | `MtoUOptIn.Editor.Preview.RefreshBenchmark` | Preview refresh performance changes; `-MtoUBenchmarkCase=<case>` measures one case in a fresh process |
 
@@ -155,48 +155,88 @@ thumbnails focus on the selected geometry with simplified shading. Inspect
 picture placement and silhouettes within the frame. Keep this evidence local.
 ### ProductionSequence
 
-`MtoUOptIn.Editor.Linkage.ProductionSequence` drives a production Level
-Sequence copy through a real Maya GUI (`maya_gui_linkage_driver.py`) and
-checks writer takeover, anchor world/screen position, bone-rotation and Morph
-oracles, playback under lag and every exit.
+`MtoUOptIn.Editor.Sequence.ProductionSequence` uses a real Maya 2024 window
+and an open Level Sequence in a disposable copy of the production project.
+Copy [production-sequence.json](acceptance-fixtures/production-sequence.json).
+Point `maya.driver` to `maya_gui_driver.py`, `maya.scripts` to the extracted
+package, and `evidence` to a fresh directory. Start on the fixture's own level.
+Use `main_sequence` for the root, `shot_sequence` for the sequence that binds
+the original, and `target_binding` for its unambiguous name or GUID. The test
+places transient Binding Actors in the level and uses the replacement selector.
+Keep the original tracks, visibility and assets intact.
 
-- **Oracle frames**: must show different keyed poses (Maya times not a whole
-  multiple of `2 * maya.key_step` apart; default `key_step` 42 suits
-  300/900/1500). Scenes with their own animation may omit `keyed_joints`, use
-  `maya.morph_namespace`, and pick oracle frames/bones skinned by target meshes.
-- **Two-object set (`secondary`)**: accepts two objects and verifies shared
-  anchor and both oracles, set refusals, injections (incomplete group, delayed
-  object and post-staging display failure via automation apply probe — every
-  frame must show the last confirmed group), removal from either host
-  (`remove_secondary`, `ue_remove_secondary`, `destroy_secondary`),
-  `composition_swaps` ending the set, and `arms` (cuts a synthetic arms target
-  from `arms.chains` after `realtime`, renegotiates only arm bones/Morphs and
-  excludes `arms.unstreamed`).
-- **Sustained load (`sustained{seconds, delays_ms[]}`)**: measures INT-10
-  after the first scenario by holding published groups for each delay over
-  `seconds`, then checking pause/jump convergence within 2 s; writes
-  `sustained-<delay>ms.json`.
-- **Lifecycle (`lifecycle{cycles}`, `lifecycle_check`)**: counts OpenMaya
-  callbacks, scriptJobs, threads, sockets, MtoU nodes and windows across
-  connect/linkage/结束预览/disconnect cycles, panel reopen, scene replacement,
-  mid-linkage panel close/scene replace (verifying writer handback and Maya
-  time/range/gate/camera/undo restore) and an undeletable tool camera. Put
-  `close_world` last so its final census compares against the disconnected one.
-- **Time control (`time_control{cache_range, live_frames?, paths?}`)**: single
-  object. Clicks: `maya_enter`, `ue_enter`, `leave_realtime`, `leave_end`,
-  `cached` (缓存播放 + 捕获并上传 `cache_range`), `realtime`. Default paths run
-  D-1, D-2 and all mode controls while 返回实时 keeps takeover. Each step checks
-  control offer/withhold against [Mode transitions](../protocol/README.md#mode-transitions),
-  clicks (or sends a stale `ue_enter` expecting `CACHE_NOT_CLEARED` /
-  `MODE_CONFLICT` without borrowing writers), verifies host state and checks
-  live poses against `live_frames` (default `oracle_frames`, exceeding
-  `world_tolerance_cm`), linkage convergence or Ready cache. `cache_range` needs
-  two increasing frames, `live_frames` at least two distinct frames, and every
-  path ends in real time without takeover.
+```powershell
+& '<UE5.7>/Engine/Binaries/Win64/UnrealEditor-Cmd.exe' '<Project.uproject>' '<Level>' `
+  '-ExecCmds=Automation RunTests MtoUOptIn.Editor.Sequence.ProductionSequence; Quit' `
+  '-MtoUSequenceProductionFixture=<local.json>' '-MtoULiveLinkPort=<test-port>' `
+  -unattended -RenderOffscreen -nopause -nosplash -nocef '-ReportExportPath=<scratch>/report'
+```
+
+Run the applicable `scenarios`. Use a separate copy of the fixture for
+camera edits and for the standalone measurements below.
+
+- `sequence` compares the actual display against Maya at `oracle_frames`.
+  Choose distinct animated poses, joints skinned by the target meshes and
+  the correct `morph_namespace`. For added keys, avoid a whole multiple of
+  `2 * maya.key_step` between frames. With `secondary`, set both Maya roots,
+  both mesh specifications and two different original bindings. Both objects
+  must share a displayed sample. `set_refusals`, `arms`, `remove_secondary`,
+  `ue_remove_secondary` and `destroy_secondary` exercise pairing, the arm-only
+  target, removal from each host and deletion. The arms fixture specifies
+  `arms.chains` and `arms.unstreamed`.
+- `camera` requests the current root's cameras through the Maya button.
+  Set `camera_frames` to include the frames before and after cuts and a return
+  jump. Set `minimum_cameras` to the distinct cameras expected, at least two
+  for the nested multi-camera case. Compare the locked cut to Maya's imported
+  master within two output pixels. `-MtoUSequencePictures` also saves viewport
+  images. Inspect the native and replacement views on the same production
+  assets. `camera_edit` additionally changes a camera key in memory on the
+  disposable copy, requests an in-place update, restores the key and updates
+  again. Never save the map or sequence.
+- `playback` runs Maya playback for `play_seconds`. `conflict` exercises both
+  Unreal scrubbing and playback, verifies the reason on both sides and starts
+  again. The single-character `time_control` scenario uploads the inclusive
+  `time_control.cache_range`, checks the refusal to follow during cache use,
+  clears it and follows again.
+- `disconnect`, `close_sequencer`, `switch_sequence`, `destroy_target` and
+  `close_world` exercise release. Supply `switch_sequence` with another
+  original sequence. `lifecycle` checks callbacks, script jobs, threads,
+  sockets, nodes and windows across `lifecycle.cycles` connections plus
+  closing the panel and changing Maya scenes during follow. Add
+  `lifecycle_check` after the Unreal exits to repeat the census. Keep
+  `close_world` last. For composition changes see the reconnection checks below.
+
+For the ordinary editor check use a fresh fixture with `playback` and
+`disconnect`. Run in a dedicated process with Maya in front, the visible
+Unreal level viewport behind it and background throttling enabled. The
+explicit command runs the same steps on ordinary editor frames and exits.
+
+```powershell
+& '<UE5.7>/Engine/Binaries/Win64/UnrealEditor.exe' '<Project.uproject>' '<Level>' `
+  -windowed -nop4 -nosplash -NoSaveConfig -NoAutoSave -MtoUSequenceOrdinary `
+  '-MtoUSequenceProductionFixture=<local.json>' '-MtoULiveLinkPort=<test-port>' `
+  '-ExecCmds=MtoU.RunOrdinarySequence' '-AbsLog=<scratch>/ordinary.log'
+```
+
+Check `progress.log`, `maya-result.json`, `ue-run.json` and the editor log.
+Verify that the volume of displayed samples is nonzero, Maya and root frames
+match, the correct cut is locked, only selected originals are excluded, and
+scene state, package dirty flags and camera locks recover. The ordinary run
+requires `unattended` and `automation` both false and multiple distinct
+background playback frames. Report any original content errors separately.
+
+The smaller `MtoUOptIn.Source.MayaSequenceHost` test requires
+`-MtoUMayapy=<Maya2024>/bin/mayapy.exe`,
+`-MtoUMayaSequencePeer=<checkout>/maya/MtoULiveLink/tests/maya_sequence_peer.py`,
+`-MtoUSequenceFixture=<local.json>` and `-MtoUEvidence=<scratch>/sequence-peer`.
+Set `MTOU_MAYA_SCRIPTS` as described below. Use
+`{"fps":30,"frames":[1,5,5.5,24,3],"timeout_seconds":120}` to check matching
+frame numbers and displayed root movement through a live connection.
+See `sequence-host-report.json` for the samples and revisions.
 
 ### WorldAlignment
 
-Run this separately from the legacy ProductionSequence takeover test. It reads
+This check reads
 the original bound character from a native Level Sequence player before placing
 or connecting a transient MtoU Binding Actor. It loads the project's original
 character tracks and their real objects without editing or rebinding them. Work in
@@ -221,7 +261,7 @@ PowerShell from the repository root:
 
 ```powershell
 & '<UE5.7>/Engine/Binaries/Win64/UnrealEditor-Cmd.exe' '<Project.uproject>' /Engine/Maps/Entry `
-  '-ExecCmds=Automation RunTests MtoUOptIn.Editor.Linkage.WorldAlignment; Quit' `
+  '-ExecCmds=Automation RunTests MtoUOptIn.Editor.Sequence.WorldAlignment; Quit' `
   '-MtoUWorldAlignmentFixture=<local-world-alignment.json>' '-MtoULiveLinkPort=<test-port>' `
   -unattended -nopause -nosplash -RenderOffscreen '-ReportExportPath=<scratch>/world-alignment-report'
 ```
@@ -270,7 +310,7 @@ keeps the full skeleton, both transform spaces, actual Morph weights and the
 bones required at each LOD.
 
 ProductionSequence offers `pose_reference_realtime` and
-`pose_reference_linkage` over `oracle_frames`. Include adjacent repeated
+`pose_reference_sequence` over `oracle_frames`. Include adjacent repeated
 frames and a return to an earlier frame. The Maya test driver waits for each
 stopped time change to finish evaluating before invoking the ordinary sampler.
 Each real-time sample records the
@@ -278,10 +318,9 @@ completed Maya send, Unreal's matching applied generation across all
 components, and the readback time. A repeated pose identifies the prior sample
 whose display it reuses. Set `pose_realtime_test_delay` in seconds to delay the
 second sample's send when checking the measurement. For an additional LOD
-run, set the zero-based `pose_force_lod`. In the copied sequence, the original
-animation clips may take control of the temporary Binding Actor. The test
-checks that those clips update the displayed bones, reads the first oracle
-frame before Maya connects and reads it again after Preview ends.
+run, set the zero-based `pose_force_lod`. The sequence case checks the complete
+displayed group against the matching Maya frame while the native cut is locked.
+Real-time and cache references retain the original Binding Origin placement.
 The standalone `pose_reference_cache` scenario
 uses the same production Binding and Maya capture panel on an empty level.
 Specify the inclusive integer `pose_cache_range` and keep the saved Maya
@@ -343,8 +382,8 @@ use a fresh editor on a dedicated port, a new `evidence` directory and a
 
 ```powershell
 & '<UE>/Engine/Binaries/Win64/UnrealEditor-Cmd.exe' '<Project.uproject>' `
-  '-ExecCmds=Automation RunTests MtoUOptIn.Editor.Linkage.ProductionSequence; Quit' `
-  '-TestExit=Automation Test Queue Empty' '-MtoULinkageProductionFixture=<fixtures>/production-sequence.json' `
+  '-ExecCmds=Automation RunTests MtoUOptIn.Editor.Sequence.ProductionSequence; Quit' `
+  '-TestExit=Automation Test Queue Empty' '-MtoUSequenceProductionFixture=<fixtures>/production-sequence.json' `
   -MtoURealtimePerformance -MtoURealtimePerformanceSeconds=10 '-MtoULiveLinkPort=<dedicated-test-port>' `
   -unattended -nopause -nosplash -NoSound -nocef -NullRHI '-ReportExportPath=<scratch>/report'
 ```
@@ -435,13 +474,11 @@ Driver follower and the enabled parts. The Details menu is also used to switch
 while a cache is Ready, then Undo and Redo. The run records both session IDs,
 cleared cache state and whether the generated asset was retained.
 
-For the same menu during a legacy camera linkage takeover, use a local two-object
-ProductionSequence fixture with `scenarios` set to `["character_space_switch"]`
-and set `details_widths` (for example `[500]`). The run renders the primary and
-secondary Details, checks that the secondary follows the primary, then selects
-level world in the primary's menu while linkage is held. It verifies that the
-old session restores the sequence writers and that a new real-time session
-displays the new setting.
+To change character space during Sequence follow, run ProductionSequence
+with a two-object fixture, `scenarios` set to `["character_space_switch"]`
+and `details_widths` set to `[500]`. Check that the secondary follows the
+primary's choice from Binding Origin to Level World, the view is released
+and both objects display in one new realtime session.
 
 ### Rendering and expected dialogs
 
@@ -464,8 +501,8 @@ two distinct oracle poses on actual display components. Explicit Refresh still
 ends streaming and requires manual Connect.
 
 Cover root-only characters, visibility/LOD/override edits, visible
-Template/Reference meshes, same-subject input changes during linkage (old
-linkage ends and resources restore before a new realtime session) and subject
+Template/Reference meshes, same-subject input changes during Sequence follow (old
+follow stops and the preview releases resources before a new realtime session) and subject
 replacement/failure (no extra connect attempts until explicit Connect).
 
 - **GuiRegression**: run with
@@ -479,10 +516,10 @@ replacement/failure (no extra connect attempts until explicit Connect).
   The test also clears `part_name`'s mesh in an unsaved transaction and
   verifies `INVALID_BINDING` on both hosts before undoing.
 - **ProductionSequence**: add `composition_reconnect` to `scenarios` in a
-  two-object fixture to apply `composition_swaps[0]` during linkage (leaving
-  and revisiting the Connection page), verifying writer/camera/time restore and
+  two-object fixture to apply `composition_swaps[0]` during Sequence follow (leaving
+  and revisiting the Connection page), verifying view release, unchanged Maya state and
   new realtime negotiation; `destroy_target` and `close_world` cover subject
-  exits during linkage.
+  exits during Sequence follow.
 - **Editor exit and relaunch**: keeps the original Maya open across both Editor
   processes and verifies stop reason and unchanged Maya attempt count. Set
   `maya.scripts` in the fixture to the extracted Maya package's `scripts`
@@ -544,7 +581,7 @@ python maya/MtoULiveLink/tests/maya_gui_window_check.py --maya <Maya2024>/bin/ma
 ```
 
 `panel_visuals` captures all five views at default size against a local peer
-(connection, BlendShape difference, linkage, long error, elided names/tooltips,
+(connection, BlendShape difference, Sequence follow, long error, elided names/tooltips,
 disabled system animation beam, scrolling/copying and before/after diagnostics
 comparison). Inspect all five PNGs at the default panel size for layout,
 typography, color, buttons and visible text. `scene_settings` runs two Maya processes on one isolated
