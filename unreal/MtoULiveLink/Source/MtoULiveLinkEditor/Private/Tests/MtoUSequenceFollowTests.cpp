@@ -197,11 +197,12 @@ struct FFixture
     }
 
     /** Run only the newly registered world extension, with the engine's actual view object. */
-    enum class EView { Level, Capture, Thumbnail };
+    enum class EView { Level, OtherLevel, Capture, Thumbnail };
     TSet<FPrimitiveComponentId> Exclusions(const TArray<FSceneViewExtensionRef>& Baseline, EView Kind = EView::Level)
     {
-        FSceneViewport LevelTarget(Viewport.Get(), nullptr);
-        TGuardValue<FViewport*> ActiveTarget(Viewport->Viewport, &LevelTarget);
+        auto* Client = Kind == EView::OtherLevel ? OtherViewport.Get() : Viewport.Get();
+        FSceneViewport LevelTarget(Client, nullptr);
+        TGuardValue<FViewport*> ActiveTarget(Client->Viewport, &LevelTarget);
         struct FThumbnailTarget final : FRenderTarget
         {
             FIntPoint GetSizeXY() const override { return FIntPoint(128, 128); }
@@ -349,6 +350,11 @@ bool FViewportTakeover::RunTest(const FString&)
     auto* Manual = F.World->SpawnActor<ACameraActor>();
     F.AddMotion(*F.Root, F.Bind(*F.Root, *Manual));
     F.Open();
+    auto* Original = F.World->SpawnActor<ASkeletalMeshActor>();
+    const auto CharacterId = Original->GetSkeletalMeshComponent()->GetPrimitiveSceneId();
+    const auto OriginalExtensions = GEngine->ViewExtensions->GatherActiveExtensions(FSceneViewExtensionContext(F.World->Scene));
+    TestTrue(TEXT("choose one character for both views"),
+        F.Targets.Set(*F.Primary, F.Sequencer.Get(), FTarget::ForLevel(*Original), F.Error));
     F.OtherViewport->SetActorLock(F.First);
     F.OtherViewport->bLockedCameraView = true;
     if (!TestTrue(TEXT("start following camera B in both viewports"), F.Begin() && F.Follow(3.0)))
@@ -361,6 +367,10 @@ bool FViewportTakeover::RunTest(const FString&)
         TestTrue(TEXT("the cut temporarily replaces the manual lock"),
             Client->GetCinematicActorLock().GetLockedActor() == F.Second && !Client->GetActorLock().HasValidLockedActor());
     }
+
+    TestTrue(TEXT("both registered level viewports exclude the selected character"),
+        F.Exclusions(OriginalExtensions).Contains(CharacterId)
+        && F.Exclusions(OriginalExtensions, FFixture::EView::OtherLevel).Contains(CharacterId));
 
     // LockCameraBinding on a transform track changes the global cut preference but
     // releases the cinematic lock on the active viewport only, without seeking.
