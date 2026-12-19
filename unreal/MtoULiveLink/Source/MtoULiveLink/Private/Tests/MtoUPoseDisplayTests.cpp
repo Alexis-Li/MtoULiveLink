@@ -566,11 +566,13 @@ struct FDisplayRun
             Test.TestTrue(TEXT("ending preview restores the original garment's editor tick"),
                 Main->ShouldTickIfViewportsOnly());
             TickNativeComparison(13.0);
+            // Drive is called by this display's world tick. Reconnect now, but
+            // leave native animation in control until the next sample.
+            Test.TestTrue(TEXT("Model can reconnect after preview ended"),
+                Display.Begin(World, 15, ++Epoch, EMtoUCharacterSpace::BindingOrigin, Targets));
             break;
         case 26:
             TickNativeComparison(17.0);
-            Test.TestTrue(TEXT("Model can reconnect after preview ended"),
-                Display.Begin(World, 15, ++Epoch, EMtoUCharacterSpace::BindingOrigin, Targets));
             Submit(2, 7);
             break;
         case 27:
