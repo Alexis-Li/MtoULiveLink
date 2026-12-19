@@ -259,6 +259,15 @@ void MtoUNotifyEditorWorldCleanup(UWorld* World, bool bSessionEnded, bool bClean
             MtoURequestStreamingSessionEnd(**It, EMtoUSessionEndReason::SubjectChanged);
         }
     }
+
+    // The editor collects the old world before the next source update.
+    // Return its animation instances now, even if the worker has already
+    // disconnected and the game thread has yet to drain that notification.
+    if (const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveSource().Pin();
+        Source && Source->PoseDisplay.GetTickableGameObjectWorld() == World)
+    {
+        Source->PoseDisplay.End();
+    }
 }
 
 FMtoULiveLinkSource::FMtoULiveLinkSource(uint16 InPort)
