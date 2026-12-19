@@ -49,7 +49,7 @@ struct FFixture
     UWorld* World = UWorld::CreateWorld(EWorldType::EditorPreview, false);
     UPackage* Package = CreatePackage(*FString::Printf(TEXT("/Temp/MtoUSequence/%s"),
         *FGuid::NewGuid().ToString(EGuidFormats::Digits)));
-    TUniquePtr<FLevelEditorViewportClient> Viewport;
+    TUniquePtr<FLevelEditorViewportClient> Viewport, OtherViewport;
     ULevelSequence* Root = nullptr;
     TSharedPtr<ISequencer> Sequencer;
     ACameraActor* First = nullptr;
@@ -67,16 +67,25 @@ struct FFixture
         Preview.End();
     }};
 
-    FFixture()
+    explicit FFixture(bool bTwoViewports = false)
     {
         GEngine->CreateNewWorldContext(EWorldType::EditorPreview).SetCurrentWorld(World);
-        // A real editor viewport client in an isolated world, without a window or GPU.
-        Viewport = MakeUnique<FLevelEditorViewportClient>(nullptr);
-        Viewport->RemoveReferenceToWorldContext(GEditor->GetEditorWorldContext());
-        Viewport->SetReferenceToWorldContext(GEngine->GetWorldContextFromWorldChecked(World));
-        Viewport->VisibilityDelegate.BindLambda([] { return true; });
-        Viewport->SetViewportType(LVT_Perspective);
-        Viewport->SetAllowCinematicControl(true);
+        // Real editor viewport clients in an isolated world, without a window or GPU.
+        const auto CreateViewport = [this]()
+        {
+            auto Client = MakeUnique<FLevelEditorViewportClient>(nullptr);
+            Client->RemoveReferenceToWorldContext(GEditor->GetEditorWorldContext());
+            Client->SetReferenceToWorldContext(GEngine->GetWorldContextFromWorldChecked(World));
+            Client->VisibilityDelegate.BindLambda([] { return true; });
+            Client->SetViewportType(LVT_Perspective);
+            Client->SetAllowCinematicControl(true);
+            return Client;
+        };
+        Viewport = CreateViewport();
+        if (bTwoViewports)
+        {
+            OtherViewport = CreateViewport();
+        }
         Root = MakeSequence(TEXT("Root"), -2000, 6000);
         First = World->SpawnActor<ACameraActor>();
         Second = World->SpawnActor<ACameraActor>(FVector(120, 50, 80), FRotator::ZeroRotator);
@@ -90,9 +99,15 @@ struct FFixture
     {
         Preview.End();
         Close();
-        Viewport->RemoveReferenceToWorldContext(GEngine->GetWorldContextFromWorldChecked(World));
-        Viewport->SetReferenceToWorldContext(GEditor->GetEditorWorldContext());
-        Viewport.Reset();
+        for (auto* Client : {&OtherViewport, &Viewport})
+        {
+            if (*Client)
+            {
+                (*Client)->RemoveReferenceToWorldContext(GEngine->GetWorldContextFromWorldChecked(World));
+                (*Client)->SetReferenceToWorldContext(GEditor->GetEditorWorldContext());
+                Client->Reset();
+            }
+        }
         World->DestroyWorld(false);
         GEngine->DestroyWorldContext(World);
     }
@@ -307,6 +322,48 @@ bool FPreviewOwnership::RunTest(const FString&)
     TestTrue(TEXT("closing releases the view filter"), F.Exclusions(OriginalExtensions).IsEmpty());
     TestFalse(TEXT("does not mark sequence dirty"), F.Package->IsDirty());
     TestEqual(TEXT("level dirty flag is preserved"), F.World->GetPackage()->IsDirty(), bDirtyLevel);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FViewportTakeover, "MtoULiveLink.Editor.Sequence.ViewportTakeover", Flags)
+bool FViewportTakeover::RunTest(const FString&)
+{
+    FFixture F(true);
+    auto* Manual = F.World->SpawnActor<ACameraActor>();
+    F.AddMotion(*F.Root, F.Bind(*F.Root, *Manual));
+    F.Open();
+    F.OtherViewport->SetActorLock(F.First);
+    F.OtherViewport->bLockedCameraView = true;
+    if (!TestTrue(TEXT("start following camera B in both viewports"), F.Begin() && F.Follow(3.0)))
+    {
+        AddError(F.Error);
+        return false;
+    }
+    for (auto* Client : {F.Viewport.Get(), F.OtherViewport.Get()})
+    {
+        TestTrue(TEXT("the cut temporarily replaces the manual lock"),
+            Client->GetCinematicActorLock().GetLockedActor() == F.Second && !Client->GetActorLock().HasValidLockedActor());
+    }
+
+    // LockCameraBinding on a transform track changes the global cut preference but
+    // releases the cinematic lock on the active viewport only, without seeking.
+    F.Sequencer->SetPerspectiveViewportCameraCutEnabled(false);
+    F.Viewport->SetCinematicActorLock(nullptr);
+    F.Viewport->SetActorLock(Manual);
+    F.Viewport->bLockedCameraView = true;
+    F.Viewport->UpdateViewForLockedActor();
+    F.Viewport->Invalidate();
+    TestTrue(TEXT("the other viewport still has our cut before cleanup"),
+        F.OtherViewport->GetCinematicActorLock().GetLockedActor() == F.Second);
+    F.Preview.Check(F.Sequencer.Get());
+    TestTrue(TEXT("the idle preview stops when the user takes over a viewport"),
+        !F.Preview.Active() && F.Code == TEXT("SEQUENCE_USER_CONTROL"));
+    TestTrue(TEXT("the new manual lock on C survives"),
+        F.Viewport->GetActorLock().GetLockedActor() == Manual && !F.Viewport->IsLockedToCinematic()
+        && F.Viewport->bLockedCameraView);
+    TestTrue(TEXT("the other viewport returns to its original lock on A"),
+        !F.OtherViewport->IsLockedToCinematic() && F.OtherViewport->GetActorLock().GetLockedActor() == F.First
+        && F.OtherViewport->bLockedCameraView);
     return true;
 }
 
