@@ -609,12 +609,15 @@ filesystem path is accepted in place of the manifest. On refusal `manifest`
 is empty and both diagnostic strings are nonempty. The entire encoded reply
 must fit the message budget.
 
-Before a write, Maya checks the pending request, session, selection, source,
-current imported reference, playback and cache capture state again. Run
-the normal shot-package validation and import transaction. A superseded
-response cannot replace the current cameras. Failure leaves the existing
-cameras available and permits a new request. On success publish the updated
-reference and sample the current pose, skipping intermediate import frames.
+Before writing, Maya rechecks the pending request, session, selection, source,
+imported camera identity, live time unit, output dimensions, aspect and
+editability. Reject updates during Maya playback or from entry into Cached
+Playback until the clear is confirmed. Unreal refuses a request while the
+cache is active. Otherwise run the normal shot-package validation and import
+transaction. A superseded response cannot replace the current cameras.
+Failure leaves the existing cameras available and permits a new request.
+On success publish the updated reference and sample the current pose,
+skipping intermediate import frames.
 An explicit import is independent of the follow controls.
 
 ## Coordinated restart after an input change
@@ -880,7 +883,7 @@ is `INVALID_MESSAGE` and closes the connection.
 | `ANCHOR_MISMATCH` | targets in `binding_origin` are at different placements during negotiation |
 | `OBJECT_SET_UNSUPPORTED` | the set is larger than `max_set_objects`, or the workflow (Model, Cached Playback) keeps the single-character contract |
 | `MODE_CONFLICT` | the requested transition contradicts the current mode or revision |
-| `CACHE_NOT_CLEARED` | a cache still owns time when following is requested |
+| `CACHE_NOT_CLEARED` | a cache still owns time when Sequence follow or an online camera update is requested |
 | `SET_REVISION_STALE` | `remove_object` names an unexpected set revision |
 | `SEQUENCE_RATE_MISMATCH` | the sequence and Maya use different frame rates |
 | `SEQUENCE_UNAVAILABLE` | the selected sequence, world or view is unavailable or has changed |
