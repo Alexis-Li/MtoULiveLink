@@ -1102,6 +1102,41 @@ bool IsPanelDockedWithLevelEditor(const FGlobalTabmanager& Tabs)
 }
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUPanelSequenceStatus, "MtoULiveLink.Editor.Sequence.Panel",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUPanelSequenceStatus::RunTest(const FString&)
+{
+    const auto State = MakeShared<FMtoUPanel::FTestState>();
+    const auto Panel = FMtoUPanel::CreateWidgetForTesting(State);
+    auto& Time = State->Inputs.Session.TimeControl;
+    const auto Check = [&](const TCHAR* Label, bool bEnabled)
+    {
+        FMtoUPanel::RefreshWidgetForTesting(*Panel);
+        const auto Button = FindButton(Panel, Label, TEXT("MtoUSequenceFollow"));
+        return Button && Button->IsEnabled() == bEnabled;
+    };
+    TestTrue(TEXT("disconnected"), Check(TEXT("开始跟随 Maya"), false));
+    Time.bConnected = true;
+    TestTrue(TEXT("no optional capability"), Check(TEXT("开始跟随 Maya"), false));
+    Time.bSequenceSupported = true;
+    TestTrue(TEXT("ready"), Check(TEXT("开始跟随 Maya"), true));
+    Time.Authority = EMtoUTimeAuthority::Cache;
+    TestTrue(TEXT("cache owns time"), Check(TEXT("开始跟随 Maya"), false));
+    Time.Authority = EMtoUTimeAuthority::Maya;
+    Time.bTransitioning = true;
+    TestTrue(TEXT("can cancel pending prompt"), Check(TEXT("取消跟随请求"), true));
+    Time.bTransitioning = false;
+    Time.bFollowing = true;
+    TestTrue(TEXT("Maya stays in charge"), Check(TEXT("停止跟随"), true)
+        && FindText(Panel, TEXT("Maya 控制时间")).IsValid());
+    Time.bFollowing = false;
+    Time.ErrorCode = TEXT("SEQUENCE_USER_CONTROL");
+    TestTrue(TEXT("manual control explains the interruption and offers restart"),
+        Check(TEXT("开始跟随 Maya"), true) && FindText(Panel, TEXT("已停止跟随，UE 正在控制序列")).IsValid());
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUPanelVisualRender, "MtoUOptIn.Editor.Panel.VisualRender",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
