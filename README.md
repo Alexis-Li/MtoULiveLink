@@ -402,11 +402,12 @@ state, playback range and undo history unchanged.
    returns to its usual visibility and your Maya character stays in real-time preview.
    Click **断开** in Maya to end the connection.
 
-If you scrub or play the sequence in Unreal, both hosts show
-**已停止跟随，UE 正在控制序列**. Stop scrubbing or playing in Unreal and click
-**开始联动** to resume on the same connection. Switching or closing the sequence
-or changing the replacement also stops following. Check the current sequence and
-character before starting again.
+Scrubbing or playing the sequence in Unreal, or piloting another actor in a
+cinematic viewport, shows **已停止跟随，UE 正在控制序列** on both hosts.
+Stop the manual operation and click **开始联动** to resume on the same
+connection. Switching or closing the sequence or changing the replacement
+also stops following. If a subsequence is isolated, return to the root
+sequence or turn off isolation before starting again.
 
 ## Second object
 

@@ -194,7 +194,9 @@ camera edits and for the standalone measurements below.
   `-MtoUSequencePictures` inspect `native_`, `framing_` and `restored_`
   images at the same frames. `camera_edit` changes a camera key in memory on the
   disposable copy, requests an in-place update, restores the key and updates
-  again. Never save the map or sequence.
+  again. Check the same `import_session_*` on both hosts throughout all three
+  updates, stable master camera and shape identities, and the return to the
+  initial digest. Never save the map or sequence.
 - `playback` runs Maya playback for `play_seconds`. `conflict` exercises both
   Unreal scrubbing and playback, verifies the reason on both sides and starts
   again. The single-character `time_control` scenario uploads the inclusive
