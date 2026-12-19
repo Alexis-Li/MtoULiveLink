@@ -7,6 +7,7 @@ tests read what actually reaches the wire and in which order.
 """
 
 import collections
+import json
 import pathlib
 import select
 import struct
@@ -30,7 +31,9 @@ from mtou_livelink import scene as mtou_scene
 from mtou_livelink import session as mtou_session
 
 from pose_fixture import outgoing_type, read_outgoing, sample, world_matrix
-from mtou_livelink import pose_wire, timeline as mtou_timeline
+from mtou_livelink import timeline as mtou_timeline
+from mtou_livelink.shot_package import ShotPackageError
+from test_mtou_shot_package import corpus_inputs
 
 SESSION_ID = 4242
 REVISION = 7
@@ -441,6 +444,155 @@ class SequenceFlowTests(ConnectionHarness):
         self.assertEqual(0, self.view()["mode_revision"])
         self.assertFalse(old.time_control.state == mtou_config.SEQUENCE_MODE)
         self.assertFalse(self.start_enabled()[0])
+
+
+class CameraUpdateTests(ConnectionHarness):
+    """Use a real sender and manifest parser, replacing only Maya scene edits."""
+
+    @classmethod
+    def setUpClass(cls):
+        corpus = corpus_inputs()
+        cls.manifest = corpus["two-shots-with-a-returning-cut"]["json"]
+        cls.attachment = corpus["scene-included"]["json"]
+        cls.source = json.loads(cls.manifest)["source"]
+
+    def setUp(self):
+        self.host = mock.Mock()
+        self.host.read_imported_camera_state.return_value = {}
+        self.host.imported_camera_identity.return_value = ()
+        patcher = mock.patch.dict(sys.modules, {"mtou_livelink.camera_import": self.host})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        super().setUp()
+        self.selection = sequence_scene(2, self.source["sequence_path"])
+        self.socket.push(self.selection)
+        self.wait_until(lambda: self.view()["selection_revision"] == 2, "camera source")
+
+    def request(self, number=1):
+        mark = self.socket.types().count("camera_request")
+        self.controller.update_camera()
+        self.controller.update_camera()
+        self.assertTrue(self.view()["camera_pending"])
+        self.assertFalse(self.controller.actions()["update_camera"][0])
+        self.wait_until(lambda: self.socket.types().count("camera_request") > mark, "camera request")
+        request = [m for m in self.socket.sent if outgoing_type(m) == "camera_request"][-1]
+        self.assertEqual(mtou_protocol.make_camera_request(
+            SESSION_ID, self.view()["selection_revision"], number, self.source["sequence_path"]), request)
+        return dict(request, type="camera_package", code="", message="", manifest=self.manifest)
+
+    def respond(self, reply, code):
+        self.socket.push(reply)
+        self.wait_until(lambda: not self.view()["camera_pending"], "request completed")
+        self.assertEqual(code, self.controller.snapshot()["diagnostic"]["code"])
+
+    def test_explicit_request_and_changed_reference_only_after_success(self):
+        self.enter_sequence()
+        self.host.apply_shot_package.side_effect = ShotPackageError("SHOT_IMPORT_APPLY_FAILED", "failed")
+        self.respond(self.request(), "SHOT_IMPORT_APPLY_FAILED")
+        self.assertEqual({}, self.controller.snapshot()["camera_import"])
+        state = dict(self.source, camera_count=3)
+        self.host.apply_shot_package.side_effect = None
+        self.host.apply_shot_package.return_value = types.SimpleNamespace(
+            state=state, previous_time_unit="film", time_unit="23.976fps", scene_replaced=False,
+            retained_shots=(), previous_resolution=(640, 480), resolution=(1920, 1080))
+        reply = self.request(2)
+        self.socket.push(dict(reply, request_id=1))
+        self.socket.push(dict(reply, session_id=SESSION_ID + 1))
+        self.socket.push(dict(self.selection, shots_digest="a" * 64))
+        self.wait_until(lambda: self.view()["shots_digest"] == "a" * 64, "digest before import")
+        self.assertTrue(self.view()["camera_pending"])
+        self.assertFalse(self.view()["camera_update_available"])
+        self.assertEqual(1, self.socket.types().count("camera_reference"))
+        self.socket.push(reply)
+        self.wait_until(lambda: self.socket.types().count("camera_reference") == 2, "new reference")
+        reference = [m for m in self.socket.sent if outgoing_type(m) == "camera_reference"][-1]
+        self.assertEqual(mtou_protocol.make_camera_reference(
+            SESSION_ID, self.source["sequence_path"], 1920, 1080, self.source["shots_digest"]), reference)
+        self.assertTrue(self.view()["enabled"])
+        self.assertTrue(self.view()["camera_update_available"])
+        self.host.read_imported_camera_state.return_value = dict(state, last_imported_at="new")
+        self.controller._on_undo_redo()
+        self.socket.push(sequence_scene(3, "/Game/Other.Other", shots_digest="b" * 64))
+        self.wait_until(lambda: self.view()["selection_revision"] == 3, "other source")
+        self.assertFalse(self.view()["camera_update_available"])
+        self.assertFalse(self.controller.actions()["update_camera"][0])
+        self.controller.update_camera()
+        self.assertFalse(self.view()["camera_pending"])
+        self.assertEqual("SHOT_IMPORT_SCENE_CONFLICT", self.controller.snapshot()["diagnostic"]["code"])
+        self.assertEqual(2, self.socket.types().count("camera_reference"))
+        self.assertEqual(2, self.socket.types().count("camera_request"))
+        self.assertEqual(2, self.host.apply_shot_package.call_count)
+
+    def test_malformed_wrong_source_attachment_and_refusal_can_be_retried(self):
+        wrong = json.loads(self.manifest)
+        wrong["source"]["sequence_path"] = "/Game/Other.Other"
+        for index, manifest in enumerate(("C:/camera/manifest.json", self.attachment,
+                                          json.dumps(wrong), '{"schema": NaN}'), 1):
+            self.respond(dict(self.request(index), manifest=manifest), "SHOT_PACKAGE_INVALID_FIELD")
+            self.assertTrue(self.controller.actions()["update_camera"][0])
+        self.respond(dict(self.request(5), manifest="", code="CAMERA_PACKAGE_TOO_LARGE",
+                          message="too large"), "CAMERA_PACKAGE_TOO_LARGE")
+        self.host.apply_shot_package.assert_not_called()
+        self.assertEqual(1, self.socket.types().count("camera_reference"))
+        self.assertTrue(self.controller.actions()["update_camera"][0])
+
+    def test_playback_starts_or_camera_identity_changes_before_the_reply(self):
+        response = self.request()
+        self.fake_cmds.play.return_value = True
+        self.respond(response, "CAMERA_UPDATE_BUSY")
+        self.assertFalse(self.controller.actions()["update_camera"][0])
+        self.fake_cmds.play.return_value = False
+        response = self.request(2)
+        self.host.imported_camera_identity.return_value = ("recreated",)
+        self.respond(response, "CAMERA_UPDATE_EXPIRED")
+        response = self.request(3)
+        self.host.read_imported_camera_state.return_value = dict(self.source, camera_count=3)
+        self.respond(response, "CAMERA_UPDATE_EXPIRED")
+        response = self.request(4)
+        self.host.read_imported_camera_state.return_value = dict(self.source, camera_count=3,
+                                                               shots_digest="f" * 64)
+        self.respond(response, "CAMERA_UPDATE_EXPIRED")
+        self.host.apply_shot_package.assert_not_called()
+        self.assertTrue(self.controller.actions()["update_camera"][0])
+
+    def test_selection_reopened_even_when_its_callback_is_behind_the_package(self):
+        reply = self.request()
+        # The sender has seen both messages before Maya runs its main-thread queue.
+        self.session._route_reply(reply)
+        self.session._route_reply(dict(self.selection, selection_revision=3))
+        self.assertEqual(2, self.view()["selection_revision"])
+        self.assertEqual(3, self.session.latest_selection_revision)
+        self.flush()
+        self.assertEqual("CAMERA_UPDATE_EXPIRED", self.controller.snapshot()["diagnostic"]["code"])
+        self.assertFalse(self.view()["camera_pending"])
+        reply = self.request(2)
+        self.socket.push(dict(self.selection, selection_revision=4))
+        self.wait_until(lambda: not self.view()["camera_pending"], "superseded request")
+        self.session._route_reply(reply)
+        self.flush()
+        self.host.apply_shot_package.assert_not_called()
+        self.assertTrue(self.controller.actions()["update_camera"][0])
+
+    def test_switching_to_cache_or_starting_capture_cancels_an_inflight_update(self):
+        reply = self.request()
+        self.mode(mtou_config.CACHED_MODE)
+        self.assertFalse(self.view()["camera_pending"])
+        self.session._route_reply(reply)
+        self.flush()
+        reply = self.request(2)
+        self.controller._cached_playback.capture(capture_range=(1, 3))
+        self.assertFalse(self.view()["camera_pending"])
+        self.assertFalse(self.controller.actions()["update_camera"][0])
+        self.session._route_reply(reply)
+        self.flush()
+        self.host.apply_shot_package.assert_not_called()
+
+    def test_disconnect_before_the_main_thread_runs_fences_the_reply(self):
+        self.session._route_reply(self.request())
+        self.controller.disconnect()
+        self.flush()
+        self.assertFalse(self.view()["camera_pending"])
+        self.host.apply_shot_package.assert_not_called()
 
 
 class SequenceAfterCachedTests(ConnectionHarness):
