@@ -416,6 +416,8 @@ def _in_maya():
         yield from close_panel(snapshot("camera-only persistent nodes")["nodes"])
 
     def visual_scenario():
+        # Let Maya finish its startup callbacks before measuring the undo queue.
+        yield from until_idle("Maya startup")
         yield from open_panel()
         yield from panel_visuals(panel, listener, evidence, result, stage, wait)
         yield from close_panel()

@@ -54,7 +54,7 @@ def _elision(panel, control_name, expected):
 
 
 def panel_visuals(panel, listener, evidence, result, stage, wait):
-    from mock_linkage_server import MockUnrealPeer
+    from mock_sequence_server import MockUnrealPeer
     from mtou_livelink import qt_compat
     from mtou_livelink.qt_compat import QtWidgets
 
@@ -63,8 +63,8 @@ def panel_visuals(panel, listener, evidence, result, stage, wait):
     ) + "\n故障详情末行"
 
     class VisualPeer(MockUnrealPeer):
-        def __init__(self, port):
-            super().__init__(port, targets=20)
+        def __init__(self, sequence_name):
+            super().__init__(sequence_name)
             self._output_lock = threading.Lock()
             self._output_closed = False
 
@@ -87,7 +87,8 @@ def panel_visuals(panel, listener, evidence, result, stage, wait):
                 sock.shutdown(socket.SHUT_WR)
                 self._output_closed = True
 
-    peer = VisualPeer(listener.getsockname()[1])
+    sequence = "VeryLongProductionSequenceName_" * 10
+    peer = VisualPeer(sequence)
     clients = []
 
     def serve():
@@ -146,33 +147,58 @@ def panel_visuals(panel, listener, evidence, result, stage, wait):
     yield wait("preview page layout", lambda: gui.control(panel, "captureButton").isVisible())
     shot("02-preview")
 
-    stage("camera page during linkage")
-    sequence = "VeryLongProductionSequenceName_" * 10
+    stage("read Unreal scene and explicitly import cameras")
     gui.page(panel, gui.CAMERA)
-    controller._camera_import = {
-        "sequence_name": sequence,
-        "camera_count": 4, "start_frame": 1, "end_frame": 120,
-        "display_rate": {"numerator": 24, "denominator": 1},
-        "last_imported_at": "2026-11-29T02:00:00Z",
-        "segments": [
-            {"shot_id": name, "display_name": name, "start_frame": start, "end_frame": end}
-            for name, start, end in (("Establishing", 1, 35), ("Close-up", 36, 90), ("Exit", 91, 120))
-        ],
-    }
-    gui.click(panel, "enterLinkageButton")
-    yield wait("live linkage with applied camera", lambda:
-               controller.linkage_status()["active"] and bool(peer.applied))
-    assert "UE" in gui.control(panel, "timeAuthority").text()
-    assert not panel.beam.animation_active
-    import_button = gui.control(panel, "importCameraButton")
-    assert not import_button.isEnabled() and "返回实时" in import_button.toolTip()
+    yield wait("Sequence selection", lambda: gui.control(panel, "updateCameraButton").isEnabled()
+               and peer.references and not peer.references[-1]["sequence_path"])
+    assert gui.control(panel, "unrealLevel").text() == "Set"
+    assert gui.control(panel, "unrealSublevels").text() == "Lights、Garden"
+    assert gui.control(panel, "unrealSequence").toolTip() == peer.source["sequence_path"]
+    assert gui.control(panel, "unrealStandIn").text() == "Hero"
+    gui.click(panel, "updateCameraButton")
+    digest = peer.source["shots_digest"]
+    yield wait("camera-only package imported", lambda:
+               controller.snapshot()["camera_import"].get("shots_digest") == digest
+               and controller.snapshot()["sequence"]["shots_digest"] == digest
+               and peer.references[-1]["shots_digest"] == digest)
+    assert cmds.objExists("|MtoU_Cameras|MtoU_MasterCamera")
     result["elision"]["sequence"] = _elision(panel, "cameraSequence", sequence)
+    notice = gui.control(panel, "cameraUpdateNotice")
+    assert not notice.isVisible()
+    peer.describe(clients[0], "b" * 64)
+    yield wait("camera edit notice", lambda: notice.isVisible() and notice.text() == "UE 相机有更新")
+
+    def scene_state():
+        return {
+            "time": cmds.currentTime(query=True),
+            "range": [cmds.playbackOptions(query=True, minTime=True),
+                      cmds.playbackOptions(query=True, maxTime=True)],
+            "cameras": sorted(cmds.ls(type="camera", long=True)),
+            "views": {name: cmds.modelEditor(name, query=True, camera=True)
+                      for name in cmds.getPanel(type="modelPanel")},
+            "undo": cmds.undoInfo(query=True, undoName=True),
+        }
+
+    stage("Maya drives Sequence time without any view changes")
+    baseline = scene_state()
+    gui.click(panel, "startSequenceButton")
+    yield wait("UE follows Maya", lambda: controller.snapshot()["sequence"]["enabled"]
+               and peer.poses and peer.poses[-1].metadata == {"mode_revision": peer.mode_revision})
+    assert "Sequence" in gui.control(panel, "timeAuthority").text()
+    assert "Maya 控制时间" in gui.control(panel, "sequenceStatus").text()
+    assert gui.control(panel, "importCameraButton").isEnabled()
+    assert baseline == scene_state()
     shot("03-camera")
-    gui.click(panel, "endLinkageButton")
-    yield wait("linkage resources restored", lambda:
-               controller.snapshot()["mode"] == "realtime"
-               and not cmds.objExists("MtoU_LinkCamera")
-               and gui.control(panel, "importCameraButton").isEnabled())
+    peer.describe(clients[0], digest)
+    yield wait("camera notice cleared", lambda: not notice.isVisible())
+    gui.click(panel, "stopSequenceButton")
+    yield wait("ordinary realtime resumed", lambda: controller.snapshot()["mode"] == "realtime"
+               and not peer.poses[-1].metadata)
+    result["unchanged"] = baseline == scene_state()
+    assert result["unchanged"], (baseline, scene_state())
+    cmds.undo()
+    yield wait("undo explicit import", lambda: not cmds.objExists("|MtoU_Cameras")
+               and not peer.references[-1]["sequence_path"])
 
     stage("complete diagnostics already open, then receive a long failure")
     gui.page(panel, gui.DIAGNOSTIC_PAGE)
