@@ -23,7 +23,9 @@
 #include "Sections/MovieScene3DConstraintSection.h"
 #include "Sections/MovieSceneCameraCutSection.h"
 #include "Tracks/MovieSceneCameraShakeSourceShakeTrack.h"
+#include "Tracks/MovieSceneCameraShakeTrack.h"
 #include "Tracks/MovieSceneSubTrack.h"
+#include "Tracks/MovieSceneTimeWarpTrack.h"
 
 namespace MtoUSequence
 {
@@ -142,7 +144,8 @@ void FCameras::Watch(ISequencer& Sequencer)
         }
         for (const UMovieSceneTrack* Track : Movie->GetTracks())
         {
-            if (Track && Track->IsA<UMovieSceneSubTrack>())
+            if (Track && (Track->IsA<UMovieSceneSubTrack>() || Track->IsA<UMovieSceneTimeWarpTrack>()
+                || Track->IsA<UMovieSceneCameraShakeTrack>() || Track->IsA<UMovieSceneCameraShakeSourceShakeTrack>()))
             {
                 CameraInputs.Add(Track->GetSignature());
             }
@@ -170,7 +173,7 @@ void FCameras::Watch(ISequencer& Sequencer)
                 {
                     continue;
                 }
-                if (Track->IsA<UMovieSceneCameraShakeSourceShakeTrack>())
+                if (Track->IsA<UMovieSceneCameraShakeTrack>() || Track->IsA<UMovieSceneCameraShakeSourceShakeTrack>())
                 {
                     CameraBindings.Add(Guid);
                 }
