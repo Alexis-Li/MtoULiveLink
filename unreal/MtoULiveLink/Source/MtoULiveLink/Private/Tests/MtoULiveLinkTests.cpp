@@ -17,8 +17,7 @@
 #include "MtoULiveLinkTestAnimInstance.h"
 #include "MtoUPoseTestPackets.h"
 #include "MtoUPoseAnimInstance.h"
-#include "MtoULinkage.h"
-#include "MtoULinkageSession.h"
+#include "MtoUSequenceFollow.h"
 #include "MtoUPanelState.h"
 
 #include "Animation/MorphTarget.h"
@@ -163,11 +162,17 @@ public:
             { return Object.ObjectId == ObjectId; });
     }
 
-    static int32 QueuedLinkagePoses(const FMtoULiveLinkSource& Source)
+    static FSample Sample(const FMtoULiveLinkSource& Source, double MayaFrame, double Fps)
     {
-        return Source.QueuedLinkagePoses.Load();
+        return {static_cast<uint32>(Source.GameThreadSession), static_cast<uint32>(Source.NegotiatedSetRevision),
+            static_cast<uint32>(Source.SessionSpace.Revision), MayaFrame, Fps};
     }
 
+    static bool HasRealtimePacket(const FMtoULiveLinkSource& Source)
+    {
+        FScopeLock Lock(&Source.PendingMutex);
+        return Source.PendingFrame.IsSet();
+    }
     static uint64 Session(const FMtoULiveLinkSource& Source)
     {
         return Source.GameThreadSession;
@@ -220,7 +225,7 @@ public:
     }
 };
 
-// The two control budgets of the linkage transport: the replies waiting for
+// The two control budgets: the replies waiting for
 // the worker and the intake messages waiting for the game thread.
 class FMtoUControlBudgetTestAccess
 {
@@ -228,7 +233,7 @@ public:
     // The path every control reply of the editor takes.
     static void SendControl(FMtoULiveLinkSource& Source, const TArray<uint8>& Packet)
     {
-        Source.SendLinkageControlPacketOnGameThread(Packet, true);
+        Source.EnqueueControlReplyOnGameThread(Source.GreetedSession, Packet);
     }
     static int32 OutgoingQueued(const FMtoULiveLinkSource& Source)
     {
@@ -257,8 +262,8 @@ public:
     static bool TryAdmitOutgoing(FMtoULiveLinkSource& Source) { return Source.TryAdmitOutgoingControl(); }
     static void AdmitOutgoing(FMtoULiveLinkSource& Source) { Source.AdmitOutgoingControl(); }
     static void ReleaseOutgoing(FMtoULiveLinkSource& Source) { Source.ReleaseOutgoingControl(); }
-    static bool TryAdmitIncoming(FMtoULiveLinkSource& Source) { return Source.TryAdmitLinkageControl(); }
-    static void ReleaseIncoming(FMtoULiveLinkSource& Source) { Source.ReleaseLinkageControl(); }
+    static bool TryAdmitIncoming(FMtoULiveLinkSource& Source) { return Source.TryAdmitIncomingControl(); }
+    static void ReleaseIncoming(FMtoULiveLinkSource& Source) { Source.ReleaseIncomingControl(); }
 };
 
 namespace
@@ -504,10 +509,7 @@ void TickPoseWorld(UWorld* World)
 
 FSample CurrentSample(const FMtoULiveLinkSource& Source, double MayaFrame, double Fps = 24)
 {
-    const FMtoULinkageView View = Source.GetLinkageSession().GetView();
-    return {static_cast<uint32>(FMtoUSessionIsolationTestAccess::Session(Source)),
-        static_cast<uint32>(View.Identity.SetRevision), static_cast<uint32>(View.Identity.SpaceRevision),
-        MayaFrame, Fps};
+    return FMtoUSessionIsolationTestAccess::Sample(Source, MayaFrame, Fps);
 }
 
 FRow TwoBonePose(const FVector& Root, TArray<float> Curves, const FVector& RootScale = FVector::OneVector,
@@ -673,7 +675,7 @@ bool SendBytes(FSocket& Socket, const uint8* Data, int32 Num)
 }
 
 FSocket* ConnectGreetedLoopback(
-    ISocketSubsystem& SocketSubsystem, uint16 Port, bool bRealtimeMetrics = false)
+    ISocketSubsystem& SocketSubsystem, uint16 Port, bool bRealtimeMetrics = false, bool bSequence = false)
 {
     FSocket* Socket = ConnectLoopback(SocketSubsystem, Port);
     if (Socket)
@@ -681,8 +683,9 @@ FSocket* ConnectGreetedLoopback(
         const TArray<uint8> Hello = Packet(FString::Printf(TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_POSE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD
             ",\"maya_subject_id\":\"automation-subject\",\"host\":\"maya\",\"maya_version\":\"2024\","
             "\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1,\"fps\":24},"
-            "\"capabilities\":{\"linkage\":true,\"cache\":true,\"model\":true%s}}"),
-            bRealtimeMetrics ? TEXT(",\"realtime_metrics\":true") : TEXT("")));
+            "\"capabilities\":{\"cache\":true,\"model\":true%s%s}}"),
+            bRealtimeMetrics ? TEXT(",\"realtime_metrics\":true") : TEXT(""),
+            bSequence ? TEXT(",\"sequence_follow\":true") : TEXT("")));
         if (!SendBytes(*Socket, Hello.GetData(), Hello.Num())) { DestroySocket(SocketSubsystem, Socket); }
     }
     return Socket;
@@ -795,15 +798,15 @@ struct FMtoUSessionEndProbe
     }
 };
 
-/** Explicit v10 pairing of one Binding actor with one Maya object id. */
-bool PairLinkageTarget(AMtoULiveLinkActor* Actor, const FString& ObjectId = TEXT("character"))
+/** Explicit pairing of one Binding actor with one Maya object id. */
+bool PairTestTarget(AMtoULiveLinkActor* Actor, const FString& ObjectId = TEXT("character"))
 {
     if (!Actor)
     {
         return false;
     }
     FString Error;
-    return MtoUPairLinkageTarget(*Actor, ObjectId, Error);
+    return MtoUPairTarget(*Actor, ObjectId, Error);
 }
 
 bool EvaluateRetargetedPose(const TArray<FTransform>& CurrentPose,
@@ -892,125 +895,64 @@ FMtoUCacheCommand MakeSimpleCacheCommand(FMtoUCacheCommand::EKind Kind)
 }
 
 /** Editor-side seam stub: the hooks the runtime asks the editor to run. */
-struct FMtoULinkageTestHooks
+struct FMtoUSequenceTestHooks
 {
-    FMtoULinkageHooks Hooks;
-    int32 PlannedTargets = 0;
-    int32 SentTargets = 0;
-    double Frame = 1.0;
-    int32 TakeOverCalls = 0;
-    int32 RestoreCalls = 0;
-    bool bTakeOverSucceeds = true;
-    // The editor cannot hand the writers back: the restore reports this.
-    bool bRestoreSucceeds = true;
-    FString RestoreResidual = TEXT("BP_SequencePlayer transform track: still muted");
-    FString TakeOverErrorCode = TEXT("WRITER_NOT_ISOLATABLE");
-    int32 ViewChanges = 0;
-    FMtoULinkageView LastView;
-    // The next synthetic target comes from a discrete event (pause, jump,
-    // camera edit) instead of advancing playback.
-    bool bNextDiscontinuous = false;
-    // The next synthetic target repeats the previous evaluation (an event
-    // that keeps the time, such as a pause exactly on it).
-    bool bNextRepeatsPrevious = false;
-    // False once the takeover's sequence, world or target went away.
-    bool bTakeoverValid = true;
-    int32 ValidateCalls = 0;
-    // The takeover's common anchor every linkage mode_state names.
+    FMtoUSequenceHooks Hooks;
+    FMtoUSequenceScene Selection;
+    FMtoUCameraReference Reference;
+    int32 BeginCalls = 0;
+    int32 EndCalls = 0;
+    int32 ExportCalls = 0;
+    bool bAcceptBegin = true;
+    bool bAcceptFrame = true;
+    double BeginFps = 0;
+    TArray<double> Frames;
+    TArray<double> Rates;
+    FString Manifest = TEXT("{\"fixture\":true}");
 
-    void Install()
+    FMtoUSequenceTestHooks()
     {
-        Hooks.EvaluateCameraTime = [this](FMtoUCameraTimeTarget& OutTarget) -> bool
+        Selection.SelectionId = 1;
+        Selection.SequenceName = TEXT("Shot");
+        Selection.SequencePath = TEXT("/Game/Shot.Shot");
+        Selection.Level = TEXT("Set");
+        Selection.Sublevels = {TEXT("Floor")};
+        Selection.Target = TEXT("Hero");
+        Hooks.Begin = [this](double Fps, FString& Error, FString& Code)
         {
-            if (SentTargets >= PlannedTargets)
+            ++BeginCalls;
+            BeginFps = Fps;
+            if (!bAcceptBegin)
             {
-                return false;
+                Error = TEXT("The selected sequence is unavailable.");
+                Code = TEXT("SEQUENCE_UNAVAILABLE");
             }
-            ++SentTargets;
-            const bool bRepeat = bNextRepeatsPrevious;
-            bNextRepeatsPrevious = false;
-            const double TargetFrame = bRepeat ? Frame - 1.0 : Frame;
-            OutTarget.EvalId = FString::Printf(TEXT("seq@%d+0"), static_cast<int32>(TargetFrame));
-            OutTarget.EvalSerial = SentTargets;
-            OutTarget.DisplayFrame = TargetFrame;
-            OutTarget.Seconds = TargetFrame / 24.0;
-            OutTarget.PlaybackRangeStart = 1;
-            OutTarget.PlaybackRangeEnd = 240;
-            OutTarget.DisplayRateNumerator = 24;
-            OutTarget.DisplayRateDenominator = 1;
-            OutTarget.TickNumerator = 24000;
-            OutTarget.TickDenominator = 1;
-            OutTarget.CutStage = TEXT("root");
-            OutTarget.CutName = TEXT("shotA");
-            OutTarget.bDiscontinuous = bNextDiscontinuous;
-            bNextDiscontinuous = false;
-            // The synthetic target carries the same fields the editor adapter
-            // writes, so the Maya side maps a complete payload instead of
-            // reporting a missing filmback or basis.
-            OutTarget.Camera = MakeShared<FJsonObject>();
-            OutTarget.Camera->SetNumberField(TEXT("focal_length_mm"), 35.0);
-            OutTarget.Camera->SetNumberField(TEXT("sensor_width_mm"), 36.0);
-            OutTarget.Camera->SetNumberField(TEXT("sensor_height_mm"), 20.25);
-            OutTarget.Camera->SetArrayField(TEXT("location"),
-                {MakeShared<FJsonValueNumber>(0.0), MakeShared<FJsonValueNumber>(120.0),
-                 MakeShared<FJsonValueNumber>(240.0)});
-            OutTarget.Camera->SetArrayField(TEXT("right"),
-                {MakeShared<FJsonValueNumber>(1.0), MakeShared<FJsonValueNumber>(0.0),
-                 MakeShared<FJsonValueNumber>(0.0)});
-            OutTarget.Camera->SetArrayField(TEXT("up"),
-                {MakeShared<FJsonValueNumber>(0.0), MakeShared<FJsonValueNumber>(0.0),
-                 MakeShared<FJsonValueNumber>(1.0)});
-            OutTarget.Camera->SetArrayField(TEXT("forward"),
-                {MakeShared<FJsonValueNumber>(0.0), MakeShared<FJsonValueNumber>(1.0),
-                 MakeShared<FJsonValueNumber>(0.0)});
-            OutTarget.Gate = MakeShared<FJsonObject>();
-            OutTarget.Gate->SetNumberField(TEXT("output_width"), 1920);
-            OutTarget.Gate->SetNumberField(TEXT("output_height"), 1080);
-            if (!bRepeat)
-            {
-                Frame += 1.0;
-            }
-            return true;
+            return bAcceptBegin;
         };
-        Hooks.TakeOverTarget = [this](FString& OutError, FString& OutErrorCode) -> bool
+        Hooks.End = [this]() { ++EndCalls; };
+        Hooks.FollowFrame = [this](double Frame, double Fps, FString& Error, FString& Code)
         {
-            ++TakeOverCalls;
-            if (!bTakeOverSucceeds)
+            Frames.Add(Frame);
+            Rates.Add(Fps);
+            if (!bAcceptFrame)
             {
-                OutError = TEXT(
-                    "The target's writers cannot be muted without touching unrelated tracks.");
-                OutErrorCode = TakeOverErrorCode;
-                return false;
+                Error = TEXT("Unable to evaluate the sequence.");
+                Code = TEXT("SEQUENCE_EVALUATION_FAILED");
             }
-            return true;
+            return bAcceptFrame;
         };
-        Hooks.RestoreTarget = [this](FString& OutError, FString& OutErrorCode) -> bool
+        Hooks.Scene = [this](const FMtoUCameraReference& Camera)
         {
-            ++RestoreCalls;
-            OutError.Reset();
-            OutErrorCode.Reset();
-            if (!bRestoreSucceeds)
-            {
-                OutError = RestoreResidual;
-                OutErrorCode = TEXT("RECOVERY_REFUSED");
-                return false;
-            }
-            return true;
+            Reference = Camera;
+            return Selection;
         };
-        Hooks.ValidateTakeover = [this](FString& OutReason) -> bool
+        Hooks.ExportCamera = [this](const FMtoUCameraReference& Camera, const FString& Path,
+            FString& Result, FString&, FString&)
         {
-            ++ValidateCalls;
-            if (!bTakeoverValid)
-            {
-                OutReason = TEXT("the Level Sequence 'Shot' was closed in the editor");
-                return false;
-            }
-            return true;
-        };
-        Hooks.OnViewChanged = [this](const FMtoULinkageView& View)
-        {
-            ++ViewChanges;
-            LastView = View;
+            ++ExportCalls;
+            Reference = Camera;
+            Result = Manifest;
+            return Path == Selection.SequencePath;
         };
     }
 };
@@ -1048,27 +990,10 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
         TestEqual(TEXT("cache frame ceiling matches the shared corpus limit"),
             FMtoUProtocol::MaxCacheFrameCount,
             static_cast<int32>(Limits->GetNumberField(TEXT("max_cache_frame_count"))));
-        // v10 budgets. A corpus that predates them simply leaves them unpinned
-        // rather than failing the run on a field it never declared.
-        const auto PinLimit64 = [&](const TCHAR* Name, int64 Value)
-        {
-            if (Limits->HasField(Name))
-            {
-                TestEqual(*FString::Printf(TEXT("%s matches the shared corpus limit"), Name),
-                    Value, static_cast<int64>(Limits->GetNumberField(Name)));
-            }
-        };
-        const auto PinLimit32 = [&](const TCHAR* Name, int32 Value)
-        {
-            if (Limits->HasField(Name))
-            {
-                TestEqual(*FString::Printf(TEXT("%s matches the shared corpus limit"), Name),
-                    Value, static_cast<int32>(Limits->GetNumberField(Name)));
-            }
-        };
-        PinLimit64(TEXT("max_linkage_group_bytes"), FMtoUProtocol::MaxLinkageGroupBytes);
-        PinLimit32(TEXT("max_control_queue"), FMtoUProtocol::MaxControlQueue);
-        PinLimit32(TEXT("max_pending_camera_targets"), FMtoUProtocol::MaxPendingCameraTargets);
+        TestEqual(TEXT("control queue matches the shared corpus limit"),
+            FMtoUProtocol::MaxControlQueue, static_cast<int32>(Limits->GetNumberField(TEXT("max_control_queue"))));
+        TestEqual(TEXT("object count matches the shared corpus limit"),
+            FMtoUProtocol::MaxSetObjects, static_cast<int32>(Limits->GetNumberField(TEXT("max_set_objects"))));
     }
     else
     {
@@ -1171,19 +1096,7 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
             const int64 Limit = static_cast<int64>(Budget->GetNumberField(TEXT("limit")));
             TestEqual(*FString::Printf(TEXT("%s measured exceeds the limit"), *Id),
                 Measured > Limit, true);
-            if (BudgetName == TEXT("max_linkage_group_bytes"))
-            {
-                TestEqual(*FString::Printf(TEXT("%s pins the group budget"), *Id),
-                    FMtoUProtocol::MaxLinkageGroupBytes, Limit);
-                FMtoUFrameDecoder Decoder;
-                const TArray<uint8> Header = Prefix(Measured);
-                Decoder.Append(Header.GetData(), Header.Num());
-                TArray<uint8> Payload;
-                FString Error;
-                TestTrue(*FString::Printf(TEXT("%s length is refused before reading the body"), *Id),
-                    Decoder.Pop(Payload, Error) == EMtoUDecodeResult::Error);
-            }
-            else if (BudgetName == TEXT("max_control_queue"))
+            if (BudgetName == TEXT("max_control_queue"))
             {
                 TestEqual(*FString::Printf(TEXT("%s pins the control queue"), *Id),
                     static_cast<int64>(FMtoUProtocol::MaxControlQueue), Limit);
@@ -1221,34 +1134,14 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
             bool bAccepted = FMtoUProtocol::ParseRemoveObject(Bytes, Message, Error, &ErrorCode);
             if (bAccepted)
             {
-                const TSharedPtr<FJsonObject> Linkage = Case->GetObjectField(TEXT("linkage"));
-                FMtoULinkageSession Session;
-                Session.SendReply = [](TArray<uint8>&&, bool) {};
-                Session.BeginSession(static_cast<int32>(Linkage->GetNumberField(TEXT("session_id"))));
-                Session.SetCharacterSpace({EMtoUCharacterSpace::LevelWorld,
-                    static_cast<int32>(Linkage->GetNumberField(TEXT("space_revision")))});
-                Session.NegotiateIdentity(TEXT("character"),
-                    static_cast<int32>(Linkage->GetNumberField(TEXT("set_revision"))));
+                const TSharedPtr<FJsonObject> Connection = Case->GetObjectField(TEXT("connection"));
+                TArray<FString> Objects;
                 for (const TSharedPtr<FJsonValue>& Object : Case->GetArrayField(TEXT("negotiated_set")))
                 {
-                    Session.NegotiateObject(Object->AsString());
+                    Objects.Add(Object->AsString());
                 }
-                Session.NoteRemoveObject(Message);
-                FString RemovedObject;
-                int32 RemovedRevision = 0;
-                bAccepted = Session.ConsumeRemovalRequest(RemovedObject, RemovedRevision);
-                if (bAccepted)
-                {
-                    TestEqual(*FString::Printf(TEXT("%s removes the named object"), *Id),
-                        RemovedObject, Message.ObjectId);
-                    TestEqual(*FString::Printf(TEXT("%s names the next set"), *Id),
-                        RemovedRevision, Message.SetRevision);
-                }
-                else
-                {
-                    ErrorCode = Session.GetView().ErrorCode;
-                    Error = Session.GetView().Error + TEXT(" ") + Session.GetView().Detail;
-                }
+                bAccepted = Message.Validate(static_cast<int32>(Connection->GetNumberField(TEXT("session_id"))),
+                    static_cast<int32>(Connection->GetNumberField(TEXT("set_revision"))), Objects, ErrorCode, Error);
             }
             TestEqual(*FString::Printf(TEXT("%s acceptance"), *Id), bAccepted, bExpectedAccepted);
             TestEqual(*FString::Printf(TEXT("%s close classification"), *Id), false, bExpectedClose);
@@ -1267,7 +1160,6 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
                 static_cast<int32>(Source->GetNumberField(TEXT("session_id"))),
                 Source->GetStringField(TEXT("object_id")),
                 static_cast<int32>(Source->GetNumberField(TEXT("set_revision"))),
-                Source->GetBoolField(TEXT("restored")),
                 Source->GetStringField(TEXT("detail")));
             FMtoUFrameDecoder Decoder;
             TArray<uint8> Reply;
@@ -1286,8 +1178,6 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
                 TestEqual(*FString::Printf(TEXT("%s set revision"), *Id),
                     static_cast<int32>(Encoded->GetNumberField(TEXT("set_revision"))),
                     static_cast<int32>(Source->GetNumberField(TEXT("set_revision"))));
-                TestEqual(*FString::Printf(TEXT("%s restored"), *Id),
-                    Encoded->GetBoolField(TEXT("restored")), Source->GetBoolField(TEXT("restored")));
                 TestEqual(*FString::Printf(TEXT("%s detail"), *Id),
                     Encoded->GetStringField(TEXT("detail")), Source->GetStringField(TEXT("detail")));
             }
@@ -1403,6 +1293,10 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
                 FString PayloadPluginVersion;
                 const TSharedPtr<FJsonObject> Greeting = Case->GetObjectField(TEXT("payload"));
                 Greeting->TryGetStringField(TEXT("plugin_version"), PayloadPluginVersion);
+                bool bSequenceFollow = false;
+                Greeting->GetObjectField(TEXT("capabilities"))->TryGetBoolField(
+                    TEXT("sequence_follow"), bSequenceFollow);
+                TestEqual(*(Id + TEXT(" reads sequence support")), Message.bSequenceFollow, bSequenceFollow);
                 bool bRealtimeMetrics = false;
                 Greeting->GetObjectField(TEXT("capabilities"))->TryGetBoolField(
                     TEXT("realtime_metrics"), bRealtimeMetrics);
@@ -1472,7 +1366,7 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
             // A type the protocol does not define, a retired one included. The
             // worker consults the same table before any mode or set check, so
             // the connection ends with INVALID_MESSAGE in every state; the
-            // socket-level test pins that for realtime, linkage and a
+            // socket-level test pins that for realtime, following and a
             // two-object set.
             TArray<uint8> Bytes;
             {
@@ -1503,46 +1397,26 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
             continue;
         }
 
-        if (Operation == TEXT("mode")
-            || Operation == TEXT("leave_linkage"))
+        if (FMtoUProtocol::IsSequenceMessageType(Operation) || Operation == TEXT("extension"))
         {
             TArray<uint8> Bytes;
-            {
-                FString CaseError;
-                if (!CaseBytes(Case, Bytes, CaseError))
-                {
-                    AddError(FString::Printf(TEXT("%s %s"), *Id, *CaseError));
-                    continue;
-                }
-            }
             FString Error;
-            FString ErrorCode = TEXT("INVALID_MESSAGE");
-            bool bAccepted = false;
-            FMtoUModeMessage Mode;
-            FMtoULeaveLinkageMessage LeaveLinkage;
-            if (Operation == TEXT("mode"))
+            if (!CaseBytes(Case, Bytes, Error))
             {
-                bAccepted = FMtoUProtocol::ParseMode(Bytes, Mode, Error, &ErrorCode);
+                AddError(Id + TEXT(" ") + Error);
+                continue;
             }
-            else
-            {
-                bAccepted = FMtoUProtocol::ParseLeaveLinkage(Bytes, LeaveLinkage, Error, &ErrorCode);
-            }
-            TestEqual(*FString::Printf(TEXT("%s acceptance"), *Id), bAccepted, bExpectedAccepted);
-            // Every case of the mode and leave families is a per-message
-            // rejection: the session answers with its stable code and keeps
-            // the connection (protocol/README.md), so a refusal here never
-            // carries the close-after flag.
-            TestEqual(*FString::Printf(TEXT("%s close classification"), *Id), false, bExpectedClose);
+            FString Capability;
+            FMtoUSequenceMessage Message;
+            const bool bAccepted = Operation == TEXT("extension")
+                ? FMtoUProtocol::ParseExtension(Bytes, Capability, Error)
+                : FMtoUProtocol::ParseSequenceMessage(Bytes, Operation, Message, Error);
+            TestEqual(*(Id + TEXT(" acceptance")), bAccepted, bExpectedAccepted);
+            TestEqual(*(Id + TEXT(" close classification")), !bAccepted, bExpectedClose);
             if (!bAccepted)
             {
-                TestEqual(*FString::Printf(TEXT("%s stable error code"), *Id),
-                    ErrorCode, Expected->GetStringField(TEXT("error_code")));
-                if (Keywords)
-                {
-                    TestTrue(*FString::Printf(TEXT("%s diagnostic keywords"), *Id),
-                        ContainsKeywords(Error, *Keywords));
-                }
+                TestEqual(*(Id + TEXT(" stable error code")), ExpectedErrorCode, FString(TEXT("INVALID_MESSAGE")));
+                TestFalse(*(Id + TEXT(" diagnostic")), Error.IsEmpty());
             }
             continue;
         }
@@ -1554,8 +1428,7 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
             || Operation == TEXT("cache_paused") || Operation == TEXT("cache_resumed")
             || Operation == TEXT("cache_seeked") || Operation == TEXT("cache_looped")
             || Operation == TEXT("cache_loop_changed")
-            || Operation == TEXT("cache_cleared") || Operation == TEXT("realtime_metrics")
-            || Operation == TEXT("mode_state"))
+            || Operation == TEXT("cache_cleared") || Operation == TEXT("realtime_metrics"))
         {
             const TSharedPtr<FJsonObject> Source = Case->GetObjectField(TEXT("payload"));
             TArray<uint8> PacketBytes;
@@ -1649,14 +1522,14 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
                 const TSharedPtr<FJsonObject> Space = Source->GetObjectField(TEXT("space"));
                 const auto Capability = [&](const TCHAR* Name)
                 {
-                    return !Capabilities.IsValid() || !Capabilities->HasField(Name)
-                        || Capabilities->GetBoolField(Name);
+                    bool bSupported = false;
+                    return Capabilities->TryGetBoolField(Name, bSupported) && bSupported;
                 };
                 bool bRealtimeMetrics = false;
                 Capabilities->TryGetBoolField(TEXT("realtime_metrics"), bRealtimeMetrics);
                 PacketBytes = FMtoUProtocol::EncodeHelloAck(
                     static_cast<int32>(Source->GetNumberField(TEXT("session_id"))),
-                    Capability(TEXT("linkage")),
+                    Capability(TEXT("sequence_follow")),
                     Capability(TEXT("cache")),
                     Capability(TEXT("model")),
                     Targets,
@@ -1672,101 +1545,6 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
                     static_cast<int32>(Source->GetNumberField(TEXT("set_revision"))),
                     static_cast<int32>(Source->GetNumberField(TEXT("editor_fps"))),
                     bHasApplication ? TOptional<double>(ApplyMs) : TOptional<double>());
-            }
-            else if (Operation == TEXT("mode_state"))
-            {
-                PacketBytes = FMtoUProtocol::EncodeModeState(
-                    static_cast<int32>(Source->GetNumberField(TEXT("session_id"))),
-                    static_cast<int32>(Source->GetNumberField(TEXT("mode_revision"))),
-                    Source->GetStringField(TEXT("mode")),
-                    Source->GetStringField(TEXT("control")),
-                    Source->GetStringField(TEXT("detail")),
-                    ReadSpace(*Source, TEXT("space_mode")));
-            }
-            else if (Operation == TEXT("camera_time"))
-            {
-                FMtoUCameraTimeTarget Target;
-                Target.EvalId = Source->GetStringField(TEXT("eval_id"));
-                Target.EvalSerial = static_cast<int32>(Source->GetNumberField(TEXT("eval_serial")));
-                Target.TransportSerial =
-                    static_cast<int32>(Source->GetNumberField(TEXT("transport_serial")));
-                Target.FrameSerial = static_cast<int32>(Source->GetNumberField(TEXT("frame_serial")));
-                const TSharedPtr<FJsonObject> Time = Source->GetObjectField(TEXT("time"));
-                if (Time.IsValid())
-                {
-                    Target.DisplayFrame = Time->GetNumberField(TEXT("display_frame"));
-                    Target.Seconds = Time->HasField(TEXT("seconds"))
-                        ? Time->GetNumberField(TEXT("seconds"))
-                        : 0.0;
-                    const TSharedPtr<FJsonObject> DisplayRate =
-                        Time->GetObjectField(TEXT("display_rate"));
-                    const TSharedPtr<FJsonObject> TickResolution =
-                        Time->GetObjectField(TEXT("tick_resolution"));
-                    const TSharedPtr<FJsonObject> PlaybackRange =
-                        Time->GetObjectField(TEXT("playback_range"));
-                    if (DisplayRate.IsValid())
-                    {
-                        Target.DisplayRateNumerator =
-                            static_cast<int32>(DisplayRate->GetNumberField(TEXT("numerator")));
-                        Target.DisplayRateDenominator =
-                            static_cast<int32>(DisplayRate->GetNumberField(TEXT("denominator")));
-                    }
-                    if (TickResolution.IsValid())
-                    {
-                        Target.TickNumerator =
-                            static_cast<int32>(TickResolution->GetNumberField(TEXT("numerator")));
-                        Target.TickDenominator =
-                            static_cast<int32>(TickResolution->GetNumberField(TEXT("denominator")));
-                    }
-                    if (PlaybackRange.IsValid())
-                    {
-                        Target.PlaybackRangeStart =
-                            static_cast<int32>(PlaybackRange->GetNumberField(TEXT("start")));
-                        Target.PlaybackRangeEnd =
-                            static_cast<int32>(PlaybackRange->GetNumberField(TEXT("end")));
-                    }
-                }
-                const TSharedPtr<FJsonObject> Cut = Source->GetObjectField(TEXT("cut"));
-                if (Cut.IsValid())
-                {
-                    Target.CutStage = Cut->GetStringField(TEXT("stage"));
-                    Target.CutName = Cut->GetStringField(TEXT("name"));
-                }
-                Target.Camera = Source->GetObjectField(TEXT("camera"));
-                Target.Gate = Source->GetObjectField(TEXT("gate"));
-                PacketBytes = FMtoUProtocol::EncodeCameraTime(
-                    static_cast<int32>(Source->GetNumberField(TEXT("session_id"))),
-                    static_cast<int32>(Source->GetNumberField(TEXT("set_revision"))),
-                    static_cast<int32>(Source->GetNumberField(TEXT("mode_revision"))),
-                    static_cast<int32>(Source->GetNumberField(TEXT("space_revision"))),
-                    Target);
-            }
-            else if (Operation == TEXT("applied"))
-            {
-                TArray<FMtoUAppliedComponent> Components;
-                for (const TSharedPtr<FJsonValue>& Value : Source->GetArrayField(TEXT("components")))
-                {
-                    const TSharedPtr<FJsonObject> Row = Value->AsObject();
-                    if (!Row)
-                    {
-                        continue;
-                    }
-                    FMtoUAppliedComponent& Component = Components.AddDefaulted_GetRef();
-                    Component.ObjectId = Row->GetStringField(TEXT("object_id"));
-                    Component.BoneCount = static_cast<int32>(Row->GetNumberField(TEXT("bones")));
-                    Component.MorphCount = static_cast<int32>(Row->GetNumberField(TEXT("morphs")));
-                    Component.PartCount = static_cast<int32>(Row->GetNumberField(TEXT("parts")));
-                }
-                PacketBytes = FMtoUProtocol::EncodeApplied(
-                    static_cast<int32>(Source->GetNumberField(TEXT("session_id"))),
-                    static_cast<int32>(Source->GetNumberField(TEXT("mode_revision"))),
-                    Source->GetStringField(TEXT("eval_id")),
-                    static_cast<int32>(Source->GetNumberField(TEXT("sample_serial"))),
-                    Source->GetBoolField(TEXT("applied")),
-                    Source->GetNumberField(TEXT("applied_display_frame")),
-                    Source->GetNumberField(TEXT("lag_seconds")),
-                    Components,
-                    Source->HasField(TEXT("reason")) ? Source->GetStringField(TEXT("reason")) : FString());
             }
             else if (Operation == TEXT("cache_ready"))
             {
@@ -1855,27 +1633,12 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
                 const int32 EchoPlayId = Source->HasField(TEXT("play_id"))
                     ? static_cast<int32>(Source->GetNumberField(TEXT("play_id")))
                     : INDEX_NONE;
-                // `kind` is optional in the payload and reads as a failure; a
-                // refused group repeats its evaluation and sample.
-                FString PayloadKind;
-                const ESendErrorKind PayloadErrorKind =
-                    Source->TryGetStringField(TEXT("kind"), PayloadKind)
-                        && PayloadKind == TEXT("scheduling")
-                    ? ESendErrorKind::Scheduling
-                    : ESendErrorKind::Failure;
                 PacketBytes = FMtoUProtocol::EncodeError(
                     Source->GetStringField(TEXT("code")),
                     Source->GetStringField(TEXT("message")),
                     Source->GetStringField(TEXT("details")),
                     EchoUploadId,
-                    EchoPlayId,
-                    PayloadErrorKind,
-                    Source->HasField(TEXT("eval_id"))
-                        ? Source->GetStringField(TEXT("eval_id"))
-                        : FString(),
-                    Source->HasField(TEXT("sample_serial"))
-                        ? static_cast<int32>(Source->GetNumberField(TEXT("sample_serial")))
-                        : INDEX_NONE);
+                    EchoPlayId);
             }
             FMtoUFrameDecoder Decoder;
             TArray<uint8> Reply;
@@ -1966,24 +1729,6 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
                             ApplyMs, Source->GetNumberField(TEXT("apply_ms")));
                     }
                 }
-                else if (Operation == TEXT("mode_state"))
-                {
-                    RequiredFields = {TEXT("session_id"), TEXT("mode_revision"), TEXT("mode"),
-                        TEXT("control"), TEXT("detail")};
-                }
-                else if (Operation == TEXT("camera_time"))
-                {
-                    RequiredFields = {TEXT("session_id"), TEXT("set_revision"),
-                        TEXT("mode_revision"), TEXT("space_revision"), TEXT("eval_id"),
-                        TEXT("eval_serial"), TEXT("transport_serial"), TEXT("frame_serial"),
-                        TEXT("time"), TEXT("camera"), TEXT("gate")};
-                }
-                else if (Operation == TEXT("applied"))
-                {
-                    RequiredFields = {TEXT("session_id"), TEXT("mode_revision"), TEXT("eval_id"),
-                        TEXT("sample_serial"), TEXT("applied"), TEXT("applied_display_frame"),
-                        TEXT("lag_seconds"), TEXT("components"), TEXT("reason")};
-                }
                 else
                 {
                     RequiredFields = {TEXT("upload_id"), TEXT("revision"), TEXT("frame_count")};
@@ -2056,13 +1801,15 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
                 if (Operation == TEXT("hello_ack"))
                 {
                     const TSharedPtr<FJsonObject> Capabilities = Encoded->GetObjectField(TEXT("capabilities"));
-                    bool bExpectedMetrics = false;
-                    Source->GetObjectField(TEXT("capabilities"))->TryGetBoolField(
-                        TEXT("realtime_metrics"), bExpectedMetrics);
-                    bool bActualMetrics = false;
-                    Capabilities->TryGetBoolField(TEXT("realtime_metrics"), bActualMetrics);
-                    TestEqual(*(Id + TEXT(" sends the negotiated capability")),
-                        bActualMetrics, bExpectedMetrics);
+                    for (const TCHAR* Feature : {TEXT("sequence_follow"), TEXT("cache"), TEXT("model"),
+                            TEXT("realtime_metrics")})
+                    {
+                        bool bExpected = false;
+                        Source->GetObjectField(TEXT("capabilities"))->TryGetBoolField(Feature, bExpected);
+                        bool bActual = false;
+                        Capabilities->TryGetBoolField(Feature, bActual);
+                        TestEqual(*(Id + TEXT(" sends negotiated ") + Feature), bActual, bExpected);
+                    }
                     TestEqual(*(Id + TEXT(" reports the running editor version")),
                         Encoded->GetStringField(TEXT("ue_host_version")), FEngineVersion::Current().ToString());
                     TestEqual(*(Id + TEXT(" reports the loaded plugin version")),
@@ -2092,66 +1839,6 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
                     CheckCharacterSpace(*Encoded->GetObjectField(TEXT("space")),
                         *Source->GetObjectField(TEXT("space")), TEXT("mode"));
                 }
-                if (Operation == TEXT("mode_state") && Source->GetStringField(TEXT("mode")) == TEXT("linkage"))
-                {
-                    CheckCharacterSpace(*Encoded, *Source, TEXT("space_mode"));
-                }
-                if (Operation == TEXT("camera_time"))
-                {
-                    const TSharedPtr<FJsonObject> Time = Encoded->GetObjectField(TEXT("time"));
-                    const TSharedPtr<FJsonObject> SourceTime =
-                        Source->GetObjectField(TEXT("time"));
-                    TestEqual(*FString::Printf(TEXT("%s carries the display frame"), *Id),
-                        Time->GetNumberField(TEXT("display_frame")),
-                        SourceTime->GetNumberField(TEXT("display_frame")));
-                    TestEqual(*FString::Printf(TEXT("%s carries the playback range start"), *Id),
-                        static_cast<int32>(
-                            Time->GetObjectField(TEXT("playback_range"))->GetNumberField(TEXT("start"))),
-                        static_cast<int32>(
-                            SourceTime->GetObjectField(TEXT("playback_range"))->GetNumberField(TEXT("start"))));
-                    TestEqual(*FString::Printf(TEXT("%s echoes the evaluation identity"), *Id),
-                        Encoded->GetStringField(TEXT("eval_id")),
-                        Source->GetStringField(TEXT("eval_id")));
-                }
-                if (Operation == TEXT("applied"))
-                {
-                    TestEqual(*FString::Printf(TEXT("%s echoes the evaluation identity"), *Id),
-                        Encoded->GetStringField(TEXT("eval_id")),
-                        Source->GetStringField(TEXT("eval_id")));
-                    TestEqual(*FString::Printf(TEXT("%s reports the applied flag"), *Id),
-                        Encoded->GetBoolField(TEXT("applied")),
-                        Source->GetBoolField(TEXT("applied")));
-                    const TArray<TSharedPtr<FJsonValue>>& Components =
-                        Encoded->GetArrayField(TEXT("components"));
-                    const TArray<TSharedPtr<FJsonValue>>& SourceComponents =
-                        Source->GetArrayField(TEXT("components"));
-                    TestEqual(*FString::Printf(TEXT("%s component row count"), *Id),
-                        Components.Num(), SourceComponents.Num());
-                    if (Components.Num() > 0 && SourceComponents.Num() > 0)
-                    {
-                        const TSharedPtr<FJsonObject> Row = Components[0]->AsObject();
-                        const TSharedPtr<FJsonObject> SourceRow = SourceComponents[0]->AsObject();
-                        // A component row mixes string and numeric fields.
-                        const auto RowText = [](const TSharedPtr<FJsonObject>& Object,
-                            const TCHAR* Field)
-                        {
-                            const TSharedPtr<FJsonValue> Value = Object->TryGetField(Field);
-                            if (!Value.IsValid())
-                            {
-                                return FString(TEXT("<missing>"));
-                            }
-                            return Value->Type == EJson::String
-                                ? Value->AsString()
-                                : FString::Printf(TEXT("%.0f"), Value->AsNumber());
-                        };
-                        for (const TCHAR* Field : {TEXT("object_id"), TEXT("bones"),
-                                TEXT("morphs"), TEXT("parts")})
-                        {
-                            TestEqual(*FString::Printf(TEXT("%s first row %s"), *Id, Field),
-                                RowText(Row, Field), RowText(SourceRow, Field));
-                        }
-                    }
-                }
                 if (Operation == TEXT("error"))
                 {
                     for (const TCHAR* IdentityField : {TEXT("upload_id"), TEXT("play_id")})
@@ -2172,25 +1859,6 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
                     TestTrue(*FString::Printf(TEXT("%s names its kind"), *Id),
                         Encoded->TryGetStringField(TEXT("kind"), EncodedKind));
                     TestEqual(*FString::Printf(TEXT("%s kind"), *Id), EncodedKind, ExpectedKind);
-                    // The refused group's identity travels with the error.
-                    for (const TCHAR* GroupField : {TEXT("eval_id"), TEXT("sample_serial")})
-                    {
-                        TestEqual(
-                            *FString::Printf(TEXT("%s carries %s only when the payload does"), *Id, GroupField),
-                            Encoded->HasField(GroupField), Source->HasField(GroupField));
-                    }
-                    if (Source->HasField(TEXT("eval_id")))
-                    {
-                        TestEqual(*FString::Printf(TEXT("%s echoes eval_id"), *Id),
-                            Encoded->GetStringField(TEXT("eval_id")),
-                            Source->GetStringField(TEXT("eval_id")));
-                    }
-                    if (Source->HasField(TEXT("sample_serial")))
-                    {
-                        TestEqual(*FString::Printf(TEXT("%s echoes sample_serial"), *Id),
-                            static_cast<int32>(Encoded->GetNumberField(TEXT("sample_serial"))),
-                            static_cast<int32>(Source->GetNumberField(TEXT("sample_serial"))));
-                    }
                 }
             }
             continue;
@@ -3124,23 +2792,23 @@ bool FMtoUCacheQueueAdmissionTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("cancelling returns the entire byte budget"), Queue.CancelUpload(1, 8), 2);
     TestEqual(TEXT("no pending bytes remain"), Queue.GetPendingBytes(), int64(0));
 
-    // Cache, hello and linkage all use the same direction's control slots.
+    // Cache, hello and sequence all use the same direction's control slots.
     FMtoUCacheCommand Control;
     Control.SessionId = 3;
-    TestEqual(TEXT("a linkage command reserves a shared slot"), Queue.TryReserveControl(), 1);
+    TestEqual(TEXT("a sequence command reserves a shared slot"), Queue.TryReserveControl(), 1);
     for (int32 Index = 1; Index < FMtoUProtocol::MaxControlQueue; ++Index)
     {
         TestTrue(TEXT("cache controls fit up to the shared limit"), Queue.TryEnqueue(Control));
     }
     TestFalse(TEXT("the seventeenth shared control is refused immediately"), Queue.TryEnqueue(Control));
-    TestEqual(TEXT("linkage also sees the shared limit"), Queue.TryReserveControl(), 0);
+    TestEqual(TEXT("sequence also sees the shared limit"), Queue.TryReserveControl(), 0);
     TestTrue(TEXT("a full control queue does not throttle an available frame"), Queue.TryEnqueue(FrameCommand(0, 3, PerFrame)));
     FMtoUCacheCommand FirstControl;
     TestTrue(TEXT("consuming a cache control returns its slot"), Queue.TryConsume(FirstControl));
     TestTrue(TEXT("cache can fill the returned slot"), Queue.TryEnqueue(Control));
     TestEqual(TEXT("cancellation releases just this session's cache controls"), Queue.CancelSession(3), 15);
     TestEqual(TEXT("other-session frame survives cancellation"), Queue.CancelSession(1), 1);
-    TestEqual(TEXT("the linkage slot still belongs to linkage"), Queue.GetPendingControlCount(), 1);
+    TestEqual(TEXT("the sequence slot still belongs to sequence"), Queue.GetPendingControlCount(), 1);
     Queue.ReleaseControl();
     TestEqual(TEXT("every shared control slot is reusable"), Queue.GetPendingControlCount(), 0);
 
@@ -3163,7 +2831,7 @@ bool FMtoUCacheQueueAdmissionTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("surviving frame belongs to the newer upload"),
         Consumed.UploadId, 6);
     // Cancellation between merge-peek and consume must not cross the next
-    // linkage control's receive order, or release the later frame's budget.
+    // sequence control's receive order, or release the later frame's budget.
     FMtoUCacheCommand First = FrameCommand(0, 7, PerFrame);
     First.IntakeOrder = 1;
     FMtoUCacheCommand Later = FrameCommand(0, 8, PerFrame);
@@ -3174,7 +2842,7 @@ bool FMtoUCacheQueueAdmissionTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("the ordered head is visible"), Queue.PeekOrder(Order));
     TestEqual(TEXT("the first receive order is at the head"), Order, uint64(1));
     Queue.CancelUpload(1, 7);
-    TestFalse(TEXT("cancellation cannot consume past the linkage boundary"), Queue.TryConsume(Consumed, 2));
+    TestFalse(TEXT("cancellation cannot consume past the sequence boundary"), Queue.TryConsume(Consumed, 2));
     TestEqual(TEXT("the later frame still owns its queue budget"), Queue.GetPendingFrameCount(), 1);
     TestTrue(TEXT("the later frame is consumable at its own order"), Queue.TryConsume(Consumed, 3));
     TestEqual(TEXT("the later upload survives cancellation"), Consumed.UploadId, 8);
@@ -5993,7 +5661,7 @@ bool FMtoUCacheSessionReconnectTest::RunTest(const FString& Parameters)
     CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    // The v9 workflows negotiate without a linkage pairing.
+    // This workflow negotiates without explicit pairing.
     const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
     TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
 
@@ -6302,7 +5970,7 @@ bool FMtoUCacheSessionReconnectTest::RunTest(const FString& Parameters)
     DestroySocket(*SocketSubsystem, Third);
     TestTrue(TEXT("final disconnect returns source to listening"), WaitListening());
 
-    MtoUClearLinkageTarget(*Actor);
+    MtoUClearTarget(*Actor);
     MtoUSetActiveSource(PreviousSource);
     Source->StopListener();
     if (World)
@@ -7317,7 +6985,7 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
     CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    // The v9 workflows negotiate without a linkage pairing.
+    // This workflow negotiates without explicit pairing.
     const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
     TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
 
@@ -7783,7 +7451,7 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("Animation disconnect preserves the Driver display target"),
         Actor->GetDisplayTarget() == EMtoUDisplayTarget::Driver
         && SkeletalMeshComponent->GetSkeletalMeshAsset() == VisibleTargetBefore);
-    MtoUClearLinkageTarget(*Actor);
+    MtoUClearTarget(*Actor);
     MtoUSetActiveSource(PreviousSource);
     Source->StopListener();
     if (World)
@@ -8237,7 +7905,7 @@ bool FMtoUSessionTerminationBoundaryTest::RunTest(const FString& Parameters)
     CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    // The v9 workflows negotiate without a linkage pairing.
+    // This workflow negotiates without explicit pairing.
     const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
     TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
 
@@ -8353,7 +8021,7 @@ bool FMtoUSessionTerminationBoundaryTest::RunTest(const FString& Parameters)
         || DeletedReply.Contains(TEXT("TARGET_UNKNOWN")));
     DestroySocket(*SocketSubsystem, AfterDestroyClient);
 
-    MtoUClearLinkageTarget(*Actor);
+    MtoUClearTarget(*Actor);
     MtoUSetActiveSource(PreviousSource);
     Source->StopListener();
     if (World)
@@ -8552,7 +8220,7 @@ bool FMtoUWorldUnloadTerminationTest::RunTest(const FString& Parameters)
     CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    // The v9 workflows negotiate without a linkage pairing.
+    // This workflow negotiates without explicit pairing.
     const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
     TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
 
@@ -8669,7 +8337,7 @@ bool FMtoUWorldUnloadTerminationTest::RunTest(const FString& Parameters)
         || UnloadedReply.Contains(TEXT("TARGET_UNKNOWN")));
     DestroySocket(*SocketSubsystem, AfterUnloadClient);
 
-    MtoUClearLinkageTarget(*Actor);
+    MtoUClearTarget(*Actor);
     MtoUSetActiveSource(PreviousSource);
     Source->StopListener();
     return true;
@@ -8859,7 +8527,7 @@ bool FMtoUCharacterPartsWorkflowTest::RunTest(const FString& Parameters)
     CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    // The v9 workflows negotiate without a linkage pairing.
+    // This workflow negotiates without explicit pairing.
     const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
     TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
 
@@ -9154,7 +8822,7 @@ bool FMtoUCharacterPartsWorkflowTest::RunTest(const FString& Parameters)
     DestroySocket(*SocketSubsystem, Client);
     TestTrue(TEXT("source returns to listening after the composed disconnect"),
         WaitForStatus(Source, TEXT("Listening on")));
-    MtoUClearLinkageTarget(*Actor);
+    MtoUClearTarget(*Actor);
     MtoUSetActiveSource(PreviousSource);
     Source->StopListener();
     if (World)
@@ -12253,75 +11921,61 @@ bool FMtoUMayaCharacterPartsHostTest::RunTest(const FString& Parameters)
 }
 
 // ---------------------------------------------------------------------------
-// Protocol v10 linkage: pairing, mode transitions, pose groups and evidence.
+// Pairing, protocol negotiation and source lifecycle.
 // ---------------------------------------------------------------------------
 
 namespace
 {
-FString LinkageMetadata(const FString& EvalId, int32 SampleSerial,
-    int32 ModeRevision, double DisplayFrame)
+TArray<uint8> SequenceControlPacket(int32 SessionId, int32 ModeRevision, bool bEnabled,
+    int32 SelectionRevision = 1, double SceneFps = 24.0)
 {
-    return FString::Printf(
-        TEXT("{\"mode_revision\":%d,\"eval_id\":\"%s\",\"transport_serial\":%d,\"sample_serial\":%d,"
-             "\"camera\":{\"focal_length_mm\":35.0},"
-             "\"time\":{\"maya_frame\":%.17g,\"ue_display_frame\":%.17g}}"),
-        ModeRevision, *EvalId, SampleSerial, SampleSerial, DisplayFrame, DisplayFrame);
+    return Packet(FString::Printf(
+        TEXT("{\"type\":\"sequence_control\",\"session_id\":%d,\"selection_revision\":%d,"
+             "\"mode_revision\":%d,\"enabled\":%s,\"scene_fps\":%.17g}"),
+        SessionId, SelectionRevision, ModeRevision, bEnabled ? TEXT("true") : TEXT("false"), SceneFps));
 }
-
-TArray<uint8> LinkageGroupPacket(const FString& EvalId, int32 SampleSerial, uint32 SessionId,
-    uint32 SetRevision, int32 ModeRevision, uint32 SpaceRevision, double DisplayFrame,
-    const TArray<FMatrix>& Worlds, int32 CurveCount, double CurveValue = 0.5)
-{
-    FRow Row{0, 9, Worlds, {}};
-    Row.Curves.Init(static_cast<float>(CurveValue), CurveCount);
-    return Linkage({SessionId, SetRevision, SpaceRevision, DisplayFrame, 24},
-        MakeArrayView(&Row, 1), LinkageMetadata(EvalId, SampleSerial, ModeRevision, DisplayFrame));
-}
-
 TArray<FMatrix> ReferenceWorlds(const FReferenceSkeleton& Skeleton)
 {
     return MayaWorlds(Skeleton.GetRefBonePose(), ReferenceParents(Skeleton));
 }
 
 /** The greeting the Maya client opens a connection with. */
-TArray<uint8> LinkageHelloPacket(const FString& Permit = FString(), bool bEndAck = false)
+TArray<uint8> SequenceHelloPacket(const FString& Permit = FString())
 {
     const FString RestartField = Permit.IsEmpty() ? FString()
         : FString::Printf(TEXT(",\"restart_token\":\"%s\""), *Permit);
     return Packet(FString::Printf(
         TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_POSE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD ",\"maya_subject_id\":\"automation-subject\",\"host\":\"maya\",\"maya_version\":\"2024\","
              "\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1.0,\"fps\":24.0},"
-             "\"capabilities\":{\"linkage\":true,\"cache\":true,\"model\":true%s}%s}"),
-        bEndAck ? TEXT(",\"linkage_end_ack\":true") : TEXT(""), *RestartField));
+             "\"capabilities\":{\"sequence_follow\":true,\"cache\":true,\"model\":true}%s}"),
+        *RestartField));
 }
 
 /**
  * Persistent reply reader: one decoder across calls so a partial packet is
  * never lost, and every reply of another type is recorded instead of dropped.
  */
-struct FMtoULinkageReplyReader
+struct FMtoUReplyReader
 {
     FMtoUFrameDecoder Decoder;
     TArray<FString> OtherTypes;
     // The payloads of OtherTypes, so a step can still find a reply that
     // arrived while it waited for another one.
     TArray<TArray<uint8>> OtherPayloads;
-    // A read can carry several replies (the runtime answers a group with the
-    // application evidence and, in the same update, the next camera/time
-    // target). Messages that are not the one being awaited are queued by type
-    // instead of dropped, so a later Next() still finds them; without this the
-    // test races the TCP segmentation.
+    // One read can carry several replies. Keep others in receive order
+    // until a test explicitly consumes them.
     TMap<FString, TArray<TArray<uint8>>> Pending;
 
     bool Next(FSocket& Socket, const FString& ExpectedType, TArray<uint8>& OutPayload,
         TFunctionRef<void()> Pump, double TimeoutSeconds = 1.0)
     {
-        // Fresh replies win: a queued reply of the same type can be an older
-        // statement (for example a mode_state the test did not read at its own
-        // step), and returning it early would let the test observe a state the
-        // runtime has already left. The queue is only a fallback for a reply
-        // that arrived in the same read as the one just returned.
-        const bool bFresh = PollUntil([&]()
+        if (TArray<TArray<uint8>>* Queued = Pending.Find(ExpectedType); Queued && !Queued->IsEmpty())
+        {
+            OutPayload = MoveTemp((*Queued)[0]);
+            Queued->RemoveAt(0);
+            return true;
+        }
+        return PollUntil([&]()
         {
             Pump();
             uint8 Buffer[65536];
@@ -12349,29 +12003,15 @@ struct FMtoULinkageReplyReader
             }
             return false;
         }, TimeoutSeconds);
-        if (bFresh)
-        {
-            return true;
-        }
-        if (TArray<TArray<uint8>>* Queued = Pending.Find(ExpectedType))
-        {
-            if (Queued->Num() > 0)
-            {
-                OutPayload = MoveTemp((*Queued)[0]);
-                Queued->RemoveAt(0);
-                return true;
-            }
-        }
-        return false;
     }
 };
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoULinkagePairingTest,
-    "MtoULiveLink.Linkage.Pairing",
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUConnectionPairingTest,
+    "MtoULiveLink.Source.Pairing",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
-bool FMtoULinkagePairingTest::RunTest(const FString& Parameters)
+bool FMtoUConnectionPairingTest::RunTest(const FString& Parameters)
 {
     (void)Parameters;
     CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
@@ -12436,16 +12076,16 @@ bool FMtoULinkagePairingTest::RunTest(const FString& Parameters)
             *Bones));
     };
 
-    // An unpaired single Binding may negotiate Animation. Linkage requires explicit pairing.
+    // An unpaired single Binding may negotiate Animation.
     const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
     FSocket* Unpaired = ConnectLoopback(*SocketSubsystem, Port);
     TestNotNull(TEXT("unpaired client connects"), Unpaired);
     // One reader per client: a decoder that outlives a single reply keeps the
     // packets the peer pipelines behind it.
-    FMtoULinkageReplyReader UnpairedReader;
+    FMtoUReplyReader UnpairedReader;
     if (Unpaired)
     {
-        const TArray<uint8> Hello = LinkageHelloPacket();
+        const TArray<uint8> Hello = SequenceHelloPacket();
         const TArray<uint8> Init = InitPacket(TEXT("character"));
         TestTrue(TEXT("unpaired greeting is sent"),
             SendBytes(*Unpaired, Hello.GetData(), Hello.Num()));
@@ -12462,27 +12102,17 @@ bool FMtoULinkagePairingTest::RunTest(const FString& Parameters)
         TestTrue(TEXT("an unpaired single object still negotiates Animation"),
             UnpairedReader.Next(*Unpaired, TEXT("ready"), Payload,
                 [&]() { Source->Update(); }));
-        // Linkage takes over a target, so it is where the pairing is required.
-        FString EnterError;
-        TestFalse(TEXT("linkage entry is refused without a pairing"),
-            MtoURequestLinkageEnter(1, EnterError));
-        const FMtoULinkageView UnpairedView = MtoUGetLinkageView();
-        TestEqual(TEXT("the refusal names the frozen code"),
-            UnpairedView.ErrorCode, FString(TEXT("PAIRING_REQUIRED")));
-        TestEqual(TEXT("the refused entry leaves the mode unchanged"),
-            UnpairedView.Mode, FString(TEXT("realtime")));
-        TestFalse(TEXT("the refused entry borrows no writer"), UnpairedView.bTakeoverHeld);
+        TestTrue(TEXT("the unpaired character is connected"), MtoUGetTimeControlView().bConnected);
+        TestTrue(TEXT("automatic selection leaves the actor unpaired"), MtoUGetPairedObject(*Actor).IsEmpty());
         DestroySocket(*SocketSubsystem, Unpaired);
     }
 
     // The user pairs the actor's Binding with one Maya object id.
-    TestTrue(TEXT("the actor is paired with the Maya object"), PairLinkageTarget(Actor));
-    const FMtoULinkageView PairedView = MtoUGetLinkageView();
+    TestTrue(TEXT("the actor is paired with the Maya object"), PairTestTarget(Actor));
     TestEqual(TEXT("the pairing is visible through the public boundary"),
-        PairedView.PairedObjectId, FString(TEXT("character")));
-    TestTrue(TEXT("the view reports the pairing"),
-        PairedView.bPaired && PairedView.PairedObjectId == TEXT("character"));
-    TestTrue(TEXT("the listener survives the refusal"),
+        MtoUGetPairedObject(*Actor), FString(TEXT("character")));
+    TestTrue(TEXT("the paired actor is discoverable"), MtoUFindPairedActor(TEXT("character")) == Actor);
+    TestTrue(TEXT("the listener survives the preceding disconnect"),
         WaitForStatus(Source, TEXT("Listening on")));
 
     FSocket* Client = ConnectLoopback(*SocketSubsystem, Port);
@@ -12494,7 +12124,7 @@ bool FMtoULinkagePairingTest::RunTest(const FString& Parameters)
         GEngine->DestroyWorldContext(World);
         return false;
     }
-    const TArray<uint8> Hello = LinkageHelloPacket();
+    const TArray<uint8> Hello = SequenceHelloPacket();
     const TArray<uint8> Init = InitPacket(TEXT("character"));
     TestTrue(TEXT("greeting is sent"), SendBytes(*Client, Hello.GetData(), Hello.Num()));
     TArray<uint8> Payload;
@@ -12552,7 +12182,7 @@ bool FMtoULinkagePairingTest::RunTest(const FString& Parameters)
     DestroySocket(*SocketSubsystem, Client);
     // The pairing is per actor; leaving it registered would let a later
     // fixture greet with a target it no longer owns.
-    MtoUClearLinkageTarget(*Actor);
+    MtoUClearTarget(*Actor);
     MtoUSetActiveSource(PreviousSource);
     Source->StopListener();
     World->DestroyWorld(false);
@@ -12560,11 +12190,11 @@ bool FMtoULinkagePairingTest::RunTest(const FString& Parameters)
     return true;
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoULinkageMixedVersionTest,
-    "MtoULiveLink.Linkage.MixedVersion",
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUConnectionMixedVersionTest,
+    "MtoULiveLink.Source.MixedVersion",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
-bool FMtoULinkageMixedVersionTest::RunTest(const FString& Parameters)
+bool FMtoUConnectionMixedVersionTest::RunTest(const FString& Parameters)
 {
     (void)Parameters;
     CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
@@ -12610,7 +12240,7 @@ bool FMtoULinkageMixedVersionTest::RunTest(const FString& Parameters)
     // silently closes, or returns the wrong code, cannot satisfy this check.
     const auto ExpectErrorAndClose = [&](FSocket& Client, const FString& ExpectedCode)
     {
-        FMtoULinkageReplyReader Reader;
+        FMtoUReplyReader Reader;
         TArray<uint8> Payload;
         TSharedPtr<FJsonObject> Refusal;
         if (TestTrue(TEXT("the message is answered with an error"),
@@ -12741,24 +12371,23 @@ bool FMtoULinkageMixedVersionTest::RunTest(const FString& Parameters)
         // Both packets are drained in one worker pass. The init has been
         // received, but bReady cannot change until the next reply-drain pass.
         AddInfo(TEXT("versioned frame after init, before ready"));
-        TArray<uint8> Opening = LinkageHelloPacket();
+        TArray<uint8> Opening = SequenceHelloPacket();
         Opening.Append(Init);
         Opening.Append(MismatchedFrame);
         ExpectRefusal(Opening, TEXT("INVALID_MESSAGE"));
         Pump();
 
         const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
-        TestTrue(TEXT("the actor is paired for linkage scenarios"), PairLinkageTarget(Actor));
-        FMtoULinkageTestHooks Hooks;
-        Hooks.Install();
-        MtoUSetLinkageHooks(Hooks.Hooks);
+        TestTrue(TEXT("the actor is paired for sequence scenarios"), PairTestTarget(Actor));
+        FMtoUSequenceTestHooks Hooks;
+        MtoUSetSequenceHooks(Hooks.Hooks);
         const TArray<uint8> Hello = Packet(
             TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_POSE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD ",\"maya_subject_id\":\"automation-subject\",\"host\":\"maya\","
                  "\"maya_version\":\"2024\",\"plugin_version\":\"1.1.0\","
                  "\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1.0,\"fps\":24.0},"
-                 "\"capabilities\":{\"linkage\":true,\"cache\":true,\"model\":true}}"));
-        for (const FString Scenario : {TEXT("realtime"), TEXT("linkage transition"),
-                TEXT("linkage active"), TEXT("malformed realtime"),
+                 "\"capabilities\":{\"sequence_follow\":true,\"cache\":true,\"model\":true}}"));
+        for (const FString Scenario : {TEXT("realtime"), TEXT("sequence transition"),
+                TEXT("sequence active"), TEXT("malformed realtime"),
                 TEXT("unversioned malformed realtime")})
         {
             AddInfo(Scenario);
@@ -12767,7 +12396,7 @@ bool FMtoULinkageMixedVersionTest::RunTest(const FString& Parameters)
             {
                 continue;
             }
-            FMtoULinkageReplyReader Reader;
+            FMtoUReplyReader Reader;
             TArray<uint8> Payload;
             TestTrue(TEXT("the matching-version greeting is sent"),
                 SendBytes(*Client, Hello.GetData(), Hello.Num()));
@@ -12779,6 +12408,8 @@ bool FMtoULinkageMixedVersionTest::RunTest(const FString& Parameters)
             if (TestTrue(TEXT("the frame scenario reaches ready"),
                     Reader.Next(*Client, TEXT("ready"), Payload, Pump)))
             {
+                TestTrue(TEXT("the current sequence selection is advertised"),
+                    Reader.Next(*Client, TEXT("sequence_scene"), Payload, Pump));
                 if (Scenario == TEXT("realtime"))
                 {
                     const FRow Row{0, 9, ReferenceWorlds(Mesh->GetRefSkeleton()), {}};
@@ -12803,43 +12434,22 @@ bool FMtoULinkageMixedVersionTest::RunTest(const FString& Parameters)
                 const TArray<uint8> ValidBinary = LivePacket(*Source, Row);
                 // Complete framing, truncated matrix contents.
                 const TArray<uint8> MalformedFrame = Frame(MakeArrayView(ValidBinary).RightChop(8).LeftChop(1));
-                const bool bLinkage = Scenario.StartsWith(TEXT("linkage"));
-                if (bLinkage)
+                if (Scenario.StartsWith(TEXT("sequence")))
                 {
-                    FString EnterError;
-                    TestTrue(TEXT("linkage entry is accepted"), MtoURequestLinkageEnter(1, EnterError));
-                    Pump(); // Publish the worker's active/awaiting-peer mirrors.
-                    TestTrue(TEXT("linkage is awaiting the peer"), MtoUGetLinkageView().bTransitioning);
-                    TestTrue(TEXT("the entry statement is received"),
-                        Reader.Next(*Client, TEXT("mode_state"), Payload, Pump));
-                    if (Scenario == TEXT("linkage active") && Ack.IsValid())
+                    FString Error, Code;
+                    TestTrue(TEXT("the editor requests following"), MtoURequestSequenceFollow(true, Error, Code));
+                    TestTrue(TEXT("the editor waits for Maya"), MtoUGetTimeControlView().bTransitioning);
+                    TestTrue(TEXT("Maya receives the request"),
+                        Reader.Next(*Client, TEXT("sequence_prompt"), Payload, Pump));
+                    if (Scenario == TEXT("sequence active") && Ack.IsValid())
                     {
-                        const TArray<uint8> Confirmation = Packet(FString::Printf(
-                            TEXT("{\"type\":\"mode\",\"session_id\":%d,\"mode_revision\":1,"
-                                 "\"mode\":\"linkage\",\"control\":\"unreal\","
-                                 "\"transition\":\"ready\",\"detail\":\"following\"}"),
-                            static_cast<int32>(Ack->GetNumberField(TEXT("session_id")))));
-                        TestTrue(TEXT("Maya confirms linkage"),
+                        const TArray<uint8> Confirmation = SequenceControlPacket(
+                            static_cast<int32>(Ack->GetNumberField(TEXT("session_id"))), 0, true);
+                        TestTrue(TEXT("Maya confirms the request"),
                             SendBytes(*Client, Confirmation.GetData(), Confirmation.Num()));
-                        TestTrue(TEXT("linkage becomes active"), PollUntil([&]()
-                        {
-                            Pump();
-                            return !MtoUGetLinkageView().bTransitioning;
-                        }));
-                        TestTrue(TEXT("the confirmation statement is received"),
-                            Reader.Next(*Client, TEXT("mode_state"), Payload, Pump));
-                        // The same-version malformed frame is still refused
-                        // by mode ownership, keeping the connection alive.
-                        TestTrue(TEXT("same-version frame is sent during active linkage"),
-                            SendBytes(*Client, ValidBinary.GetData(), ValidBinary.Num()));
-                        TestTrue(TEXT("active linkage refuses that frame"),
-                            Reader.Next(*Client, TEXT("error"), Payload, Pump));
-                        TSharedPtr<FJsonObject> Conflict;
-                        if (TestTrue(TEXT("the mode refusal is JSON"), JsonObjectFromBytes(Payload, Conflict)))
-                        {
-                            TestEqual(TEXT("same-version frame preserves the mode refusal"),
-                                Conflict->GetStringField(TEXT("code")), FString(TEXT("MODE_CONFLICT")));
-                        }
+                        TestTrue(TEXT("Maya receives the new revision"),
+                            Reader.Next(*Client, TEXT("sequence_state"), Payload, Pump));
+                        TestTrue(TEXT("following becomes active"), MtoUGetTimeControlView().bFollowing);
                     }
                 }
                 if (Scenario.Contains(TEXT("malformed")))
@@ -12853,9 +12463,8 @@ bool FMtoULinkageMixedVersionTest::RunTest(const FString& Parameters)
                 }
                 else
                 {
-                    // During entry the same-version malformed frame is still
-                    // dropped; it must not answer before the version refusal.
-                    TArray<uint8> Frames = Scenario == TEXT("linkage transition")
+                    // A well-formed old sample must not mask a structural error behind it.
+                    TArray<uint8> Frames = Scenario.StartsWith(TEXT("sequence"))
                         ? ValidBinary : TArray<uint8>();
                     Frames.Append(MismatchedFrame);
                     TestTrue(TEXT("the mismatched frame is sent"),
@@ -12867,12 +12476,12 @@ bool FMtoULinkageMixedVersionTest::RunTest(const FString& Parameters)
             TestTrue(TEXT("the ended session is cleared before reconnecting"), PollUntil([&]()
             {
                 Pump();
-                return MtoUGetLinkageView().Identity.SessionId == 0
+                return FMtoUSessionIsolationTestAccess::Session(*Source) == 0
                 && !Source->GetTimeControlView().bConnected;
             }));
         }
-        MtoUSetLinkageHooks(FMtoULinkageHooks());
-        MtoUClearLinkageTarget(*Actor);
+        MtoUSetSequenceHooks(FMtoUSequenceHooks());
+        MtoUClearTarget(*Actor);
         MtoUSetActiveSource(PreviousSource);
     }
 
@@ -12941,7 +12550,7 @@ struct FMtoUControlBudgetFixture
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUControlBudgetEndedSessionsTest,
-    "MtoULiveLink.Linkage.ControlBudget.EndedSessions",
+    "MtoULiveLink.Source.ControlBudget.EndedSessions",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
 bool FMtoUControlBudgetEndedSessionsTest::RunTest(const FString& Parameters)
@@ -12957,7 +12566,7 @@ bool FMtoUControlBudgetEndedSessionsTest::RunTest(const FString& Parameters)
     const auto Pump = [&]() { Source.Update(); };
     const TArray<uint8> StalePacket = FMtoUProtocol::EncodeError(
         TEXT("INVALID_MESSAGE"), TEXT("a reply of an ended session"));
-    const TArray<uint8> Hello = LinkageHelloPacket();
+    const TArray<uint8> Hello = SequenceHelloPacket();
 
     // Each connection greets and ends. Replies the worker had not taken when
     // its session ended stay queued until the next connection begins; together
@@ -12977,7 +12586,7 @@ bool FMtoUControlBudgetEndedSessionsTest::RunTest(const FString& Parameters)
         {
             break;
         }
-        FMtoULinkageReplyReader Reader;
+        FMtoUReplyReader Reader;
         TestTrue(*(Label + TEXT(" greeting is sent")),
             SendBytes(*Client, Hello.GetData(), Hello.Num()));
         TArray<uint8> Payload;
@@ -13026,7 +12635,7 @@ bool FMtoUControlBudgetEndedSessionsTest::RunTest(const FString& Parameters)
     TestNotNull(TEXT("the last connection connects"), Last);
     if (Last)
     {
-        FMtoULinkageReplyReader Reader;
+        FMtoUReplyReader Reader;
         TestTrue(TEXT("the last greeting is sent"), SendBytes(*Last, Hello.GetData(), Hello.Num()));
         TArray<uint8> Payload;
         TestTrue(TEXT("the last greeting is answered"),
@@ -13043,7 +12652,7 @@ bool FMtoUControlBudgetEndedSessionsTest::RunTest(const FString& Parameters)
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUControlBudgetOverflowTest,
-    "MtoULiveLink.Linkage.ControlBudget.CurrentSessionOverflow",
+    "MtoULiveLink.Source.ControlBudget.CurrentSessionOverflow",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
 bool FMtoUControlBudgetOverflowTest::RunTest(const FString& Parameters)
@@ -13064,8 +12673,8 @@ bool FMtoUControlBudgetOverflowTest::RunTest(const FString& Parameters)
         Fixture.Close();
         return false;
     }
-    FMtoULinkageReplyReader Reader;
-    const TArray<uint8> Hello = LinkageHelloPacket();
+    FMtoUReplyReader Reader;
+    const TArray<uint8> Hello = SequenceHelloPacket();
     TestTrue(TEXT("greeting is sent"), SendBytes(*Client, Hello.GetData(), Hello.Num()));
     TArray<uint8> Payload;
     TestTrue(TEXT("greeting is answered"), Reader.Next(*Client, TEXT("hello_ack"), Payload, Pump));
@@ -13103,7 +12712,7 @@ bool FMtoUControlBudgetOverflowTest::RunTest(const FString& Parameters)
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUControlBudgetConcurrencyTest,
-    "MtoULiveLink.Linkage.ControlBudget.Concurrency",
+    "MtoULiveLink.Source.ControlBudget.Concurrency",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
 bool FMtoUControlBudgetConcurrencyTest::RunTest(const FString& Parameters)
@@ -13248,1069 +12857,6 @@ bool FMtoUControlBudgetConcurrencyTest::RunTest(const FString& Parameters)
 
 namespace
 {
-class FMtoULinkageGateFixture
-{
-public:
-    FMtoULinkageGateFixture() = default;
-    FMtoULinkageGateFixture(const FMtoULinkageGateFixture&) = delete;
-    FMtoULinkageGateFixture& operator=(const FMtoULinkageGateFixture&) = delete;
-    ~FMtoULinkageGateFixture() { Finish(); }
-
-    /** Who starts the linkage entry the case runs against. */
-    enum class EEntry : uint8
-    {
-        /** Maya's `mode` statement: the pose gate is open at once. */
-        MayaStarted,
-        /** The editor's request: the gate stays closed until Maya confirms. */
-        EditorStarted
-    };
-
-    bool Begin(FAutomationTestBase& Test, const FString& CaseId, int32 SessionId,
-        int32 ModeRevision, const TArray<FString>& InSetObjects, const FString& EvalId,
-        EEntry Entry = EEntry::MayaStarted)
-    {
-        SetObjects = InSetObjects;
-        World = UWorld::CreateWorld(EWorldType::Editor, false);
-        if (!World || !GEngine)
-        {
-            Test.AddError(FString::Printf(TEXT("%s editor world is not created"), *CaseId));
-            return false;
-        }
-        FWorldContext& WorldContext = GEngine->CreateNewWorldContext(EWorldType::Editor);
-        WorldContext.SetCurrentWorld(World);
-        World->InitializeActorsForPlay(FURL());
-        for (const FString& ObjectId : SetObjects)
-        {
-            AMtoULiveLinkActor* Actor = AddBoundActor(*World);
-            if (!Actor)
-            {
-                Test.AddError(FString::Printf(TEXT("%s binding actor for '%s' is not created"),
-                    *CaseId, *ObjectId));
-                return false;
-            }
-            Actor->PostRegisterAllComponents();
-            Actors.Add(Actor);
-        }
-        Session.SendReply = [this](TArray<uint8>&& Packet, bool)
-        {
-            FMtoUFrameDecoder Decoder;
-            Decoder.Append(Packet.GetData(), Packet.Num());
-            TArray<uint8> Payload;
-            FString DecodeError;
-            TSharedPtr<FJsonObject> Reply;
-            if (Decoder.Pop(Payload, DecodeError) == EMtoUDecodeResult::Message
-                && JsonObjectFromBytes(Payload, Reply))
-            {
-                Replies.Add(Reply);
-            }
-        };
-        Hooks.PlannedTargets = 1;
-        Hooks.Install();
-        // The editor offers the evaluation the case answers.
-        const TFunction<bool(FMtoUCameraTimeTarget&)> Synthetic = Hooks.Hooks.EvaluateCameraTime;
-        Hooks.Hooks.EvaluateCameraTime = [Synthetic, EvalId](FMtoUCameraTimeTarget& OutTarget)
-        {
-            if (!Synthetic(OutTarget))
-            {
-                return false;
-            }
-            OutTarget.EvalId = EvalId;
-            return true;
-        };
-        Session.SetHooks(Hooks.Hooks);
-        for (int32 Index = 0; Index < SetObjects.Num(); ++Index)
-        {
-            FString PairError;
-            FString PairCode;
-            if (!Session.PairTarget(*Actors[Index], SetObjects[Index], PairError, PairCode))
-            {
-                Test.AddError(FString::Printf(TEXT("%s pairing '%s' failed: %s"),
-                    *CaseId, *SetObjects[Index], *PairError));
-                return false;
-            }
-        }
-        Session.BeginSession(SessionId);
-        Session.SetCharacterSpace({EMtoUCharacterSpace::LevelWorld, SpaceRevision});
-        Session.NegotiateIdentity(SetObjects[0], SetRevision);
-        for (int32 Index = 1; Index < SetObjects.Num(); ++Index)
-        {
-            Session.NegotiateObject(SetObjects[Index]);
-        }
-        bool bEntered = false;
-        if (Entry == EEntry::MayaStarted)
-        {
-            FMtoUModeMessage Statement;
-            Statement.SessionId = SessionId;
-            Statement.ModeRevision = ModeRevision;
-            Statement.Mode = TEXT("linkage");
-            Statement.Control = TEXT("unreal");
-            Statement.Transition = TEXT("ready");
-            Session.NoteMode(Statement, 0.0);
-            Session.Tick(FPlatformTime::Seconds(), true);
-            const FMtoULinkageView View = Session.GetView();
-            bEntered = View.Mode == TEXT("linkage") && !View.bTransitioning
-                && View.TargetEvalId == EvalId;
-            Test.TestTrue(*FString::Printf(
-                TEXT("%s enters linkage and issues its own evaluation"), *CaseId), bEntered);
-        }
-        else
-        {
-            FString EnterError;
-            FString EnterCode;
-            bEntered = Session.RequestEnter(ModeRevision, EnterError, EnterCode)
-                && Session.GetView().bTransitioning;
-            Test.TestTrue(*FString::Printf(
-                TEXT("%s enters linkage and waits for Maya"), *CaseId), bEntered);
-        }
-        // The entry statements are not under judgement; the group replies are.
-        Replies.Reset();
-        return bEntered;
-    }
-
-    /** The last error the session sent, or null. */
-    TSharedPtr<FJsonObject> LastError() const
-    {
-        for (int32 Index = Replies.Num() - 1; Index >= 0; --Index)
-        {
-            if (Replies[Index]->GetStringField(TEXT("type")) == TEXT("error"))
-            {
-                return Replies[Index];
-            }
-        }
-        return nullptr;
-    }
-
-    void Finish()
-    {
-        if (!World)
-        {
-            return;
-        }
-        Session.EndSession();
-        Session.SetHooks(FMtoULinkageHooks());
-        Session.SendReply = nullptr;
-        for (const TWeakObjectPtr<AMtoULiveLinkActor>& Actor : Actors)
-        {
-            if (Actor.IsValid())
-            {
-                Session.ClearTarget(*Actor);
-            }
-        }
-        Actors.Reset();
-        World->DestroyWorld(false);
-        GEngine->DestroyWorldContext(World);
-        World = nullptr;
-        CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
-    }
-
-    FMtoULinkageSession Session;
-    FMtoULinkageTestHooks Hooks;
-    TArray<TSharedPtr<FJsonObject>> Replies;
-    /** The revisions the connection negotiates; set before Begin. */
-    int32 SetRevision = 1;
-    int32 SpaceRevision = 1;
-
-private:
-    UWorld* World = nullptr;
-    TArray<TWeakObjectPtr<AMtoULiveLinkActor>> Actors;
-    TArray<FString> SetObjects;
-};
-
-/**
- * Every gate a staged group can be refused at, one at a time, over a real
- * session: the five scheduling gates, the same codes where the group is
- * ahead of the session, and the other refusals of a parsed group. Each answer
- * names its code, its kind and the evaluation and sample it refused.
- */
-void CheckGroupRefusalGates(FAutomationTestBase& Test)
-{
-    CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
-    constexpr int32 SessionId = 7;
-
-    // A group of the connection's own identity unless a gate below changes one
-    // field; each case refuses it at exactly one gate.
-    struct FIdentity
-    {
-        int32 Session = SessionId;
-        int32 Set = 3;
-        int32 Mode = 5;
-        int32 Space = 2;
-        FString Eval = TEXT("seq@12+0");
-        int32 Sample = 4;
-        TArray<FString> Objects = {TEXT("character")};
-    };
-    const auto MakeGroup = [](const FIdentity& Identity)
-    {
-        TArray<FRow> Rows;
-        for (const FString& ObjectId : Identity.Objects)
-        {
-            Rows.Add({ObjectId == TEXT("character") ? 0u : 1u, 9, {FMatrix::Identity}, {0.0f}});
-        }
-        return Linkage({static_cast<uint32>(Identity.Session), static_cast<uint32>(Identity.Set),
-                static_cast<uint32>(Identity.Space), 1, 24}, Rows,
-            LinkageMetadata(Identity.Eval, Identity.Sample, Identity.Mode, 1));
-    };
-
-    struct FGate
-    {
-        const TCHAR* Name;
-        FMtoULinkageGateFixture::EEntry Entry;
-        // What differs from the connection's identity.
-        TFunction<void(FIdentity&)> Change;
-        // Mid-case change of the session, e.g. Maya leaving linkage.
-        TFunction<void(FMtoULinkageGateFixture&)> Prepare;
-        const TCHAR* Code;
-        const TCHAR* Kind;
-    };
-    using EEntry = FMtoULinkageGateFixture::EEntry;
-    const auto NoChange = [](FIdentity&) {};
-    const auto NoPrepare = [](FMtoULinkageGateFixture&) {};
-    const TArray<FGate> Gates = {
-        // The five scheduling gates.
-        {TEXT("a group during the transition"), EEntry::EditorStarted, NoChange, NoPrepare,
-            TEXT("MODE_CONFLICT"), TEXT("scheduling")},
-        {TEXT("a group while Maya owns time"), EEntry::MayaStarted, NoChange,
-            [](FMtoULinkageGateFixture& Harness)
-            {
-                FMtoUModeMessage Back;
-                Back.SessionId = SessionId;
-                Back.ModeRevision = 6;
-                Back.Mode = TEXT("realtime");
-                Back.Control = TEXT("maya");
-                Back.Transition = TEXT("ready");
-                Harness.Session.NoteMode(Back, FPlatformTime::Seconds());
-            },
-            TEXT("LINKAGE_NOT_ACTIVE"), TEXT("scheduling")},
-        {TEXT("a group of an older mode"), EEntry::MayaStarted,
-            [](FIdentity& Identity) { Identity.Mode = 4; }, NoPrepare,
-            TEXT("MODE_CONFLICT"), TEXT("scheduling")},
-        {TEXT("a group of an older set"), EEntry::MayaStarted,
-            [](FIdentity& Identity) { Identity.Set = 2; }, NoPrepare,
-            TEXT("SET_REVISION_STALE"), TEXT("scheduling")},
-        {TEXT("a group answering a cancelled target"), EEntry::MayaStarted,
-            [](FIdentity& Identity) { Identity.Eval = TEXT("seq@99+0"); }, NoPrepare,
-            TEXT("EVAL_STALE"), TEXT("scheduling")},
-        // Failures: the same codes where the group is ahead of the session, and
-        // every other refusal of a parsed group.
-        {TEXT("a group of a newer mode"), EEntry::MayaStarted,
-            [](FIdentity& Identity) { Identity.Mode = 6; }, NoPrepare,
-            TEXT("MODE_CONFLICT"), TEXT("failure")},
-        {TEXT("a group of a newer set"), EEntry::MayaStarted,
-            [](FIdentity& Identity) { Identity.Set = 4; }, NoPrepare,
-            TEXT("SET_REVISION_STALE"), TEXT("failure")},
-        {TEXT("a group of another space"), EEntry::MayaStarted,
-            [](FIdentity& Identity) { Identity.Space = 1; }, NoPrepare,
-            TEXT("SPACE_REVISION_STALE"), TEXT("failure")},
-        {TEXT("a group of another session"), EEntry::MayaStarted,
-            [](FIdentity& Identity) { Identity.Session = 8; }, NoPrepare,
-            TEXT("INVALID_MESSAGE"), TEXT("failure")},
-        {TEXT("a group outside the set"), EEntry::MayaStarted,
-            [](FIdentity& Identity) { Identity.Objects.Add(TEXT("secondary")); }, NoPrepare,
-            TEXT("INVALID_MESSAGE"), TEXT("failure")},
-    };
-    for (const FGate& Gate : Gates)
-    {
-        FMtoULinkageGateFixture Harness;
-        Harness.SetRevision = 3;
-        Harness.SpaceRevision = 2;
-        const FIdentity Current;
-        if (!Harness.Begin(Test, Gate.Name, SessionId, 5, {TEXT("character")},
-                Current.Eval, Gate.Entry))
-        {
-            continue;
-        }
-        Gate.Prepare(Harness);
-        FIdentity Refused;
-        Gate.Change(Refused);
-        const TArray<uint8> Wire = MakeGroup(Refused);
-        FMtoUPosePacket Group;
-        FString InspectError;
-        if (!Test.TestTrue(TEXT("the rejected group has valid binary structure"),
-            MtoUPoseWire::Inspect(MakeArrayView(Wire).RightChop(8), Group, InspectError)))
-        {
-            continue;
-        }
-        Harness.Replies.Reset();
-        const FMtoULinkageView CurrentView = Harness.Session.GetView();
-        const FMtoUPoseRowIdentity Row{0, 9, 1, 1};
-        FMtoUPoseIntake Intake;
-        Intake.SessionId = CurrentView.Identity.SessionId;
-        Intake.SetRevision = Harness.SetRevision;
-        Intake.SpaceRevision = Harness.SpaceRevision;
-        Intake.Objects = MakeArrayView(&Row, 1);
-        Intake.bLinkageNegotiated = true;
-        Intake.bLinkageActive = CurrentView.Mode == TEXT("linkage");
-        Intake.bModeTransitioning = CurrentView.bTransitioning;
-        Intake.ModeRevision = CurrentView.Identity.ModeRevision;
-        Intake.IssuedEvalId = Harness.Session.GetIssuedEvalId();
-        FMtoUPoseRejection Rejection;
-        Test.TestFalse(*FString::Printf(TEXT("%s is refused"), Gate.Name),
-            MtoUPoseWire::ValidateIdentity(Group, Intake, Rejection));
-        Harness.Session.RejectPose(Rejection);
-        const TSharedPtr<FJsonObject> Error = Harness.LastError();
-        Test.TestTrue(*FString::Printf(TEXT("%s is answered with an error"), Gate.Name), Error.IsValid());
-        if (!Error.IsValid())
-        {
-            continue;
-        }
-        Test.TestEqual(*FString::Printf(TEXT("%s names its code"), Gate.Name),
-            Error->GetStringField(TEXT("code")), FString(Gate.Code));
-        Test.TestEqual(*FString::Printf(TEXT("%s names its kind"), Gate.Name),
-            Error->GetStringField(TEXT("kind")), FString(Gate.Kind));
-        Test.TestEqual(*FString::Printf(TEXT("%s names the refused evaluation"), Gate.Name),
-            Error->GetStringField(TEXT("eval_id")), Refused.Eval);
-        Test.TestEqual(*FString::Printf(TEXT("%s names the refused sample"), Gate.Name),
-            static_cast<int32>(Error->GetNumberField(TEXT("sample_serial"))), Refused.Sample);
-        // Only a scheduling refusal is counted and kept off the panel's error
-        // row; a failure is the session's error.
-        const FMtoULinkageView View = Harness.Session.GetView();
-        const bool bScheduling = FString(Gate.Kind) == TEXT("scheduling");
-        Test.TestEqual(*FString::Printf(TEXT("%s is counted only when it is scheduling"), Gate.Name),
-            View.RefusedGroupCount, bScheduling ? 1 : 0);
-        Test.TestEqual(*FString::Printf(TEXT("%s reaches the error row only when it is a failure"), Gate.Name),
-            View.ErrorCode, bScheduling ? FString() : FString(Gate.Code));
-    }
-
-    // A refused group that was never parsed into a session names no group, and
-    // is a failure like every error that is not scheduling.
-    {
-        FMtoULinkageGateFixture Harness;
-        if (Harness.Begin(Test, TEXT("a removal"), SessionId, 5, {TEXT("character")}, TEXT("seq@1")))
-        {
-            FMtoURemoveObjectMessage Removal;
-            Removal.SessionId = SessionId + 1;
-            Removal.ObjectId = TEXT("secondary");
-            Removal.SetRevision = 2;
-            Harness.Replies.Reset();
-            Harness.Session.NoteRemoveObject(Removal);
-            const TSharedPtr<FJsonObject> Error = Harness.LastError();
-            Test.TestTrue(TEXT("a refused removal is answered"), Error.IsValid());
-            if (Error.IsValid())
-            {
-                Test.TestEqual(TEXT("a refused removal is a failure"),
-                    Error->GetStringField(TEXT("kind")), FString(TEXT("failure")));
-                Test.TestFalse(TEXT("a refused removal names no group"),
-                    Error->HasField(TEXT("eval_id")) || Error->HasField(TEXT("sample_serial")));
-            }
-        }
-    }
-}
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoULinkageSessionTest,
-    "MtoULiveLink.Linkage.Session",
-    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FMtoULinkageSessionTest::RunTest(const FString& Parameters)
-{
-    (void)Parameters;
-    CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
-
-    ISocketSubsystem* SocketSubsystem = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
-    TestNotNull(TEXT("platform socket subsystem is available"), SocketSubsystem);
-    if (!SocketSubsystem)
-    {
-        return false;
-    }
-
-    FSocket* Reservation = BindLoopback(*SocketSubsystem, 0, true);
-    TestNotNull(TEXT("test port can be reserved"), Reservation);
-    if (!Reservation)
-    {
-        return false;
-    }
-    TSharedRef<FInternetAddr> ReservedAddress = SocketSubsystem->CreateInternetAddr();
-    Reservation->GetAddress(*ReservedAddress);
-    const uint16 Port = static_cast<uint16>(ReservedAddress->GetPort());
-    DestroySocket(*SocketSubsystem, Reservation);
-
-    UWorld* World = UWorld::CreateWorld(EWorldType::Editor, false);
-    TestNotNull(TEXT("editor world is created"), World);
-    if (!World || !GEngine)
-    {
-        return false;
-    }
-    FWorldContext& WorldContext = GEngine->CreateNewWorldContext(EWorldType::Editor);
-    WorldContext.SetCurrentWorld(World);
-    World->InitializeActorsForPlay(FURL());
-
-    // A private copy of the engine cube carries one Morph, so the applied
-    // evidence can name an actually read-back Morph value.
-    USkeletalMesh* SharedCube = LoadObject<USkeletalMesh>(
-        nullptr, TEXT("/Engine/EngineMeshes/SkeletalCube.SkeletalCube"));
-    TestNotNull(TEXT("engine cube loads"), SharedCube);
-    USkeletalMesh* Mesh = SharedCube
-        ? DuplicateObject<USkeletalMesh>(SharedCube, GetTransientPackage())
-        : nullptr;
-    TestTrue(TEXT("one Morph target is added to the private mesh"),
-        Mesh && AddUniformMorph(*Mesh, TEXT("Smile"), FVector3f(0.0f, 1.0f, 0.0f)));
-    // An imported character carries Morph curve metadata, so a streamed value
-    // reaches the evaluated Morph weight the applied barrier verifies. The
-    // private mesh gets it on its own Skeleton duplicate; the engine asset
-    // stays untouched.
-    USkeleton* FixtureSkeleton = Mesh
-        ? DuplicateObject<USkeleton>(Mesh->GetSkeleton(), GetTransientPackage())
-        : nullptr;
-    if (FixtureSkeleton)
-    {
-        Mesh->SetSkeleton(FixtureSkeleton);
-        FixtureSkeleton->AddCurveMetaData(FName(TEXT("Smile")), false);
-        if (FCurveMetaData* MetaData = FixtureSkeleton->GetCurveMetaData(FName(TEXT("Smile"))))
-        {
-            MetaData->Type.bMorphtarget = true;
-        }
-    }
-    UMtoULiveLinkBinding* Binding = NewObject<UMtoULiveLinkBinding>(GetTransientPackage());
-    Binding->SkeletalMesh = Mesh;
-    // One enabled Additional Part whose bones the primary mesh also covers, so
-    // only the part check (not the bone union) notices when it goes missing.
-    if (Mesh)
-    {
-        FMtoUCharacterPart& HatPart = Binding->AdditionalParts.AddDefaulted_GetRef();
-        HatPart.PartId = FGuid::NewGuid();
-        HatPart.PartName = TEXT("Hat");
-        HatPart.SkeletalMesh =
-            DuplicateObject<USkeletalMesh>(Mesh, GetTransientPackage(), TEXT("SessionHat"));
-    }
-    AMtoULiveLinkActor* Actor = World->SpawnActor<AMtoULiveLinkActor>();
-    TestNotNull(TEXT("placed binding actor is created"), Actor);
-    if (!Actor || !Mesh)
-    {
-        if (World) { World->DestroyWorld(false); GEngine->DestroyWorldContext(World); }
-        return false;
-    }
-    Actor->SetBinding(Binding);
-    Actor->PostRegisterAllComponents();
-    CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
-    TestTrue(TEXT("the actor is paired with the Maya object"), PairLinkageTarget(Actor));
-
-    TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
-
-    const FReferenceSkeleton& Skeleton = Mesh->GetRefSkeleton();
-    const FString Bones = ReferenceSkeletonBonesJson(Skeleton);
-    const TArray<FMatrix> Pose = ReferenceWorlds(Skeleton);
-
-    FSocket* Client = ConnectLoopback(*SocketSubsystem, Port);
-    TestNotNull(TEXT("Maya client connects"), Client);
-    if (!Client)
-    {
-        Source->StopListener();
-        World->DestroyWorld(false);
-        GEngine->DestroyWorldContext(World);
-        return false;
-    }
-    FMtoULinkageReplyReader Reader;
-    // The editor ticks the Live Link client every frame; the applied barrier
-    // waits for the subject to hold the published group, so the pump ticks it.
-    const auto Pump = [&]() { Source->Update(); TickPoseWorld(World); };
-
-    SetActorCharacterSpace(*Actor, EMtoUCharacterSpace::BindingOrigin);
-    Actor->SetActorTransform(FTransform(FRotator(-4.0, 37.0, 3.0),
-        FVector(60.0, 40.0, 0.0), FVector(1.5, 2.0, 3.0)));
-    const TArray<uint8> Hello = LinkageHelloPacket();
-    TestTrue(TEXT("greeting is sent"), SendBytes(*Client, Hello.GetData(), Hello.Num()));
-    TArray<uint8> Payload;
-    TestTrue(TEXT("the greeting is answered"), Reader.Next(*Client, TEXT("hello_ack"), Payload, Pump));
-    TSharedPtr<FJsonObject> Greeting;
-    if (!TestTrue(TEXT("the greeting declares the binding-origin space"), JsonObjectFromBytes(Payload, Greeting)))
-    {
-        DestroySocket(*SocketSubsystem, Client);
-        Source->StopListener();
-        World->DestroyWorld(false);
-        GEngine->DestroyWorldContext(World);
-        return false;
-    }
-    const FJsonObject& GreetedSpace = *Greeting->GetObjectField(TEXT("space"));
-    const auto TestFrozenSpace = [&](const FString& Label, const FJsonObject& Statement)
-    {
-        TestEqual(*(Label + TEXT(" repeats the mode")), Statement.GetStringField(TEXT("space_mode")),
-            GreetedSpace.GetStringField(TEXT("mode")));
-        TestEqual(*(Label + TEXT(" repeats the revision")), Statement.GetNumberField(TEXT("space_revision")),
-            GreetedSpace.GetNumberField(TEXT("space_revision")));
-        const TSharedPtr<FJsonValue> ModeAnchor = Statement.TryGetField(TEXT("anchor"));
-        const TSharedPtr<FJsonValue> GreetedAnchor = GreetedSpace.TryGetField(TEXT("anchor"));
-        TestTrue(*(Label + TEXT(" repeats the full anchor, including scale")),
-            ModeAnchor && GreetedAnchor && FJsonValue::CompareEqual(*ModeAnchor, *GreetedAnchor));
-    };
-
-
-    const TArray<uint8> Init = Packet(FString::Printf(
-        TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\","
-             "\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\","
-             "\"blendshapes_enabled\":true,\"bones\":[%s],\"curves\":[\"Smile\"]}"),
-        *Bones));
-    TestTrue(TEXT("init is sent"), SendBytes(*Client, Init.GetData(), Init.Num()));
-    TestTrue(TEXT("negotiation reaches ready"), Reader.Next(*Client, TEXT("ready"), Payload, Pump));
-
-    Actor->SetActorTransform(FTransform(FRotator(13, 78, 4), FVector(4, 50, 20), FVector(1.2)));
-
-    // The public boundary reaches this source, exactly as the editor does.
-    const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
-    FMtoULinkageTestHooks Hooks;
-    Hooks.PlannedTargets = 2;
-    Hooks.Install();
-    MtoUSetLinkageHooks(Hooks.Hooks);
-
-    // ---- entering linkage -------------------------------------------------
-    FString EnterError;
-    TestTrue(TEXT("linkage entry is accepted"), MtoURequestLinkageEnter(1, EnterError));
-    TestEqual(TEXT("the editor took the target's writers over once"), Hooks.TakeOverCalls, 1);
-    const FMtoULinkageView EnterView = MtoUGetLinkageView();
-    TestEqual(TEXT("the mode is the authority statement"), EnterView.Mode, FString(TEXT("linkage")));
-    TestEqual(TEXT("Unreal owns time in linkage"), EnterView.Control, FString(TEXT("unreal")));
-    TestEqual(TEXT("the mode revision is the accepted one"), EnterView.Identity.ModeRevision, 1);
-    TestTrue(TEXT("the pose gate is closed during the transition"), EnterView.bTransitioning);
-
-    TSharedPtr<FJsonObject> FirstModeState;
-    if (TestTrue(TEXT("Unreal sends the first linkage declaration"),
-            Reader.Next(*Client, TEXT("mode_state"), Payload, Pump) && JsonObjectFromBytes(Payload, FirstModeState)))
-    {
-        TestFrozenSpace(TEXT("First declaration"), *FirstModeState);
-    }
-
-    // Maya confirms the transition it was told about.
-    const TArray<uint8> ModeReady = Packet(
-        TEXT("{\"type\":\"mode\",\"session_id\":1,\"mode_revision\":1,\"mode\":\"linkage\","
-             "\"control\":\"unreal\",\"transition\":\"ready\",\"detail\":\"following\"}"));
-    TestTrue(TEXT("Maya's mode statement is sent"),
-        SendBytes(*Client, ModeReady.GetData(), ModeReady.Num()));
-    PollUntil([&]()
-    {
-        Source->Update();
-        return !MtoUGetLinkageView().bTransitioning;
-    });
-    TestTrue(TEXT("Unreal answers with its own authority statement"),
-        Reader.Next(*Client, TEXT("mode_state"), Payload, Pump));
-    TSharedPtr<FJsonObject> ModeState;
-    TestTrue(TEXT("the mode statement is JSON"), JsonObjectFromBytes(Payload, ModeState));
-    if (ModeState.IsValid())
-    {
-        TestEqual(TEXT("the mode statement mode"),
-            ModeState->GetStringField(TEXT("mode")), FString(TEXT("linkage")));
-        TestEqual(TEXT("the mode statement control"),
-            ModeState->GetStringField(TEXT("control")), FString(TEXT("unreal")));
-        TestEqual(TEXT("the mode statement revision"),
-            static_cast<int32>(ModeState->GetNumberField(TEXT("mode_revision"))), 1);
-        TestFrozenSpace(TEXT("Confirmation declaration"), *ModeState);
-        const TSharedPtr<FJsonObject>* Anchor = nullptr;
-        TestTrue(TEXT("the linkage statement names the anchor"),
-            ModeState->TryGetObjectField(TEXT("anchor"), Anchor));
-        if (Anchor)
-        {
-            const TArray<TSharedPtr<FJsonValue>>& Location =
-                (*Anchor)->GetArrayField(TEXT("location_cm"));
-            TestEqual(TEXT("the anchor location has three values"), Location.Num(), 3);
-            TestNearlyEqual(TEXT("the anchor location x"),
-                Location.Num() == 3 ? Location[0]->AsNumber() : 0.0, 60.0, 1.0e-6);
-            TestNearlyEqual(TEXT("the anchor location y"),
-                Location.Num() == 3 ? Location[1]->AsNumber() : 0.0, 40.0, 1.0e-6);
-            const TSharedPtr<FJsonObject> Degrees = (*Anchor)->GetObjectField(TEXT("rotation_deg"));
-            TestNearlyEqual(TEXT("the anchor yaw"), Degrees->GetNumberField(TEXT("yaw")), 37.0, 1.0e-4);
-            TestNearlyEqual(TEXT("the anchor pitch"), Degrees->GetNumberField(TEXT("pitch")), -4.0, 1.0e-4);
-            TestNearlyEqual(TEXT("the anchor roll"), Degrees->GetNumberField(TEXT("roll")), 3.0, 1.0e-4);
-        }
-    }
-    TestFalse(TEXT("the pose gate opens once Maya confirmed"),
-        MtoUGetLinkageView().bTransitioning);
-
-
-    // ---- the camera/time pump --------------------------------------------
-    TestTrue(TEXT("the current target is serialized"),
-        Reader.Next(*Client, TEXT("camera_time"), Payload, Pump));
-    TSharedPtr<FJsonObject> CameraTime;
-    TestTrue(TEXT("the target is JSON"), JsonObjectFromBytes(Payload, CameraTime));
-    FString FirstEvalId;
-    if (CameraTime.IsValid())
-    {
-        FirstEvalId = CameraTime->GetStringField(TEXT("eval_id"));
-        TestEqual(TEXT("the target names the session"),
-            static_cast<int32>(CameraTime->GetNumberField(TEXT("session_id"))), 1);
-        TestEqual(TEXT("the target names the set revision"),
-            static_cast<int32>(CameraTime->GetNumberField(TEXT("set_revision"))), 1);
-        TestEqual(TEXT("the target names the mode revision"),
-            static_cast<int32>(CameraTime->GetNumberField(TEXT("mode_revision"))), 1);
-        TestEqual(TEXT("the target names the space revision"),
-            static_cast<int32>(CameraTime->GetNumberField(TEXT("space_revision"))), 1);
-        const TSharedPtr<FJsonObject> Time = CameraTime->GetObjectField(TEXT("time"));
-        const TSharedPtr<FJsonObject> DisplayRate = Time->GetObjectField(TEXT("display_rate"));
-        TestEqual(TEXT("the display rate numerator"),
-            static_cast<int32>(DisplayRate->GetNumberField(TEXT("numerator"))), 24);
-        TestEqual(TEXT("the display rate denominator"),
-            static_cast<int32>(DisplayRate->GetNumberField(TEXT("denominator"))), 1);
-        TestTrue(TEXT("the evaluated camera travels with the target"),
-            CameraTime->GetObjectField(TEXT("camera"))->HasField(TEXT("focal_length_mm")));
-        TestTrue(TEXT("the gate travels with the target"),
-            CameraTime->GetObjectField(TEXT("gate"))->HasField(TEXT("output_width")));
-    }
-    const FMtoULinkageView IssuedView = MtoUGetLinkageView();
-    TestEqual(TEXT("the view names the issued target"), IssuedView.TargetEvalId, FirstEvalId);
-
-    // ---- one staged group, applied and read back -------------------------
-    const TArray<uint8> GroupOne = LinkageGroupPacket(
-        FirstEvalId, 1, 1, 1, 1, 1, 1.0, Pose, 1);
-    TestTrue(TEXT("the first group is sent"),
-        SendBytes(*Client, GroupOne.GetData(), GroupOne.Num()));
-    TestTrue(TEXT("the applied evidence answers the group"),
-        Reader.Next(*Client, TEXT("applied"), Payload, Pump));
-    TSharedPtr<FJsonObject> Applied;
-    TestTrue(TEXT("the applied evidence is JSON"), JsonObjectFromBytes(Payload, Applied));
-    AddInfo(TEXT("Session applied evidence: ") + FromUtf8(Payload));
-    if (Applied.IsValid())
-    {
-        TestEqual(TEXT("the evidence names the answered target"),
-            Applied->GetStringField(TEXT("eval_id")), FirstEvalId);
-        TestEqual(TEXT("the evidence reports the application"),
-            Applied->GetBoolField(TEXT("applied")), true);
-        TestEqual(TEXT("the evidence names the sample"),
-            static_cast<int32>(Applied->GetNumberField(TEXT("sample_serial"))), 1);
-        TestEqual(TEXT("the evidence names the mode revision"),
-            static_cast<int32>(Applied->GetNumberField(TEXT("mode_revision"))), 1);
-        TestTrue(TEXT("a successful application names no reason"),
-            Applied->GetStringField(TEXT("reason")).IsEmpty());
-        const TArray<TSharedPtr<FJsonValue>>& Components = Applied->GetArrayField(TEXT("components"));
-        TestEqual(TEXT("the evidence names the negotiated object"), Components.Num(), 1);
-        if (Components.Num() == 1)
-        {
-            const TSharedPtr<FJsonObject> Component = Components[0]->AsObject();
-            TestEqual(TEXT("the component row names the object"),
-                Component->GetStringField(TEXT("object_id")), FString(TEXT("character")));
-            TestTrue(TEXT("the actual bones were read back"),
-                static_cast<int32>(Component->GetNumberField(TEXT("bones"))) >= Skeleton.GetNum());
-            TestTrue(TEXT("the actual Morph values were read back"),
-                static_cast<int32>(Component->GetNumberField(TEXT("morphs"))) >= 1);
-        }
-    }
-    const FMtoULinkageView AppliedView = MtoUGetLinkageView();
-    TestEqual(TEXT("the view records the applied target"), AppliedView.AppliedEvalId, FirstEvalId);
-    TestEqual(TEXT("the view records the applied sample"), AppliedView.AppliedSampleSerial, 1);
-
-    // ---- the second target and the convergence window --------------------
-    // Drive the pump the way the runtime expects: keep ticking the source
-    // until the editor has been asked for the second target, then read the
-    // wire reply. Anchoring the wait on the runtime's own counter keeps a
-    // loaded editor tick from consuming a fixed window before the target
-    // exists, which is what made this step flaky under full-suite load.
-    const bool bSecondTargetIssued = PollUntil([&]()
-    {
-        Source->Update();
-        return Hooks.SentTargets >= 2;
-    }, 5.0);
-    TestTrue(TEXT("the editor was asked for the second target"), bSecondTargetIssued);
-    FString SecondEvalId;
-    TestTrue(TEXT("the next target is serialized"),
-        Reader.Next(*Client, TEXT("camera_time"), Payload, Pump));
-    if (JsonObjectFromBytes(Payload, CameraTime))
-    {
-        SecondEvalId = CameraTime->GetStringField(TEXT("eval_id"));
-    }
-    TestTrue(TEXT("an advancing target replaced the waiting one only"),
-        !SecondEvalId.IsEmpty() && SecondEvalId != FirstEvalId);
-    const TArray<uint8> GroupTwo = LinkageGroupPacket(
-        SecondEvalId, 1, 1, 1, 1, 1, 2.0, Pose, 1);
-    TestTrue(TEXT("the second group is sent"),
-        SendBytes(*Client, GroupTwo.GetData(), GroupTwo.Num()));
-    TestTrue(TEXT("the second applied evidence answers the group"),
-        Reader.Next(*Client, TEXT("applied"), Payload, Pump));
-
-    // With no further target the desired, issued and applied triples agree.
-    const bool bConverged = PollUntil([&]()
-    {
-        Source->Update();
-        return MtoUGetLinkageView().bConverged;
-    }, 5.0);
-    TestTrue(TEXT("the view reports the converged linkage"), bConverged);
-    TestEqual(TEXT("the pump asked the editor for exactly two targets"), Hooks.SentTargets, 2);
-
-    // ---- a stale group keeps the last complete display -------------------
-    const TArray<uint8> StaleGroup = LinkageGroupPacket(
-        TEXT("seq@9+0"), 1, 1, 1, 1, 1, 9.0, Pose, 1);
-    TestTrue(TEXT("the stale group is sent"),
-        SendBytes(*Client, StaleGroup.GetData(), StaleGroup.Num()));
-    TestTrue(TEXT("the stale group is refused"),
-        Reader.Next(*Client, TEXT("error"), Payload, Pump));
-    TSharedPtr<FJsonObject> StaleError;
-    TestTrue(TEXT("the refusal is JSON"), JsonObjectFromBytes(Payload, StaleError));
-    if (StaleError.IsValid())
-    {
-        TestEqual(TEXT("the refusal names the frozen code"),
-            StaleError->GetStringField(TEXT("code")), FString(TEXT("EVAL_STALE")));
-        TestEqual(TEXT("the refusal is scheduling"),
-            StaleError->GetStringField(TEXT("kind")), FString(TEXT("scheduling")));
-        TestEqual(TEXT("the refusal names the refused evaluation"),
-            StaleError->GetStringField(TEXT("eval_id")), FString(TEXT("seq@9+0")));
-        TestEqual(TEXT("the refusal names the refused sample"),
-            static_cast<int32>(StaleError->GetNumberField(TEXT("sample_serial"))), 1);
-    }
-    const FMtoULinkageView AfterStale = MtoUGetLinkageView();
-    TestEqual(TEXT("a refused group keeps the applied target"),
-        AfterStale.AppliedEvalId, SecondEvalId);
-    TestTrue(TEXT("a stale group is scheduling noise, not an error row"),
-        AfterStale.Error.IsEmpty() && AfterStale.ErrorCode.IsEmpty());
-    TestEqual(TEXT("the stale group is counted"), AfterStale.RefusedGroupCount, 1);
-
-    // ---- the failure paths of the whole-group barrier --------------------
-    // Every group so far carried Smile = 0.5; the groups below carry 0.9, so
-    // the displays tell which group they show.
-    const auto DisplayGeneration = [&]()
-    {
-        const FMtoUAppliedDisplayGroup* Applied = Source->GetLastDisplayedSampleForTest(TEXT("character"));
-        return Applied ? Applied->Group.Generation : 0;
-    };
-    const auto ShownSmile = [&](const USkeletalMeshComponent* Display) -> float
-    {
-        // Each display's mesh owns its Morph targets.
-        const UMorphTarget* SmileMorph = Display && Display->GetSkeletalMeshAsset()
-            ? Display->GetSkeletalMeshAsset()->FindMorphTarget(FName(TEXT("Smile")))
-            : nullptr;
-        if (!SmileMorph)
-        {
-            return -1.0f;
-        }
-        if (const int32* WeightIndex = Display->ActiveMorphTargets.Find(SmileMorph))
-        {
-            return Display->MorphTargetWeights.IsValidIndex(*WeightIndex)
-                ? Display->MorphTargetWeights[*WeightIndex]
-                : 0.0f;
-        }
-        return 0.0f;
-    };
-    USkeletalMeshComponent* PrimaryDisplay = Actor->GetSkeletalMeshComponent();
-    UMtoUCharacterPartComponent* HatDisplay = Actor->GetCharacterPartComponents().Num() > 0
-        ? Actor->GetCharacterPartComponents()[0].Get()
-        : nullptr;
-    TestNotNull(TEXT("the enabled part has a display"), HatDisplay);
-    const auto AssertPreviousGroupShown = [&](const TCHAR* What)
-    {
-        TestNearlyEqual(*FString::Printf(TEXT("%s: the primary display keeps the last group"), What),
-            ShownSmile(PrimaryDisplay), 0.5f, 1.0e-3f);
-        TestEqual(*FString::Printf(TEXT("%s: the latest complete application stays"), What),
-            MtoUGetLinkageView().AppliedEvalId, SecondEvalId);
-    };
-    // Collects every `applied` the source sends while it is pumped. Each pump
-    // listens only briefly: the source answers within the update that decides
-    // a group, so a full read timeout per pump only adds idle seconds.
-    constexpr double CollectWindowSeconds = 0.2;
-    const auto CollectApplied = [&](int32 Pumps)
-    {
-        TArray<TSharedPtr<FJsonObject>> Answers;
-        const auto Take = [&](const TArray<uint8>& Bytes)
-        {
-            TSharedPtr<FJsonObject> Object;
-            if (JsonObjectFromBytes(Bytes, Object) && Object.IsValid())
-            {
-                Answers.Add(Object);
-            }
-        };
-        for (int32 Index = 0; Index < Pumps; ++Index)
-        {
-            Pump();
-            TArray<uint8> Fresh;
-            if (Reader.Next(*Client, TEXT("applied"), Fresh, Pump, CollectWindowSeconds))
-            {
-                Take(Fresh);
-            }
-            if (TArray<TArray<uint8>>* Queued = Reader.Pending.Find(TEXT("applied")))
-            {
-                for (const TArray<uint8>& Bytes : *Queued)
-                {
-                    Take(Bytes);
-                }
-                Queued->Reset();
-            }
-        }
-        return Answers;
-    };
-    const auto AnswerFor = [](const TArray<TSharedPtr<FJsonObject>>& Answers,
-        const FString& EvalId, int32 SampleSerial) -> TSharedPtr<FJsonObject>
-    {
-        for (const TSharedPtr<FJsonObject>& Answer : Answers)
-        {
-            if (Answer->GetStringField(TEXT("eval_id")) == EvalId
-                && static_cast<int32>(Answer->GetNumberField(TEXT("sample_serial"))) == SampleSerial)
-            {
-                return Answer;
-            }
-        }
-        return nullptr;
-    };
-    // Pumps until the source answers the named group, returning as soon as it
-    // does; the caller then checks what the answer says.
-    const auto AwaitAnswer = [&](const FString& EvalId, int32 SampleSerial)
-    {
-        TArray<TSharedPtr<FJsonObject>> Answers;
-        TSharedPtr<FJsonObject> Found;
-        PollUntil([&]()
-        {
-            Answers.Append(CollectApplied(1));
-            Found = AnswerFor(Answers, EvalId, SampleSerial);
-            return Found.IsValid();
-        }, 3.0);
-        return Found;
-    };
-    const auto SendGroup = [&](const FString& EvalId, int32 SampleSerial)
-    {
-        const TArray<uint8> Group = LinkageGroupPacket(EvalId, SampleSerial,
-            CurrentSample(*Source, 1).SessionId, 1, 1, 1, 5.0, Pose, 1, 0.9);
-        return SendBytes(*Client, Group.GetData(), Group.Num());
-    };
-    const uint64 PreviousGeneration = DisplayGeneration();
-    TestTrue(TEXT("the last complete displayed group has a generation"), PreviousGeneration > 0);
-    AssertPreviousGroupShown(TEXT("before the failure cases"));
-    TestNearlyEqual(TEXT("the part shows the last complete group"), ShownSmile(HatDisplay), 0.5f, 1.0e-3f);
-
-    Hooks.PlannedTargets = 3;
-    TestTrue(TEXT("a target to cancel is issued"), Reader.Next(*Client, TEXT("camera_time"), Payload, Pump));
-    FString CancelledEvalId;
-    if (JsonObjectFromBytes(Payload, CameraTime))
-    {
-        CancelledEvalId = CameraTime->GetStringField(TEXT("eval_id"));
-    }
-    TestTrue(TEXT("the group's binary packet is queued before the editor event"), SendGroup(CancelledEvalId, 1)
-        && PollUntil([&]() { return FMtoUSessionIsolationTestAccess::QueuedLinkagePoses(*Source) == 1; }));
-    Hooks.PlannedTargets = 4;
-    Hooks.bNextDiscontinuous = true;
-    Source->Update();
-    const TArray<TSharedPtr<FJsonObject>> CancelAnswers = CollectApplied(4);
-    TestFalse(TEXT("a group cancelled before its world tick is never confirmed"),
-        AnswerFor(CancelAnswers, CancelledEvalId, 1).IsValid());
-    TestEqual(TEXT("cancellation keeps the generation"), DisplayGeneration(), PreviousGeneration);
-    AssertPreviousGroupShown(TEXT("after the cancelled group"));
-
-    TestTrue(TEXT("the replacement target is issued"), Reader.Next(*Client, TEXT("camera_time"), Payload, Pump));
-    FString EventEvalId;
-    if (JsonObjectFromBytes(Payload, CameraTime))
-    {
-        EventEvalId = CameraTime->GetStringField(TEXT("eval_id"));
-    }
-    if (!TestNotNull(TEXT("the participating part is present"), HatDisplay))
-    {
-        return false;
-    }
-
-    // A missing participant during preparation holds the entire previous
-    // display. Also exercise removal after preparation but before submission.
-    bool bPreparingBlocked = false;
-    MtoUSetLinkageApplyProbe([&](EMtoULinkageApplyStage Stage, const FString&, const FString& Serial)
-    {
-        if (Stage == EMtoULinkageApplyStage::Preparing && Serial == TEXT("1"))
-        {
-            bPreparingBlocked = true;
-            return false;
-        }
-        return true;
-    });
-    ON_SCOPE_EXIT { MtoUSetLinkageApplyProbe(nullptr); };
-    TestTrue(TEXT("the group waiting for preparation is sent"), SendGroup(EventEvalId, 1));
-    TestTrue(TEXT("the group actually waits for preparation"), PollUntil([&]()
-    {
-        Pump();
-        return bPreparingBlocked;
-    }));
-    TestEqual(TEXT("a waiting group keeps the generation"), DisplayGeneration(), PreviousGeneration);
-    AssertPreviousGroupShown(TEXT("while preparation waits"));
-    TestNearlyEqual(TEXT("while preparation waits the part keeps its weight"), ShownSmile(HatDisplay), 0.5f, 1.e-3f);
-
-    bool bRemovedAfterPreparation = false;
-    MtoUSetLinkageApplyProbe([&](EMtoULinkageApplyStage Stage, const FString&, const FString& Serial)
-    {
-        if (Stage == EMtoULinkageApplyStage::Staged && Serial == TEXT("1") && !bRemovedAfterPreparation)
-        {
-            bRemovedAfterPreparation = true;
-            HatDisplay->UnregisterComponent();
-        }
-        return true;
-    });
-    const TSharedPtr<FJsonObject> Missing = AwaitAnswer(EventEvalId, 1);
-    TestTrue(TEXT("a part actually unregisters after preparation"), bRemovedAfterPreparation);
-    TestTrue(TEXT("the group is refused before a partial display is possible"),
-        Missing.IsValid() && !Missing->GetBoolField(TEXT("applied"))
-        && Missing->GetStringField(TEXT("reason")).Contains(TEXT("before submission")));
-    TestEqual(TEXT("a rejected group keeps the generation"), DisplayGeneration(), PreviousGeneration);
-    AssertPreviousGroupShown(TEXT("after the part disappears during submission"));
-    MtoUSetLinkageApplyProbe(nullptr);
-    HatDisplay->RegisterComponent();
-    Pump();
-    TestNearlyEqual(TEXT("the restored part shows the preceding group"), ShownSmile(HatDisplay), 0.5f, 1.e-3f);
-
-    HatDisplay->UnregisterComponent();
-    TestTrue(TEXT("a group with an already missing part is sent"), SendGroup(EventEvalId, 5));
-    const TArray<TSharedPtr<FJsonObject>> WhileMissing = CollectApplied(2);
-    TestFalse(TEXT("no acknowledgement is sent for the incomplete display"),
-        AnswerFor(WhileMissing, EventEvalId, 5).IsValid());
-    TestEqual(TEXT("an incomplete display keeps the previous generation"), DisplayGeneration(), PreviousGeneration);
-    AssertPreviousGroupShown(TEXT("while a part is unavailable"));
-    HatDisplay->RegisterComponent();
-    // The complete group must apply from the pending sample without a resend.
-    const TSharedPtr<FJsonObject> Complete = AwaitAnswer(EventEvalId, 5);
-    TestTrue(TEXT("the complete group is answered"), Complete.IsValid());
-    if (Complete.IsValid())
-    {
-        TestTrue(TEXT("the complete group is confirmed"), Complete->GetBoolField(TEXT("applied")));
-    }
-    TestNearlyEqual(TEXT("the primary display shows the complete group"),
-        ShownSmile(PrimaryDisplay), 0.9f, 1.0e-3f);
-    TestNearlyEqual(TEXT("the part shows the complete group"),
-        ShownSmile(HatDisplay), 0.9f, 1.0e-3f);
-    TestEqual(TEXT("the complete group is the latest complete application"),
-        MtoUGetLinkageView().AppliedEvalId, EventEvalId);
-    // While linkage owns time a display changes only through the barrier:
-    // its own tick is held, so it never consumes an unverified group.
-    TestFalse(TEXT("linkage holds the primary display's own tick"),
-        PrimaryDisplay->IsComponentTickEnabled());
-    TestFalse(TEXT("linkage holds the part's own tick"),
-        HatDisplay && HatDisplay->IsComponentTickEnabled());
-
-    PrimaryDisplay->SetAnimationMode(EAnimationMode::AnimationSingleNode);
-    HatDisplay->SetAnimationMode(EAnimationMode::AnimationSingleNode);
-    Pump();
-    TestTrue(TEXT("an outside animation writer does not displace the primary pose display"),
-        PrimaryDisplay->GetAnimInstance() && !PrimaryDisplay->IsComponentTickEnabled());
-    TestNearlyEqual(TEXT("a writer replacement cannot clear the held part Morph"),
-        ShownSmile(HatDisplay), 0.9f, 1.0e-3f);
-
-    // ---- the scheduling measurement --------------------------------------
-    {
-        const FMtoULinkageScheduleStats Stats = MtoUGetLinkageScheduleStats();
-        AddInfo(FString::Printf(TEXT("Schedule: issued %d, applied %d, cancelled %d, failed %d, coalesced %d"),
-            Stats.Issued, Stats.Applied, Stats.Cancelled, Stats.Failed, Stats.Coalesced));
-        TestTrue(TEXT("every issued target is recorded"),
-            Stats.Records.Num() == Stats.Issued && Stats.DroppedRecords == 0);
-        TestTrue(TEXT("the confirmed groups are counted as applied"), Stats.Applied >= 3);
-        TestTrue(TEXT("the target a pause dropped is counted as cancelled"), Stats.Cancelled >= 1);
-        int32 Open = 0;
-        bool bAppliedAfterIssue = true;
-        for (const FMtoULinkageIssueRecord& Record : Stats.Records)
-        {
-            Open += Record.Outcome == TEXT("open") ? 1 : 0;
-            if (Record.Outcome == TEXT("applied"))
-            {
-                bAppliedAfterIssue &= Record.AppliedSeconds >= Record.IssuedSeconds;
-            }
-        }
-        TestEqual(TEXT("every issue ends once"),
-            Stats.Applied + Stats.Cancelled + Open, Stats.Issued);
-        TestTrue(TEXT("the half group the barrier refused is counted"), Stats.Failed >= 1);
-        TestTrue(TEXT("a group is applied after its target was issued"), bAppliedAfterIssue);
-        TestEqual(TEXT("at most one target is in flight"), Stats.InFlightPeak, 1);
-        TestTrue(TEXT("at most one target waits"), Stats.PendingPeak <= 1);
-        TestTrue(TEXT("the staged groups stay within the frozen budget"),
-            Stats.StagedPeak <= FMtoUProtocol::MaxPendingCameraTargets);
-        TestTrue(TEXT("the outgoing control queue stays within the frozen budget"),
-            Stats.OutgoingControlPeak >= 1 && Stats.OutgoingControlPeak <= FMtoUProtocol::MaxControlQueue);
-        MtoUResetLinkageScheduleStats();
-        TestEqual(TEXT("a reset starts a new measurement window"),
-            MtoUGetLinkageScheduleStats().Issued, 0);
-    }
-
-    // ---- leaving for realtime and ending the preview ---------------------
-    FString LeaveError;
-    TestTrue(TEXT("leaving for realtime is accepted"),
-        MtoURequestLinkageLeave(TEXT("realtime"), 2, LeaveError));
-    TestTrue(TEXT("Unreal answers the leave with its authority statement"),
-        Reader.Next(*Client, TEXT("mode_state"), Payload, Pump));
-    if (JsonObjectFromBytes(Payload, ModeState))
-    {
-        TestEqual(TEXT("the leave statement mode"),
-            ModeState->GetStringField(TEXT("mode")), FString(TEXT("realtime")));
-        TestEqual(TEXT("the leave statement control"),
-            ModeState->GetStringField(TEXT("control")), FString(TEXT("maya")));
-        TestEqual(TEXT("the leave statement revision"),
-            static_cast<int32>(ModeState->GetNumberField(TEXT("mode_revision"))), 2);
-    }
-    TestEqual(TEXT("Maya restores its own state, so Unreal keeps the takeover"),
-        Hooks.RestoreCalls, 0);
-    const FRow Live{0, 9, Pose, {0.25f}};
-    const TArray<uint8> RealtimeBytes = LivePacket(*Source, Live);
-    TestTrue(TEXT("realtime accepts a new pose while the writers are still held"),
-        SendBytes(*Client, RealtimeBytes.GetData(), RealtimeBytes.Num()) && PollUntil([&]()
-        {
-            Pump();
-            return FMath::IsNearlyEqual(ShownSmile(PrimaryDisplay), 0.25f, 1.e-3f)
-                && FMath::IsNearlyEqual(ShownSmile(HatDisplay), 0.25f, 1.e-3f);
-        }));
-    TestTrue(TEXT("returning to realtime keeps both displays under the streaming session"),
-        HatDisplay && !HatDisplay->IsComponentTickEnabled() && !PrimaryDisplay->IsComponentTickEnabled());
-
-    TestTrue(TEXT("entering linkage again is accepted"), MtoURequestLinkageEnter(3, EnterError));
-    const TArray<uint8> ModeConfirm = Packet(
-        TEXT("{\"type\":\"mode\",\"session_id\":1,\"mode_revision\":3,\"mode\":\"linkage\","
-             "\"control\":\"unreal\",\"transition\":\"ready\",\"detail\":\"following again\"}"));
-    TestTrue(TEXT("Maya confirms the second transition"),
-        SendBytes(*Client, ModeConfirm.GetData(), ModeConfirm.Num()));
-    PollUntil([&]()
-    {
-        Source->Update();
-        return !MtoUGetLinkageView().bTransitioning;
-    });
-    // The game thread must process the confirmation before the next
-    // transition request, because a transition in progress refuses a leave.
-    PollUntil([&]()
-    {
-        Source->Update();
-        return !MtoUGetLinkageView().bTransitioning;
-    });
-    // A restored Level Sequence must be able to animate both components on its first evaluation.
-    bool bComponentsReturnedBeforeRestore = false;
-    FMtoULinkageHooks HandBackHooks = Hooks.Hooks;
-    HandBackHooks.RestoreTarget = [&](FString& OutError, FString& OutErrorCode)
-    {
-        bComponentsReturnedBeforeRestore = PrimaryDisplay->IsComponentTickEnabled()
-            && HatDisplay && HatDisplay->IsComponentTickEnabled();
-        const bool bRestored = Hooks.Hooks.RestoreTarget(OutError, OutErrorCode);
-        PrimaryDisplay->SetAnimationMode(EAnimationMode::AnimationSingleNode);
-        return bRestored;
-    };
-    MtoUSetLinkageHooks(HandBackHooks);
-    FString EndError;
-    TestTrue(TEXT("ending the preview is accepted"),
-        MtoURequestLinkageLeave(TEXT("end"), 4, EndError));
-    TestEqual(TEXT("ending the preview restores every borrowed writer"), Hooks.RestoreCalls, 1);
-    TestTrue(TEXT("both components tick again before the original writer evaluates"),
-        bComponentsReturnedBeforeRestore);
-    const FMtoULinkageView EndedView = MtoUGetLinkageView();
-    TestEqual(TEXT("the ended linkage reports realtime"), EndedView.Mode, FString(TEXT("realtime")));
-    Pump();
-    for (int32 Update = 0; Update < 3; ++Update)
-    {
-        Source->Update();
-    }
-    TestEqual(TEXT("after the end the restored writer keeps the display"),
-        static_cast<int32>(PrimaryDisplay->GetAnimationMode()),
-        static_cast<int32>(EAnimationMode::AnimationSingleNode));
-    TestTrue(TEXT("realtime gives the primary display its own tick back"),
-        PrimaryDisplay->IsComponentTickEnabled());
-    TestTrue(TEXT("realtime gives the part its own tick back"),
-        HatDisplay && HatDisplay->IsComponentTickEnabled());
-    TestTrue(TEXT("no control message stayed undelivered"),
-        Source->GetQueuedControlMessageCount() == 0);
-    TestTrue(TEXT("ending preview keeps the same connection"), Source->GetTimeControlView().bConnected);
-    const FRow NewLive{0, 9, Pose, {0.375f}};
-    const TArray<uint8> NewRealtime = LivePacket(*Source, NewLive, 8);
-    TestTrue(TEXT("a new Maya pose can take over the same components after ending preview"),
-        SendBytes(*Client, NewRealtime.GetData(), NewRealtime.Num()) && PollUntil([&]()
-        {
-            Pump();
-            return FMath::IsNearlyEqual(ShownSmile(PrimaryDisplay), 0.375f, 1.e-3f)
-                && FMath::IsNearlyEqual(ShownSmile(HatDisplay), 0.375f, 1.e-3f);
-        }));
-
-    MtoUSetLinkageHooks(FMtoULinkageHooks());
-    MtoUSetActiveSource(PreviousSource);
-    MtoUClearLinkageTarget(*Actor);
-    DestroySocket(*SocketSubsystem, Client);
-    Source->StopListener();
-    World->DestroyWorld(false);
-    GEngine->DestroyWorldContext(World);
-    return true;
-}
-
-// ---------------------------------------------------------------------------
-// Protocol v12: legal mode/control pairs, error kinds and the group refusals.
-// ---------------------------------------------------------------------------
-
-namespace
-{
 /** The first reply a packet holds, decoded; null when it does not decode. */
 TSharedPtr<FJsonObject> DecodeReply(const TArray<uint8>& Packet)
 {
@@ -14328,104 +12874,6 @@ TSharedPtr<FJsonObject> DecodeReply(const TArray<uint8>& Packet)
 }
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUModeControlPairTest,
-    "MtoULiveLink.Protocol.ModeControlPairs",
-    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FMtoUModeControlPairTest::RunTest(const FString& Parameters)
-{
-    (void)Parameters;
-    CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
-    const auto Parse = [&](const TCHAR* Mode, const TCHAR* Control, const TCHAR* Transition,
-        FString& OutError, FString& OutCode)
-    {
-        FMtoUModeMessage Message;
-        return FMtoUProtocol::ParseMode(
-            Utf8(FString::Printf(
-                TEXT("{\"type\":\"mode\",\"session_id\":1,\"mode_revision\":2,\"mode\":\"%s\","
-                     "\"control\":\"%s\",\"transition\":\"%s\",\"detail\":\"why\"}"),
-                Mode, Control, Transition)),
-            Message, OutError, &OutCode);
-    };
-    FString Error;
-    FString Code;
-    // The legal pairs: linkage belongs to Unreal, realtime to Maya.
-    TestTrue(TEXT("linkage under Unreal is accepted"),
-        Parse(TEXT("linkage"), TEXT("unreal"), TEXT("ready"), Error, Code));
-    TestTrue(TEXT("realtime under Maya is accepted"),
-        Parse(TEXT("realtime"), TEXT("maya"), TEXT("ready"), Error, Code));
-    TestTrue(TEXT("a failed transition is a realtime statement"),
-        Parse(TEXT("realtime"), TEXT("maya"), TEXT("failed"), Error, Code));
-
-    // Everything else contradicts itself, is refused as one message with
-    // INVALID_MESSAGE and names the field that contradicts.
-    struct FIllegal
-    {
-        const TCHAR* Mode;
-        const TCHAR* Control;
-        const TCHAR* Transition;
-        const TCHAR* Keyword;
-    };
-    const FIllegal Illegal[] = {
-        {TEXT("realtime"), TEXT("unreal"), TEXT("ready"), TEXT("control")},
-        {TEXT("realtime"), TEXT("unreal"), TEXT("failed"), TEXT("control")},
-        {TEXT("linkage"), TEXT("maya"), TEXT("ready"), TEXT("control")},
-        {TEXT("linkage"), TEXT("maya"), TEXT("failed"), TEXT("control")},
-        {TEXT("linkage"), TEXT("unreal"), TEXT("failed"), TEXT("transition")},
-        {TEXT("cached"), TEXT("maya"), TEXT("ready"), TEXT("mode")},
-        {TEXT("cached"), TEXT("unreal"), TEXT("ready"), TEXT("mode")},
-        {TEXT("warp"), TEXT("maya"), TEXT("ready"), TEXT("mode")},
-    };
-    for (const FIllegal& Case : Illegal)
-    {
-        const FString Name = FString::Printf(
-            TEXT("%s/%s/%s"), Case.Mode, Case.Control, Case.Transition);
-        Code.Reset();
-        TestFalse(*FString::Printf(TEXT("%s is refused"), *Name),
-            Parse(Case.Mode, Case.Control, Case.Transition, Error, Code));
-        TestEqual(*FString::Printf(TEXT("%s is an invalid message"), *Name),
-            Code, FString(TEXT("INVALID_MESSAGE")));
-        TestTrue(*FString::Printf(TEXT("%s names %s"), *Name, Case.Keyword),
-            Error.Contains(Case.Keyword));
-    }
-
-    // The session no longer adopts the control a statement carries: even a
-    // contradictory realtime statement leaves Maya in control.
-    FMtoULinkageGateFixture Harness;
-    if (!Harness.Begin(*this, TEXT("mode-control"), 1, 4, {TEXT("character")}, TEXT("seq@1")))
-    {
-        return false;
-    }
-    FMtoUModeMessage Contradiction;
-    Contradiction.SessionId = 1;
-    Contradiction.ModeRevision = 5;
-    Contradiction.Mode = TEXT("realtime");
-    Contradiction.Control = TEXT("unreal");
-    Contradiction.Transition = TEXT("ready");
-    Harness.Session.NoteMode(Contradiction, FPlatformTime::Seconds());
-    const FMtoULinkageView View = Harness.Session.GetView();
-    TestEqual(TEXT("the session returns to realtime"), View.Mode, FString(TEXT("realtime")));
-    TestEqual(TEXT("Maya is in control of realtime whatever the statement said"),
-        View.Control, FString(TEXT("maya")));
-    TSharedPtr<FJsonObject> State;
-    for (const TSharedPtr<FJsonObject>& Reply : Harness.Replies)
-    {
-        if (Reply->GetStringField(TEXT("type")) == TEXT("mode_state"))
-        {
-            State = Reply;
-        }
-    }
-    TestTrue(TEXT("Unreal answers with its own authority statement"), State.IsValid());
-    if (State.IsValid())
-    {
-        TestEqual(TEXT("the statement names the realtime mode"),
-            State->GetStringField(TEXT("mode")), FString(TEXT("realtime")));
-        TestEqual(TEXT("the statement names Maya as the controller"),
-            State->GetStringField(TEXT("control")), FString(TEXT("maya")));
-    }
-    return true;
-}
-
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUErrorKindEncodingTest,
     "MtoULiveLink.Protocol.ErrorKind",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -14433,7 +12881,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUErrorKindEncodingTest,
 bool FMtoUErrorKindEncodingTest::RunTest(const FString& Parameters)
 {
     (void)Parameters;
-    // Every error names its kind, a failure unless the caller says otherwise.
+    // Outbound errors identify themselves as failures.
     const TSharedPtr<FJsonObject> Plain = DecodeReply(
         FMtoUProtocol::EncodeError(TEXT("INVALID_MESSAGE"), TEXT("bad"), TEXT("worse")));
     TestTrue(TEXT("an error decodes"), Plain.IsValid());
@@ -14441,33 +12889,6 @@ bool FMtoUErrorKindEncodingTest::RunTest(const FString& Parameters)
     {
         TestEqual(TEXT("an error defaults to a failure"),
             Plain->GetStringField(TEXT("kind")), FString(TEXT("failure")));
-        TestFalse(TEXT("an error that refuses no group names no evaluation"),
-            Plain->HasField(TEXT("eval_id")));
-        TestFalse(TEXT("an error that refuses no group names no sample"),
-            Plain->HasField(TEXT("sample_serial")));
-    }
-    const TSharedPtr<FJsonObject> Scheduling = DecodeReply(FMtoUProtocol::EncodeError(
-        TEXT("EVAL_STALE"), TEXT("stale"), TEXT("detail"), INDEX_NONE, INDEX_NONE,
-        ESendErrorKind::Scheduling, TEXT("seq@7+0"), 3));
-    TestTrue(TEXT("a scheduling error decodes"), Scheduling.IsValid());
-    if (Scheduling.IsValid())
-    {
-        TestEqual(TEXT("a scheduling error says so"),
-            Scheduling->GetStringField(TEXT("kind")), FString(TEXT("scheduling")));
-        TestEqual(TEXT("a refused group names its evaluation"),
-            Scheduling->GetStringField(TEXT("eval_id")), FString(TEXT("seq@7+0")));
-        TestEqual(TEXT("a refused group names its sample"),
-            static_cast<int32>(Scheduling->GetNumberField(TEXT("sample_serial"))), 3);
-    }
-    // The group identity is both fields or neither.
-    const TSharedPtr<FJsonObject> Half = DecodeReply(FMtoUProtocol::EncodeError(
-        TEXT("EVAL_STALE"), TEXT("stale"), TEXT("detail"), INDEX_NONE, INDEX_NONE,
-        ESendErrorKind::Failure, TEXT("seq@7+0"), INDEX_NONE));
-    TestTrue(TEXT("half an identity decodes"), Half.IsValid());
-    if (Half.IsValid())
-    {
-        TestFalse(TEXT("an evaluation without a sample names neither"),
-            Half->HasField(TEXT("eval_id")) || Half->HasField(TEXT("sample_serial")));
     }
     // A cache error keeps its identity beside the kind.
     const TSharedPtr<FJsonObject> Cache = DecodeReply(FMtoUProtocol::EncodeError(
@@ -14482,24 +12903,18 @@ bool FMtoUErrorKindEncodingTest::RunTest(const FString& Parameters)
         TestEqual(TEXT("a cache error keeps its play"),
             static_cast<int32>(Cache->GetNumberField(TEXT("play_id"))), 5);
     }
-    TestEqual(TEXT("the failure spelling"),
-        FString(FMtoUProtocol::ErrorKindName(ESendErrorKind::Failure)), FString(TEXT("failure")));
-    TestEqual(TEXT("the scheduling spelling"),
-        FString(FMtoUProtocol::ErrorKindName(ESendErrorKind::Scheduling)),
-        FString(TEXT("scheduling")));
-
     // The types Maya may send; a retired one is not among them.
     for (const TCHAR* Defined : {TEXT("hello"), TEXT("init"), TEXT("extension"), TEXT("error"),
             TEXT("restart_request"), TEXT("restart_prepared"), TEXT("restart_cancel"),
             TEXT("cache_enter"), TEXT("cache_begin"), TEXT("cache_end"), TEXT("cache_clear"),
-            TEXT("mode"), TEXT("leave_linkage"), TEXT("remove_object")})
+            TEXT("sequence_control"), TEXT("camera_request"), TEXT("camera_reference"), TEXT("remove_object")})
     {
         TestTrue(*FString::Printf(TEXT("%s is a defined type"), Defined),
             FMtoUProtocol::IsDefinedMessageType(Defined));
     }
     for (const TCHAR* Undefined : {TEXT("cache_play"), TEXT("cache_stop"), TEXT("reference_query"),
             TEXT("cache_other"), TEXT("cache_"), TEXT("frame"), TEXT("cache_frame"), TEXT("group"),
-            TEXT("mode_state"), TEXT("")})
+            TEXT("sequence_state"), TEXT("sequence_prompt"), TEXT("sequence_scene"), TEXT("camera_package"), TEXT("")})
     {
         TestFalse(*FString::Printf(TEXT("'%s' is not a defined type"), Undefined),
             FMtoUProtocol::IsDefinedMessageType(Undefined));
@@ -14530,821 +12945,6 @@ bool FMtoULocalPlaybackWithoutCacheTest::RunTest(const FString& Parameters)
     View = Session.GetView();
     View.bConnected = true;
     TestFalse(TEXT("the refused start offers no playback either"), View.CanPlay());
-    return true;
-}
-
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoULinkageModeTransitionTest,
-    "MtoULiveLink.Linkage.ModeTransitions",
-    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FMtoULinkageModeTransitionTest::RunTest(const FString& Parameters)
-{
-    (void)Parameters;
-    CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
-
-    ISocketSubsystem* SocketSubsystem = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
-    TestNotNull(TEXT("platform socket subsystem is available"), SocketSubsystem);
-    if (!SocketSubsystem)
-    {
-        return false;
-    }
-
-    FSocket* Reservation = BindLoopback(*SocketSubsystem, 0, true);
-    TestNotNull(TEXT("test port can be reserved"), Reservation);
-    if (!Reservation)
-    {
-        return false;
-    }
-    TSharedRef<FInternetAddr> ReservedAddress = SocketSubsystem->CreateInternetAddr();
-    Reservation->GetAddress(*ReservedAddress);
-    const uint16 Port = static_cast<uint16>(ReservedAddress->GetPort());
-    DestroySocket(*SocketSubsystem, Reservation);
-
-    UWorld* World = UWorld::CreateWorld(EWorldType::Editor, false);
-    TestNotNull(TEXT("editor world is created"), World);
-    if (!World || !GEngine)
-    {
-        return false;
-    }
-    FWorldContext& WorldContext = GEngine->CreateNewWorldContext(EWorldType::Editor);
-    WorldContext.SetCurrentWorld(World);
-    World->InitializeActorsForPlay(FURL());
-    AMtoULiveLinkActor* Actor = World ? AddBoundActor(*World) : nullptr;
-    TestNotNull(TEXT("placed binding actor is created"), Actor);
-    if (!Actor)
-    {
-        return false;
-    }
-    Actor->PostRegisterAllComponents();
-    CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
-    TestTrue(TEXT("the actor is paired with the Maya object"), PairLinkageTarget(Actor));
-
-    TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
-
-    const USkeletalMesh* Mesh = Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset();
-    const FReferenceSkeleton* Skeleton = Mesh ? &Mesh->GetRefSkeleton() : nullptr;
-    if (!Skeleton)
-    {
-        Source->StopListener();
-        World->DestroyWorld(false);
-        GEngine->DestroyWorldContext(World);
-        return false;
-    }
-
-    FSocket* Client = ConnectLoopback(*SocketSubsystem, Port);
-    TestNotNull(TEXT("Maya client connects"), Client);
-    if (!Client)
-    {
-        Source->StopListener();
-        World->DestroyWorld(false);
-        GEngine->DestroyWorldContext(World);
-        return false;
-    }
-    FMtoULinkageReplyReader Reader;
-    // The editor ticks the Live Link client every frame; the applied barrier
-    // waits for the subject to hold the published group, so the pump ticks it.
-    const auto Pump = [&]() { Source->Update(); TickPoseWorld(World); };
-
-    const TArray<uint8> Hello = LinkageHelloPacket();
-    TestTrue(TEXT("greeting is sent"), SendBytes(*Client, Hello.GetData(), Hello.Num()));
-    TArray<uint8> Payload;
-    TestTrue(TEXT("the greeting is answered"), Reader.Next(*Client, TEXT("hello_ack"), Payload, Pump));
-    const TArray<uint8> Init = Packet(FString::Printf(
-        TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\","
-             "\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\","
-             "\"blendshapes_enabled\":true,\"bones\":[%s],\"curves\":[]}"),
-        *ReferenceSkeletonBonesJson(*Skeleton)));
-    TestTrue(TEXT("init is sent"), SendBytes(*Client, Init.GetData(), Init.Num()));
-    TestTrue(TEXT("negotiation reaches ready"), Reader.Next(*Client, TEXT("ready"), Payload, Pump));
-
-    const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
-    FMtoULinkageTestHooks Hooks;
-    Hooks.PlannedTargets = 0;
-    Hooks.Install();
-    MtoUSetLinkageHooks(Hooks.Hooks);
-
-    // ---- refusals that change no host state -------------------------------
-    FString Error;
-    TestFalse(TEXT("a mode revision that is not newer is refused"),
-        MtoURequestLinkageEnter(0, Error));
-    TestTrue(TEXT("the refusal names the frozen code"),
-        MtoUGetLinkageView().ErrorCode == TEXT("MODE_CONFLICT"));
-    TestFalse(TEXT("leaving a mode that is not active is refused"),
-        MtoURequestLinkageLeave(TEXT("realtime"), 1, Error));
-    TestTrue(TEXT("the leave refusal names the frozen code"),
-        MtoUGetLinkageView().ErrorCode == TEXT("LINKAGE_NOT_ACTIVE"));
-
-    // A target whose writers cannot be isolated keeps the previous mode and
-    // reports the code the editor named.
-    Hooks.bTakeOverSucceeds = false;
-    Hooks.TakeOverErrorCode = TEXT("WRITER_NOT_ISOLATABLE");
-    TestFalse(TEXT("a non-isolatable writer refuses the transition"),
-        MtoURequestLinkageEnter(1, Error));
-    TestEqual(TEXT("the editor was asked to take the target over once"),
-        Hooks.TakeOverCalls, 1);
-    const FMtoULinkageView FailedTakeover = MtoUGetLinkageView();
-    TestEqual(TEXT("the failed transition keeps realtime"),
-        FailedTakeover.Mode, FString(TEXT("realtime")));
-    TestEqual(TEXT("the failed transition reports the editor's code"),
-        FailedTakeover.ErrorCode, FString(TEXT("WRITER_NOT_ISOLATABLE")));
-    TestTrue(TEXT("Unreal reports the failed transition to Maya"),
-        Reader.Next(*Client, TEXT("mode_state"), Payload, Pump));
-    TSharedPtr<FJsonObject> ModeState;
-    if (JsonObjectFromBytes(Payload, ModeState))
-    {
-        TestEqual(TEXT("the reported statement keeps realtime"),
-            ModeState->GetStringField(TEXT("mode")), FString(TEXT("realtime")));
-    }
-    TestEqual(TEXT("no writer was borrowed"),
-        MtoUGetLinkageView().Identity.ModeRevision, 0);
-
-    // ---- Maya's own failed transition ------------------------------------
-
-    // The gate is closed during a transition: a group that answers the
-    // previous revision is refused with MODE_CONFLICT and nothing is applied.
-    Hooks.bTakeOverSucceeds = true;
-    TestTrue(TEXT("linkage entry is accepted"), MtoURequestLinkageEnter(2, Error));
-    const TArray<FMatrix> Pose = ReferenceWorlds(*Skeleton);
-    const TArray<uint8> EarlyGroup = LinkageGroupPacket(
-        TEXT("seq@1+0"), 1, 1, 1, 2, 1, 1.0, Pose, 0);
-    TestTrue(TEXT("a group during the transition is sent"),
-        SendBytes(*Client, EarlyGroup.GetData(), EarlyGroup.Num()));
-    TestTrue(TEXT("the group during the transition is refused"),
-        Reader.Next(*Client, TEXT("error"), Payload, Pump));
-    TSharedPtr<FJsonObject> GateError;
-    if (JsonObjectFromBytes(Payload, GateError))
-    {
-        TestEqual(TEXT("the closed gate names the frozen code"),
-            GateError->GetStringField(TEXT("code")), FString(TEXT("MODE_CONFLICT")));
-    }
-    TestFalse(TEXT("the transition stays closed"), MtoUGetLinkageView().bTransitioning == false);
-    TestEqual(TEXT("a group that arrives during the transition is counted"),
-        MtoUGetLinkageView().RefusedGroupCount, 1);
-
-    // Maya's failed transition keeps the previous mode on both hosts.
-    const TArray<uint8> ModeFailed = Packet(
-        TEXT("{\"type\":\"mode\",\"session_id\":1,\"mode_revision\":2,\"mode\":\"realtime\","
-             "\"control\":\"maya\",\"transition\":\"failed\","
-             "\"detail\":\"the capture could not be taken\"}"));
-    TestTrue(TEXT("Maya's failed transition is sent"),
-        SendBytes(*Client, ModeFailed.GetData(), ModeFailed.Num()));
-    TestTrue(TEXT("Unreal reports the failed transition"),
-        Reader.Next(*Client, TEXT("mode_state"), Payload, Pump));
-    const FMtoULinkageView AfterFailed = MtoUGetLinkageView();
-    TestEqual(TEXT("a failed transition keeps the previous mode"),
-        AfterFailed.Mode, FString(TEXT("realtime")));
-    TestEqual(TEXT("the failed transition reports its code"),
-        AfterFailed.ErrorCode, FString(TEXT("MODE_CONFLICT")));
-
-    // ---- ending the preview restores every borrowed writer ---------------
-    TestTrue(TEXT("entering linkage is accepted again"), MtoURequestLinkageEnter(3, Error));
-    const TArray<uint8> ModeReady = Packet(
-        TEXT("{\"type\":\"mode\",\"session_id\":1,\"mode_revision\":3,\"mode\":\"linkage\","
-             "\"control\":\"unreal\",\"transition\":\"ready\",\"detail\":\"following\"}"));
-    TestTrue(TEXT("Maya confirms the transition"),
-        SendBytes(*Client, ModeReady.GetData(), ModeReady.Num()));
-    PollUntil([&]()
-    {
-        Source->Update();
-        return !MtoUGetLinkageView().bTransitioning;
-    });
-    FString EndError;
-    TestTrue(TEXT("ending the preview is accepted"),
-        MtoURequestLinkageLeave(TEXT("end"), 4, EndError));
-    // Each restore is per resource and idempotent: the failed transition
-    // restored what it had borrowed and ending the preview restored again.
-    TestEqual(TEXT("every borrowed writer was restored"), Hooks.RestoreCalls, 2);
-    const FMtoULinkageView AfterEnd = MtoUGetLinkageView();
-    TestTrue(TEXT("the recovery result reports the restore, not the session detail"),
-        AfterEnd.bWritersRestored && AfterEnd.RecoveryResidual.IsEmpty());
-
-    // A group that arrives while another host owns time is refused.
-    const TArray<uint8> LateGroup = LinkageGroupPacket(
-        TEXT("seq@1+0"), 1, 1, 1, 3, 1, 1.0, Pose, 0);
-    TestTrue(TEXT("the late group is sent"),
-        SendBytes(*Client, LateGroup.GetData(), LateGroup.Num()));
-    TestTrue(TEXT("the late group is refused"), Reader.Next(*Client, TEXT("error"), Payload, Pump));
-    if (JsonObjectFromBytes(Payload, GateError))
-    {
-        TestEqual(TEXT("the refusal names the frozen code"),
-            GateError->GetStringField(TEXT("code")), FString(TEXT("LINKAGE_NOT_ACTIVE")));
-    }
-
-    // ---- an exit that already happened is idempotent ---------------------
-    // Maya's 结束预览 after Unreal already ended the preview is confirmed, not
-    // refused: it hands back nothing more and adopts Maya's newer revision.
-    const TArray<uint8> LateEnd = Packet(
-        TEXT("{\"type\":\"leave_linkage\",\"session_id\":1,\"mode_revision\":5,"
-             "\"target\":\"end\",\"detail\":\"\"}"));
-    TestTrue(TEXT("a repeated end is sent"), SendBytes(*Client, LateEnd.GetData(), LateEnd.Num()));
-    TestTrue(TEXT("a repeated end is confirmed"),
-        Reader.Next(*Client, TEXT("mode_state"), Payload, Pump));
-    TSharedPtr<FJsonObject> EndState;
-    if (JsonObjectFromBytes(Payload, EndState))
-    {
-        TestEqual(TEXT("the confirmation keeps realtime"),
-            EndState->GetStringField(TEXT("mode")), FString(TEXT("realtime")));
-        TestEqual(TEXT("the confirmation adopts the newer revision"),
-            static_cast<int32>(EndState->GetNumberField(TEXT("mode_revision"))), 5);
-    }
-    TestEqual(TEXT("nothing more was restored"), Hooks.RestoreCalls, 2);
-
-    // ---- a late Maya entry never takes the target over again -------------
-    const int32 TakeOversBeforeStale = Hooks.TakeOverCalls;
-    const TArray<uint8> StaleEntry = Packet(
-        TEXT("{\"type\":\"mode\",\"session_id\":1,\"mode_revision\":3,\"mode\":\"linkage\","
-             "\"control\":\"unreal\",\"transition\":\"ready\",\"detail\":\"late\"}"));
-    TestTrue(TEXT("a stale entry is sent"), SendBytes(*Client, StaleEntry.GetData(), StaleEntry.Num()));
-    TestTrue(TEXT("a stale entry is answered with the current mode"),
-        Reader.Next(*Client, TEXT("mode_state"), Payload, Pump));
-    TSharedPtr<FJsonObject> StaleState;
-    if (JsonObjectFromBytes(Payload, StaleState))
-    {
-        TestEqual(TEXT("the answer keeps realtime so Maya rolls back"),
-            StaleState->GetStringField(TEXT("mode")), FString(TEXT("realtime")));
-        TestEqual(TEXT("the answer names the current revision"),
-            static_cast<int32>(StaleState->GetNumberField(TEXT("mode_revision"))), 5);
-    }
-    TestEqual(TEXT("the stale entry borrowed no writer"),
-        Hooks.TakeOverCalls, TakeOversBeforeStale);
-
-    // ---- a discrete event cancels the target in flight -------------------
-    TestTrue(TEXT("linkage entry for the scheduling case is accepted"),
-        MtoURequestLinkageEnter(6, Error));
-    const TArray<uint8> ScheduleReady = Packet(
-        TEXT("{\"type\":\"mode\",\"session_id\":1,\"mode_revision\":6,\"mode\":\"linkage\","
-             "\"control\":\"unreal\",\"transition\":\"ready\",\"detail\":\"following\"}"));
-    TestTrue(TEXT("Maya confirms the scheduling entry"),
-        SendBytes(*Client, ScheduleReady.GetData(), ScheduleReady.Num()));
-    Hooks.PlannedTargets = Hooks.SentTargets + 1;
-    TestTrue(TEXT("the first target is issued"),
-        Reader.Next(*Client, TEXT("camera_time"), Payload, Pump));
-    TSharedPtr<FJsonObject> FirstTarget;
-    FString FirstEval;
-    if (JsonObjectFromBytes(Payload, FirstTarget))
-    {
-        FirstEval = FirstTarget->GetStringField(TEXT("eval_id"));
-    }
-    // Ordinary playback only replaces the waiting target: no second issue.
-    Hooks.PlannedTargets = Hooks.SentTargets + 1;
-    for (int32 Tick = 0; Tick < 20 && Hooks.SentTargets < Hooks.PlannedTargets; ++Tick)
-    {
-        Pump();
-        FPlatformProcess::Sleep(0.02f);
-    }
-    TestFalse(TEXT("continuous playback keeps the issued target"),
-        MtoUGetLinkageView().TargetEvalId != FirstEval);
-    // A pause, jump or camera edit cancels it and issues the new target.
-    Hooks.bNextDiscontinuous = true;
-    Hooks.PlannedTargets = Hooks.SentTargets + 1;
-    TestTrue(TEXT("a discrete event issues its target at once"),
-        Reader.Next(*Client, TEXT("camera_time"), Payload, Pump));
-    TSharedPtr<FJsonObject> JumpTarget;
-    if (JsonObjectFromBytes(Payload, JumpTarget))
-    {
-        TestNotEqual(TEXT("the discrete target replaces the cancelled one"),
-            JumpTarget->GetStringField(TEXT("eval_id")), FirstEval);
-    }
-    // A late answer to the cancelled target is refused and changes nothing.
-    const TArray<uint8> CancelledAnswer = LinkageGroupPacket(
-        FirstEval, 1, 1, 1, 6, 1, 1.0, Pose, 0);
-    TestTrue(TEXT("the cancelled answer is sent"),
-        SendBytes(*Client, CancelledAnswer.GetData(), CancelledAnswer.Num()));
-    TestTrue(TEXT("the cancelled answer is refused"),
-        Reader.Next(*Client, TEXT("error"), Payload, Pump));
-    TSharedPtr<FJsonObject> StaleError;
-    if (JsonObjectFromBytes(Payload, StaleError))
-    {
-        TestEqual(TEXT("the refusal names the frozen code"),
-            StaleError->GetStringField(TEXT("code")), FString(TEXT("EVAL_STALE")));
-    }
-    TestTrue(TEXT("the cancelled answer was never applied"),
-        MtoUGetLinkageView().AppliedEvalId != FirstEval);
-    // An event that names the evaluation already in flight (a pause exactly
-    // on it) is not taken for a heartbeat: the work in flight is cancelled
-    // and issued again as a new issue.
-    const FString InFlightEval = MtoUGetLinkageView().TargetEvalId;
-    const int32 InFlightTransport = JumpTarget.IsValid()
-        ? static_cast<int32>(JumpTarget->GetNumberField(TEXT("transport_serial")))
-        : 0;
-    Hooks.bNextDiscontinuous = true;
-    Hooks.bNextRepeatsPrevious = true;
-    Hooks.PlannedTargets = Hooks.SentTargets + 1;
-    TestTrue(TEXT("an event on the target in flight issues it again"),
-        Reader.Next(*Client, TEXT("camera_time"), Payload, Pump));
-    TSharedPtr<FJsonObject> ReissuedTarget;
-    if (JsonObjectFromBytes(Payload, ReissuedTarget))
-    {
-        TestEqual(TEXT("the event names the evaluation in flight"),
-            ReissuedTarget->GetStringField(TEXT("eval_id")), InFlightEval);
-        TestTrue(TEXT("the evaluation is issued as new work"),
-            static_cast<int32>(ReissuedTarget->GetNumberField(TEXT("transport_serial")))
-                > InFlightTransport);
-    }
-
-    // ---- a closed sequence ends linkage on both hosts --------------------
-    const int32 RestoresBeforeLoss = Hooks.RestoreCalls;
-    Hooks.bTakeoverValid = false;
-    TestTrue(TEXT("losing the takeover is reported to Maya"),
-        Reader.Next(*Client, TEXT("mode_state"), Payload, Pump));
-    TSharedPtr<FJsonObject> LostState;
-    if (JsonObjectFromBytes(Payload, LostState))
-    {
-        TestEqual(TEXT("Maya hears that linkage ended"),
-            LostState->GetStringField(TEXT("mode")), FString(TEXT("realtime")));
-        TestEqual(TEXT("the exit is a newer revision Maya follows"),
-            static_cast<int32>(LostState->GetNumberField(TEXT("mode_revision"))), 7);
-        TestTrue(TEXT("the statement names what went away"),
-            LostState->GetStringField(TEXT("detail")).Contains(TEXT("closed")));
-    }
-    const FMtoULinkageView LostView = MtoUGetLinkageView();
-    TestEqual(TEXT("Unreal returns to realtime"), LostView.Mode, FString(TEXT("realtime")));
-    TestEqual(TEXT("the loss names the frozen code"),
-        LostView.ErrorCode, FString(TEXT("TARGET_UNKNOWN")));
-    TestFalse(TEXT("no writer stays borrowed"), LostView.bTakeoverHeld);
-    TestEqual(TEXT("the borrowed writers were restored once"),
-        Hooks.RestoreCalls, RestoresBeforeLoss + 1);
-    // The writer handed back after a failed exit keeps the display.
-    if (USkeletalMeshComponent* Display = Actor->GetSkeletalMeshComponent())
-    {
-        Display->SetAnimationMode(EAnimationMode::AnimationSingleNode);
-        for (int32 Update = 0; Update < 3; ++Update)
-        {
-            Source->Update();
-        }
-        TestEqual(TEXT("after a failed exit the restored writer keeps the display"),
-            static_cast<int32>(Display->GetAnimationMode()),
-            static_cast<int32>(EAnimationMode::AnimationSingleNode));
-    }
-    TestTrue(TEXT("the stale synchronisation is dropped"),
-        LostView.AppliedEvalId.IsEmpty() && !LostView.bConverged);
-
-    MtoUSetLinkageHooks(FMtoULinkageHooks());
-    MtoUSetActiveSource(PreviousSource);
-    MtoUClearLinkageTarget(*Actor);
-    DestroySocket(*SocketSubsystem, Client);
-    Source->StopListener();
-    World->DestroyWorld(false);
-    GEngine->DestroyWorldContext(World);
-
-    // ---- every gate a staged group is refused at -------------------------
-    CheckGroupRefusalGates(*this);
-    return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoULinkageReentryAfterBothExitsTest,
-    "MtoULiveLink.Linkage.ReentryAfterBothExits",
-    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FMtoULinkageReentryAfterBothExitsTest::RunTest(const FString& Parameters)
-{
-    (void)Parameters;
-    FMtoULinkageGateFixture Harness;
-    if (!Harness.Begin(*this, TEXT("reentry"), 1, 1, {TEXT("character")}, TEXT("first")))
-    {
-        return false;
-    }
-    FMtoULinkageSession& Session = Harness.Session;
-    FString Error;
-    FString Code;
-    TestTrue(TEXT("Unreal ends linkage"), Session.RequestLeave(TEXT("end"), 2, Error, Code));
-    Session.NoteLeaveLinkage({1, 2, TEXT("end"), FString()}, 0.0);
-    TestEqual(TEXT("Unreal's exit and Maya's exit both produce a reply"), Harness.Replies.Num(), 2);
-    for (const TSharedPtr<FJsonObject>& Reply : Harness.Replies)
-    {
-        TestEqual(TEXT("both replies report realtime"), Reply->GetStringField(TEXT("mode")),
-            FString(TEXT("realtime")));
-        TestEqual(TEXT("both exits use the same revision"),
-            static_cast<int32>(Reply->GetNumberField(TEXT("mode_revision"))), 2);
-    }
-
-    bool bAllowEntry = false;
-    Session.EntryGuard = [&bAllowEntry](FString& OutCode, FString& OutError)
-    {
-        OutCode = TEXT("PAIRING_REQUIRED");
-        OutError = TEXT("Pair the target before entering linkage.");
-        return bAllowEntry;
-    };
-    const FMtoUModeMessage Enter{1, 3, TEXT("linkage"), TEXT("unreal"), TEXT("ready"), FString()};
-    const FMtoUModeMessage Cancel{1, 3, TEXT("realtime"), TEXT("maya"), TEXT("failed"), TEXT("expired")};
-    Session.NoteMode(Enter, 0.0);
-    TestEqual(TEXT("a refused entry also uses the earlier revision"),
-        Session.GetView().Identity.ModeRevision, 2);
-    const int32 RepliesBeforeCancel = Harness.Replies.Num();
-    Session.NoteMode(Cancel, 0.0);
-    TestEqual(TEXT("expiring a refused entry sends no spurious conflict"),
-        Harness.Replies.Num(), RepliesBeforeCancel);
-    TestEqual(TEXT("the actual refusal remains visible"), Session.GetView().ErrorCode,
-        FString(TEXT("PAIRING_REQUIRED")));
-    TestEqual(TEXT("the earlier exit already restored the original writers"), Harness.Hooks.RestoreCalls, 1);
-
-    bAllowEntry = true;
-    Session.NoteMode(Enter, 0.0);
-    TestTrue(TEXT("the rejected revision can be legitimately used later"), Session.GetView().bTakeoverHeld);
-    Session.NoteMode(Cancel, 0.0);
-    TestFalse(TEXT("a timeout now restores the accepted entry"), Session.GetView().bTakeoverHeld);
-    TestEqual(TEXT("the late entry's writers were restored"), Harness.Hooks.RestoreCalls, 2);
-
-    bAllowEntry = false;
-    Session.NoteMode({1, 4, TEXT("linkage"), TEXT("unreal"), TEXT("ready"), FString()}, 0.0);
-    const FMtoUModeMessage CancelAnother{1, 4, TEXT("realtime"), TEXT("maya"), TEXT("failed"), TEXT("expired")};
-    Session.NoteMode(CancelAnother, 0.0);
-    bAllowEntry = true;
-    TestTrue(TEXT("the editor can retry after Maya's refused entry"),
-        Session.RequestEnter(Session.GetView().Identity.ModeRevision + 1, Error, Code));
-    TestEqual(TEXT("the editor starts beyond the rejected revision"), Session.GetView().Identity.ModeRevision, 5);
-    Session.NoteMode(CancelAnother, 0.0);
-    TestTrue(TEXT("a delayed cancellation cannot undo the editor retry"), Session.GetView().bTransitioning);
-    Session.NoteMode({1, 5, TEXT("linkage"), TEXT("unreal"), TEXT("ready"), FString()}, 0.0);
-    TestFalse(TEXT("Maya can confirm the new editor entry"), Session.GetView().bTransitioning);
-    TestTrue(TEXT("the confirmed editor retry keeps its takeover"), Session.GetView().bTakeoverHeld);
-
-    Session.BeginSession(2);
-    TestTrue(TEXT("another editor entry can start in the new session"), Session.RequestEnter(3, Error, Code));
-    TestEqual(TEXT("the new session has no earlier rejected revision"), Session.GetView().Identity.ModeRevision, 3);
-    Session.NoteMode({2, 4, TEXT("realtime"), TEXT("maya"), TEXT("failed"), TEXT("expired")}, 0.0);
-    TestTrue(TEXT("an unknown timeout leaves the new transition waiting"), Session.GetView().bTransitioning);
-    TestEqual(TEXT("the unknown revision is still reported"), Session.GetView().ErrorCode,
-        FString(TEXT("MODE_CONFLICT")));
-    return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoULinkageCacheEntryGuardTest,
-    "MtoULiveLink.Linkage.CacheEntryGuard",
-    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FMtoULinkageCacheEntryGuardTest::RunTest(const FString& Parameters)
-{
-    (void)Parameters;
-    CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
-
-    ISocketSubsystem* SocketSubsystem = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
-    TestNotNull(TEXT("platform socket subsystem is available"), SocketSubsystem);
-    if (!SocketSubsystem)
-    {
-        return false;
-    }
-
-    FSocket* Reservation = BindLoopback(*SocketSubsystem, 0, true);
-    TestNotNull(TEXT("test port can be reserved"), Reservation);
-    if (!Reservation)
-    {
-        return false;
-    }
-    TSharedRef<FInternetAddr> ReservedAddress = SocketSubsystem->CreateInternetAddr();
-    Reservation->GetAddress(*ReservedAddress);
-    const uint16 Port = static_cast<uint16>(ReservedAddress->GetPort());
-    DestroySocket(*SocketSubsystem, Reservation);
-
-    UWorld* World = UWorld::CreateWorld(EWorldType::Editor, false);
-    TestNotNull(TEXT("editor world is created"), World);
-    if (!World || !GEngine)
-    {
-        return false;
-    }
-    FWorldContext& WorldContext = GEngine->CreateNewWorldContext(EWorldType::Editor);
-    WorldContext.SetCurrentWorld(World);
-    World->InitializeActorsForPlay(FURL());
-    AMtoULiveLinkActor* Actor = AddBoundActor(*World);
-    TestNotNull(TEXT("placed binding actor is created"), Actor);
-    if (!Actor)
-    {
-        World->DestroyWorld(false);
-        GEngine->DestroyWorldContext(World);
-        return false;
-    }
-    Actor->PostRegisterAllComponents();
-    CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
-    TestTrue(TEXT("the actor is paired with the Maya object"), PairLinkageTarget(Actor));
-
-    TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
-    const USkeletalMesh* Mesh = Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset();
-    const FReferenceSkeleton* Skeleton = Mesh ? &Mesh->GetRefSkeleton() : nullptr;
-    FSocket* Client = Skeleton ? ConnectLoopback(*SocketSubsystem, Port) : nullptr;
-    TestNotNull(TEXT("Maya client connects"), Client);
-    if (!Client)
-    {
-        MtoUClearLinkageTarget(*Actor);
-        Source->StopListener();
-        World->DestroyWorld(false);
-        GEngine->DestroyWorldContext(World);
-        return false;
-    }
-    FMtoULinkageReplyReader Reader;
-    const auto Pump = [&]() { Source->Update(); TickPoseWorld(World); };
-    const auto Send = [&](const FString& Text)
-    {
-        const TArray<uint8> Bytes = Packet(Text);
-        return SendBytes(*Client, Bytes.GetData(), Bytes.Num());
-    };
-
-    const TArray<uint8> Hello = LinkageHelloPacket();
-    TestTrue(TEXT("greeting is sent"), SendBytes(*Client, Hello.GetData(), Hello.Num()));
-    TArray<uint8> Payload;
-    TestTrue(TEXT("the greeting is answered"), Reader.Next(*Client, TEXT("hello_ack"), Payload, Pump));
-    TestTrue(TEXT("init is sent"), Send(FString::Printf(
-        TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\","
-             "\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\","
-             "\"blendshapes_enabled\":true,\"bones\":[%s],\"curves\":[]}"),
-        *ReferenceSkeletonBonesJson(*Skeleton))));
-    TestTrue(TEXT("negotiation reaches ready"), Reader.Next(*Client, TEXT("ready"), Payload, Pump));
-
-    const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
-    FMtoULinkageTestHooks Hooks;
-    Hooks.Install();
-    MtoUSetLinkageHooks(Hooks.Hooks);
-    TestTrue(TEXT("Maya drives time once the set is ready"),
-        MtoUGetTimeControlView().Authority == EMtoUTimeAuthority::Maya);
-
-    // ---- cache_enter received before the next game-thread update ----------
-    TestTrue(TEXT("Maya enters Cached Playback"), Send(TEXT("{\"type\":\"cache_enter\"}")));
-    TestTrue(TEXT("the worker queues cache_enter without a game-thread update"), PollUntil([&]()
-    {
-        return Source->GetPendingCacheCommandCount() == 1;
-    }));
-    TestTrue(TEXT("the queued entry has not yet changed the cache state"),
-        Source->GetCacheSessionState() == EMtoUCacheState::Idle);
-    FString Error;
-    TestFalse(TEXT("an editor entry refuses a cache_enter waiting for the game thread"),
-        MtoURequestLinkageEnter(1, Error));
-    TestEqual(TEXT("the pending cache entry refusal names the contract code"),
-        MtoUGetLinkageView().ErrorCode, FString(TEXT("CACHE_NOT_CLEARED")));
-    TestEqual(TEXT("a pending cache entry borrows no writer"), Hooks.TakeOverCalls, 0);
-    TestFalse(TEXT("the pending cache entry leaves the takeover unheld"),
-        MtoUGetTimeControlView().bTakeoverHeld);
-
-    // ---- Cached Playback holds the connection ----------------------------
-    TestTrue(TEXT("the cache holds the connection"), PollUntil([&]()
-    {
-        Pump();
-        return Source->GetCacheSessionState() == EMtoUCacheState::Entered;
-    }));
-    TestTrue(TEXT("the time-control view names the cache"),
-        MtoUGetTimeControlView().Authority == EMtoUTimeAuthority::Cache);
-
-    TestFalse(TEXT("the update never leaves cache and linkage active together"),
-        MtoUGetLinkageView().Mode == TEXT("linkage"));
-    TestFalse(TEXT("an editor entry is refused while the cache holds the connection"),
-        MtoURequestLinkageEnter(1, Error));
-    TestEqual(TEXT("the editor refusal names the contract code"),
-        MtoUGetLinkageView().ErrorCode, FString(TEXT("CACHE_NOT_CLEARED")));
-    TestEqual(TEXT("no writer was taken over for the editor entry"), Hooks.TakeOverCalls, 0);
-    TestTrue(TEXT("the refused editor entry leaves the cache as it was"),
-        Source->GetCacheSessionState() == EMtoUCacheState::Entered);
-
-    TestTrue(TEXT("Maya's entry is sent"), Send(TEXT(
-        "{\"type\":\"mode\",\"session_id\":1,\"mode_revision\":1,\"mode\":\"linkage\","
-        "\"control\":\"unreal\",\"transition\":\"ready\",\"detail\":\"\"}")));
-    TestTrue(TEXT("Maya hears the refusal at once"),
-        Reader.Next(*Client, TEXT("mode_state"), Payload, Pump));
-    TSharedPtr<FJsonObject> Refusal;
-    if (JsonObjectFromBytes(Payload, Refusal))
-    {
-        TestEqual(TEXT("the refusal keeps realtime"),
-            Refusal->GetStringField(TEXT("mode")), FString(TEXT("realtime")));
-    }
-    TestEqual(TEXT("Maya's refused entry names the contract code"),
-        MtoUGetLinkageView().ErrorCode, FString(TEXT("CACHE_NOT_CLEARED")));
-    TestEqual(TEXT("no writer was taken over for Maya's entry"), Hooks.TakeOverCalls, 0);
-    TestTrue(TEXT("the refused Maya entry leaves the cache as it was"),
-        Source->GetCacheSessionState() == EMtoUCacheState::Entered);
-
-    // ---- an upload in flight ------------------------------------------------
-    // The first of two frames has arrived and Unreal is receiving: an entry is
-    // refused before any writer is borrowed and the same upload still ends Ready.
-    const FRow Row{0, 9, ReferenceWorlds(*Skeleton), {}};
-    const TArray<uint8> FirstFrame = Cache(CurrentSample(*Source, 1, 30), Row, 1, 0);
-    const TArray<uint8> SecondFrame = Cache(CurrentSample(*Source, 2, 30), Row, 1, 1);
-    const int32 UploadBytes = FirstFrame.Num() + SecondFrame.Num() - 16;
-    TestTrue(TEXT("the upload begins with its first frame"), Send(FString::Printf(
-        TEXT("{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":9,\"fps\":30,\"start_frame\":1,"
-             "\"end_frame\":2,\"frame_count\":2,\"payload_size\":%d}"), UploadBytes)) && SendBytes(*Client, FirstFrame.GetData(), FirstFrame.Num()));
-    TestTrue(TEXT("Unreal is receiving the upload"), PollUntil([&]()
-    {
-        Pump();
-        return Source->GetCacheSessionState() == EMtoUCacheState::Receiving;
-    }));
-    TestFalse(TEXT("an editor entry is refused while the upload is in flight"),
-        MtoURequestLinkageEnter(1, Error));
-    TestEqual(TEXT("the refusal during the upload names the contract code"),
-        MtoUGetLinkageView().ErrorCode, FString(TEXT("CACHE_NOT_CLEARED")));
-    TestEqual(TEXT("no writer was taken over during the upload"), Hooks.TakeOverCalls, 0);
-    TestTrue(TEXT("the refused entry leaves the upload receiving"),
-        Source->GetCacheSessionState() == EMtoUCacheState::Receiving);
-    TestTrue(TEXT("the rest of the upload is sent"), SendBytes(*Client, SecondFrame.GetData(), SecondFrame.Num()) && Send(TEXT("{\"type\":\"cache_end\"}")));
-    TestTrue(TEXT("the upload that saw the refused entry still ends Ready"),
-        Reader.Next(*Client, TEXT("cache_ready"), Payload, Pump));
-    TSharedPtr<FJsonObject> Ready;
-    if (JsonObjectFromBytes(Payload, Ready))
-    {
-        TestEqual(TEXT("Ready names the upload"), static_cast<int32>(Ready->GetNumberField(TEXT("upload_id"))), 1);
-        TestEqual(TEXT("Ready holds every frame"), static_cast<int32>(Ready->GetNumberField(TEXT("frame_count"))), 2);
-    }
-    TestTrue(TEXT("the cache is Ready"), Source->GetCacheSessionState() == EMtoUCacheState::Ready);
-
-    // ---- an editor entry applies a clear that is still waiting ------------
-    TestTrue(TEXT("Maya clears the cache"),
-        Send(TEXT("{\"type\":\"cache_clear\",\"clear_id\":1}")));
-    TestTrue(TEXT("the clear waits for the game thread"), PollUntil([&]()
-    {
-        return Source->GetPendingCacheCommandCount() == 1;
-    }));
-    TestTrue(TEXT("the editor entry after the queued clear succeeds"),
-        MtoURequestLinkageEnter(2, Error));
-    TestTrue(TEXT("the entry applies the clear before borrowing writers"),
-        Source->GetCacheSessionState() == EMtoUCacheState::Idle);
-    TestTrue(TEXT("the editor entry gives time to the sequence"),
-        MtoUGetTimeControlView().Authority == EMtoUTimeAuthority::Sequence);
-    TestEqual(TEXT("the editor borrows the writers once"), Hooks.TakeOverCalls, 1);
-
-    // The worker still sees its pre-Update realtime mirror. Cache intake in
-    // this reverse scheduling window must not acquire ownership at Update.
-    TestTrue(TEXT("cache_enter is sent after the editor takeover, before Update"),
-        Send(TEXT("{\"type\":\"cache_enter\"}")));
-    TestTrue(TEXT("the worker queues the competing cache entry"), PollUntil([&]()
-    {
-        return Source->GetPendingCacheCommandCount() == 1;
-    }));
-    TestTrue(TEXT("Unreal confirms the queued clear"),
-        Reader.Next(*Client, TEXT("cache_cleared"), Payload, Pump));
-    TSharedPtr<FJsonObject> Cleared;
-    if (JsonObjectFromBytes(Payload, Cleared))
-    {
-        TestEqual(TEXT("the clear acknowledgement keeps its identity"),
-            static_cast<int32>(Cleared->GetNumberField(TEXT("clear_id"))), 1);
-    }
-    TestTrue(TEXT("the competing cache entry is refused without closing the connection"),
-        Reader.Next(*Client, TEXT("error"), Payload, Pump));
-    TSharedPtr<FJsonObject> Conflict;
-    if (JsonObjectFromBytes(Payload, Conflict))
-    {
-        TestEqual(TEXT("the competing cache entry names the mode conflict"),
-            Conflict->GetStringField(TEXT("code")), FString(TEXT("MODE_CONFLICT")));
-    }
-    TestTrue(TEXT("the rejected cache entry leaves the cache idle"),
-        Source->GetCacheSessionState() == EMtoUCacheState::Idle);
-    TestTrue(TEXT("the sequence remains the only time authority"),
-        MtoUGetTimeControlView().Authority == EMtoUTimeAuthority::Sequence);
-    TestTrue(TEXT("the cache refusal preserves the takeover"),
-        MtoUGetTimeControlView().bTakeoverHeld);
-
-    // ---- return to realtime and retain Maya's clear-then-enter path -------
-    TestTrue(TEXT("Maya returns to realtime"), Send(TEXT(
-        "{\"type\":\"mode\",\"session_id\":1,\"mode_revision\":3,\"mode\":\"realtime\","
-        "\"control\":\"maya\",\"transition\":\"ready\",\"detail\":\"\"}")));
-    TestTrue(TEXT("realtime releases the time authority"), PollUntil([&]()
-    {
-        Pump();
-        return MtoUGetTimeControlView().Authority == EMtoUTimeAuthority::Maya;
-    }));
-    TestTrue(TEXT("Maya can still enter Cached Playback after the refusal"),
-        Send(TEXT("{\"type\":\"cache_enter\"}")));
-    TestTrue(TEXT("the same connection accepts cache ownership again"), PollUntil([&]()
-    {
-        Pump();
-        return Source->GetCacheSessionState() == EMtoUCacheState::Entered;
-    }));
-    TestTrue(TEXT("the clear and the entry are sent back to back"), Send(TEXT(
-        "{\"type\":\"cache_clear\",\"clear_id\":2}")) && Send(TEXT(
-        "{\"type\":\"mode\",\"session_id\":1,\"mode_revision\":4,\"mode\":\"linkage\","
-        "\"control\":\"unreal\",\"transition\":\"ready\",\"detail\":\"\"}")));
-    TestTrue(TEXT("Unreal confirms the clear"), Reader.Next(*Client, TEXT("cache_cleared"), Payload, Pump));
-    TestTrue(TEXT("the entry after the clear is taken over"), PollUntil([&]()
-    {
-        Pump();
-        return MtoUGetTimeControlView().Authority == EMtoUTimeAuthority::Sequence;
-    }));
-    TestEqual(TEXT("the writers were taken over once per accepted entry"), Hooks.TakeOverCalls, 2);
-    TestTrue(TEXT("the cache is idle"), Source->GetCacheSessionState() == EMtoUCacheState::Idle);
-    TestTrue(TEXT("the time-control view reports the held takeover"),
-        MtoUGetTimeControlView().bTakeoverHeld);
-
-    // ---- one intake batch must preserve leave -> cache order --------------
-    TestTrue(TEXT("the preceding preview ends"), MtoURequestLinkageLeave(TEXT("end"), 5, Error));
-    Pump();
-    struct FLeaveCacheCase
-    {
-        const TCHAR* Target;
-        bool bStale;
-        bool bOtherSession;
-        bool bCacheFirst;
-    };
-    const FLeaveCacheCase Cases[] = {
-        {TEXT("realtime"), false, false, false},
-        {TEXT("end"), false, false, false},
-        {TEXT("realtime"), true, false, false},
-        {TEXT("realtime"), false, true, false},
-        {TEXT("realtime"), false, false, true},
-    };
-    int32 Revision = 6;
-    int32 ClearId = 3;
-    for (const FLeaveCacheCase& Case : Cases)
-    {
-        const bool bValidLeave = !Case.bStale && !Case.bOtherSession;
-        const bool bCacheAccepted = bValidLeave && !Case.bCacheFirst;
-        TestTrue(TEXT("the editor enters between Updates"), MtoURequestLinkageEnter(Revision, Error));
-        const auto NoPump = []() {};
-        TestTrue(TEXT("Maya receives an entry statement without Update"),
-            Reader.Next(*Client, TEXT("mode_state"), Payload, NoPump));
-        const int32 RepliesBefore = Reader.OtherPayloads.Num();
-        const uint64 ReceivedBefore = Source->GetReceivedTimeControlOrder();
-        TestTrue(TEXT("Maya confirms entry"), Send(FString::Printf(TEXT(
-            "{\"type\":\"mode\",\"session_id\":1,\"mode_revision\":%d,\"mode\":\"linkage\","
-            "\"control\":\"unreal\",\"transition\":\"ready\",\"detail\":\"\"}"), Revision)));
-        if (Case.bCacheFirst)
-        {
-            TestTrue(TEXT("cache entry precedes the exit"), Send(TEXT("{\"type\":\"cache_enter\"}")));
-        }
-        TestTrue(TEXT("Maya sends its exit"), Send(FString::Printf(TEXT(
-            "{\"type\":\"leave_linkage\",\"session_id\":%d,\"mode_revision\":%d,\"target\":\"%s\",\"detail\":\"\"}"),
-            Case.bOtherSession ? 999 : 1, Case.bStale ? Revision : Revision + 1, Case.Target)));
-        if (!Case.bCacheFirst)
-        {
-            TestTrue(TEXT("cache entry follows the exit"), Send(TEXT("{\"type\":\"cache_enter\"}")));
-        }
-        TestTrue(TEXT("the whole batch reaches intake before Update"), PollUntil([&]()
-        {
-            return Source->GetQueuedControlMessageCount() == 3 && Source->GetPendingCacheCommandCount() == 1
-                && Source->GetReceivedTimeControlOrder() == ReceivedBefore + 3;
-        }));
-        Pump();
-        TestTrue(TEXT("only a valid earlier exit lets the cache enter"), Source->GetCacheSessionState()
-            == (bCacheAccepted ? EMtoUCacheState::Entered : EMtoUCacheState::Idle));
-        TestTrue(TEXT("the time authority follows the received order"), MtoUGetTimeControlView().Authority
-            == (bCacheAccepted ? EMtoUTimeAuthority::Cache
-                : bValidLeave ? EMtoUTimeAuthority::Maya : EMtoUTimeAuthority::Sequence));
-        TestEqual(TEXT("invalid exits keep linkage active"),
-            MtoUGetLinkageView().Mode, FString(bValidLeave ? TEXT("realtime") : TEXT("linkage")));
-        if (!bCacheAccepted)
-        {
-            TestTrue(TEXT("a competing cache request is reported"), Reader.Next(*Client, TEXT("error"), Payload, Pump));
-        }
-        if (MtoUGetTimeControlView().bTakeoverHeld)
-        {
-            TestTrue(TEXT("each case returns its remaining writers"),
-                MtoURequestLinkageLeave(TEXT("end"), Revision + 2, Error));
-        }
-        TestFalse(TEXT("each case leaves no writer borrowed"), MtoUGetTimeControlView().bTakeoverHeld);
-        Pump();
-        TestTrue(TEXT("the connection can still clear its cache"), Send(FString::Printf(
-            TEXT("{\"type\":\"cache_clear\",\"clear_id\":%d}"), ClearId++)));
-        TestTrue(TEXT("the clear reply forms an ordered reply barrier"),
-            Reader.Next(*Client, TEXT("cache_cleared"), Payload, Pump));
-        if (bCacheAccepted)
-        {
-            for (int32 Index = RepliesBefore; Index < Reader.OtherPayloads.Num(); ++Index)
-            {
-                TSharedPtr<FJsonObject> Reply;
-                if (JsonObjectFromBytes(Reader.OtherPayloads[Index], Reply))
-                {
-                    TestFalse(TEXT("valid leave then cache is never refused"),
-                        Reply->GetStringField(TEXT("type")) == TEXT("error"));
-                }
-            }
-        }
-        TestTrue(TEXT("clearing leaves the cache idle"), Source->GetCacheSessionState() == EMtoUCacheState::Idle);
-        Revision += 3;
-    }
-
-    // Editor validation must follow queued peer transitions, without a guard
-    // recursively entering a second takeover or forgetting consumed leaves.
-    const int32 TakesBefore = Hooks.TakeOverCalls;
-    const uint64 BeforePeerEntry = Source->GetReceivedTimeControlOrder();
-    TestTrue(TEXT("Maya queues entry before the editor click"), Send(FString::Printf(TEXT(
-        "{\"type\":\"mode\",\"session_id\":1,\"mode_revision\":%d,\"mode\":\"linkage\","
-        "\"control\":\"unreal\",\"transition\":\"ready\",\"detail\":\"\"}"), Revision)));
-    TestTrue(TEXT("the peer entry is completely received"), PollUntil([&]()
-    {
-        return Source->GetReceivedTimeControlOrder() == BeforePeerEntry + 1;
-    }));
-    TestFalse(TEXT("editor revalidates after the queued peer entry"), MtoURequestLinkageEnter(Revision, Error));
-    TestEqual(TEXT("only the peer entry borrowed writers"), Hooks.TakeOverCalls, TakesBefore + 1);
-    const uint64 BeforePeerExit = Source->GetReceivedTimeControlOrder();
-    TestTrue(TEXT("Maya queues exit followed by cache"), Send(FString::Printf(TEXT(
-        "{\"type\":\"leave_linkage\",\"session_id\":1,\"mode_revision\":%d,\"target\":\"realtime\",\"detail\":\"\"}"),
-        Revision + 1)) && Send(TEXT("{\"type\":\"cache_enter\"}")));
-    TestTrue(TEXT("the peer exit and cache are completely received"), PollUntil([&]()
-    {
-        return Source->GetReceivedTimeControlOrder() == BeforePeerExit + 2;
-    }));
-    TestFalse(TEXT("the editor observes the cache acquired after exit"), MtoURequestLinkageEnter(Revision + 2, Error));
-    TestEqual(TEXT("the editor refusal still names cache ownership"),
-        MtoUGetLinkageView().ErrorCode, FString(TEXT("CACHE_NOT_CLEARED")));
-    TestEqual(TEXT("the consumed leave waits for the mirror update"), Source->GetPendingLeaveCount(), 1);
-    Pump();
-    TestEqual(TEXT("Update accounts for the leave consumed by editor entry"), Source->GetPendingLeaveCount(), 0);
-    TestTrue(TEXT("ending the preview returns the retained writer"), MtoURequestLinkageLeave(TEXT("end"), Revision + 3, Error));
-
-    MtoUSetLinkageHooks(FMtoULinkageHooks());
-    MtoUSetActiveSource(PreviousSource);
-    MtoUClearLinkageTarget(*Actor);
-    DestroySocket(*SocketSubsystem, Client);
-    Source->StopListener();
-    World->DestroyWorld(false);
-    GEngine->DestroyWorldContext(World);
     return true;
 }
 
@@ -15395,15 +12995,14 @@ bool FMtoUUndefinedTypeSocketTest::RunTest(const FString& Parameters)
     Hero->PostRegisterAllComponents();
     Prop->PostRegisterAllComponents();
     CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
-    TestTrue(TEXT("the primary actor is paired"), PairLinkageTarget(Hero, TEXT("character")));
-    TestTrue(TEXT("the second actor is paired"), PairLinkageTarget(Prop, TEXT("secondary")));
+    TestTrue(TEXT("the primary actor is paired"), PairTestTarget(Hero, TEXT("character")));
+    TestTrue(TEXT("the second actor is paired"), PairTestTarget(Prop, TEXT("secondary")));
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
     TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
     const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
-    FMtoULinkageTestHooks Hooks;
-    Hooks.Install();
-    MtoUSetLinkageHooks(Hooks.Hooks);
+    FMtoUSequenceTestHooks Hooks;
+    MtoUSetSequenceHooks(Hooks.Hooks);
 
     const USkeletalMesh* Mesh = Hero->GetSkeletalMeshComponent()->GetSkeletalMeshAsset();
     const FString Bones = Mesh ? ReferenceSkeletonBonesJson(Mesh->GetRefSkeleton()) : FString();
@@ -15439,7 +13038,7 @@ bool FMtoUUndefinedTypeSocketTest::RunTest(const FString& Parameters)
         {TEXT("warp"), TEXT("{\"type\":\"warp\"}")},
     };
 
-    enum class EState : uint8 { Realtime, Linkage, TwoObjects };
+    enum class EState : uint8 { Realtime, Sequence, TwoObjects };
     const auto Run = [&](EState State, const FRetired& Message, const TCHAR* Label)
     {
         const bool bTwo = State == EState::TwoObjects;
@@ -15449,8 +13048,8 @@ bool FMtoUUndefinedTypeSocketTest::RunTest(const FString& Parameters)
         {
             return;
         }
-        FMtoULinkageReplyReader Reader;
-        const TArray<uint8> Greeting = LinkageHelloPacket();
+        FMtoUReplyReader Reader;
+        const TArray<uint8> Greeting = SequenceHelloPacket();
         TestTrue(*FString::Printf(TEXT("%s: the greeting is sent"), Label),
             SendBytes(*Client, Greeting.GetData(), Greeting.Num()));
         TArray<uint8> Payload;
@@ -15484,21 +13083,13 @@ bool FMtoUUndefinedTypeSocketTest::RunTest(const FString& Parameters)
             return Reader.Next(*Client, TEXT("error"), Payload, Pump)
                 && JsonObjectFromBytes(Payload, OutError);
         };
-        if (State == EState::Linkage)
+        if (State == EState::Sequence)
         {
-            FString EnterError;
-            TestTrue(*FString::Printf(TEXT("%s: linkage entry is accepted"), Label),
-                MtoURequestLinkageEnter(1, EnterError));
-            TestTrue(*FString::Printf(TEXT("%s: Maya confirms the entry"), Label), Send(FString::Printf(
-                TEXT("{\"type\":\"mode\",\"session_id\":%d,\"mode_revision\":1,\"mode\":\"linkage\","
-                     "\"control\":\"unreal\",\"transition\":\"ready\",\"detail\":\"following\"}"),
-                SessionId)));
-            TestTrue(*FString::Printf(TEXT("%s: the pose gate opens"), Label), PollUntil([&]()
-            {
-                Pump();
-                return MtoUGetLinkageView().Mode == TEXT("linkage")
-                    && !MtoUGetLinkageView().bTransitioning;
-            }, 5.0));
+            const TArray<uint8> Control = SequenceControlPacket(SessionId, 0, true);
+            TestTrue(*FString::Printf(TEXT("%s: Maya starts following"), Label),
+                SendBytes(*Client, Control.GetData(), Control.Num()));
+            TestTrue(*FString::Printf(TEXT("%s: following becomes active"), Label),
+                Reader.Next(*Client, TEXT("sequence_state"), Payload, Pump) && MtoUGetTimeControlView().bFollowing);
         }
         if (State != EState::Realtime)
         {
@@ -15546,623 +13137,14 @@ bool FMtoUUndefinedTypeSocketTest::RunTest(const FString& Parameters)
     for (const FRetired& Message : Retired)
     {
         Run(EState::Realtime, Message, TEXT("realtime"));
-        Run(EState::Linkage, Message, TEXT("during linkage"));
+        Run(EState::Sequence, Message, TEXT("during following"));
         Run(EState::TwoObjects, Message, TEXT("two-object set"));
     }
 
-    MtoUSetLinkageHooks(FMtoULinkageHooks());
+    MtoUSetSequenceHooks(FMtoUSequenceHooks());
     MtoUSetActiveSource(PreviousSource);
-    MtoUClearLinkageTarget(*Hero);
-    MtoUClearLinkageTarget(*Prop);
-    Source->StopListener();
-    World->DestroyWorld(false);
-    GEngine->DestroyWorldContext(World);
-    return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoULinkageMayaLeaveFramesTest,
-    "MtoULiveLink.Linkage.MayaLeaveFrames",
-    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FMtoULinkageMayaLeaveFramesTest::RunTest(const FString& Parameters)
-{
-    (void)Parameters;
-    CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
-
-    ISocketSubsystem* SocketSubsystem = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
-    TestNotNull(TEXT("platform socket subsystem is available"), SocketSubsystem);
-    if (!SocketSubsystem)
-    {
-        return false;
-    }
-
-    FSocket* Reservation = BindLoopback(*SocketSubsystem, 0, true);
-    TestNotNull(TEXT("test port can be reserved"), Reservation);
-    if (!Reservation)
-    {
-        return false;
-    }
-    TSharedRef<FInternetAddr> ReservedAddress = SocketSubsystem->CreateInternetAddr();
-    Reservation->GetAddress(*ReservedAddress);
-    const uint16 Port = static_cast<uint16>(ReservedAddress->GetPort());
-    DestroySocket(*SocketSubsystem, Reservation);
-
-    UWorld* World = UWorld::CreateWorld(EWorldType::Editor, false);
-    TestNotNull(TEXT("editor world is created"), World);
-    if (!World || !GEngine)
-    {
-        return false;
-    }
-    FWorldContext& WorldContext = GEngine->CreateNewWorldContext(EWorldType::Editor);
-    WorldContext.SetCurrentWorld(World);
-    World->InitializeActorsForPlay(FURL());
-    AMtoULiveLinkActor* Actor = World ? AddBoundActor(*World) : nullptr;
-    TestNotNull(TEXT("placed binding actor is created"), Actor);
-    if (!Actor)
-    {
-        return false;
-    }
-    Actor->PostRegisterAllComponents();
-    CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
-    TestTrue(TEXT("the actor is paired with the Maya object"), PairLinkageTarget(Actor));
-
-    TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
-
-    const USkeletalMesh* Mesh = Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset();
-    const FReferenceSkeleton* Skeleton = Mesh ? &Mesh->GetRefSkeleton() : nullptr;
-    FSocket* Client = nullptr;
-    FMtoULinkageReplyReader Reader;
-    TArray<uint8> Payload;
-    int32 SessionId = 0;
-    const auto Pump = [&]() { Source->Update(); TickPoseWorld(World); };
-    // The game thread is not pumped while the worker reads a burst: this is
-    // the editor tick that has not processed Maya's exit yet.
-    const auto Hold = []() {};
-    // Greets and negotiates one connection; the same source numbers each
-    // accepted connection as a new session.
-    const auto Connect = [&](int32 ExpectedSession)
-    {
-        Reader = FMtoULinkageReplyReader();
-        Client = Skeleton ? ConnectLoopback(*SocketSubsystem, Port) : nullptr;
-        TestNotNull(TEXT("Maya client connects"), Client);
-        if (!Client)
-        {
-            return false;
-        }
-        const TArray<uint8> Hello = LinkageHelloPacket();
-        TestTrue(TEXT("greeting is sent"), SendBytes(*Client, Hello.GetData(), Hello.Num()));
-        TestTrue(TEXT("the greeting is answered"), Reader.Next(*Client, TEXT("hello_ack"), Payload, Pump));
-        TSharedPtr<FJsonObject> Ack;
-        if (JsonObjectFromBytes(Payload, Ack))
-        {
-            TestEqual(TEXT("the connection is a new session"),
-                static_cast<int32>(Ack->GetNumberField(TEXT("session_id"))), ExpectedSession);
-        }
-        const TArray<uint8> Init = Packet(FString::Printf(
-            TEXT("{\"type\":\"init\",\"revision\":9," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\","
-                 "\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\","
-                 "\"blendshapes_enabled\":true,\"bones\":[%s],\"curves\":[]}"),
-            *ReferenceSkeletonBonesJson(*Skeleton)));
-        TestTrue(TEXT("init is sent"), SendBytes(*Client, Init.GetData(), Init.Num()));
-        TestTrue(TEXT("negotiation reaches ready"), Reader.Next(*Client, TEXT("ready"), Payload, Pump));
-        SessionId = ExpectedSession;
-        return true;
-    };
-    if (!Connect(1))
-    {
-        Source->StopListener();
-        World->DestroyWorld(false);
-        GEngine->DestroyWorldContext(World);
-        return false;
-    }
-
-    const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
-    FMtoULinkageTestHooks Hooks;
-    Hooks.PlannedTargets = 0;
-    Hooks.Install();
-    MtoUSetLinkageHooks(Hooks.Hooks);
-
-    // Every burst ends with a malformed mode message the worker refuses on its
-    // own: its refusal proves the worker has read everything before it.
-    const FRow Row{0, 9, ReferenceWorlds(*Skeleton), {}};
-    const auto LiveFrame = [&]() { return LivePacket(*Source, Row); };
-    const auto SendLiveFrame = [&]()
-    {
-        const TArray<uint8> Bytes = LiveFrame();
-        return SendBytes(*Client, Bytes.GetData(), Bytes.Num());
-    };
-    const auto EnterLinkage = [&](int32 Revision)
-    {
-        FString EnterError;
-        TestTrue(TEXT("linkage entry is accepted"), MtoURequestLinkageEnter(Revision, EnterError));
-        const TArray<uint8> Ready = Packet(FString::Printf(
-            TEXT("{\"type\":\"mode\",\"session_id\":%d,\"mode_revision\":%d,\"mode\":\"linkage\","
-                 "\"control\":\"unreal\",\"transition\":\"ready\",\"detail\":\"following\"}"),
-            SessionId, Revision));
-        TestTrue(TEXT("Maya confirms the transition"), SendBytes(*Client, Ready.GetData(), Ready.Num()));
-        PollUntil([&]()
-        {
-            Pump();
-            return MtoUGetLinkageView().Mode == TEXT("linkage") && !MtoUGetLinkageView().bTransitioning;
-        });
-        TestEqual(TEXT("linkage is active"), MtoUGetLinkageView().Mode, FString(TEXT("linkage")));
-    };
-    const auto SendBurst = [&](const TArray<TArray<uint8>>& Messages)
-    {
-        TArray<uint8> Burst;
-        for (const TArray<uint8>& Message : Messages)
-        {
-            Burst.Append(Message);
-        }
-        Burst.Append(Packet(FString::Printf(
-            TEXT("{\"type\":\"mode\",\"session_id\":%d}"), SessionId)));
-        return SendBytes(*Client, Burst.GetData(), Burst.Num());
-    };
-    const auto NextErrorCode = [&](TFunctionRef<void()> Driver, FString& OutMessage)
-    {
-        TSharedPtr<FJsonObject> Object;
-        if (Reader.Next(*Client, TEXT("error"), Payload, Driver) && JsonObjectFromBytes(Payload, Object))
-        {
-            OutMessage = Object->GetStringField(TEXT("message"));
-            return Object->GetStringField(TEXT("code"));
-        }
-        return FString();
-    };
-    const auto LeavePacket = [&](int32 Revision)
-    {
-        return Packet(FString::Printf(
-            TEXT("{\"type\":\"leave_linkage\",\"session_id\":%d,\"mode_revision\":%d,"
-                 "\"target\":\"realtime\",\"detail\":\"\"}"),
-            SessionId, Revision));
-    };
-    FString Message;
-
-    // ---- Maya's exit followed at once by a live frame --------------------
-    EnterLinkage(1);
-    TestTrue(TEXT("Maya's exit and its first live frame are sent"), SendBurst({LeavePacket(2), LiveFrame()}));
-    TestEqual(TEXT("the frame behind the unapplied exit is dropped, not refused"),
-        NextErrorCode(Hold, Message), FString(TEXT("INVALID_MESSAGE")));
-    TestTrue(TEXT("the exit is confirmed"), Reader.Next(*Client, TEXT("mode_state"), Payload, Pump));
-    TSharedPtr<FJsonObject> ModeState;
-    if (JsonObjectFromBytes(Payload, ModeState))
-    {
-        TestEqual(TEXT("the exit statement mode"),
-            ModeState->GetStringField(TEXT("mode")), FString(TEXT("realtime")));
-    }
-    const TArray<TArray<uint8>>* QueuedErrors = Reader.Pending.Find(TEXT("error"));
-    TestTrue(TEXT("no refusal followed the exit"), !QueuedErrors || QueuedErrors->Num() == 0);
-
-    // ---- a frame while linkage stays active is still refused -------------
-    EnterLinkage(3);
-    TestTrue(TEXT("a live frame during linkage is sent"),
-        SendLiveFrame());
-    TestEqual(TEXT("a live frame during linkage is refused"),
-        NextErrorCode(Pump, Message), FString(TEXT("MODE_CONFLICT")));
-    TestTrue(TEXT("the refusal says Unreal owns time"), Message.Contains(TEXT("owns the sequence time")));
-
-    // A refused exit keeps linkage, and frames are refused again once the
-    // game thread has answered it.
-    TestTrue(TEXT("a stale exit and a live frame are sent"), SendBurst({LeavePacket(3), LiveFrame()}));
-    TestEqual(TEXT("the frame behind the unanswered exit is dropped"),
-        NextErrorCode(Hold, Message), FString(TEXT("INVALID_MESSAGE")));
-    TestEqual(TEXT("the stale exit is refused"),
-        NextErrorCode(Pump, Message), FString(TEXT("MODE_CONFLICT")));
-    TestTrue(TEXT("the refusal names the exit"), Message.Contains(TEXT("leave_linkage")));
-    TestEqual(TEXT("the refused exit keeps linkage"), MtoUGetLinkageView().Mode, FString(TEXT("linkage")));
-    TestTrue(TEXT("a live frame after the refused exit is sent"),
-        SendLiveFrame());
-    TestEqual(TEXT("a live frame after the refused exit is refused"),
-        NextErrorCode(Pump, Message), FString(TEXT("MODE_CONFLICT")));
-    TestTrue(TEXT("that refusal says Unreal owns time"), Message.Contains(TEXT("owns the sequence time")));
-
-    // ---- an exit the connection loses before the game thread sees it -----
-    // The worker drops the dead session's queue; that exit must not drop the
-    // frames of the next session on the same source. A stale exit (it would
-    // have been refused) and a valid one (it would have been applied) are
-    // both lost this way.
-    const auto LoseExitThenReconnect = [&](int32 ExitRevision, const TCHAR* Kind)
-    {
-        TestTrue(FString::Printf(TEXT("the %s exit is sent"), Kind), SendBurst({LeavePacket(ExitRevision)}));
-        TestEqual(FString::Printf(TEXT("the worker staged the %s exit"), Kind),
-            NextErrorCode(Hold, Message), FString(TEXT("INVALID_MESSAGE")));
-        DestroySocket(*SocketSubsystem, Client);
-        Client = nullptr;
-        TestTrue(FString::Printf(TEXT("the source listens again after the %s exit was lost"), Kind),
-            WaitForStatus(Source, TEXT("Listening on")));
-        Pump();
-        TestEqual(FString::Printf(TEXT("the game thread uncounted the lost %s exit"), Kind),
-            Source->GetPendingLeaveCount(), 0);
-        if (!Connect(SessionId + 1))
-        {
-            return;
-        }
-        EnterLinkage(1);
-        TestTrue(FString::Printf(TEXT("a live frame after the lost %s exit is sent"), Kind),
-            SendBurst({LiveFrame()}));
-        TestEqual(FString::Printf(TEXT("a live frame after the lost %s exit is still refused"), Kind),
-            NextErrorCode(Hold, Message), FString(TEXT("MODE_CONFLICT")));
-        TestTrue(FString::Printf(TEXT("the refusal after the lost %s exit says Unreal owns time"), Kind),
-            Message.Contains(TEXT("owns the sequence time")));
-        TestEqual(FString::Printf(TEXT("the marker follows the refusal after the lost %s exit"), Kind),
-            NextErrorCode(Hold, Message), FString(TEXT("INVALID_MESSAGE")));
-    };
-    LoseExitThenReconnect(3, TEXT("stale"));
-    LoseExitThenReconnect(2, TEXT("valid"));
-
-    // ---- a disconnect while the game thread applies an exit --------------
-    // Maya's 结束预览 restores the borrowed writers inside the drain, with the
-    // exit already taken off the queue and a second exit still behind it.
-    // The connection drops right there and the worker finishes its cleanup
-    // before the drain resumes: the game thread stays the queue's only
-    // consumer and uncounts each exit exactly once.
-    bool bDropInRestore = true;
-    bool bWorkerSawDrop = false;
-    int32 LeavesDuringRestore = INDEX_NONE;
-    FMtoULinkageHooks DropInRestore = Hooks.Hooks;
-    DropInRestore.RestoreTarget = [&](FString& OutError, FString& OutErrorCode) -> bool
-    {
-        ++Hooks.RestoreCalls;
-        OutError.Reset();
-        OutErrorCode.Reset();
-        if (bDropInRestore && Client)
-        {
-            bDropInRestore = false;
-            DestroySocket(*SocketSubsystem, Client);
-            Client = nullptr;
-            bWorkerSawDrop = WaitForStatus(Source, TEXT("Listening on"));
-            LeavesDuringRestore = Source->GetPendingLeaveCount();
-        }
-        return true;
-    };
-    MtoUSetLinkageHooks(DropInRestore);
-    const TArray<uint8> EndExit = Packet(FString::Printf(
-        TEXT("{\"type\":\"leave_linkage\",\"session_id\":%d,\"mode_revision\":2,"
-             "\"target\":\"end\",\"detail\":\"\"}"),
-        SessionId));
-    TestTrue(TEXT("Maya's end and a second exit are sent"), SendBurst({EndExit, LeavePacket(3)}));
-    TestEqual(TEXT("the worker staged both exits"),
-        NextErrorCode(Hold, Message), FString(TEXT("INVALID_MESSAGE")));
-    TestEqual(TEXT("both staged exits are counted"), Source->GetPendingLeaveCount(), 2);
-    const int32 RestoresBeforeDrop = Hooks.RestoreCalls;
-    Pump();
-    TestTrue(TEXT("the end restored the writers on the game thread"), Hooks.RestoreCalls > RestoresBeforeDrop);
-    TestTrue(TEXT("the worker noticed the drop while the game thread applied the exit"), bWorkerSawDrop);
-    TestEqual(TEXT("the worker's cleanup leaves the queued exits to the game thread"), LeavesDuringRestore, 2);
-    TestEqual(TEXT("each exit is uncounted exactly once"), Source->GetPendingLeaveCount(), 0);
-    Pump();
-    TestEqual(TEXT("the session end uncounts nothing more"), Source->GetPendingLeaveCount(), 0);
-    MtoUSetLinkageHooks(Hooks.Hooks);
-    if (Connect(SessionId + 1))
-    {
-        EnterLinkage(1);
-        TestTrue(TEXT("a live frame after the interleaved drop is sent"), SendBurst({LiveFrame()}));
-        TestEqual(TEXT("a live frame after the interleaved drop is still refused"),
-            NextErrorCode(Hold, Message), FString(TEXT("MODE_CONFLICT")));
-        TestEqual(TEXT("the marker follows that refusal"),
-            NextErrorCode(Hold, Message), FString(TEXT("INVALID_MESSAGE")));
-        // The count did not go below zero: a new exit still covers its frame.
-        TestTrue(TEXT("a new exit and its frame are sent"), SendBurst({LeavePacket(2), LiveFrame()}));
-        TestEqual(TEXT("the frame behind the new exit is dropped"),
-            NextErrorCode(Hold, Message), FString(TEXT("INVALID_MESSAGE")));
-        TestEqual(TEXT("the new exit is counted once"), Source->GetPendingLeaveCount(), 1);
-        TestTrue(TEXT("the new exit is confirmed"), Reader.Next(*Client, TEXT("mode_state"), Payload, Pump));
-        TestEqual(TEXT("the applied exit is uncounted"), Source->GetPendingLeaveCount(), 0);
-        EnterLinkage(3);
-    }
-
-    FString EndError;
-    TestTrue(TEXT("ending the preview is accepted"), MtoURequestLinkageLeave(TEXT("end"), 4, EndError));
-    TestTrue(TEXT("no control message stayed undelivered"),
-        Source->GetQueuedControlMessageCount() == 0);
-
-    MtoUSetLinkageHooks(FMtoULinkageHooks());
-    MtoUSetActiveSource(PreviousSource);
-    MtoUClearLinkageTarget(*Actor);
-    if (Client)
-    {
-        DestroySocket(*SocketSubsystem, Client);
-    }
-    Source->StopListener();
-    World->DestroyWorld(false);
-    GEngine->DestroyWorldContext(World);
-    return true;
-}
-
-/**
- * Opt-in cross-host linkage acceptance. It drives the real Maya peer
- * (`maya_linkage_peer.py`) against the runtime: greeting, explicit pairing,
- * negotiation, the linkage mode with camera/time targets, complete pose
- * groups answered with actual component evidence, and the leave that restores
- * Maya's own state.
- */
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUMayaLinkageHostTest,
-    "MtoUOptIn.Source.MayaLinkageHost",
-    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FMtoUMayaLinkageHostTest::RunTest(const FString& Parameters)
-{
-    (void)Parameters;
-    FString Fixture, Mayapy, Peer, Evidence;
-    if (!FParse::Value(FCommandLine::Get(), TEXT("MtoULinkageFixture="), Fixture))
-    {
-        AddError(TEXT("Cross-host linkage acceptance requires "
-            "-MtoULinkageFixture=<json> with port/targets/timeout_seconds/fps, "
-            "-MtoUMayapy=, -MtoUMayaLinkagePeer= and -MtoUEvidence=."));
-        return false;
-    }
-    if (!FParse::Value(FCommandLine::Get(), TEXT("MtoUMayapy="), Mayapy)
-        || !FParse::Value(FCommandLine::Get(), TEXT("MtoUMayaLinkagePeer="), Peer)
-        || !FParse::Value(FCommandLine::Get(), TEXT("MtoUEvidence="), Evidence)
-        || !FPaths::FileExists(Mayapy) || !FPaths::FileExists(Peer)
-        || !FPaths::FileExists(Fixture))
-    {
-        AddError(TEXT("Host acceptance requires an existing fixture, mayapy and peer path plus an evidence directory."));
-        return false;
-    }
-
-    FString FixtureText;
-    TSharedPtr<FJsonObject> FixtureObject;
-    TestTrue(TEXT("linkage fixture loads"),
-        FFileHelper::LoadFileToString(FixtureText, *Fixture)
-        && FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(FixtureText), FixtureObject)
-        && FixtureObject.IsValid());
-    if (!FixtureObject.IsValid())
-    {
-        return false;
-    }
-
-    ISocketSubsystem* SocketSubsystem = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
-    TestNotNull(TEXT("platform socket subsystem is available"), SocketSubsystem);
-    if (!SocketSubsystem)
-    {
-        return false;
-    }
-
-    FSocket* Reservation = BindLoopback(*SocketSubsystem, 0, true);
-    TestNotNull(TEXT("test port can be reserved"), Reservation);
-    if (!Reservation)
-    {
-        return false;
-    }
-    TSharedRef<FInternetAddr> ReservedAddress = SocketSubsystem->CreateInternetAddr();
-    Reservation->GetAddress(*ReservedAddress);
-    const uint16 Port = static_cast<uint16>(ReservedAddress->GetPort());
-    DestroySocket(*SocketSubsystem, Reservation);
-
-    UWorld* World = UWorld::CreateWorld(EWorldType::Editor, false);
-    TestNotNull(TEXT("editor world is created"), World);
-    if (!World || !GEngine)
-    {
-        return false;
-    }
-    FWorldContext& WorldContext = GEngine->CreateNewWorldContext(EWorldType::Editor);
-    WorldContext.SetCurrentWorld(World);
-    World->InitializeActorsForPlay(FURL());
-    AMtoULiveLinkActor* Actor = World ? AddBoundActor(*World) : nullptr;
-    TestNotNull(TEXT("placed binding actor is created"), Actor);
-    if (!Actor)
-    {
-        return false;
-    }
-    Actor->PostRegisterAllComponents();
-    CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
-    const USkeletalMesh* Mesh = Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset();
-    TestNotNull(TEXT("the fixture mesh loads"), Mesh);
-    if (!Mesh)
-    {
-        World->DestroyWorld(false);
-        GEngine->DestroyWorldContext(World);
-        return false;
-    }
-
-    // The Maya peer builds its disposable character from the skeleton Unreal
-    // negotiates, so the two hosts describe the same object.
-    const FString ObjectId = FixtureObject->HasField(TEXT("object_id"))
-        ? FixtureObject->GetStringField(TEXT("object_id"))
-        : FString(TEXT("character"));
-    TestTrue(TEXT("the actor is paired with the peer's object"),
-        PairLinkageTarget(Actor, ObjectId));
-
-    TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
-
-    const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
-    FMtoULinkageTestHooks Hooks;
-    int32 WantedTargets = 5;
-    FParse::Value(FCommandLine::Get(), TEXT("MtoULinkageTargets="), WantedTargets);
-    if (FixtureObject->HasField(TEXT("targets")))
-    {
-        WantedTargets = static_cast<int32>(FixtureObject->GetNumberField(TEXT("targets")));
-    }
-    Hooks.PlannedTargets = FMath::Max(1, WantedTargets);
-    Hooks.Install();
-    const USkeletalMeshComponent* Display = Actor->GetSkeletalMeshComponent();
-    bool bDisplayTickAtRestore = false;
-    bool bConnectedAtRestore = false;
-    FMtoULinkageHooks HostHooks = Hooks.Hooks;
-    HostHooks.RestoreTarget = [&](FString& OutError, FString& OutErrorCode)
-    {
-        bDisplayTickAtRestore = Display->IsComponentTickEnabled();
-        bConnectedAtRestore = Source->GetTimeControlView().bConnected;
-        return Hooks.Hooks.RestoreTarget(OutError, OutErrorCode);
-    };
-    MtoUSetLinkageHooks(HostHooks);
-
-    IFileManager::Get().MakeDirectory(*Evidence, true);
-    const FString ResultPath = FPaths::Combine(Evidence, TEXT("linkage-peer.json"));
-    const FString RuntimeFixture = FPaths::Combine(Evidence, TEXT("linkage-fixture.json"));
-    FixtureObject->SetNumberField(TEXT("port"), Port);
-    FixtureObject->SetStringField(TEXT("object_id"), ObjectId);
-    const TArray<TSharedPtr<FJsonValue>> Bones = MayaPeerFixtureBones(Mesh->GetRefSkeleton());
-    TestFalse(TEXT("the negotiated skeleton is sent to the peer"), Bones.IsEmpty());
-    FixtureObject->SetArrayField(TEXT("synthetic_bones"), Bones);
-    WriteMtoUEvidence(RuntimeFixture, FixtureObject.ToSharedRef());
-    FFileHelper::SaveStringToFile(TEXT("{\"phase\":\"starting\"}"), *ResultPath);
-
-    const FString PeerArgs = FString::Printf(
-        TEXT("\"%s\" --fixture \"%s\" --result \"%s\""), *Peer, *RuntimeFixture, *ResultPath);
-    FProcHandle Process = FPlatformProcess::CreateProc(
-        *Mayapy, *PeerArgs, false, true, true, nullptr, 0, nullptr, nullptr);
-    TestTrue(TEXT("the real Maya peer process starts"), Process.IsValid());
-    if (!Process.IsValid())
-    {
-        MtoUSetLinkageHooks(FMtoULinkageHooks());
-        MtoUSetActiveSource(PreviousSource);
-        Source->StopListener();
-        World->DestroyWorld(false);
-        GEngine->DestroyWorldContext(World);
-        return false;
-    }
-
-    const auto ReadResult = [&ResultPath]()
-    {
-        FString Text;
-        TSharedPtr<FJsonObject> Value;
-        if (FFileHelper::LoadFileToString(Text, *ResultPath))
-        {
-            FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Value);
-        }
-        return Value;
-    };
-    TArray<TSharedPtr<FJsonValue>> DisplayedSamples;
-    FString LastEvalId;
-    bool bHeldWhileRealtime = false;
-    bool bAcceptedEndAckWhileConnected = false;
-    const FName Tip = Mesh->GetRefSkeleton().GetBoneName(Mesh->GetRefSkeleton().GetNum() - 1);
-    const bool bFinished = PollUntil([&]()
-    {
-        // Keep ticking the editor world while Maya answers camera/time targets.
-        Source->Update();
-        TickPoseWorld(World);
-        const FMtoULinkageView View = MtoUGetLinkageView();
-        bHeldWhileRealtime |= !DisplayedSamples.IsEmpty() && View.Mode == TEXT("realtime")
-            && View.bTakeoverHeld && Source->GetTimeControlView().bConnected;
-        bAcceptedEndAckWhileConnected |= View.Mode == TEXT("realtime")
-            && View.Identity.ModeRevision == 2 && View.bWritersRestored
-            && Source->GetTimeControlView().bConnected && !Source->GetLinkageSession().IsAwaitingEndAck();
-        if (View.Mode == TEXT("linkage") && !View.AppliedEvalId.IsEmpty() && View.AppliedEvalId != LastEvalId)
-        {
-            LastEvalId = View.AppliedEvalId;
-            const FVector TipPosition = Display->GetBoneTransform(Tip, RTS_Component).GetLocation();
-            auto Row = MakeShared<FJsonObject>();
-            Row->SetStringField(TEXT("eval_id"), LastEvalId);
-            Row->SetNumberField(TEXT("source_frame"), View.AppliedDisplayFrame);
-            Row->SetNumberField(TEXT("tip_x_cm"), TipPosition.X);
-            Row->SetNumberField(TEXT("tip_y_cm"), TipPosition.Y);
-            Row->SetNumberField(TEXT("tip_z_cm"), TipPosition.Z);
-            DisplayedSamples.Add(MakeShared<FJsonValueObject>(Row));
-        }
-        const TSharedPtr<FJsonObject> Result = ReadResult();
-        FString Phase;
-        return Result.IsValid() && Result->TryGetStringField(TEXT("phase"), Phase)
-            && (Phase == TEXT("done") || Phase == TEXT("failed") || Phase == TEXT("not-ready"));
-    }, 240.0);
-    if (FPlatformProcess::IsProcRunning(Process))
-    {
-        FPlatformProcess::WaitForProc(Process);
-    }
-    int32 ReturnCode = 0;
-    FPlatformProcess::GetProcReturnCode(Process, &ReturnCode);
-    FPlatformProcess::CloseProc(Process);
-
-    const TSharedPtr<FJsonObject> Result = ReadResult();
-    TestTrue(TEXT("the peer reported a result"), Result.IsValid());
-    if (!Result.IsValid())
-    {
-        AddError(TEXT("The Maya linkage peer never wrote a result."));
-        MtoUSetLinkageHooks(FMtoULinkageHooks());
-        MtoUSetActiveSource(PreviousSource);
-        Source->StopListener();
-        return false;
-    }
-
-    TestTrue(TEXT("the peer finished its workflow"), bFinished);
-    TestTrue(TEXT("the peer process succeeded"), ReturnCode == 0);
-    TestTrue(TEXT("the peer reports success"), Result->GetBoolField(TEXT("ok")));
-    TestTrue(TEXT("the peer answered at least one complete group"),
-        static_cast<int32>(Result->GetNumberField(TEXT("groups"))) > 0);
-    const TArray<TSharedPtr<FJsonValue>>& Applied = Result->GetArrayField(TEXT("applied"));
-    TestTrue(TEXT("the peer recorded the applied evidence"), Applied.Num() > 0);
-    int32 AppliedTrue = 0;
-    for (const TSharedPtr<FJsonValue>& Entry : Applied)
-    {
-        const TSharedPtr<FJsonObject> Row = Entry->AsObject();
-        if (Row.IsValid() && Row->GetBoolField(TEXT("applied")))
-        {
-            ++AppliedTrue;
-        }
-    }
-    TestEqual(TEXT("every recorded application was accepted"),
-        AppliedTrue, Applied.Num());
-    TestEqual(TEXT("Unreal read the actual component for each applied Maya sample"),
-        DisplayedSamples.Num(), AppliedTrue);
-    TestTrue(TEXT("the peer reached a converged linkage"), Result->GetBoolField(TEXT("converged")));
-    TestTrue(TEXT("Maya restored its own state with no residual"),
-        Result->GetArrayField(TEXT("restore")).IsEmpty());
-    TestTrue(TEXT("the peer reported no error"), Result->GetArrayField(TEXT("errors")).IsEmpty());
-    const TSharedPtr<FJsonObject> HelloReply = Result->GetObjectField(TEXT("hello_reply"));
-    if (HelloReply.IsValid())
-    {
-        TestEqual(TEXT("the greeting answer declared the adapter version"),
-            static_cast<int32>(HelloReply->GetNumberField(TEXT("version"))),
-            FMtoUProtocol::Version);
-        const TArray<TSharedPtr<FJsonValue>> Targets = HelloReply->GetArrayField(TEXT("targets"));
-        TestEqual(TEXT("the greeting answer named the paired object"),
-            Targets.IsEmpty() ? FString() : Targets[0]->AsObject()->GetStringField(TEXT("object_id")),
-            ObjectId);
-    }
-
-    TestTrue(TEXT("the runtime processes the peer's disconnect after Maya exits"), PollUntil([&]()
-    {
-        Source->Update();
-        TickPoseWorld(World);
-        return MtoUGetLinkageView().Identity.SessionId == 0;
-    }));
-    const FMtoULinkageView View = MtoUGetLinkageView();
-    TestEqual(TEXT("the runtime returned to realtime after the peer left"),
-        View.Mode, FString(TEXT("realtime")));
-    TestEqual(TEXT("Maya's leave restored every borrowed writer"),
-        Hooks.RestoreCalls, 1);
-    TestTrue(TEXT("the component's tick is restored before its original writer"), bDisplayTickAtRestore);
-    FString ExitTarget;
-    if (FixtureObject->TryGetStringField(TEXT("exit"), ExitTarget) && ExitTarget == TEXT("end"))
-    {
-        TestTrue(TEXT("Maya ends the preview and returns the display while still connected"), bConnectedAtRestore);
-        TestTrue(TEXT("Maya negotiated the end acknowledgement"), HelloReply.IsValid()
-            && HelloReply->GetObjectField(TEXT("capabilities"))->GetBoolField(TEXT("linkage_end_ack")));
-        TestTrue(TEXT("Unreal accepted the matching end acknowledgment before Maya disconnected"),
-            bAcceptedEndAckWhileConnected);
-    }
-    else
-    {
-        TestTrue(TEXT("Maya returns to realtime while retaining the takeover"), bHeldWhileRealtime);
-        TestFalse(TEXT("the original writer returns after the realtime peer disconnects"), bConnectedAtRestore);
-    }
-    TestEqual(TEXT("the pump evaluated exactly the planned targets"),
-        Hooks.SentTargets, Hooks.PlannedTargets);
-
-    TSharedPtr<FJsonObject> Report = MakeShared<FJsonObject>();
-    Report->SetNumberField(TEXT("targets"), Hooks.SentTargets);
-    Report->SetNumberField(TEXT("groups"), static_cast<int32>(Result->GetNumberField(TEXT("groups"))));
-    Report->SetNumberField(TEXT("applied"), Applied.Num());
-    Report->SetBoolField(TEXT("converged"), Result->GetBoolField(TEXT("converged")));
-    Report->SetBoolField(TEXT("ok"), Result->GetBoolField(TEXT("ok")));
-    Report->SetNumberField(TEXT("return_code"), ReturnCode);
-    Report->SetNumberField(TEXT("take_over_calls"), Hooks.TakeOverCalls);
-    Report->SetNumberField(TEXT("restore_calls"), Hooks.RestoreCalls);
-    Report->SetBoolField(TEXT("display_tick_at_restore"), bDisplayTickAtRestore);
-    Report->SetBoolField(TEXT("connected_at_restore"), bConnectedAtRestore);
-    Report->SetBoolField(TEXT("takeover_held_while_realtime"), bHeldWhileRealtime);
-    Report->SetBoolField(TEXT("accepted_end_ack_while_connected"), bAcceptedEndAckWhileConnected);
-    Report->SetArrayField(TEXT("displayed_samples"), DisplayedSamples);
-    WriteMtoUEvidence(FPaths::Combine(Evidence, TEXT("linkage-host-report.json")),
-        Report.ToSharedRef());
-    AddInfo(TEXT("Cross-host linkage acceptance complete: ")
-        + FPaths::Combine(Evidence, TEXT("linkage-host-report.json")));
-
-    MtoUSetLinkageHooks(FMtoULinkageHooks());
-    MtoUSetActiveSource(PreviousSource);
+    MtoUClearTarget(*Hero);
+    MtoUClearTarget(*Prop);
     Source->StopListener();
     World->DestroyWorld(false);
     GEngine->DestroyWorldContext(World);
@@ -16174,17 +13156,11 @@ FRow PoseRow(const FString& ObjectId, const TArray<FMatrix>& Worlds, double Curv
     return {ObjectId == TEXT("character") ? 0u : 1u, 9, Worlds, {static_cast<float>(CurveValue)}};
 }
 
-TArray<uint8> ObjectSetGroupPacket(uint32 SessionId, const FString& EvalId, int32 SampleSerial,
-    uint32 SetRevision, const TArray<FRow>& Rows)
-{
-    return Linkage({SessionId, SetRevision, 1, 1, 24}, Rows, LinkageMetadata(EvalId, SampleSerial, 1, 1));
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoULinkageObjectSetTest,
-    "MtoULiveLink.Linkage.ObjectSet",
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUSequenceObjectSetTest,
+    "MtoULiveLink.Sequence.ObjectSet",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
-bool FMtoULinkageObjectSetTest::RunTest(const FString& Parameters)
+bool FMtoUSequenceObjectSetTest::RunTest(const FString& Parameters)
 {
     (void)Parameters;
     CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
@@ -16267,16 +13243,28 @@ bool FMtoULinkageObjectSetTest::RunTest(const FString& Parameters)
     }
     SetActorCharacterSpace(*Hero, EMtoUCharacterSpace::BindingOrigin);
     CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
-    TestTrue(TEXT("the primary actor is paired"), PairLinkageTarget(Hero, TEXT("character")));
-    TestTrue(TEXT("the second actor is paired"), PairLinkageTarget(Prop, TEXT("secondary")));
+    TestTrue(TEXT("the primary actor is paired"), PairTestTarget(Hero, TEXT("character")));
+    TestTrue(TEXT("the second actor is paired"), PairTestTarget(Prop, TEXT("secondary")));
     FString PairError;
     TestFalse(TEXT("an unknown object id is refused"),
-        MtoUPairLinkageTarget(*Prop, TEXT("third"), PairError));
+        MtoUPairTarget(*Prop, TEXT("third"), PairError));
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
     TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
     const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
-
+    FMtoUSequenceTestHooks Hooks;
+    bool bSameFrame = true;
+    const auto Record = Hooks.Hooks.FollowFrame;
+    Hooks.Hooks.FollowFrame = [&](double Time, double Rate, FString& Error, FString& Code)
+    {
+        const FMtoUAppliedDisplayGroup* Primary = Source->GetLastDisplayedSampleForTest(TEXT("character"));
+        const FMtoUAppliedDisplayGroup* Secondary = Source->GetLastDisplayedSampleForTest(TEXT("secondary"));
+        bSameFrame &= Primary && Primary == Secondary && Primary->Group.Rows.Num() == 2
+            && Primary->EngineFrame == GFrameCounter && Primary->Group.SampleTime == Time
+            && Primary->Group.SceneFps == Rate;
+        return Record(Time, Rate, Error, Code);
+    };
+    MtoUSetSequenceHooks(Hooks.Hooks);
     const FReferenceSkeleton& Skeleton = HeroMesh->GetRefSkeleton();
     const FString Bones = ReferenceSkeletonBonesJson(Skeleton);
     const TArray<FMatrix> Pose = ReferenceWorlds(Skeleton);
@@ -16290,14 +13278,14 @@ bool FMtoULinkageObjectSetTest::RunTest(const FString& Parameters)
             ObjectId, *Bones));
     };
     int32 SessionId = 0;
-    const auto Connect = [&](FMtoULinkageReplyReader& Reader, TFunctionRef<void()> Pump) -> FSocket*
+    const auto Connect = [&](FMtoUReplyReader& Reader, TFunctionRef<void()> Pump) -> FSocket*
     {
         FSocket* Client = ConnectLoopback(*SocketSubsystem, Port);
         if (!Client)
         {
             return nullptr;
         }
-        const TArray<uint8> Hello = LinkageHelloPacket();
+        const TArray<uint8> Hello = SequenceHelloPacket();
         TArray<uint8> Payload;
         if (!SendBytes(*Client, Hello.GetData(), Hello.Num())
             || !TestTrue(TEXT("the greeting is answered"), Reader.Next(*Client, TEXT("hello_ack"), Payload, Pump)))
@@ -16335,7 +13323,7 @@ bool FMtoULinkageObjectSetTest::RunTest(const FString& Parameters)
     // ---- a second target at another placement is refused ------------------
     {
         Prop->SetActorLocation(Anchor.GetLocation() + FVector(120.0, 0.0, 0.0));
-        FMtoULinkageReplyReader Reader;
+        FMtoUReplyReader Reader;
         FSocket* Client = Connect(Reader, Pump);
         TestNotNull(TEXT("the first client connects"), Client);
         if (Client)
@@ -16357,7 +13345,7 @@ bool FMtoULinkageObjectSetTest::RunTest(const FString& Parameters)
     }
 
     // ---- both objects negotiate and stream in one frame -------------------
-    FMtoULinkageReplyReader Reader;
+    FMtoUReplyReader Reader;
     FSocket* Client = Connect(Reader, Pump);
     TestNotNull(TEXT("the set client connects"), Client);
     if (!Client)
@@ -16403,84 +13391,34 @@ bool FMtoULinkageObjectSetTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("the refusal names the single-character contract"),
         FromUtf8(Payload).Contains(TEXT("OBJECT_SET_UNSUPPORTED")));
 
-    // ---- linkage answers for the whole set --------------------------------
-    FMtoULinkageTestHooks Hooks;
-    Hooks.PlannedTargets = 2;
-    Hooks.Install();
-    int32 RestoredObjects = 0;
-    Hooks.Hooks.RestoreObject = [&RestoredObjects](const FString& ObjectId, FString&, FString&)
+    const auto Send = [&](const TArray<uint8>& PacketBytes)
     {
-        RestoredObjects += ObjectId == TEXT("secondary") ? 1 : 100;
-        return true;
+        return SendBytes(*Client, PacketBytes.GetData(), PacketBytes.Num());
     };
-    MtoUSetLinkageHooks(Hooks.Hooks);
-    FString EnterError;
-    TestTrue(TEXT("linkage entry takes the set over"), MtoURequestLinkageEnter(1, EnterError));
-    const TArray<uint8> ModeReady = Packet(FString::Printf(
-        TEXT("{\"type\":\"mode\",\"session_id\":%d,\"mode_revision\":1,\"mode\":\"linkage\","
-             "\"control\":\"unreal\",\"transition\":\"ready\",\"detail\":\"following\"}"),
-        SessionId));
-    SendBytes(*Client, ModeReady.GetData(), ModeReady.Num());
-    TestTrue(TEXT("Maya's confirmation opens the pose gate"), PollUntil([&]()
+    TestTrue(TEXT("Maya starts following with the current selection"),
+        Send(SequenceControlPacket(SessionId, 0, true))
+        && Reader.Next(*Client, TEXT("sequence_state"), Payload, Pump)
+        && MtoUGetTimeControlView().bFollowing);
+    const auto PairPacket = [&](double Time, float Smile, uint32 Revision = 1)
     {
-        Pump();
-        return MtoUGetLinkageView().Mode == TEXT("linkage") && !MtoUGetLinkageView().bTransitioning;
-    }, 5.0));
-    TestTrue(TEXT("the first target is issued"), Reader.Next(*Client, TEXT("camera_time"), Payload, Pump));
-    TSharedPtr<FJsonObject> Target;
-    FString EvalId;
-    if (JsonObjectFromBytes(Payload, Target))
-    {
-        EvalId = Target->GetStringField(TEXT("eval_id"));
-    }
-
-    const TArray<uint8> Partial = ObjectSetGroupPacket(SessionId, EvalId, 1, 1,
-        {PoseRow(TEXT("character"), Pose, 0.1)});
-    SendBytes(*Client, Partial.GetData(), Partial.Num());
-    TestTrue(TEXT("a partial group is refused"), Reader.Next(*Client, TEXT("error"), Payload, Pump));
-    TSharedPtr<FJsonObject> PartialError;
-    if (TestTrue(TEXT("the refusal is structured"), JsonObjectFromBytes(Payload, PartialError)))
-    {
-        TestEqual(TEXT("the refusal names an invalid group"), PartialError->GetStringField(TEXT("code")),
-            FString(TEXT("INVALID_MESSAGE")));
-        TestEqual(TEXT("the incomplete group is a failure"), PartialError->GetStringField(TEXT("kind")),
-            FString(TEXT("failure")));
-        TestEqual(TEXT("the refusal names the target"), PartialError->GetStringField(TEXT("eval_id")), EvalId);
-        TestEqual(TEXT("the refusal names the incomplete sample"),
-            static_cast<int32>(PartialError->GetNumberField(TEXT("sample_serial"))), 1);
-        const FString Diagnostic = PartialError->GetStringField(TEXT("message")) + TEXT(" ")
-            + PartialError->GetStringField(TEXT("details"));
-        TestTrue(TEXT("the refusal identifies the actual and required object counts"),
-            Diagnostic.Contains(TEXT("1 objects")) && Diagnostic.Contains(TEXT("current set has 2")));
-        AddInfo(TEXT("Refused partial object set: ") + FromUtf8(Payload));
-    }
-
-    const TArray<uint8> Whole = ObjectSetGroupPacket(SessionId, EvalId, 2, 1,
-        {PoseRow(TEXT("character"), Pose, 0.1), PoseRow(TEXT("secondary"), Pose, 0.9)});
-    SendBytes(*Client, Whole.GetData(), Whole.Num());
-    TestTrue(TEXT("the whole group is applied"), Reader.Next(*Client, TEXT("applied"), Payload, Pump, 5.0));
-    TSharedPtr<FJsonObject> Applied;
-    if (JsonObjectFromBytes(Payload, Applied))
-    {
-        AddInfo(TEXT("Object set applied evidence: ") + FromUtf8(Payload));
-        TestTrue(TEXT("the set was displayed"), Applied->GetBoolField(TEXT("applied")));
-        const TArray<TSharedPtr<FJsonValue>>& Components = Applied->GetArrayField(TEXT("components"));
-        TestEqual(TEXT("one evidence row per object"), Components.Num(), 2);
-        for (const TSharedPtr<FJsonValue>& Component : Components)
+        TArray<FMatrix> Shifted = Pose;
+        for (FMatrix& Bone : Shifted) { Bone.M[3][0] += Time; }
+        const TArray<FRow> Objects{PoseRow(TEXT("character"), Shifted, Smile),
+            PoseRow(TEXT("secondary"), Shifted, 1.0f - Smile)};
+        return Realtime(CurrentSample(*Source, Time), Objects, Revision);
+    };
+    TestTrue(TEXT("the complete pair advances the sequence"),
+        Send(PairPacket(2.0, 0.1f)) && PollUntil([&]()
         {
-            TestTrue(TEXT("every object's Morph value was read back"),
-                Component->AsObject()->GetNumberField(TEXT("morphs")) >= 1);
-        }
-    }
+            Pump();
+            return Hooks.Frames == TArray<double>{2.0};
+        }, 5.0));
     TestTrue(TEXT("each subject holds its own group value"),
         FMath::IsNearlyEqual(SubjectCurve(TEXT("character")), 0.1f, 1.0e-3f)
         && FMath::IsNearlyEqual(SubjectCurve(TEXT("secondary")), 0.9f, 1.0e-3f));
 
-    // ---- a display failing after staging never shows a half set -----------
-    // The second object's display leaves the world once every display staged
-    // the group of the next target. After every game-thread step, which is
-    // when a frame renders, the first object must still show the last complete
-    // group; that target stays issued, so the next whole group answers it.
+    // Interrupt after the first display has evaluated but before the second.
+    // Every visible component must continue to show the last complete group.
     {
         USkeletalMeshComponent* HeroDisplay = Hero->GetSkeletalMeshComponent();
         USkeletalMeshComponent* PropDisplay = Prop->GetSkeletalMeshComponent();
@@ -16496,15 +13434,12 @@ bool FMtoULinkageObjectSetTest::RunTest(const FString& Parameters)
             FMath::IsNearlyEqual(SmileBefore, 0.1f, 1.0e-3f));
         const TArray<FTransform> PoseBefore = HeroDisplay->GetComponentSpaceTransforms();
         bool bBroken = false;
-        MtoUSetLinkageApplyProbe([&](EMtoULinkageApplyStage Stage, const FString&, const FString&)
-        {
-            if (Stage == EMtoULinkageApplyStage::Staged && !bBroken)
+        const FDelegateHandle Failure = HeroDisplay->RegisterOnBoneTransformsFinalizedDelegate(
+            FOnBoneTransformsFinalizedMultiCast::FDelegate::CreateLambda([&]()
             {
                 bBroken = true;
-                PropDisplay->UnregisterComponent();
-            }
-            return true;
-        });
+                PropDisplay->bForceRefpose = true;
+            }));
         int32 Steps = 0;
         float MaxSmileChange = 0.0f;
         double MaxPoseChange = 0.0;
@@ -16520,78 +13455,74 @@ bool FMtoULinkageObjectSetTest::RunTest(const FString& Parameters)
                     FVector::Distance(PoseNow[Bone].GetLocation(), PoseBefore[Bone].GetLocation()));
             }
         };
-        // The synthetic editor offers one more target.
-        Hooks.PlannedTargets = Hooks.SentTargets + 1;
-        TestTrue(TEXT("the next target is issued"), Reader.Next(*Client, TEXT("camera_time"), Payload, Pump, 5.0));
-        if (JsonObjectFromBytes(Payload, Target))
+        TestTrue(TEXT("the next whole sample reaches evaluation"),
+            Send(PairPacket(3.0, 0.6f)) && PollUntil([&]()
+            {
+                WatchedPump();
+                return bBroken;
+            }, 5.0));
+        HeroDisplay->UnregisterOnBoneTransformsFinalizedDelegate(Failure);
+        PropDisplay->bForceRefpose = false;
+        PropDisplay->bEnableAnimation = false;
+        WatchedPump();
+        WatchedPump();
+        TestTrue(TEXT("the first display never shows a partial update"),
+            Steps >= 3 && MaxSmileChange < 0.001f && MaxPoseChange < 0.0001);
+        TestEqual(TEXT("the held sample never advances the sequence"), Hooks.Frames.Num(), 1);
+        TestTrue(TEXT("a newer whole sample replaces the pending retry"),
+            Send(PairPacket(4.5, 0.15f)) && PollUntil([&]()
+            {
+                return FMtoUSessionIsolationTestAccess::HasRealtimePacket(*Source);
+            }));
+        WatchedPump();
+        TestTrue(TEXT("the disabled second display holds the whole group"),
+            Hooks.Frames.Num() == 1 && MaxSmileChange < 0.001f && MaxPoseChange < 0.0001);
+        PropDisplay->bEnableAnimation = true;
+        TestTrue(TEXT("the latest sample retries successfully"), PollUntil([&]()
         {
-            EvalId = Target->GetStringField(TEXT("eval_id"));
-        }
-        const TArray<uint8> Failing = ObjectSetGroupPacket(SessionId, EvalId, 3, 1,
-            {PoseRow(TEXT("character"), Pose, 0.6), PoseRow(TEXT("secondary"), Pose, 0.4)});
-        SendBytes(*Client, Failing.GetData(), Failing.Num());
-        TestTrue(TEXT("the group whose display failed is answered"),
-            Reader.Next(*Client, TEXT("applied"), Payload, WatchedPump, 5.0));
-        TSharedPtr<FJsonObject> Failed;
-        if (JsonObjectFromBytes(Payload, Failed))
-        {
-            TestFalse(TEXT("the group whose display failed after staging is not confirmed"),
-                Failed->GetBoolField(TEXT("applied")));
-        }
-        for (int32 Extra = 0; Extra < 5; ++Extra)
-        {
-            WatchedPump();
-        }
-        MtoUSetLinkageApplyProbe(nullptr);
-        AddInfo(FString::Printf(TEXT("Display failure after staging: %d game-thread steps watched, first object changed at most %.6f Morph weight and %.6f cm"),
-            Steps, MaxSmileChange, MaxPoseChange));
-        TestTrue(TEXT("the display failed after the group was staged"), bBroken);
-        TestTrue(TEXT("the first object keeps the last complete Morph at every step"), MaxSmileChange < 1.0e-3f);
-        TestTrue(TEXT("the first object keeps the last complete pose at every step"), MaxPoseChange < 1.0e-3);
-
-        PropDisplay->RegisterComponent();
-        const TArray<uint8> Again = ObjectSetGroupPacket(SessionId, EvalId, 4, 1,
-            {PoseRow(TEXT("character"), Pose, 0.15), PoseRow(TEXT("secondary"), Pose, 0.85)});
-        SendBytes(*Client, Again.GetData(), Again.Num());
-        TestTrue(TEXT("the next whole group is answered"), Reader.Next(*Client, TEXT("applied"), Payload, Pump, 5.0));
-        TSharedPtr<FJsonObject> Recovered;
-        if (JsonObjectFromBytes(Payload, Recovered))
-        {
-            TestTrue(TEXT("the restored display shows the next whole group"), Recovered->GetBoolField(TEXT("applied")));
-        }
+            Pump();
+            return Hooks.Frames == TArray<double>({2.0, 4.5});
+        }, 5.0));
+        TestTrue(TEXT("both objects were displayed in the engine frame of each seek"), bSameFrame);
         TestTrue(TEXT("the first object shows the next whole group"),
             FMath::IsNearlyEqual(HeroSmileShown(), 0.15f, 1.0e-3f));
     }
 
     // ---- removing the second object inside the connection -----------------
-    // The synthetic editor offers exactly one more target: the one the new
-    // set must answer.
-    Hooks.PlannedTargets = Hooks.SentTargets + 1;
+    USkeletalMeshComponent* PendingDisplay = Prop->GetSkeletalMeshComponent();
+    PendingDisplay->bEnableAnimation = false;
+    const TArray<uint8> Late = PairPacket(5.0, 0.8f);
+    const TArray<uint8> LateOrdinary = PairPacket(6.0, 0.7f, 0);
+    TestTrue(TEXT("a retry is waiting at removal"), Send(Late) && PollUntil([&]()
+    {
+        return FMtoUSessionIsolationTestAccess::HasRealtimePacket(*Source);
+    }));
+    Pump();
+    TestEqual(TEXT("a blocked sample did not move the sequence"), Hooks.Frames.Num(), 2);
     const TArray<uint8> Remove = Packet(FString::Printf(
         TEXT("{\"type\":\"remove_object\",\"session_id\":%d,\"object_id\":\"secondary\","
              "\"set_revision\":2,\"detail\":\"pairing window\"}"), SessionId));
-    const int32 SkippedBeforeRemoval = Reader.OtherPayloads.Num();
-    SendBytes(*Client, Remove.GetData(), Remove.Num());
-    // The fake editor offers only one new target. Let removal reach intake
-    // before pumping, or the old set can consume that offer while the worker
-    // is still reading the request, leaving the new set no target to sample.
-    TestTrue(TEXT("the removal is queued before the next synthetic target is sampled"), PollUntil([&]()
-    {
-        return Source->GetQueuedControlMessageCount() == 1;
-    }));
+    TestTrue(TEXT("Maya requests removal of the secondary"), Send(Remove));
+    TestTrue(TEXT("the stop is published before the removal reply"),
+        Reader.Next(*Client, TEXT("sequence_state"), Payload, Pump) && !Reader.OtherTypes.Contains(TEXT("object_removed")));
+    TSharedPtr<FJsonObject> Stopped;
+    TestTrue(TEXT("Maya resumes ordinary realtime at a new revision"),
+        JsonObjectFromBytes(Payload, Stopped) && !Stopped->GetBoolField(TEXT("enabled"))
+        && Stopped->GetNumberField(TEXT("mode_revision")) == 2.0);
     TestTrue(TEXT("the removal is confirmed"), Reader.Next(*Client, TEXT("object_removed"), Payload, Pump));
     TSharedPtr<FJsonObject> Removed;
     if (JsonObjectFromBytes(Payload, Removed))
     {
         TestEqual(TEXT("the confirmation names the new set"),
             static_cast<int32>(Removed->GetNumberField(TEXT("set_revision"))), 2);
-        TestTrue(TEXT("the removed target was restored"), Removed->GetBoolField(TEXT("restored")));
+        TestEqual(TEXT("the removal identifies the right object"),
+            Removed->GetStringField(TEXT("object_id")), FString(TEXT("secondary")));
     }
-    TestEqual(TEXT("only the second object's writers came back"), RestoredObjects, 1);
-    TestEqual(TEXT("the primary's takeover stays"), Hooks.RestoreCalls, 0);
-    const FMtoULinkageView RemovedView = MtoUGetLinkageView();
-    TestEqual(TEXT("the set revision advanced"), RemovedView.Identity.SetRevision, 2);
-    TestEqual(TEXT("linkage continues"), RemovedView.Mode, FString(TEXT("linkage")));
+    PendingDisplay->bEnableAnimation = true;
+    TestEqual(TEXT("removal stops following exactly once"), Hooks.EndCalls, 1);
+    TestTrue(TEXT("the primary stays connected in realtime"),
+        MtoUGetTimeControlView().bConnected && !MtoUGetTimeControlView().bFollowing);
+    TestTrue(TEXT("delayed samples for the removed set are sent"), Send(Late) && Send(LateOrdinary));
     Pump();
     TestTrue(TEXT("the second subject left the stream"), SubjectCurve(TEXT("secondary")) < 0.0f);
     TestTrue(TEXT("the second actor reports its removal"),
@@ -16599,64 +13530,26 @@ bool FMtoULinkageObjectSetTest::RunTest(const FString& Parameters)
     TestFalse(TEXT("the removed actor stops evaluating any subject"),
         Prop->IsPoseDisplayActive() || Evaluates(Prop));
     TestTrue(TEXT("the primary keeps evaluating its subject"), Evaluates(Hero));
-    // The same removal again changes nothing: the object is gone, so its
-    // writers are not handed back a second time and the set stays as it is.
+    // A duplicate removal cannot advance the set revision.
     const TArray<uint8> RemoveAgain = Packet(FString::Printf(
         TEXT("{\"type\":\"remove_object\",\"session_id\":%d,\"object_id\":\"secondary\","
              "\"set_revision\":3,\"detail\":\"again\"}"), SessionId));
     SendBytes(*Client, RemoveAgain.GetData(), RemoveAgain.Num());
     TestTrue(TEXT("a second removal of the same object is refused"),
         Reader.Next(*Client, TEXT("error"), Payload, Pump));
-    TestEqual(TEXT("a second removal restores nothing again"), RestoredObjects, 1);
-    TestEqual(TEXT("a second removal leaves the set revision"),
-        MtoUGetLinkageView().Identity.SetRevision, 2);
-
-    // A target issued for the old set before the removal may still be on the
-    // wire; the next one names the new set.
-    int32 NewSetTargets = 0;
-    // The new set's target may arrive before the removal's confirmation.
-    for (int32 Skipped = SkippedBeforeRemoval; Skipped < Reader.OtherPayloads.Num() && NewSetTargets == 0; ++Skipped)
-    {
-        if (JsonObjectFromBytes(Reader.OtherPayloads[Skipped], Target)
-            && Target->GetStringField(TEXT("type")) == TEXT("camera_time")
-            && static_cast<int32>(Target->GetNumberField(TEXT("set_revision"))) == 2)
+    TestEqual(TEXT("a second removal performs no further cleanup"), Hooks.EndCalls, 1);
+    TestEqual(TEXT("a second removal leaves the set revision"), CurrentSample(*Source, 0).SetRevision, 2u);
+    TestEqual(TEXT("neither the delayed nor retried pair seeks the sequence"), Hooks.Frames.Num(), 2);
+    const TArray<FRow> Single{PoseRow(TEXT("character"), Pose, 0.3)};
+    TestTrue(TEXT("the primary continues alone after delayed pair traffic"),
+        Send(Realtime(CurrentSample(*Source, 7.0), Single)) && PollUntil([&]()
         {
-            ++NewSetTargets;
-            EvalId = Target->GetStringField(TEXT("eval_id"));
-        }
-    }
-    for (int32 Attempt = 0; Attempt < 3 && NewSetTargets == 0; ++Attempt)
-    {
-        if (Reader.Next(*Client, TEXT("camera_time"), Payload, Pump, 5.0)
-            && JsonObjectFromBytes(Payload, Target)
-            && static_cast<int32>(Target->GetNumberField(TEXT("set_revision"))) == 2)
-        {
-            ++NewSetTargets;
-            EvalId = Target->GetStringField(TEXT("eval_id"));
-        }
-    }
-    TestEqual(TEXT("the current target is issued again for the new set"), NewSetTargets, 1);
-    const TArray<uint8> Stale = ObjectSetGroupPacket(SessionId, EvalId, 5, 1,
-        {PoseRow(TEXT("character"), Pose, 0.2), PoseRow(TEXT("secondary"), Pose, 0.8)});
-    SendBytes(*Client, Stale.GetData(), Stale.Num());
-    TestTrue(TEXT("a group of the closed set is refused"), Reader.Next(*Client, TEXT("error"), Payload, Pump));
-    TestTrue(TEXT("the refusal names the stale set"),
-        FromUtf8(Payload).Contains(TEXT("SET_REVISION_STALE")));
-    const TArray<uint8> Primary = ObjectSetGroupPacket(SessionId, EvalId, 6, 2,
-        {PoseRow(TEXT("character"), Pose, 0.3)});
-    SendBytes(*Client, Primary.GetData(), Primary.Num());
-    TestTrue(TEXT("the primary continues alone"), Reader.Next(*Client, TEXT("applied"), Payload, Pump, 5.0));
-    if (JsonObjectFromBytes(Payload, Applied))
-    {
-        TestTrue(TEXT("the primary group was displayed"), Applied->GetBoolField(TEXT("applied")));
-        TestEqual(TEXT("one evidence row remains"), Applied->GetArrayField(TEXT("components")).Num(), 1);
-    }
-
-    FString EndError;
-    TestTrue(TEXT("ending the preview is accepted"),
-        MtoURequestLinkageLeave(TEXT("end"), MtoUGetLinkageView().Identity.ModeRevision + 1, EndError));
-    TestEqual(TEXT("ending the preview restores the remaining writers"), Hooks.RestoreCalls, 1);
-
+            Pump();
+            return FMath::IsNearlyEqual(SubjectCurve(TEXT("character")), 0.3f, 1.0e-3f);
+        }, 5.0));
+    TestEqual(TEXT("ordinary playback no longer drives the sequence"), Hooks.Frames.Num(), 2);
+    FString EndError, EndCode;
+    TestTrue(TEXT("ending the preview is accepted"), MtoURequestEndPreview(EndError, EndCode));
     DestroySocket(*SocketSubsystem, Client);
     TestTrue(TEXT("every actor of the ended session stops evaluating"), PollUntil([&]()
     {
@@ -16665,12 +13558,10 @@ bool FMtoULinkageObjectSetTest::RunTest(const FString& Parameters)
     }, 5.0));
 
     // ---- a changed pairing ends the connected set -------------------------
-    // Takeover and stream must name one target: replacing the second object's
-    // actor (B unpaired, C paired) ends the connection and hands the takeover
-    // back instead of muting C while B keeps receiving the stream.
+    // A replacement must not inherit the original negotiated display.
     TestTrue(TEXT("the listener is ready for another set"),
         PollUntil([&]() { Source->Update(); return Source->GetSourceStatus().ToString().StartsWith(TEXT("Listening on")); }, 5.0));
-    FMtoULinkageReplyReader SecondReader;
+    FMtoUReplyReader SecondReader;
     FSocket* Second = Connect(SecondReader, Pump);
     TestNotNull(TEXT("the set connects again"), Second);
     if (Second)
@@ -16679,30 +13570,30 @@ bool FMtoULinkageObjectSetTest::RunTest(const FString& Parameters)
         {
             TestTrue(TEXT("each object is ready again"), SecondReader.Next(*Second, TEXT("ready"), Payload, Pump));
         }
-        TestTrue(TEXT("while connected, the takeover target is the negotiated actor"),
-            MtoUFindLinkagePairedActor(TEXT("secondary")) == Prop);
-        Hooks.PlannedTargets = Hooks.SentTargets;
-        const int32 RestoresBefore = Hooks.RestoreCalls;
-        TestTrue(TEXT("linkage entry takes the set over again"),
-            MtoURequestLinkageEnter(MtoUGetLinkageView().Identity.ModeRevision + 1, EnterError));
-        MtoUClearLinkageTarget(*Prop);
-        TestTrue(TEXT("the idle actor pairs as the second object"), PairLinkageTarget(Idle, TEXT("secondary")));
+        TestTrue(TEXT("the negotiated pairing is unchanged"), MtoUFindPairedActor(TEXT("secondary")) == Prop);
+        const int32 ReleasesBefore = Hooks.EndCalls;
+        const TArray<uint8> Restart = SequenceControlPacket(SessionId, 0, true);
+        TestTrue(TEXT("following restarts on the new connection"),
+            SendBytes(*Second, Restart.GetData(), Restart.Num())
+            && SecondReader.Next(*Second, TEXT("sequence_state"), Payload, Pump) && MtoUGetTimeControlView().bFollowing);
+        MtoUClearTarget(*Prop);
+        TestTrue(TEXT("the idle actor pairs as the second object"), PairTestTarget(Idle, TEXT("secondary")));
         TestTrue(TEXT("the changed pairing ends the set"), SecondReader.Next(*Second, TEXT("restart_state"), Payload, Pump));
         TestTrue(TEXT("the refusal names the changed subject"), FromUtf8(Payload).Contains(TEXT("SUBJECT_CHANGED")));
-        TestTrue(TEXT("the takeover is handed back"), PollUntil([&]()
+        TestTrue(TEXT("the changed pairing releases the sequence"), PollUntil([&]()
         {
             Pump();
-            return Hooks.RestoreCalls > RestoresBefore && !MtoUGetLinkageView().bTakeoverHeld;
+            return Hooks.EndCalls == ReleasesBefore + 1 && !MtoUGetTimeControlView().bFollowing;
         }, 5.0));
         TestFalse(TEXT("the newly paired actor never joined the stream"), Idle->IsPoseDisplayActive() || Evaluates(Idle));
         DestroySocket(*SocketSubsystem, Second);
     }
 
-    MtoUSetLinkageHooks(FMtoULinkageHooks());
+    MtoUSetSequenceHooks({});
     MtoUSetActiveSource(PreviousSource);
-    MtoUClearLinkageTarget(*Hero);
-    MtoUClearLinkageTarget(*Prop);
-    MtoUClearLinkageTarget(*Idle);
+    MtoUClearTarget(*Hero);
+    MtoUClearTarget(*Prop);
+    MtoUClearTarget(*Idle);
     Source->StopListener();
     World->DestroyWorld(false);
     GEngine->DestroyWorldContext(World);
@@ -16739,45 +13630,32 @@ public:
         FMtoUPendingHello Hello;
         Hello.SessionId = SessionId;
         Hello.Message.Host = TEXT("late maya");
-        if (!Source.TryAdmitLinkageControl())
+        if (!Source.TryAdmitIncomingControl())
         {
             return;
         }
         Source.PendingHellos.Enqueue(MoveTemp(Hello));
     }
-    static void QueueModeLinkage(FMtoULiveLinkSource& Source, int32 SessionId, int32 ModeRevision)
+    static int32 Greeting(const FMtoULiveLinkSource& Source)
     {
-        FMtoUPendingLinkageControl Control;
-        Control.Kind = FMtoUPendingLinkageControl::EKind::Mode;
-        Control.Mode.SessionId = SessionId;
-        Control.Mode.ModeRevision = ModeRevision;
-        Control.Mode.Mode = TEXT("linkage");
-        Control.Mode.Control = TEXT("unreal");
-        Control.Mode.Transition = TEXT("ready");
-        Control.IntakeOrder = ++Source.NextTimeControlOrder;
-        const uint64 Order = Control.IntakeOrder;
-        if (!Source.TryAdmitLinkageControl())
-        {
-            return;
-        }
-        Source.PendingLinkageControls.Enqueue(MoveTemp(Control));
-        Source.PublishedTimeControlOrder.Store(Order);
+        return static_cast<int32>(Source.GreetedSession);
     }
-    static void QueueLeave(FMtoULiveLinkSource& Source, int32 SessionId, int32 ModeRevision)
+    static void QueueSequence(FMtoULiveLinkSource& Source, int32 SessionId, int32 ModeRevision, bool bEnabled)
     {
-        FMtoUPendingLinkageControl Control;
-        Control.Kind = FMtoUPendingLinkageControl::EKind::LeaveLinkage;
-        Control.LeaveLinkage.SessionId = SessionId;
-        Control.LeaveLinkage.ModeRevision = ModeRevision;
-        Control.LeaveLinkage.Target = TEXT("end");
+        FMtoUPendingControl Control;
+        Control.SessionId = SessionId;
+        Control.Sequence.SessionId = SessionId;
+        Control.Sequence.ModeRevision = ModeRevision;
+        Control.Sequence.SelectionRevision = 1;
+        Control.Sequence.bEnabled = bEnabled;
+        Control.Sequence.SceneFps = 24.0;
         Control.IntakeOrder = ++Source.NextTimeControlOrder;
         const uint64 Order = Control.IntakeOrder;
-        if (!Source.TryAdmitLinkageControl())
+        if (!Source.TryAdmitIncomingControl())
         {
             return;
         }
-        Source.WorkerLinkageLeavesPending += 1;
-        Source.PendingLinkageControls.Enqueue(MoveTemp(Control));
+        Source.PendingControls.Enqueue(MoveTemp(Control));
         Source.PublishedTimeControlOrder.Store(Order);
     }
     static int32 IncomingQueued(const FMtoULiveLinkSource& Source)
@@ -16848,7 +13726,7 @@ public:
 namespace
 {
 /**
- * A source, one paired Binding actor and the linkage hooks stub, for the
+ * A source, one paired Binding actor and the sequence hooks stub, for the
  * session end regressions. Every fixture owns an Editor world of its own.
  */
 struct FMtoUSessionEndFixture
@@ -16861,7 +13739,7 @@ struct FMtoUSessionEndFixture
     TSharedPtr<FMtoULiveLinkSource> Source;
     TSharedPtr<FMtoULiveLinkSource> PreviousSource;
     bool bSourceActive = false;
-    FMtoULinkageTestHooks Hooks;
+    FMtoUSequenceTestHooks Hooks;
     FString Bones;
 
     bool Open(FAutomationTestBase& Test, bool bPairActor = true)
@@ -16909,10 +13787,9 @@ struct FMtoUSessionEndFixture
         bSourceActive = true;
         if (bPairActor)
         {
-            Test.TestTrue(TEXT("the actor is paired with the Maya object"), PairLinkageTarget(Actor));
+            Test.TestTrue(TEXT("the actor is paired with the Maya object"), PairTestTarget(Actor));
         }
-        Hooks.Install();
-        MtoUSetLinkageHooks(Hooks.Hooks);
+        MtoUSetSequenceHooks(Hooks.Hooks);
         return Test.TestTrue(TEXT("source reaches listening state"),
             WaitForStatus(Source.ToSharedRef(), TEXT("Listening on")));
     }
@@ -16941,7 +13818,7 @@ struct FMtoUSessionEndFixture
         return PollUntil([this]()
         {
             Pump();
-            return MtoUGetLinkageView().Identity.SessionId == 0
+            return FMtoUSessionEndTestAccess::Greeting(*Source) == 0
                 && !Source->GetTimeControlView().bConnected;
         }, TimeoutSeconds);
     }
@@ -16966,14 +13843,14 @@ struct FMtoUSessionEndFixture
 
     void Close()
     {
-        MtoUSetLinkageHooks(FMtoULinkageHooks());
         if (bSourceActive)
         {
+            Source->SetSequenceHooks({});
             for (const TWeakObjectPtr<AMtoULiveLinkActor>& Each : Placed)
             {
                 if (Each.IsValid())
                 {
-                    MtoUClearLinkageTarget(*Each);
+                    MtoUClearTarget(*Each);
                 }
             }
             MtoUSetActiveSource(PreviousSource);
@@ -17001,41 +13878,12 @@ struct FMtoUSessionEndFixture
     }
 };
 
-/**
- * Counts the warnings the linkage session logs while it lives. The counter is
- * atomic, so the device can take calls from any thread at once; the log
- * redirector then hands it every record on the logging thread, at the moment
- * it is logged. A device that cannot is buffered and, with a dedicated log
- * thread, receives its records later: a count read in between would miss them.
- */
-class FMtoULinkageWarningCapture final : public FOutputDevice
-{
-public:
-    FMtoULinkageWarningCapture() { GLog->AddOutputDevice(this); }
-    ~FMtoULinkageWarningCapture() override { GLog->RemoveOutputDevice(this); }
-    int32 Count() const { return Warnings.Load(); }
-
-    virtual bool CanBeUsedOnMultipleThreads() const override { return true; }
-
-    virtual void Serialize(
-        const TCHAR* Message, ELogVerbosity::Type Verbosity, const FName& Category) override
-    {
-        if (Verbosity <= ELogVerbosity::Warning && Category == FName(TEXT("LogMtoULinkageSession")))
-        {
-            Warnings.IncrementExchange();
-        }
-    }
-
-private:
-    TAtomic<int32> Warnings{0};
-};
-
 /** One fake Maya connection to the fixture's source. */
 struct FMtoUSessionEndMaya
 {
     FMtoUSessionEndFixture& Fixture;
     FSocket* Socket = nullptr;
-    FMtoULinkageReplyReader Reader;
+    FMtoUReplyReader Reader;
     int32 SessionId = 0;
 
     explicit FMtoUSessionEndMaya(FMtoUSessionEndFixture& InFixture) : Fixture(InFixture) {}
@@ -17072,11 +13920,10 @@ struct FMtoUSessionEndMaya
             && JsonObjectFromBytes(Payload, Json);
     }
 
-    bool SendGreeting(FAutomationTestBase& Test, const FString& Permit = FString(), bool bLinkage = true,
-        bool bEndAck = false)
+    bool SendGreeting(FAutomationTestBase& Test, const FString& Permit = FString(), bool bSequence = true)
     {
         Socket = ConnectLoopback(*Fixture.Sockets, Fixture.Port);
-        const TArray<uint8> Greeting = bLinkage ? LinkageHelloPacket(Permit, bEndAck) : Packet(
+        const TArray<uint8> Greeting = bSequence ? SequenceHelloPacket(Permit) : Packet(
             TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_POSE_CONTRACT_FIELD ","
                  MTOU_PROTOCOL_VERSION_FIELD ",\"maya_subject_id\":\"automation-subject\","
                  "\"host\":\"maya\",\"maya_version\":\"2024\","
@@ -17158,59 +14005,67 @@ struct FMtoUSessionEndMaya
         return bReady;
     }
 
-    /** Maya's confirmation of the transition Unreal started. */
-    bool ConfirmLinkage(FAutomationTestBase& Test, int32 ModeRevision)
+    bool Control(FAutomationTestBase& Test, int32 Revision, bool bEnabled,
+        const FString& ExpectedCode = {}, int32 Selection = 1, double Fps = 24.0)
     {
-        const TArray<uint8> Ready = Packet(FString::Printf(
-            TEXT("{\"type\":\"mode\",\"session_id\":%d,\"mode_revision\":%d,\"mode\":\"linkage\","
-                 "\"control\":\"unreal\",\"transition\":\"ready\",\"detail\":\"following\"}"),
-            SessionId, ModeRevision));
-        return Test.TestTrue(TEXT("Maya's mode statement is sent"),
-                SendBytes(*Socket, Ready.GetData(), Ready.Num()))
-            && Test.TestTrue(TEXT("Maya's confirmation opens the pose gate"), PollUntil([this]()
-            {
-                Pump();
-                const FMtoULinkageView View = MtoUGetLinkageView();
-                return View.Mode == TEXT("linkage") && !View.bTransitioning;
-            }, 5.0));
-    }
-
-    bool DisplayLinkagePose(FAutomationTestBase& Test, int32 ModeRevision)
-    {
-        Fixture.Hooks.PlannedTargets = 1;
-        TSharedPtr<FJsonObject> Target;
-        if (!Test.TestTrue(TEXT("Maya receives a camera/time target"), ReadReply(TEXT("camera_time"), Target)))
+        TSharedPtr<FJsonObject> Reply;
+        if (!Test.TestTrue(TEXT("Maya sends the control and receives its state"),
+                Send(SequenceControlPacket(SessionId, Revision, bEnabled, Selection, Fps))
+                && ReadReply(TEXT("sequence_state"), Reply)))
         {
             return false;
         }
-        const FString EvalId = Target->GetStringField(TEXT("eval_id"));
-        const double DisplayFrame = Target->GetObjectField(TEXT("time"))->GetNumberField(TEXT("display_frame"));
+        const FMtoUTimeControlView Time = Fixture.Source->GetTimeControlView();
+        const bool bExpected = bEnabled && ExpectedCode.IsEmpty();
+        return Test.TestEqual(TEXT("state belongs to the current session"),
+                static_cast<int32>(Reply->GetNumberField(TEXT("session_id"))), SessionId)
+            && Test.TestEqual(TEXT("state advances one revision"),
+                static_cast<int32>(Reply->GetNumberField(TEXT("mode_revision"))), Revision + 1)
+            && Test.TestEqual(TEXT("state reports whether the editor follows"), Reply->GetBoolField(TEXT("enabled")), bExpected)
+            && Test.TestEqual(TEXT("state supplies the failure code"), Reply->GetStringField(TEXT("code")), ExpectedCode)
+            && Test.TestEqual(TEXT("only failures have a diagnostic"),
+                Reply->GetStringField(TEXT("message")).IsEmpty(), ExpectedCode.IsEmpty())
+            && Test.TestTrue(TEXT("the editor and peer see the same state"),
+                !Time.bTransitioning && Time.bFollowing == bExpected && Time.ModeRevision == Revision + 1);
+    }
+
+    TArray<uint8> PosePacket(double Frame, uint32 Revision, double RootDelta = 7.0, double Fps = 24.0) const
+    {
         const USkeletalMeshComponent* Display = Fixture.Actor->GetSkeletalMeshComponent();
-        const FReferenceSkeleton& Skeleton = Display->GetSkeletalMeshAsset()->GetRefSkeleton();
-        TArray<FMatrix> Worlds = ReferenceWorlds(Skeleton);
+        TArray<FMatrix> Worlds = ReferenceWorlds(Display->GetSkeletalMeshAsset()->GetRefSkeleton());
         for (FMatrix& World : Worlds)
         {
-            World.M[3][0] += 7.0;
+            World.M[3][0] += RootDelta;
         }
         const FRow Row{0, 9, MoveTemp(Worlds), {}};
-        const TArray<uint8> Group = MtoUPoseTestPackets::Linkage(
-            CurrentSample(*Fixture.Source, DisplayFrame), MakeArrayView(&Row, 1),
-            LinkageMetadata(EvalId, 1, ModeRevision, DisplayFrame));
-        TSharedPtr<FJsonObject> Applied;
-        if (!Test.TestTrue(TEXT("Maya receives the applied sample"),
-            Send(Group) && ReadReply(TEXT("applied"), Applied) && Applied->GetBoolField(TEXT("applied"))))
+        return Realtime(CurrentSample(*Fixture.Source, Frame, Fps), MakeArrayView(&Row, 1), Revision);
+    }
+
+    bool DisplayPose(FAutomationTestBase& Test, uint32 Revision, double Frame = 1.0,
+        double RootDelta = 7.0, double Fps = 24.0)
+    {
+        const int32 PreviousCount = Fixture.Hooks.Frames.Num();
+        if (!Test.TestTrue(TEXT("Maya sends a realtime pose"), Send(PosePacket(Frame, Revision, RootDelta, Fps)))
+            || !Test.TestTrue(TEXT("the pose reaches the display"), PollUntil([&]()
+            {
+                Pump();
+                const FMtoUAppliedDisplayGroup* Applied = Fixture.Source->GetLastDisplayedSampleForTest(TEXT("character"));
+                return Applied && Applied->Group.SampleTime == Frame
+                    && (Revision == 0 || Fixture.Hooks.Frames.Num() > PreviousCount);
+            }, 5.0)))
         {
             return false;
         }
+        const USkeletalMeshComponent* Display = Fixture.Actor->GetSkeletalMeshComponent();
+        const FReferenceSkeleton& Skeleton = Display->GetSkeletalMeshAsset()->GetRefSkeleton();
         const double RootX = Display->GetBoneTransform(Skeleton.GetBoneName(0), RTS_Component).GetLocation().X;
-        Test.AddInfo(FString::Printf(TEXT("Applied linkage target %s, frame %.3f, component root X %.6f cm"),
-            *EvalId, DisplayFrame, RootX));
-        return Test.TestEqual(TEXT("the applied evidence matches the target"),
-                   Applied->GetStringField(TEXT("eval_id")), EvalId)
-            && Test.TestTrue(TEXT("the actual display shows the sampled root"),
-                FMath::IsNearlyEqual(RootX, Skeleton.GetRefBonePose()[0].GetLocation().X + 7.0, 0.0001));
+        return Test.TestTrue(TEXT("the displayed root matches the Maya sample"),
+                FMath::IsNearlyEqual(RootX, Skeleton.GetRefBonePose()[0].GetLocation().X + RootDelta, 0.0001))
+            && Test.TestEqual(TEXT("only a following pose advances the sequence once"),
+                Fixture.Hooks.Frames.Num(), PreviousCount + (Revision ? 1 : 0))
+            && (!Revision || Test.TestTrue(TEXT("the sequence uses the displayed frame and rate"),
+                Fixture.Hooks.Frames.Last() == Frame && Fixture.Hooks.Rates.Last() == Fps));
     }
-
     /** True once the worker closed this connection. */
     bool PeerClosed(double TimeoutSeconds = 5.0, bool bPumpSource = true)
     {
@@ -17281,6 +14136,186 @@ bool ReadTestRootEvidence(TConstArrayView<const USkeletalMesh*> Meshes, double D
     OutEvidence = TestRootImportEvidence;
     return Meshes.Num() == 1;
 }
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUMayaSequenceHostTest,
+    "MtoUOptIn.Source.MayaSequenceHost",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUMayaSequenceHostTest::RunTest(const FString& Parameters)
+{
+    (void)Parameters;
+    FString Fixture, Mayapy, Peer, Evidence;
+    if (!FParse::Value(FCommandLine::Get(), TEXT("MtoUSequenceFixture="), Fixture))
+    {
+        AddError(TEXT("Cross-host sequence acceptance requires "
+            "-MtoUSequenceFixture=<json> with frames/timeout_seconds/fps, "
+            "-MtoUMayapy=, -MtoUMayaSequencePeer= and -MtoUEvidence=."));
+        return false;
+    }
+    if (!FParse::Value(FCommandLine::Get(), TEXT("MtoUMayapy="), Mayapy)
+        || !FParse::Value(FCommandLine::Get(), TEXT("MtoUMayaSequencePeer="), Peer)
+        || !FParse::Value(FCommandLine::Get(), TEXT("MtoUEvidence="), Evidence)
+        || !FPaths::FileExists(Mayapy) || !FPaths::FileExists(Peer)
+        || !FPaths::FileExists(Fixture))
+    {
+        AddError(TEXT("Host acceptance requires an existing fixture, mayapy and peer path plus an evidence directory."));
+        return false;
+    }
+
+    FString FixtureText;
+    TSharedPtr<FJsonObject> FixtureObject;
+    TestTrue(TEXT("sequence fixture loads"),
+        FFileHelper::LoadFileToString(FixtureText, *Fixture)
+        && FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(FixtureText), FixtureObject)
+        && FixtureObject.IsValid());
+    if (!FixtureObject.IsValid())
+    {
+        return false;
+    }
+
+    FMtoUSessionEndFixture F;
+    ON_SCOPE_EXIT { F.Close(); };
+    if (!F.Open(*this)) { return false; }
+    const USkeletalMeshComponent* Display = F.Actor->GetSkeletalMeshComponent();
+    const USkeletalMesh* Mesh = Display->GetSkeletalMeshAsset();
+    const FReferenceSkeleton& Skeleton = Mesh->GetRefSkeleton();
+    const FName Root = Skeleton.GetBoneName(0);
+    const double ReferenceX = Skeleton.GetRefBonePose()[0].GetLocation().X;
+    double Fps = 30.0;
+    FixtureObject->TryGetNumberField(TEXT("fps"), Fps);
+    FixtureObject->SetNumberField(TEXT("fps"), Fps);
+    if (!FixtureObject->HasField(TEXT("frames")))
+    {
+        TArray<TSharedPtr<FJsonValue>> DefaultFrames;
+        for (const double Time : {1.0, 5.0, 5.5, 24.0, 3.0})
+        {
+            DefaultFrames.Add(MakeShared<FJsonValueNumber>(Time));
+        }
+        FixtureObject->SetArrayField(TEXT("frames"), DefaultFrames);
+    }
+    TArray<double> Expected;
+    for (const TSharedPtr<FJsonValue>& Value : FixtureObject->GetArrayField(TEXT("frames")))
+    {
+        Expected.Add(Value->AsNumber());
+    }
+    if (!TestFalse(TEXT("the host fixture includes frames"), Expected.IsEmpty())) { return false; }
+
+    TArray<double> Received;
+    TArray<TSharedPtr<FJsonValue>> DisplayedSamples;
+    bool bDisplayMatches = true;
+    int32 SessionId = 0;
+    int32 StartRevision = 0;
+    int32 StopRevision = 0;
+    FMtoUSequenceHooks HostHooks = F.Hooks.Hooks;
+    HostHooks.FollowFrame = [&](double Time, double Rate, FString& Error, FString& Code)
+    {
+        const FMtoUAppliedDisplayGroup* Shown = F.Source->GetLastDisplayedSampleForTest(TEXT("character"));
+        const double RootX = Display->GetBoneTransform(Root, RTS_Component).GetLocation().X;
+        const FMtoUTimeControlView View = F.Source->GetTimeControlView();
+        SessionId = FMtoUSessionEndTestAccess::Greeting(*F.Source);
+        StartRevision = View.ModeRevision;
+        bDisplayMatches &= Shown && Shown->EngineFrame == GFrameCounter
+            && Shown->Group.Session == static_cast<uint64>(SessionId) && Shown->Group.SampleTime == Time
+            && Shown->Group.SceneFps == Rate && FMath::IsNearlyEqual(Rate, Fps, 0.0001)
+            && FMath::IsNearlyEqual(RootX, ReferenceX + Time, 0.001)
+            && View.bFollowing && View.Authority == EMtoUTimeAuthority::Maya;
+        if (Received.IsEmpty() || Received.Last() != Time) { Received.Add(Time); }
+        const TSharedRef<FJsonObject> Row = MakeShared<FJsonObject>();
+        Row->SetNumberField(TEXT("source_frame"), Time);
+        Row->SetNumberField(TEXT("scene_fps"), Rate);
+        Row->SetNumberField(TEXT("engine_frame"), static_cast<double>(GFrameCounter));
+        Row->SetNumberField(TEXT("root_x_cm"), RootX);
+        Row->SetNumberField(TEXT("expected_root_x_cm"), ReferenceX + Time);
+        DisplayedSamples.Add(MakeShared<FJsonValueObject>(Row));
+        return F.Hooks.Hooks.FollowFrame(Time, Rate, Error, Code);
+    };
+    F.Source->SetSequenceHooks(HostHooks);
+    IFileManager::Get().MakeDirectory(*Evidence, true);
+    const FString ResultPath = FPaths::Combine(Evidence, TEXT("sequence-peer.json"));
+    const FString RuntimeFixture = FPaths::Combine(Evidence, TEXT("sequence-fixture.json"));
+    FixtureObject->SetNumberField(TEXT("port"), F.Port);
+    FixtureObject->SetStringField(TEXT("object_id"), TEXT("character"));
+    const TArray<TSharedPtr<FJsonValue>> Bones = MayaPeerFixtureBones(Mesh->GetRefSkeleton());
+    TestFalse(TEXT("the negotiated skeleton is sent to the peer"), Bones.IsEmpty());
+    FixtureObject->SetArrayField(TEXT("synthetic_bones"), Bones);
+    WriteMtoUEvidence(RuntimeFixture, FixtureObject.ToSharedRef());
+    FFileHelper::SaveStringToFile(TEXT("{\"phase\":\"starting\"}"), *ResultPath);
+
+    const FString PeerArgs = FString::Printf(
+        TEXT("\"%s\" --fixture \"%s\" --result \"%s\""), *Peer, *RuntimeFixture, *ResultPath);
+    FProcHandle Process = FPlatformProcess::CreateProc(
+        *Mayapy, *PeerArgs, false, true, true, nullptr, 0, nullptr, nullptr);
+    TestTrue(TEXT("the real Maya peer process starts"), Process.IsValid());
+    if (!Process.IsValid())
+    {
+        return false;
+    }
+
+    const auto ReadResult = [&ResultPath]()
+    {
+        FString Text;
+        TSharedPtr<FJsonObject> Value;
+        if (FFileHelper::LoadFileToString(Text, *ResultPath))
+        {
+            FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Value);
+        }
+        return Value;
+    };
+    const bool bFinished = PollUntil([&]()
+    {
+        F.Pump();
+        const FMtoUTimeControlView View = F.Source->GetTimeControlView();
+        if (View.bConnected && !View.bFollowing && F.Hooks.EndCalls > 0)
+        {
+            StopRevision = View.ModeRevision;
+        }
+        return !FPlatformProcess::IsProcRunning(Process);
+    }, 240.0);
+    if (!bFinished)
+    {
+        FPlatformProcess::TerminateProc(Process);
+    }
+    int32 ReturnCode = 0;
+    FPlatformProcess::GetProcReturnCode(Process, &ReturnCode);
+    FPlatformProcess::CloseProc(Process);
+
+    const TSharedPtr<FJsonObject> Result = ReadResult();
+    if (!TestTrue(TEXT("the real Maya workflow finished in time"), bFinished)
+        || !TestTrue(TEXT("the peer reported a result"), Result.IsValid()))
+    {
+        return false;
+    }
+    TestEqual(TEXT("the peer exited successfully"), ReturnCode, 0);
+    if (!TestTrue(TEXT("the Maya workflow succeeded"), Result->GetBoolField(TEXT("ok"))))
+    {
+        AddError(FString::Printf(TEXT("See the Maya diagnostic in %s."), *ResultPath));
+        return false;
+    }
+    TestTrue(TEXT("the runtime handles the peer disconnect"), F.WaitSessionOver());
+    TestEqual(TEXT("both hosts observed the same session"),
+        static_cast<int32>(Result->GetNumberField(TEXT("session_id"))), SessionId);
+    TestTrue(TEXT("Maya and Unreal agree on the start and stop revisions"),
+        StartRevision > 0 && StopRevision == StartRevision + 1
+        && Result->GetNumberField(TEXT("start_revision")) == StartRevision
+        && Result->GetNumberField(TEXT("stop_revision")) == StopRevision);
+    TestTrue(TEXT("the peer leaves Maya's scene state unchanged"), Result->GetBoolField(TEXT("unchanged")));
+    TestEqual(TEXT("Unreal does not reset Maya's playhead"), Result->GetNumberField(TEXT("time_after")), Expected.Last());
+    TestTrue(TEXT("the peer recorded no errors"), Result->GetArrayField(TEXT("errors")).IsEmpty());
+    TestTrue(TEXT("every displayed root and seek match in the same engine frame"), bDisplayMatches);
+    TestTrue(TEXT("Maya's full requested frame order reached the display"), Received == Expected);
+    TestTrue(TEXT("one start, one stop before disconnect"), F.Hooks.BeginCalls == 1 && F.Hooks.EndCalls == 1);
+    TestFalse(TEXT("the peer leaves no driven display"), F.HasDisplay());
+
+    const TSharedRef<FJsonObject> Report = MakeShared<FJsonObject>();
+    Report->SetNumberField(TEXT("session_id"), SessionId);
+    Report->SetNumberField(TEXT("start_revision"), StartRevision);
+    Report->SetNumberField(TEXT("stop_revision"), StopRevision);
+    Report->SetBoolField(TEXT("display_matches"), bDisplayMatches);
+    Report->SetBoolField(TEXT("frames_match"), Received == Expected);
+    Report->SetArrayField(TEXT("displayed_samples"), DisplayedSamples);
+    WriteMtoUEvidence(FPaths::Combine(Evidence, TEXT("sequence-host-report.json")), Report);
+    return true;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUAuthoredStructuralRootSocketTest,
@@ -17417,7 +14452,7 @@ bool FMtoUAuthoredStructuralRootSocketTest::RunTest(const FString& Parameters)
 
     AMtoULiveLinkActor* Secondary = Fixture.Place();
     if (!TestNotNull(TEXT("the second character is placed"), Secondary)
-        || !TestTrue(TEXT("the two character set is paired"), PairLinkageTarget(Secondary, TEXT("secondary"))))
+        || !TestTrue(TEXT("the two character set is paired"), PairTestTarget(Secondary, TEXT("secondary"))))
     {
         return false;
     }
@@ -17467,7 +14502,7 @@ bool FMtoUCharacterWorldDisplayTest::RunTest(const FString& Parameters)
     AMtoULiveLinkActor* Primary = Fixture.Actor;
     AMtoULiveLinkActor* Secondary = Fixture.Place();
     if (!TestNotNull(TEXT("the second actor exists"), Secondary)
-        || !TestTrue(TEXT("the second actor is explicitly paired"), PairLinkageTarget(Secondary, TEXT("secondary"))))
+        || !TestTrue(TEXT("the second actor is explicitly paired"), PairTestTarget(Secondary, TEXT("secondary"))))
     {
         return false;
     }
@@ -17664,22 +14699,18 @@ bool FMtoUCharacterWorldDisplayTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("an already connected secondary display still follows its own placement in Binding Origin"),
         Reaches(LegacyRoot * PrimaryPlacement, LegacyOtherRoot * Secondary->GetActorTransform()));
 
-    FString LinkageError;
-    TestFalse(TEXT("misplaced targets cannot begin Binding Origin linkage"),
-        MtoURequestLinkageEnter(1, LinkageError));
-    TestEqual(TEXT("that refusal reports the common-placement rule"),
-        MtoUGetLinkageView().ErrorCode, FString(TEXT("ANCHOR_MISMATCH")));
+    if (!BindingPeer.Control(*this, 0, true, TEXT("ANCHOR_MISMATCH"))) { return false; }
+    TestEqual(TEXT("misplaced targets cannot begin Binding Origin following"), Fixture.Hooks.BeginCalls, 0);
     Secondary->SetActorTransform(PrimaryPlacement);
-    TestTrue(TEXT("aligned targets can begin Binding Origin linkage"), MtoURequestLinkageEnter(1, LinkageError));
-    TestTrue(TEXT("the aligned targets hold linkage"), BindingPeer.ConfirmLinkage(*this, 1));
+    if (!BindingPeer.Control(*this, 1, true)) { return false; }
     Secondary->SetActorLocation(FVector(301, 801, 390));
-    TestTrue(TEXT("moving a held Binding Origin target apart restores the writers"),
+    TestTrue(TEXT("moving a held Binding Origin target apart stops following"),
         PollUntil([&]()
         {
             Fixture.Pump();
-            const FMtoULinkageView View = MtoUGetLinkageView();
-            return View.Mode == TEXT("realtime") && View.ErrorCode == TEXT("ANCHOR_MISMATCH")
-                && Fixture.Hooks.RestoreCalls == 1;
+            const FMtoUTimeControlView View = MtoUGetTimeControlView();
+            return !View.bFollowing && View.ErrorCode == TEXT("ANCHOR_MISMATCH")
+                && Fixture.Hooks.EndCalls == 1;
         }));
 
     TestTrue(TEXT("undo restores the actor's level-space choice"), GEditor->UndoTransaction());
@@ -17721,7 +14752,7 @@ bool FMtoUCharacterWorldDisplayTest::RunTest(const FString& Parameters)
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUSessionEndDisconnectTest,
-    "MtoULiveLink.Linkage.SessionEnd.Disconnect",
+    "MtoULiveLink.Source.SessionEnd.Disconnect",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
 bool FMtoUSessionEndDisconnectTest::RunTest(const FString& Parameters)
@@ -17734,28 +14765,18 @@ bool FMtoUSessionEndDisconnectTest::RunTest(const FString& Parameters)
         return false;
     }
     USkeletalMeshComponent* Display = F.Actor->GetSkeletalMeshComponent();
-    TestTrue(TEXT("the display ticks on its own before linkage"), Display->IsComponentTickEnabled());
+    TestTrue(TEXT("the display ticks on its own before following"), Display->IsComponentTickEnabled());
 
     FMtoUSessionEndMaya Maya(F);
     if (!Maya.Connect(*this, true))
     {
         return false;
     }
-    FString Error;
-    TestTrue(TEXT("linkage entry takes the writers over"), MtoURequestLinkageEnter(1, Error));
-    if (!Maya.ConfirmLinkage(*this, 1))
-    {
-        return false;
-    }
-    F.Pump();
-    const FMtoULinkageView Held = MtoUGetLinkageView();
-    TestTrue(TEXT("the takeover is held in linkage mode"),
-        Held.bTakeoverHeld && Held.Mode == TEXT("linkage")
-        && Held.Identity.SessionId == Maya.SessionId);
-    TestEqual(TEXT("the writers were taken over once"), F.Hooks.TakeOverCalls, 1);
+    if (!Maya.Control(*this, 0, true)) { return false; }
+    TestEqual(TEXT("following starts once"), F.Hooks.BeginCalls, 1);
     TestTrue(TEXT("negotiation alone leaves the display tick enabled"), Display->IsComponentTickEnabled());
-    if (!Maya.DisplayLinkagePose(*this, 1)) { return false; }
-    TestFalse(TEXT("linkage holds the display's own tick"), Display->IsComponentTickEnabled());
+    if (!Maya.DisplayPose(*this, 1)) { return false; }
+    TestFalse(TEXT("following uses the driven display tick"), Display->IsComponentTickEnabled());
     TestTrue(TEXT("the session owns the display"), F.HasDisplay());
     TestTrue(TEXT("the actor reports the live session"),
         F.Actor->GetConnectionState() == EMtoUConnectionState::Connected);
@@ -17766,17 +14787,12 @@ bool FMtoUSessionEndDisconnectTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("worker disconnect closes background demand before cleanup"),
         PollUntil([&]() { return !F.Source->GetTimeControlView().bConnected; }));
     TestTrue(TEXT("the disconnect reaches the end contract"), F.WaitSessionOver());
-    TestEqual(TEXT("the borrowed writers were handed back once"), F.Hooks.RestoreCalls, 1);
-    const FMtoULinkageView Ended = MtoUGetLinkageView();
-    TestFalse(TEXT("the takeover is no longer held"), Ended.bTakeoverHeld);
-    TestTrue(TEXT("the mode returns to realtime under Maya"),
-        Ended.Mode == TEXT("realtime") && Ended.Control == TEXT("maya") && !Ended.bTransitioning);
-    TestTrue(TEXT("the session identity is cleared"),
-        Ended.Identity.SessionId == 0 && Ended.Identity.SetRevision == 0
-        && Ended.Identity.ModeRevision == 0);
-    TestTrue(TEXT("a restored takeover reports no residual"),
-        Ended.RecoveryResidual.IsEmpty() && Ended.ErrorCode.IsEmpty()
-        && Ended.Detail.Contains(TEXT("the linkage takeover was restored")));
+    TestEqual(TEXT("the editor releases its resources once"), F.Hooks.EndCalls, 1);
+    const FMtoUTimeControlView Ended = MtoUGetTimeControlView();
+    TestTrue(TEXT("the ended session leaves no sequence state"),
+        !Ended.bConnected && !Ended.bFollowing && !Ended.bTransitioning && Ended.ErrorCode.IsEmpty()
+        && Ended.Authority == EMtoUTimeAuthority::Maya && Ended.ModeRevision == 0
+        && FMtoUSessionEndTestAccess::Greeting(*F.Source) == 0);
     TestTrue(TEXT("the display's own tick is given back"), Display->IsComponentTickEnabled());
     TickPoseWorld(F.World);
     TestFalse(TEXT("the session releases the display"), F.HasDisplay());
@@ -17792,31 +14808,27 @@ bool FMtoUSessionEndDisconnectTest::RunTest(const FString& Parameters)
     FMtoUSessionEndTestAccess::EndAgain(*F.Source, SessionId);
     FMtoUSessionEndTestAccess::QueueDisconnect(*F.Source, SessionId);
     F.Pump();
-    TestEqual(TEXT("a second end restores nothing again"), F.Hooks.RestoreCalls, 1);
-    TestEqual(TEXT("a second end takes nothing over"), F.Hooks.TakeOverCalls, 1);
+    TestEqual(TEXT("a second end restores nothing again"), F.Hooks.EndCalls, 1);
+    TestEqual(TEXT("a second end takes nothing over"), F.Hooks.BeginCalls, 1);
     TestEqual(TEXT("a second end leaves the source status"),
         F.Source->GetSourceStatus().ToString(), StatusBefore);
     TestEqual(TEXT("a second end queues no reply"),
         FMtoUControlBudgetTestAccess::OutgoingQueued(*F.Source), 0);
 
-    // Linkage cannot be entered for a session that is over.
-    TestFalse(TEXT("entering linkage after the end is refused"), MtoURequestLinkageEnter(2, Error));
-    TestEqual(TEXT("the refusal names the frozen code"),
-        MtoUGetLinkageView().ErrorCode, FString(TEXT("LINKAGE_NOT_ACTIVE")));
-    TestEqual(TEXT("the refused entry borrows no writer"), F.Hooks.TakeOverCalls, 1);
-    // A mode message of the ended session still waiting in the intake is
-    // dropped before it can borrow one.
-    FMtoUSessionEndTestAccess::QueueModeLinkage(*F.Source, static_cast<int32>(SessionId), 5);
-    TestFalse(TEXT("entering linkage behind a late mode message is refused"),
-        MtoURequestLinkageEnter(2, Error));
-    TestEqual(TEXT("the late mode message borrows no writer"), F.Hooks.TakeOverCalls, 1);
+    FString Error, Code;
+    TestFalse(TEXT("following after the end is refused"), MtoURequestSequenceFollow(true, Error, Code));
+    TestEqual(TEXT("the refusal names its cause"), Code, FString(TEXT("NO_ACTIVE_SESSION")));
+    FMtoUSessionEndTestAccess::QueueSequence(*F.Source, static_cast<int32>(SessionId), 0, true);
+    TestFalse(TEXT("a late control cannot revive a closed connection"),
+        MtoURequestSequenceFollow(true, Error, Code));
+    TestEqual(TEXT("the late control cannot restart following"), F.Hooks.BeginCalls, 1);
     TestEqual(TEXT("the late mode message returned its slot"),
         FMtoUSessionEndTestAccess::IncomingQueued(*F.Source), 0);
     return true;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUSessionEndResetMidReplyTest,
-    "MtoULiveLink.Linkage.SessionEnd.ResetMidReply",
+    "MtoULiveLink.Source.SessionEnd.ResetMidReply",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
 bool FMtoUSessionEndResetMidReplyTest::RunTest(const FString& Parameters)
@@ -17833,12 +14845,7 @@ bool FMtoUSessionEndResetMidReplyTest::RunTest(const FString& Parameters)
     {
         return false;
     }
-    FString Error;
-    TestTrue(TEXT("linkage entry takes the writers over"), MtoURequestLinkageEnter(1, Error));
-    if (!Maya.ConfirmLinkage(*this, 1))
-    {
-        return false;
-    }
+    if (!Maya.Control(*this, 0, true)) { return false; }
     const uint64 SessionId = static_cast<uint64>(Maya.SessionId);
 
     // Replies far beyond what the socket buffers hold stay in flight, the
@@ -17869,7 +14876,7 @@ bool FMtoUSessionEndResetMidReplyTest::RunTest(const FString& Parameters)
     QueueInFlight();
     TestTrue(TEXT("the replies are still in flight while Maya does not read"), ReplyInFlight());
     TestEqual(TEXT("a slow reader keeps its session"),
-        static_cast<uint64>(MtoUGetLinkageView().Identity.SessionId), SessionId);
+        FMtoUSessionIsolationTestAccess::Session(*F.Source), SessionId);
     int64 Received = 0;
     TestTrue(TEXT("every reply reaches the slow reader"), PollUntil([&]()
     {
@@ -17880,12 +14887,11 @@ bool FMtoUSessionEndResetMidReplyTest::RunTest(const FString& Parameters)
         {
             Received += Read;
         }
-        // Linkage replies queued meanwhile may follow them.
         return Received >= InFlightBytes;
     }, 10.0));
     AddInfo(FString::Printf(TEXT("the slow reader received %lld bytes"), Received));
     TestEqual(TEXT("the slow reader's session is still live"),
-        static_cast<uint64>(MtoUGetLinkageView().Identity.SessionId), SessionId);
+        FMtoUSessionIsolationTestAccess::Session(*F.Source), SessionId);
 
     // Maya resets the connection while the next replies are in flight: the
     // worker leaves them and ends the session by the end contract.
@@ -17894,12 +14900,12 @@ bool FMtoUSessionEndResetMidReplyTest::RunTest(const FString& Parameters)
     Maya.Reset();
     TestTrue(TEXT("the reset mid reply reaches the end contract"), F.WaitSessionOver());
     PollUntil([&]() { F.Pump(); return false; }, 0.2);
-    TestEqual(TEXT("the borrowed writers were handed back once"), F.Hooks.RestoreCalls, 1);
-    const FMtoULinkageView Ended = MtoUGetLinkageView();
-    TestFalse(TEXT("the takeover is no longer held"), Ended.bTakeoverHeld);
-    TestTrue(TEXT("the session identity is cleared"),
-        Ended.Identity.SessionId == 0 && Ended.Identity.SetRevision == 0
-        && Ended.Identity.ModeRevision == 0);
+    TestEqual(TEXT("the editor releases its resources once"), F.Hooks.EndCalls, 1);
+    const FMtoUTimeControlView Ended = MtoUGetTimeControlView();
+    TestTrue(TEXT("the ended session leaves no sequence state"),
+        !Ended.bConnected && !Ended.bFollowing && !Ended.bTransitioning && Ended.ErrorCode.IsEmpty()
+        && Ended.Authority == EMtoUTimeAuthority::Maya && Ended.ModeRevision == 0
+        && FMtoUSessionEndTestAccess::Greeting(*F.Source) == 0);
     TestTrue(TEXT("the actor shows the true disconnected state"),
         F.Actor->GetConnectionState() == EMtoUConnectionState::Disconnected);
 
@@ -17912,7 +14918,7 @@ bool FMtoUSessionEndResetMidReplyTest::RunTest(const FString& Parameters)
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUSessionEndSourceRemovedTest,
-    "MtoULiveLink.Linkage.SessionEnd.SourceRemoved",
+    "MtoULiveLink.Source.SessionEnd.SourceRemoved",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
 bool FMtoUSessionEndSourceRemovedTest::RunTest(const FString& Parameters)
@@ -17930,17 +14936,11 @@ bool FMtoUSessionEndSourceRemovedTest::RunTest(const FString& Parameters)
     {
         return false;
     }
-    FString Error;
-    TestTrue(TEXT("linkage entry takes the writers over"), MtoURequestLinkageEnter(1, Error));
-    if (!Maya.ConfirmLinkage(*this, 1))
-    {
-        return false;
-    }
-    F.Pump();
-    TestTrue(TEXT("the takeover is held"), MtoUGetLinkageView().bTakeoverHeld);
+    if (!Maya.Control(*this, 0, true)) { return false; }
+    TestTrue(TEXT("the editor is following"), MtoUGetTimeControlView().bFollowing);
     TestTrue(TEXT("negotiation alone leaves the display tick enabled"), Display->IsComponentTickEnabled());
-    if (!Maya.DisplayLinkagePose(*this, 1)) { return false; }
-    TestFalse(TEXT("linkage holds the display's own tick"), Display->IsComponentTickEnabled());
+    if (!Maya.DisplayPose(*this, 1)) { return false; }
+    TestFalse(TEXT("following uses the driven display tick"), Display->IsComponentTickEnabled());
     TestTrue(TEXT("the session owns the display"), F.HasDisplay());
 
     // The editor module stops its listener on shutdown.
@@ -17950,14 +14950,12 @@ bool FMtoUSessionEndSourceRemovedTest::RunTest(const FString& Parameters)
     // Nothing updates a removed source any more, so the shutdown itself must
     // have run the end contract: no Update runs before the checks below.
     TestTrue(TEXT("the connection is closed"), Maya.PeerClosed(5.0, false));
-    TestEqual(TEXT("the borrowed writers were handed back once"), F.Hooks.RestoreCalls, 1);
-    const FMtoULinkageView Ended = MtoUGetLinkageView();
-    TestFalse(TEXT("the takeover is no longer held"), Ended.bTakeoverHeld);
-    TestTrue(TEXT("the mode returns to realtime under Maya"),
-        Ended.Mode == TEXT("realtime") && Ended.Control == TEXT("maya") && !Ended.bTransitioning);
-    TestEqual(TEXT("the session identity is cleared"), Ended.Identity.SessionId, 0);
-    TestTrue(TEXT("a restored takeover reports no residual"),
-        Ended.RecoveryResidual.IsEmpty() && Ended.ErrorCode.IsEmpty());
+    TestEqual(TEXT("the editor releases its resources once"), F.Hooks.EndCalls, 1);
+    const FMtoUTimeControlView Ended = MtoUGetTimeControlView();
+    TestTrue(TEXT("the ended session leaves no sequence state"),
+        !Ended.bConnected && !Ended.bFollowing && !Ended.bTransitioning && Ended.ErrorCode.IsEmpty()
+        && Ended.Authority == EMtoUTimeAuthority::Maya && Ended.ModeRevision == 0
+        && FMtoUSessionEndTestAccess::Greeting(*F.Source) == 0);
     TestTrue(TEXT("the display's own tick is given back"), Display->IsComponentTickEnabled());
     TestTrue(TEXT("the actor shows the true disconnected state"),
         F.Actor->GetConnectionState() == EMtoUConnectionState::Error
@@ -17970,9 +14968,9 @@ bool FMtoUSessionEndSourceRemovedTest::RunTest(const FString& Parameters)
         FMtoUControlBudgetTestAccess::OutgoingQueued(*F.Source) <= QueuedBeforeShutdown);
     // The disconnect notice the stopped worker leaves behind is absorbed.
     F.Source->Update();
-    TestEqual(TEXT("the worker's own notice restores nothing again"), F.Hooks.RestoreCalls, 1);
+    TestEqual(TEXT("the worker's own notice restores nothing again"), F.Hooks.EndCalls, 1);
     TestEqual(TEXT("the worker's own notice leaves the session cleared"),
-        MtoUGetLinkageView().Identity.SessionId, 0);
+        FMtoUSessionEndTestAccess::Greeting(*F.Source), 0);
     // The listener's display teardown remains complete after a world tick.
     F.Source->StopListener();
     TestTrue(TEXT("stopping the listener leaves no driven display"), PollUntil([&F]()
@@ -17983,15 +14981,13 @@ bool FMtoUSessionEndSourceRemovedTest::RunTest(const FString& Parameters)
 
     // The shutdown can come twice (the source is removed, then destroyed).
     F.Source->StopListener();
-    TestEqual(TEXT("a second shutdown restores nothing again"), F.Hooks.RestoreCalls, 1);
-    TestEqual(TEXT("a second shutdown takes nothing over"), F.Hooks.TakeOverCalls, 1);
+    TestEqual(TEXT("a second shutdown restores nothing again"), F.Hooks.EndCalls, 1);
+    TestEqual(TEXT("a second shutdown takes nothing over"), F.Hooks.BeginCalls, 1);
     Maya.Drop();
     F.Close();
 
     // ---- the editor closes -------------------------------------------------
-    // Its module detaches the linkage hooks (after handing the writers back)
-    // before the source shuts down, so the source ends a session whose
-    // takeover is still recorded with no hook left to call.
+    // The module detaches its callbacks before the listener shuts down.
     FMtoUSessionEndFixture Closing;
     ON_SCOPE_EXIT { Closing.Close(); };
     if (!Closing.Open(*this))
@@ -18003,34 +14999,24 @@ bool FMtoUSessionEndSourceRemovedTest::RunTest(const FString& Parameters)
     {
         return false;
     }
-    FString ClosingError;
-    TestTrue(TEXT("linkage entry takes the writers over"), MtoURequestLinkageEnter(1, ClosingError));
-    if (!ClosingMaya.ConfirmLinkage(*this, 1))
-    {
-        return false;
-    }
-    TestTrue(TEXT("the takeover is held"), MtoUGetLinkageView().bTakeoverHeld);
-    MtoUSetLinkageHooks(FMtoULinkageHooks());
-    FMtoULinkageWarningCapture Warnings;
+    if (!ClosingMaya.Control(*this, 0, true)) { return false; }
+    MtoUSetSequenceHooks({});
+    TestFalse(TEXT("detaching the editor stops following"), MtoUGetTimeControlView().bFollowing);
+    TestEqual(TEXT("shutdown calls the old cleanup before detaching it"), Closing.Hooks.EndCalls, 1);
     Closing.Source->StopListener();
-    const FMtoULinkageView Closed = MtoUGetLinkageView();
-    TestEqual(TEXT("the closed editor holds no session"), Closed.Identity.SessionId, 0);
-    TestTrue(TEXT("the closed editor holds no takeover and no residual"),
-        !Closed.bTakeoverHeld && Closed.RecoveryResidual.IsEmpty() && Closed.ErrorCode.IsEmpty()
-        && Closed.Mode == TEXT("realtime"));
-    TestEqual(TEXT("no hook was left to call"), Closing.Hooks.RestoreCalls, 0);
+    TestFalse(TEXT("the closed editor holds no session"), MtoUGetTimeControlView().bConnected);
+    TestEqual(TEXT("shutdown calls no detached hook"), Closing.Hooks.EndCalls, 1);
     TestTrue(TEXT("the actor shows the true disconnected state"),
         Closing.Actor->GetConnectionState() == EMtoUConnectionState::Error
         && Closing.Actor->GetConnectionDetail().Contains(TEXT("SUBJECT_CHANGED"))
         && Closing.Actor->GetLinkSessionState() == EMtoULinkSessionState::Ended);
     TestTrue(TEXT("the source retains the observed subject stop"),
         Closing.Source->GetSourceStatus().ToString().Contains(TEXT("SUBJECT_CHANGED")));
-    TestEqual(TEXT("ending a session without hooks logs no warning"), Warnings.Count(), 0);
     return true;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUSessionEndGreetingPhaseTest,
-    "MtoULiveLink.Linkage.SessionEnd.GreetingPhase",
+    "MtoULiveLink.Source.SessionEnd.GreetingPhase",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
 bool FMtoUSessionEndGreetingPhaseTest::RunTest(const FString& Parameters)
@@ -18042,336 +15028,26 @@ bool FMtoUSessionEndGreetingPhaseTest::RunTest(const FString& Parameters)
     {
         return false;
     }
-    // Only Maya's greeting arrived: the linkage session holds the session
-    // identity, the game thread negotiated nothing yet. The editor can already
-    // take the paired target over.
     FMtoUSessionEndMaya Maya(F);
-    if (!Maya.Connect(*this, false))
-    {
-        return false;
-    }
-    FString Error;
-    TestTrue(TEXT("linkage entry takes the writers over before any init"),
-        MtoURequestLinkageEnter(1, Error));
-    F.Pump();
-    const FMtoULinkageView Greeted = MtoUGetLinkageView();
-    TestTrue(TEXT("the takeover is held by the greeted session"),
-        Greeted.bTakeoverHeld && Greeted.Identity.SessionId == Maya.SessionId);
-    const uint64 SessionId = static_cast<uint64>(Maya.SessionId);
-
+    if (!Maya.Connect(*this, false)) { return false; }
+    FString Error, Code;
+    TestFalse(TEXT("a greeting alone cannot start following"), MtoURequestSequenceFollow(true, Error, Code));
+    TestEqual(TEXT("waiting for Ready is distinct from missing support"), Code, FString(TEXT("NO_ACTIVE_SESSION")));
+    TestEqual(TEXT("no callbacks before Ready"), F.Hooks.BeginCalls, 0);
     Maya.Drop();
-    TestTrue(TEXT("the disconnect reaches the end contract"), F.WaitSessionOver());
-    TestEqual(TEXT("the writers the greeting phase borrowed were handed back"),
-        F.Hooks.RestoreCalls, 1);
-    const FMtoULinkageView Ended = MtoUGetLinkageView();
-    TestFalse(TEXT("the takeover is no longer held"), Ended.bTakeoverHeld);
-    TestTrue(TEXT("the mode returns to realtime under Maya"),
-        Ended.Mode == TEXT("realtime") && Ended.Control == TEXT("maya"));
-    TestTrue(TEXT("the greeting phase leaves no residual"),
-        Ended.RecoveryResidual.IsEmpty() && Ended.ErrorCode.IsEmpty());
+    TestTrue(TEXT("a greeted connection also ends cleanly"), F.WaitSessionOver());
+    FMtoUSessionEndTestAccess::EndAgain(*F.Source, Maya.SessionId);
+    TestEqual(TEXT("no release is due for a greeting"), F.Hooks.EndCalls, 0);
 
-    // A second end of the same session changes nothing.
-    const FString StatusBefore = F.Source->GetSourceStatus().ToString();
-    FMtoUSessionEndTestAccess::EndAgain(*F.Source, SessionId);
-    FMtoUSessionEndTestAccess::QueueDisconnect(*F.Source, SessionId);
-    F.Pump();
-    TestEqual(TEXT("a second end restores nothing again"), F.Hooks.RestoreCalls, 1);
-    TestEqual(TEXT("a second end leaves the source status"),
-        F.Source->GetSourceStatus().ToString(), StatusBefore);
-
-    // The next connection finds nothing left over from the greeting phase.
     FMtoUSessionEndMaya Next(F);
-    if (!Next.Connect(*this, false))
-    {
-        return false;
-    }
-    const FMtoULinkageView Again = MtoUGetLinkageView();
-    TestTrue(TEXT("the next session starts clean"),
-        Again.Identity.SessionId == Next.SessionId && !Again.bTakeoverHeld
-        && Again.RecoveryResidual.IsEmpty() && Again.ErrorCode.IsEmpty());
-    TestEqual(TEXT("the next session restores nothing it did not borrow"), F.Hooks.RestoreCalls, 1);
-
-    // Removing the source in the greeting phase hands the writers back too.
-    TestTrue(TEXT("linkage entry takes the writers over again"),
-        MtoURequestLinkageEnter(1, Error));
-    const int32 QueuedBeforeShutdown = FMtoUControlBudgetTestAccess::OutgoingQueued(*F.Source);
+    if (!Next.Connect(*this, false)) { return false; }
+    TestTrue(TEXT("a new greeting starts a new session"), Next.SessionId > Maya.SessionId);
+    TestFalse(TEXT("a new greeting starts without a pending request"), MtoUGetTimeControlView().bTransitioning);
     F.Source->StopListener();
-    TestEqual(TEXT("the removed source handed the writers back"), F.Hooks.RestoreCalls, 2);
-    const FMtoULinkageView Removed = MtoUGetLinkageView();
-    TestTrue(TEXT("the removed source holds no session"),
-        Removed.Identity.SessionId == 0 && !Removed.bTakeoverHeld);
-    TestTrue(TEXT("the removed source queues no reply"),
-        FMtoUControlBudgetTestAccess::OutgoingQueued(*F.Source) <= QueuedBeforeShutdown);
+    TestEqual(TEXT("shutdown also clears a greeted session"), FMtoUSessionEndTestAccess::Greeting(*F.Source), 0);
+    TestEqual(TEXT("there is still no release to perform"), F.Hooks.EndCalls, 0);
     return true;
 }
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUSessionEndResidualTest,
-    "MtoULiveLink.Linkage.SessionEnd.RecoveryResidual",
-    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FMtoUSessionEndResidualTest::RunTest(const FString& Parameters)
-{
-    (void)Parameters;
-    // The failed restore is reported once, when the session ends; a later
-    // session carries that report without logging it again.
-    AddExpectedMessagePlain(TEXT("could not be restored"), ELogVerbosity::Warning,
-        EAutomationExpectedMessageFlags::Contains, 1);
-    FMtoUSessionEndFixture F;
-    ON_SCOPE_EXIT { F.Close(); };
-    if (!F.Open(*this))
-    {
-        return false;
-    }
-    F.Hooks.bRestoreSucceeds = false;
-    FMtoUSessionEndMaya Maya(F);
-    if (!Maya.Connect(*this, true))
-    {
-        return false;
-    }
-    FString Error;
-    TestTrue(TEXT("linkage entry takes the writers over"), MtoURequestLinkageEnter(1, Error));
-    if (!Maya.ConfirmLinkage(*this, 1))
-    {
-        return false;
-    }
-    Maya.Drop();
-    TestTrue(TEXT("the disconnect reaches the end contract"), F.WaitSessionOver());
-    TestEqual(TEXT("the editor was asked to hand the writers back"), F.Hooks.RestoreCalls, 1);
-
-    const FMtoULinkageView Ended = MtoUGetLinkageView();
-    TestEqual(TEXT("the view keeps the refusal code"), Ended.ErrorCode, FString(TEXT("RECOVERY_REFUSED")));
-    TestEqual(TEXT("the view names what could not be restored"),
-        Ended.RecoveryResidual, F.Hooks.RestoreResidual);
-    TestFalse(TEXT("a failed restore is not reported as restored"),
-        Ended.bWritersRestored || Ended.Detail.Contains(TEXT("the linkage takeover was restored")));
-    TestFalse(TEXT("the takeover is no longer borrowed"), Ended.bTakeoverHeld);
-    TestEqual(TEXT("the session identity is cleared"), Ended.Identity.SessionId, 0);
-    TestTrue(TEXT("the actor reports the error"),
-        F.Actor->GetConnectionState() == EMtoUConnectionState::Error
-        && F.Actor->GetConnectionDetail() == F.Hooks.RestoreResidual);
-    TestTrue(TEXT("the source status names the residual"),
-        F.Source->GetSourceStatus().ToString().Contains(F.Hooks.RestoreResidual));
-    TestTrue(TEXT("the actor leaves the active display"), !F.Actor->IsPoseDisplayActive());
-
-    // The next session is told: its view keeps the residual instead of
-    // starting as if nothing had been left behind.
-    FMtoUSessionEndMaya Next(F);
-    if (!Next.Connect(*this, true))
-    {
-        return false;
-    }
-    const FMtoULinkageView Carried = MtoUGetLinkageView();
-    TestTrue(TEXT("the next session starts with the report"),
-        Carried.Identity.SessionId == Next.SessionId
-        && Carried.ErrorCode == TEXT("RECOVERY_REFUSED")
-        && Carried.RecoveryResidual == F.Hooks.RestoreResidual);
-
-    // Once the editor hands the writers back, the report is closed.
-    F.Hooks.bRestoreSucceeds = true;
-    TestTrue(TEXT("linkage entry takes the writers over again"), MtoURequestLinkageEnter(1, Error));
-    if (!Next.ConfirmLinkage(*this, 1))
-    {
-        return false;
-    }
-    const bool bPreviewEnded = MtoURequestLinkageLeave(TEXT("end"), 2, Error);
-    TestTrue(*FString::Printf(TEXT("ending the preview hands the writers back (%s)"), *Error),
-        bPreviewEnded);
-    const FMtoULinkageView Closed = MtoUGetLinkageView();
-    TestTrue(TEXT("a restored takeover closes the report"),
-        Closed.RecoveryResidual.IsEmpty() && Closed.ErrorCode.IsEmpty() && Closed.bWritersRestored);
-    return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoULinkageEndAfterRealtimeFailureTest,
-    "MtoULiveLink.Linkage.SessionEnd.EndAfterRealtimeFailure",
-    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FMtoULinkageEndAfterRealtimeFailureTest::RunTest(const FString& Parameters)
-{
-    (void)Parameters;
-    AddExpectedMessagePlain(TEXT("could not be restored"), ELogVerbosity::Warning,
-        EAutomationExpectedMessageFlags::Contains, 2);
-    FMtoUSessionEndFixture F;
-    ON_SCOPE_EXIT { F.Close(); };
-    if (!F.Open(*this)) { return false; }
-
-    for (const bool bMayaEnds : {false, true})
-    {
-        const int32 PreviousRestores = F.Hooks.RestoreCalls;
-        FMtoUSessionEndMaya Maya(F);
-        FString Error;
-        FString Code;
-        TSharedPtr<FJsonObject> Reply;
-        if (!Maya.SendGreeting(*this, FString(), true, true) || !Maya.ReceiveGreeting(*this)
-            || !Maya.Negotiate(*this)
-            || !TestTrue(TEXT("the panel enters linkage"), MtoURequestLinkageEnter(1, Error, Code))
-            || !Maya.ReadReply(TEXT("mode_state"), Reply) || !Maya.ConfirmLinkage(*this, 1)
-            || !Maya.ReadReply(TEXT("mode_state"), Reply)
-            || !TestTrue(TEXT("the panel returns to realtime"),
-                MtoURequestLinkageLeave(TEXT("realtime"), 2, Error, Code))
-            || !Maya.ReadReply(TEXT("mode_state"), Reply)) { return false; }
-        TestEqual(TEXT("the peer sees a negotiated return to realtime"),
-            Reply->GetStringField(TEXT("leave_target")), FString(TEXT("realtime")));
-        TestTrue(TEXT("returning to realtime keeps the same connection and the borrowed writers"),
-            MtoUGetTimeControlView().bTakeoverHeld && MtoUGetTimeControlView().bConnected);
-
-        F.Hooks.bRestoreSucceeds = false;
-        if (bMayaEnds)
-        {
-            TestTrue(TEXT("Maya sends end at revision 3"), Maya.Send(Packet(FString::Printf(
-                TEXT("{\"type\":\"leave_linkage\",\"session_id\":%d,\"mode_revision\":3,"
-                     "\"target\":\"end\",\"detail\":\"\"}"), Maya.SessionId))));
-        }
-        else
-        {
-            TestFalse(TEXT("the panel returns failure when it cannot end the preview"),
-                MtoURequestEndPreview(Error, Code));
-            TestEqual(TEXT("the panel retains the specific error"), Error, F.Hooks.RestoreResidual);
-            TestEqual(TEXT("the panel returns the recovery error code"), Code, FString(TEXT("RECOVERY_REFUSED")));
-        }
-        TestTrue(TEXT("a failed hand-back closes this Maya connection"), Maya.PeerClosed());
-        TestTrue(TEXT("the failed session releases its actors"), F.WaitSessionOver());
-        const FMtoUDiagnosticRecord EndReason = MtoUGetPanelSessionView().LastEndReason;
-        TestEqual(TEXT("the end reason names the failed session"), EndReason.SessionId,
-            static_cast<uint64>(Maya.SessionId));
-        TestEqual(TEXT("the end is classified as a recovery failure"), EndReason.Code, FString(TEXT("RECOVERY_REFUSED")));
-        TestEqual(TEXT("the end reason retains what failed"), EndReason.RawDetails, F.Hooks.RestoreResidual);
-        const FMtoULinkageView View = MtoUGetLinkageView();
-        TestEqual(TEXT("the linkage view retains what failed"), View.RecoveryResidual, F.Hooks.RestoreResidual);
-        TestFalse(TEXT("the failure never claims the original writers returned"), View.bWritersRestored);
-        TestEqual(TEXT("each end tried to restore exactly once"), F.Hooks.RestoreCalls, PreviousRestores + 1);
-    }
-    return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUSessionEndLinkageSessionTest,
-    "MtoULiveLink.Linkage.SessionEnd.LinkageSession",
-    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FMtoUSessionEndLinkageSessionTest::RunTest(const FString& Parameters)
-{
-    (void)Parameters;
-    // BeginSession of the failed hand-back (1), EndSession of the second
-    // failure (2) and the EndSession that follows the failed leave (3); the
-    // sessions that carry a report on do not log it again.
-    AddExpectedMessagePlain(TEXT("could not be restored"), ELogVerbosity::Warning,
-        EAutomationExpectedMessageFlags::Contains, 3);
-    CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
-    UWorld* World = UWorld::CreateWorld(EWorldType::Editor, false);
-    TestNotNull(TEXT("editor world is created"), World);
-    if (!World || !GEngine)
-    {
-        return false;
-    }
-    FWorldContext& WorldContext = GEngine->CreateNewWorldContext(EWorldType::Editor);
-    WorldContext.SetCurrentWorld(World);
-    World->InitializeActorsForPlay(FURL());
-    AMtoULiveLinkActor* Actor = AddBoundActor(*World);
-    TestNotNull(TEXT("placed binding actor is created"), Actor);
-    if (!Actor)
-    {
-        World->DestroyWorld(false);
-        GEngine->DestroyWorldContext(World);
-        return false;
-    }
-    Actor->PostRegisterAllComponents();
-
-    FMtoULinkageSession Session;
-    int32 Sent = 0;
-    Session.SendReply = [&Sent](TArray<uint8>&&, bool) { ++Sent; };
-    FMtoULinkageTestHooks Hooks;
-    Hooks.Install();
-    Session.SetHooks(Hooks.Hooks);
-    FString PairError;
-    FString PairCode;
-    TestTrue(TEXT("the actor is paired"), Session.PairTarget(*Actor, TEXT("character"), PairError, PairCode));
-    FString Error;
-    FString Code;
-
-    // ---- a new session finds the writers an earlier one still borrows -----
-    Session.BeginSession(1);
-    TestTrue(TEXT("session 1 takes the writers over"), Session.RequestEnter(1, Error, Code));
-    TestTrue(TEXT("session 1 holds the takeover"), Session.GetView().bTakeoverHeld);
-    Session.BeginSession(2);
-    TestEqual(TEXT("the new session handed the borrowed writers back first"), Hooks.RestoreCalls, 1);
-    FMtoULinkageView View = Session.GetView();
-    TestTrue(TEXT("the new session starts clean after a good hand-back"),
-        View.Identity.SessionId == 2 && !View.bTakeoverHeld && View.Mode == TEXT("realtime")
-        && View.RecoveryResidual.IsEmpty() && View.ErrorCode.IsEmpty());
-
-    // ---- a hand-back that fails is reported to the new session ------------
-    Hooks.bRestoreSucceeds = false;
-    TestTrue(TEXT("session 2 takes the writers over"), Session.RequestEnter(1, Error, Code));
-    Session.BeginSession(3);
-    TestEqual(TEXT("the new session asked the editor again"), Hooks.RestoreCalls, 2);
-    View = Session.GetView();
-    TestTrue(TEXT("the reset did not erase the report"),
-        View.Identity.SessionId == 3 && View.ErrorCode == TEXT("RECOVERY_REFUSED")
-        && View.RecoveryResidual == Hooks.RestoreResidual && !View.bWritersRestored
-        && !View.bTakeoverHeld);
-    Session.BeginSession(4);
-    View = Session.GetView();
-    TestTrue(TEXT("a report nobody resolved reaches the next session too"),
-        View.Identity.SessionId == 4 && View.ErrorCode == TEXT("RECOVERY_REFUSED")
-        && View.RecoveryResidual == Hooks.RestoreResidual);
-    TestEqual(TEXT("the carried report asks the editor for nothing more"), Hooks.RestoreCalls, 2);
-
-    // ---- the end of a session clears its identity -------------------------
-    Hooks.bRestoreSucceeds = true;
-    TestTrue(TEXT("session 4 takes the writers over"), Session.RequestEnter(1, Error, Code));
-    Session.EndSession();
-    View = Session.GetView();
-    TestEqual(TEXT("the end restored the writers"), Hooks.RestoreCalls, 3);
-    TestTrue(TEXT("the end clears the identity and the mode"),
-        View.Identity.SessionId == 0 && View.Identity.SetRevision == 0
-        && View.Identity.ModeRevision == 0 && View.Mode == TEXT("realtime")
-        && View.Control == TEXT("maya") && !View.bTransitioning && !View.bTakeoverHeld);
-    TestTrue(TEXT("a restored takeover leaves no report"),
-        View.RecoveryResidual.IsEmpty() && View.Detail.Contains(TEXT("the linkage takeover was restored")));
-    const int32 TakeOversBefore = Hooks.TakeOverCalls;
-    TestFalse(TEXT("an ended session cannot be entered"), Session.RequestEnter(9, Error, Code));
-    TestEqual(TEXT("the refusal names the frozen code"), Code, FString(TEXT("LINKAGE_NOT_ACTIVE")));
-    TestEqual(TEXT("the refused entry borrows no writer"), Hooks.TakeOverCalls, TakeOversBefore);
-
-    // ---- an end whose restore fails keeps the report ----------------------
-    Hooks.bRestoreSucceeds = false;
-    Session.BeginSession(5);
-    TestTrue(TEXT("session 5 takes the writers over"), Session.RequestEnter(1, Error, Code));
-    Session.EndSession();
-    View = Session.GetView();
-    TestEqual(TEXT("the end kept the refusal code"), View.ErrorCode, FString(TEXT("RECOVERY_REFUSED")));
-    TestEqual(TEXT("the end names what could not be restored"), View.RecoveryResidual, Hooks.RestoreResidual);
-    TestFalse(TEXT("the end does not claim a restore"),
-        View.bWritersRestored || View.Detail.Contains(TEXT("the linkage takeover was restored")));
-    TestEqual(TEXT("the end clears the identity"), View.Identity.SessionId, 0);
-
-    // ---- an end request belongs to the session whose restore failed -------
-    Session.BeginSession(6);
-    TestTrue(TEXT("session 6 takes the writers over"), Session.RequestEnter(1, Error, Code));
-    FMtoULeaveLinkageMessage Leave;
-    Leave.SessionId = 6;
-    Leave.ModeRevision = 2;
-    Leave.Target = TEXT("end");
-    Session.NoteLeaveLinkage(Leave, 0.0);
-    TestEqual(TEXT("a failed restore asks to end its own session"), Session.ConsumeSessionEndRequest(), 6);
-    TestEqual(TEXT("the request is consumed once"), Session.ConsumeSessionEndRequest(), 0);
-    Hooks.bRestoreSucceeds = false;
-    TestTrue(TEXT("session 6 takes the writers over again"), Session.RequestEnter(3, Error, Code));
-    Leave.ModeRevision = 4;
-    Session.NoteLeaveLinkage(Leave, 0.0);
-    Session.EndSession();
-    Session.BeginSession(7);
-    TestEqual(TEXT("an ended session's request never reaches the next one"),
-        Session.ConsumeSessionEndRequest(), 0);
-
-    Session.SetHooks(FMtoULinkageHooks());
-    Session.ClearTarget(*Actor);
-    World->DestroyWorld(false);
-    GEngine->DestroyWorldContext(World);
-    CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
-    return true;
-}
-
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoURealtimeMetricsWireTest,
     "MtoULiveLink.Source.RealtimeMetricsWire",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -18407,7 +15083,7 @@ bool FMtoURealtimeMetricsWireTest::RunTest(const FString& Parameters)
     };
     const auto GreetWithMetrics = [this, &Fixture](FMtoUSessionEndMaya& Maya)
     {
-        Maya.Socket = ConnectGreetedLoopback(*Fixture.Sockets, Fixture.Port, true);
+        Maya.Socket = ConnectGreetedLoopback(*Fixture.Sockets, Fixture.Port, true, true);
         TSharedPtr<FJsonObject> Ack;
         if (!TestNotNull(TEXT("the client offering metrics connects"), Maya.Socket)
             || !TestTrue(TEXT("the enabled greeting is answered"), Maya.ReadReply(TEXT("hello_ack"), Ack)))
@@ -18449,7 +15125,7 @@ bool FMtoURealtimeMetricsWireTest::RunTest(const FString& Parameters)
 
     AMtoULiveLinkActor* Secondary = Fixture.Place();
     if (!TestNotNull(TEXT("a secondary binding is placed"), Secondary)
-        || !TestTrue(TEXT("the secondary binding is paired"), PairLinkageTarget(Secondary, TEXT("secondary"))))
+        || !TestTrue(TEXT("the secondary binding is paired"), PairTestTarget(Secondary, TEXT("secondary"))))
     {
         return false;
     }
@@ -18481,21 +15157,10 @@ bool FMtoURealtimeMetricsWireTest::RunTest(const FString& Parameters)
             Maya.Reader.OtherTypes.Contains(TEXT("realtime_metrics")));
         ReadSnapshot(Maya, 1);
 
-        FString Error;
-        if (!TestTrue(TEXT("Unreal starts Sequence linkage"), Fixture.Source->RequestLinkageEnter(1, Error))
-            || !TestTrue(TEXT("Maya receives Sequence authority"), Maya.ReadReply(TEXT("mode_state"), Reply)))
-        {
-            return false;
-        }
-        const int32 EnterRevision = static_cast<int32>(Reply->GetNumberField(TEXT("mode_revision")));
-        TestTrue(TEXT("Maya confirms Sequence authority"), Maya.ConfirmLinkage(*this, EnterRevision));
-        TestTrue(TEXT("Unreal acknowledges active Sequence authority"), Maya.ReadReply(TEXT("mode_state"), Reply));
-        NoSnapshot(Maya, TEXT("Sequence authority does not send realtime metrics"));
-        const int32 LeaveRevision = EnterRevision + 1;
-        TestTrue(TEXT("linkage exit sent"), Maya.Send(Packet(FString::Printf(
-            TEXT("{\"type\":\"leave_linkage\",\"session_id\":%d,\"mode_revision\":%d,\"target\":\"end\",\"detail\":\"\"}"),
-            Maya.SessionId, LeaveRevision))));
-        TestTrue(TEXT("Maya receives realtime authority again"), Maya.ReadReply(TEXT("mode_state"), Reply));
+        if (!Maya.Control(*this, 0, true)) { return false; }
+        // Sequence following still uses Maya's realtime clock and pose transport.
+        ReadSnapshot(Maya, 1);
+        if (!Maya.Control(*this, 1, false)) { return false; }
         ReadSnapshot(Maya, 1);
 
         TestTrue(TEXT("secondary removal sent"), Maya.Send(Packet(FString::Printf(
@@ -18578,7 +15243,7 @@ bool FMtoUSessionEndRequestIdentityTest::RunTest(const FString& Parameters)
         Idle->Destroy();
         TestTrue(TEXT("deleting actors that take no part keeps the session"), Maya.StaysOpen());
         TestTrue(TEXT("the session identity is untouched"),
-            MtoUGetLinkageView().Identity.SessionId == Maya.SessionId
+            FMtoUSessionEndTestAccess::Greeting(*F.Source) == Maya.SessionId
             && F.Actor->GetConnectionState() == EMtoUConnectionState::Connected);
 
         // A world that holds none of the participating actors unloads.
@@ -18607,8 +15272,8 @@ bool FMtoUSessionEndRequestIdentityTest::RunTest(const FString& Parameters)
     // ---- deleting the participating actor ends it too ---------------------
     AMtoULiveLinkActor* Second = F.Place();
     TestNotNull(TEXT("a second participating actor is placed"), Second);
-    MtoUClearLinkageTarget(*F.Actor);
-    TestTrue(TEXT("the second actor is paired instead"), PairLinkageTarget(Second));
+    MtoUClearTarget(*F.Actor);
+    TestTrue(TEXT("the second actor is paired instead"), PairTestTarget(Second));
     {
         FMtoUSessionEndMaya Maya(F);
         if (!Maya.Connect(*this, true))
@@ -18626,7 +15291,7 @@ bool FMtoUSessionEndRequestIdentityTest::RunTest(const FString& Parameters)
     }
 
     // ---- a world unload ends the session of its participating actor -------
-    TestTrue(TEXT("the first actor is paired again"), PairLinkageTarget(F.Actor));
+    TestTrue(TEXT("the first actor is paired again"), PairTestTarget(F.Actor));
     {
         FMtoUSessionEndMaya Maya(F);
         if (!Maya.Connect(*this, true))
@@ -18725,26 +15390,22 @@ bool FMtoUSessionEndLateMessagesTest::RunTest(const FString& Parameters)
         TestFalse(TEXT("end gate immediately releases background updates before deferred cleanup"),
             F.Source->GetTimeControlView().bConnected);
 
-        // Maya, which has not seen the end yet, starts linkage and answers.
-        const TArray<uint8> Mode = Packet(FString::Printf(
-            TEXT("{\"type\":\"mode\",\"session_id\":%d,\"mode_revision\":1,\"mode\":\"linkage\","
-                 "\"control\":\"unreal\",\"transition\":\"ready\",\"detail\":\"late\"}"),
-            Maya.SessionId));
-        TestTrue(TEXT("the late mode message is sent"), SendBytes(*Maya.Socket, Mode.GetData(), Mode.Num()));
+        TestTrue(TEXT("Maya requests following before receiving the end"),
+            Maya.Send(SequenceControlPacket(Maya.SessionId, 0, true)));
         // The editor keeps answering as well: more replies than the queue holds.
         for (int32 Reply = 0; Reply < 2 * FMtoUProtocol::MaxControlQueue + 1; ++Reply)
         {
             FMtoUControlBudgetTestAccess::SendControl(*F.Source, ErrorPacket);
         }
         PollUntil([&F]() { F.Pump(); return false; }, 0.4);
-        TestEqual(TEXT("the late mode message borrowed no writer"), F.Hooks.TakeOverCalls, 0);
+        TestEqual(TEXT("the late mode message never started following"), F.Hooks.BeginCalls, 0);
         TestEqual(TEXT("the ended session queues no reply"),
             FMtoUControlBudgetTestAccess::OutgoingQueued(*F.Source), 0);
         TestFalse(TEXT("the ended session reports no overflow"),
             F.Source->GetSourceStatus().ToString().Contains(TEXT("overflow")));
         TArray<uint8> Reply;
         TestFalse(TEXT("nothing answers the late messages"),
-            Maya.Reader.Next(*Maya.Socket, TEXT("mode_state"), Reply, [&F]() { F.Pump(); }, 0.2));
+            Maya.Reader.Next(*Maya.Socket, TEXT("sequence_state"), Reply, [&F]() { F.Pump(); }, 0.2));
         TestFalse(TEXT("no refusal answers the late messages"),
             Maya.Reader.OtherTypes.Contains(TEXT("error")));
         TestEqual(TEXT("the late messages returned their slots"),
@@ -18755,7 +15416,7 @@ bool FMtoUSessionEndLateMessagesTest::RunTest(const FString& Parameters)
         bDeferred = false;
         TestTrue(TEXT("the worker closes the ended session"), Maya.PeerClosed());
         TestTrue(TEXT("the end reaches the game thread"), F.WaitSessionOver());
-        TestEqual(TEXT("the late messages borrowed no writer"), F.Hooks.TakeOverCalls, 0);
+        TestEqual(TEXT("the late messages never started following"), F.Hooks.BeginCalls, 0);
     }
 
     // ---- an init that arrives after the request never negotiates ----------
@@ -18811,22 +15472,22 @@ bool FMtoUSessionEndLateMessagesTest::RunTest(const FString& Parameters)
         bDeferred = false;
         TestTrue(TEXT("the request for the old session did not close the new one"), Second.StaysOpen(0.6));
         TestEqual(TEXT("the new session is still the live one"),
-            MtoUGetLinkageView().Identity.SessionId, Second.SessionId);
+            FMtoUSessionEndTestAccess::Greeting(*F.Source), Second.SessionId);
 
         // The same holds for a request, a greeting and a mode message of the
         // old session that reach the game thread late.
         FMtoUSessionEndTestAccess::RequestEndOf(*F.Source, OldSession);
         FMtoUSessionEndTestAccess::QueueHello(*F.Source, OldSession);
-        FMtoUSessionEndTestAccess::QueueModeLinkage(*F.Source, static_cast<int32>(OldSession), 7);
-        FMtoUSessionEndTestAccess::QueueLeave(*F.Source, static_cast<int32>(OldSession), 8);
+        FMtoUSessionEndTestAccess::QueueSequence(*F.Source, static_cast<int32>(OldSession), 7, true);
+        FMtoUSessionEndTestAccess::QueueSequence(*F.Source, static_cast<int32>(OldSession), 8, false);
         TestTrue(TEXT("late requests and messages of an old session keep the new one"),
             Second.StaysOpen(0.4));
-        TestEqual(TEXT("the late messages borrowed no writer"), F.Hooks.TakeOverCalls, 0);
+        TestEqual(TEXT("the late messages never started following"), F.Hooks.BeginCalls, 0);
         TestEqual(TEXT("the late messages returned their slots"),
             FMtoUSessionEndTestAccess::IncomingQueued(*F.Source), 0);
         TestEqual(TEXT("the late leave was counted"), F.Source->GetPendingLeaveCount(), 0);
         TestEqual(TEXT("the new session keeps its identity"),
-            MtoUGetLinkageView().Identity.SessionId, Second.SessionId);
+            FMtoUSessionEndTestAccess::Greeting(*F.Source), Second.SessionId);
         TestTrue(TEXT("late messages keep the new background update demand"), F.Source->GetTimeControlView().bConnected);
         TestTrue(TEXT("the new session still streams"),
             F.Actor->GetConnectionState() == EMtoUConnectionState::Connected);
@@ -18835,7 +15496,7 @@ bool FMtoUSessionEndLateMessagesTest::RunTest(const FString& Parameters)
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUControlBudgetDisconnectedRepliesTest,
-    "MtoULiveLink.Linkage.ControlBudget.DisconnectedReplies",
+    "MtoULiveLink.Source.ControlBudget.DisconnectedReplies",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
 bool FMtoUControlBudgetDisconnectedRepliesTest::RunTest(const FString& Parameters)
@@ -18849,7 +15510,7 @@ bool FMtoUControlBudgetDisconnectedRepliesTest::RunTest(const FString& Parameter
     }
     FMtoULiveLinkSource& Source = *Fixture.Source;
     const auto Pump = [&]() { Source.Update(); };
-    const TArray<uint8> Hello = LinkageHelloPacket();
+    const TArray<uint8> Hello = SequenceHelloPacket();
     const TArray<uint8> Reply = FMtoUProtocol::EncodeError(
         TEXT("INVALID_MESSAGE"), TEXT("a control reply of the ended connection"));
 
@@ -18862,7 +15523,7 @@ bool FMtoUControlBudgetDisconnectedRepliesTest::RunTest(const FString& Parameter
             Fixture.Close();
             return false;
         }
-        FMtoULinkageReplyReader Reader;
+        FMtoUReplyReader Reader;
         TestTrue(TEXT("the greeting is sent"), SendBytes(*Client, Hello.GetData(), Hello.Num()));
         TArray<uint8> Payload;
         TestTrue(TEXT("the greeting is answered"), Reader.Next(*Client, TEXT("hello_ack"), Payload, Pump));
@@ -18884,7 +15545,7 @@ bool FMtoUControlBudgetDisconnectedRepliesTest::RunTest(const FString& Parameter
     Source.Update();
     const FString Status = Source.GetSourceStatus().ToString();
     TestFalse(TEXT("no overflow is reported while nobody is connected"),
-        Status.Contains(TEXT("Linkage control queue overflow.")));
+        Status.Contains(TEXT("Outgoing control queue overflow.")));
     TestEqual(TEXT("the replies of the ended session took no slot"),
         FMtoUControlBudgetTestAccess::OutgoingQueued(Source), 0);
 
@@ -18893,7 +15554,7 @@ bool FMtoUControlBudgetDisconnectedRepliesTest::RunTest(const FString& Parameter
     TestNotNull(TEXT("the next connection connects"), Next);
     if (Next)
     {
-        FMtoULinkageReplyReader Reader;
+        FMtoUReplyReader Reader;
         TestTrue(TEXT("the next greeting is sent"), SendBytes(*Next, Hello.GetData(), Hello.Num()));
         TArray<uint8> Payload;
         TestTrue(TEXT("the next greeting is answered"),
@@ -18992,7 +15653,7 @@ bool FMtoURestartPermitTest::RunTest(const FString& Parameters)
     const TArray<uint8> Hello = Packet(FString::Printf(TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_POSE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD
         ",\"host\":\"maya\",\"maya_version\":\"2024\",\"maya_subject_id\":\"automation-subject\",\"restart_token\":\"%s\","
         "\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1,\"fps\":24},"
-        "\"capabilities\":{\"linkage\":true,\"cache\":true,\"model\":true}}"), *Permit));
+        "\"capabilities\":{\"sequence_follow\":true,\"cache\":true,\"model\":true}}"), *Permit));
     TestTrue(TEXT("one automatic hello is sent"), Next.Socket && SendBytes(*Next.Socket, Hello.GetData(), Hello.Num()));
     TestTrue(TEXT("same instances accept the one permit"), Next.Socket && Next.Reader.Next(*Next.Socket,
         TEXT("hello_ack"), Payload, [&]() { F.Pump(); }, 2.0));
@@ -19584,7 +16245,7 @@ bool FMtoURestartRemovedSecondaryTest::RunTest(const FString& Parameters)
         if (!F.Open(*this)) { return false; }
         AMtoULiveLinkActor* Secondary = F.Place();
         if (!TestNotNull(TEXT("the secondary exists"), Secondary)
-            || !TestTrue(TEXT("the secondary is paired"), PairLinkageTarget(Secondary, TEXT("secondary"))))
+            || !TestTrue(TEXT("the secondary is paired"), PairTestTarget(Secondary, TEXT("secondary"))))
         {
             return false;
         }
@@ -19613,7 +16274,8 @@ bool FMtoURestartRemovedSecondaryTest::RunTest(const FString& Parameters)
         {
             return false;
         }
-        TestTrue(TEXT("the removed target was restored"), Removal->GetBoolField(TEXT("restored")));
+        TestEqual(TEXT("the peer confirmed the removed object"), Removal->GetStringField(TEXT("object_id")),
+            FString(TEXT("secondary")));
         TestFalse(TEXT("the secondary left the Live Link set"), Secondary->IsPoseDisplayActive());
 
         const FReferenceSkeleton& Skeleton = F.Actor->GetBinding()->SkeletalMesh->GetRefSkeleton();
@@ -19637,13 +16299,13 @@ bool FMtoURestartRemovedSecondaryTest::RunTest(const FString& Parameters)
                     && FMath::IsNearlyEqual(FrameData->Transforms[0].GetTranslation().X, ExpectedX, 1.0e-3);
             }, 2.0);
         };
-        MtoUClearLinkageTarget(*Secondary);
+        MtoUClearTarget(*Secondary);
         if (!TestTrue(TEXT("the same primary session publishes after unpairing the former secondary"),
             PublishesFrame(Maya, 10.0)))
         {
             return false;
         }
-        TestEqual(TEXT("unpairing preserves the original session ID"), MtoUGetLinkageView().Identity.SessionId, Maya.SessionId);
+        TestEqual(TEXT("unpairing preserves the original session ID"), FMtoUSessionEndTestAccess::Greeting(*F.Source), Maya.SessionId);
         if (!bDeleteDuringAdmission
             && (!TestTrue(TEXT("the former secondary can be deleted while streaming"), Secondary->Destroy())
                 || !TestTrue(TEXT("the primary still publishes after deletion"), PublishesFrame(Maya, 20.0))))
@@ -19745,7 +16407,7 @@ bool FMtoURestartImplicitIdentityTest::RunTest(const FString& Parameters)
     FMtoUSessionEndFixture F;
     ON_SCOPE_EXIT { F.Close(); };
     if (!F.Open(*this)) { return false; }
-    MtoUClearLinkageTarget(*F.Actor);
+    MtoUClearTarget(*F.Actor);
     FMtoUSessionEndMaya Maya(F);
     if (!Maya.Connect(*this, true)) { return false; }
     FMtoURestartTestAccess::Clock(*F.Source, 300);
@@ -19774,34 +16436,35 @@ bool FMtoURestartImplicitIdentityTest::RunTest(const FString& Parameters)
     return true;
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoURestartRecoveryRefusalTest,
-    "MtoULiveLink.Source.Restart.RecoveryRefusal",
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoURestartWhileFollowingTest,
+    "MtoULiveLink.Source.Restart.WhileFollowing",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-bool FMtoURestartRecoveryRefusalTest::RunTest(const FString& Parameters)
+bool FMtoURestartWhileFollowingTest::RunTest(const FString& Parameters)
 {
     (void)Parameters;
-    AddExpectedMessagePlain(TEXT("could not be restored"), ELogVerbosity::Warning,
-        EAutomationExpectedMessageFlags::Contains, 1);
     FMtoUSessionEndFixture F;
     ON_SCOPE_EXIT { F.Close(); };
     if (!F.Open(*this)) { return false; }
     FMtoUSessionEndMaya Maya(F);
     if (!Maya.Connect(*this, true)) { return false; }
-    FString Error;
-    if (!TestTrue(TEXT("linkage borrows real boundary writers"), MtoURequestLinkageEnter(1, Error))
-        || !Maya.ConfirmLinkage(*this, 1)) { return false; }
-    F.Hooks.bRestoreSucceeds = false;
-    FMtoURestartTestAccess::Clock(*F.Source, 400);
+    if (!Maya.Control(*this, 0, true) || !Maya.DisplayPose(*this, 1)) { return false; }
     MtoURequestStreamingSessionEnd(*F.Actor);
-    F.Pump();
-    TestTrue(TEXT("failed resource recovery closes without granting permission"), Maya.PeerClosed());
-    F.Pump();
-    const FMtoURestartOperation Op = FMtoURestartTestAccess::Operation(*F.Source);
-    TestEqual(TEXT("recovery refusal stays specific"), Op.Code, FString(TEXT("RECOVERY_REFUSED")));
-    TestTrue(TEXT("residual never creates a permit"), Op.Token.IsEmpty());
-    TestEqual(TEXT("the linkage residual is retained"), F.Source->GetLinkageSession().GetView().RecoveryResidual,
-        F.Hooks.RestoreResidual);
-    TestTrue(TEXT("surviving Details keep concrete recovery reason"), F.Actor->GetConnectionDetail().Contains(TEXT("RECOVERY_REFUSED")));
+    TestFalse(TEXT("an input change immediately gates the old session"), MtoUGetTimeControlView().bConnected);
+    TestFalse(TEXT("an input change stops following synchronously"), MtoUGetTimeControlView().bFollowing);
+    TestEqual(TEXT("the editor is released before granting a permit"), F.Hooks.EndCalls, 1);
+    FString Permit;
+    if (!Maya.FinishCoordination(*this, 2, Permit)) { return false; }
+    Maya.Drop();
+    FMtoUSessionEndMaya Next(F);
+    if (!Next.SendGreeting(*this, Permit) || !Next.ReceiveGreeting(*this)
+        || !Next.Negotiate(*this)) { return false; }
+    TestEqual(TEXT("the new session starts at the initial revision"), MtoUGetTimeControlView().ModeRevision, 0);
+    TestTrue(TEXT("a delayed control of the old session is sent"),
+        Next.Send(SequenceControlPacket(Maya.SessionId, 0, true)));
+    if (!Next.DisplayPose(*this, 0, 2.0)) { return false; }
+    TestEqual(TEXT("old controls cannot start the new session"), F.Hooks.BeginCalls, 1);
+    if (!Next.Control(*this, 0, true) || !Next.DisplayPose(*this, 1, 3.0)) { return false; }
+    TestEqual(TEXT("the new session can opt into following"), F.Hooks.BeginCalls, 2);
     return true;
 }
 
@@ -19825,7 +16488,7 @@ bool FMtoURestartTransportDeadlineTest::RunTest(const FString& Parameters)
             AMtoULiveLinkActor* Secondary = F.Place();
             FString Error;
             if (!TestTrue(TEXT("the second actual target is paired"),
-                MtoUPairLinkageTarget(*Secondary, TEXT("secondary"), Error))) { return false; }
+                MtoUPairTarget(*Secondary, TEXT("secondary"), Error))) { return false; }
         }
         FMtoUSessionEndMaya Maya(F);
         if (!Maya.Connect(*this, !bTwoObjects)) { return false; }
@@ -20027,8 +16690,8 @@ public:
 
     static void ReportLateEnd(FMtoULiveLinkSource& Source, uint64 SessionId)
     {
-        Source.RecordSessionEnd({SessionId, TEXT("RECOVERY_REFUSED"), TEXT("late restore"), {},
-            EMtoUDiagnosticSeverity::Error, TEXT("Linkage")});
+        Source.RecordSessionEnd({SessionId, TEXT("SEQUENCE_UNAVAILABLE"), TEXT("late editor close"), {},
+            EMtoUDiagnosticSeverity::Error, TEXT("Sequence")});
     }
 };
 
@@ -20336,10 +16999,10 @@ bool FMtoUPanelEndPreviewTest::RunTest(const FString& Parameters)
     return true;
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUPanelLinkageTest, "MtoULiveLink.PanelState.Linkage",
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUPanelSequenceTest, "MtoULiveLink.PanelState.Sequence",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
-bool FMtoUPanelLinkageTest::RunTest(const FString& Parameters)
+bool FMtoUPanelSequenceTest::RunTest(const FString& Parameters)
 {
     (void)Parameters;
     FMtoUSessionEndFixture F;
@@ -20355,24 +17018,43 @@ bool FMtoUPanelLinkageTest::RunTest(const FString& Parameters)
     {
         const TSharedPtr<FMtoULiveLinkSource> Previous = MtoUSetActiveSource(nullptr);
         ON_SCOPE_EXIT { MtoUSetActiveSource(Previous); };
-        Refused(MtoUPairLinkageTarget(*F.Actor, TEXT("character"), Error, Code), TEXT("SOURCE_UNAVAILABLE"));
+        Refused(MtoUPairTarget(*F.Actor, TEXT("character"), Error, Code), TEXT("SOURCE_UNAVAILABLE"));
         Refused(MtoURequestRemoveSecondaryObject(Error, Code), TEXT("SOURCE_UNAVAILABLE"));
-        Refused(MtoURequestLinkageEnter(1, Error, Code), TEXT("SOURCE_UNAVAILABLE"));
-        Refused(MtoURequestLinkageLeave(TEXT("realtime"), 1, Error, Code), TEXT("SOURCE_UNAVAILABLE"));
+        Refused(MtoURequestSequenceFollow(true, Error, Code), TEXT("SOURCE_UNAVAILABLE"));
+        Refused(MtoURequestSequenceFollow(false, Error, Code), TEXT("SOURCE_UNAVAILABLE"));
         Refused(MtoURequestEndPreview(Error, Code), TEXT("SOURCE_UNAVAILABLE"));
     }
-    Refused(MtoUPairLinkageTarget(*F.Actor, TEXT("bad_id"), Error, Code), TEXT("INVALID_OBJECT_ID"));
+    Refused(MtoUPairTarget(*F.Actor, TEXT("bad_id"), Error, Code), TEXT("INVALID_OBJECT_ID"));
     Refused(MtoURequestRemoveSecondaryObject(Error, Code), TEXT("NO_SECONDARY_OBJECT"));
-    Refused(MtoURequestLinkageEnter(1, Error, Code), TEXT("LINKAGE_NOT_ACTIVE"));
-    Refused(MtoURequestLinkageLeave(TEXT("realtime"), 1, Error, Code), TEXT("LINKAGE_NOT_ACTIVE"));
+    Refused(MtoURequestSequenceFollow(true, Error, Code), TEXT("NO_ACTIVE_SESSION"));
     {
         FMtoUSessionEndMaya CorePeer(F);
         if (!CorePeer.SendGreeting(*this, FString(), false) || !CorePeer.ReceiveGreeting(*this)
             || !CorePeer.Negotiate(*this)) { return false; }
-        Refused(MtoURequestLinkageEnter(1, Error, Code), TEXT("CAPABILITY_NOT_NEGOTIATED"));
-        TestEqual(TEXT("the core-only peer stays connected"), MtoUGetLinkageView().Identity.SessionId,
-            CorePeer.SessionId);
-        TestFalse(TEXT("the refusal borrows no writers"), MtoUGetLinkageView().bTakeoverHeld);
+        Refused(MtoURequestSequenceFollow(true, Error, Code), TEXT("CAPABILITY_NOT_NEGOTIATED"));
+        TestFalse(TEXT("the panel disables following for a core-only session"), MtoUGetTimeControlView().bSequenceSupported);
+        const TArray<TArray<uint8>> Unsupported = {
+            SequenceControlPacket(CorePeer.SessionId, 0, true),
+            Packet(FString::Printf(TEXT("{\"type\":\"camera_reference\",\"session_id\":%d,"
+                "\"sequence_path\":\"\",\"width\":0,\"height\":0,\"shots_digest\":\"\"}"), CorePeer.SessionId)),
+            Packet(FString::Printf(TEXT("{\"type\":\"camera_request\",\"session_id\":%d,"
+                "\"selection_revision\":1,\"request_id\":1,\"sequence_path\":\"/Game/Shot.Shot\"}"), CorePeer.SessionId)),
+            CorePeer.PosePacket(4.0, 1)
+        };
+        for (const TArray<uint8>& Message : Unsupported)
+        {
+            TSharedPtr<FJsonObject> Rejection;
+            if (!TestTrue(TEXT("an unnegotiated sequence message is rejected"),
+                CorePeer.Send(Message) && CorePeer.ReadReply(TEXT("error"), Rejection))) { return false; }
+            TestEqual(TEXT("the capability diagnostic is stable"), Rejection->GetStringField(TEXT("code")),
+                FString(TEXT("CAPABILITY_NOT_NEGOTIATED")));
+            TestEqual(TEXT("the diagnostic is a failure"), Rejection->GetStringField(TEXT("kind")), FString(TEXT("failure")));
+        }
+        TestEqual(TEXT("the core-only peer stays connected"), FMtoUSessionEndTestAccess::Greeting(*F.Source), CorePeer.SessionId);
+        TestFalse(TEXT("a core-only peer never receives a scene"), CorePeer.Reader.OtherTypes.Contains(TEXT("sequence_scene")));
+        TestEqual(TEXT("no editor activation"), F.Hooks.BeginCalls, 0);
+        TestEqual(TEXT("no camera export"), F.Hooks.ExportCalls, 0);
+        TestEqual(TEXT("no revision consumed"), MtoUGetTimeControlView().ModeRevision, 0);
         const FReferenceSkeleton& Skeleton = F.Actor->GetSkeletalMeshComponent()
             ->GetSkeletalMeshAsset()->GetRefSkeleton();
         const FRow Row{0, 9, ReferenceWorlds(Skeleton), {}};
@@ -20388,9 +17070,9 @@ bool FMtoUPanelLinkageTest::RunTest(const FString& Parameters)
     }
     AMtoULiveLinkActor* Secondary = F.Place();
     if (!TestNotNull(TEXT("a secondary Binding actor is placed"), Secondary)) { return false; }
-    Refused(MtoUPairLinkageTarget(*Secondary, TEXT("character"), Error, Code), TEXT("TARGET_ALREADY_PAIRED"));
+    Refused(MtoUPairTarget(*Secondary, TEXT("character"), Error, Code), TEXT("TARGET_ALREADY_PAIRED"));
     TestTrue(TEXT("pairing the secondary object succeeds and clears previous errors"),
-        MtoUPairLinkageTarget(*Secondary, TEXT("secondary"), Error, Code) && Error.IsEmpty() && Code.IsEmpty());
+        MtoUPairTarget(*Secondary, TEXT("secondary"), Error, Code) && Error.IsEmpty() && Code.IsEmpty());
 
     FMtoUSessionEndMaya Maya(F);
     if (!Maya.Connect(*this, false)) { return false; }
@@ -20413,35 +17095,22 @@ bool FMtoUPanelLinkageTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("the object set changes without disconnecting"),
         Reduced.Objects.Num() == 1 && Reduced.bConnected && Reduced.DiagnosticRevision > FullSet.DiagnosticRevision);
 
-    for (const bool bReturnToRealtimeFirst : {true, false})
-    {
-        const int32 EnterRevision = MtoUGetLinkageView().Identity.ModeRevision + 1;
-        if (!TestTrue(TEXT("enter linkage accepts its structured overload"),
-                MtoURequestLinkageEnter(EnterRevision, Error, Code) && Error.IsEmpty() && Code.IsEmpty())
-            || !TestTrue(TEXT("Maya receives the entry"), Maya.ReadReply(TEXT("mode_state"), Reply))
-            || !Maya.ConfirmLinkage(*this, EnterRevision)
-            || !TestTrue(TEXT("Maya receives the active mode"), Maya.ReadReply(TEXT("mode_state"), Reply))) { return false; }
-        TestFalse(TEXT("Sequence authority hides realtime metrics"), MtoUGetSessionRealtimeMetrics().IsSet());
-        int32 ExpectedRevision = EnterRevision + 1;
-        if (bReturnToRealtimeFirst)
-        {
-            TestTrue(TEXT("returning to realtime keeps the writers borrowed"),
-                MtoURequestLinkageLeave(TEXT("realtime"), ExpectedRevision++, Error, Code)
-                    && Error.IsEmpty() && Code.IsEmpty() && MtoUGetTimeControlView().bTakeoverHeld);
-        }
-        const int32 PreviouslyRestored = F.Hooks.RestoreCalls;
-        TestTrue(TEXT("ending preview accepts the existing leave path"),
-            MtoURequestEndPreview(Error, Code) && Error.IsEmpty() && Code.IsEmpty());
-        TestEqual(TEXT("end hands the writers back exactly once"), F.Hooks.RestoreCalls, PreviouslyRestored + 1);
-        const FMtoUTimeControlView Time = MtoUGetTimeControlView();
-        TestTrue(TEXT("the linkage leave advances revision and gives time back to Maya"),
-            !Time.bTakeoverHeld && Time.ModeRevision == ExpectedRevision && Time.Authority == EMtoUTimeAuthority::Maya);
-        if (bReturnToRealtimeFirst)
-        {
-            TestTrue(TEXT("Maya receives the return to realtime"), Maya.ReadReply(TEXT("mode_state"), Reply));
-        }
-        TestTrue(TEXT("Maya receives the end-mode state"), Maya.ReadReply(TEXT("mode_state"), Reply));
-    }
+    if (!TestTrue(TEXT("the editor can request following after removal"),
+            MtoURequestSequenceFollow(true, Error, Code) && Error.IsEmpty() && Code.IsEmpty())
+        || !TestTrue(TEXT("Maya receives the request"), Maya.ReadReply(TEXT("sequence_prompt"), Reply))
+        || !Maya.Control(*this, 0, true)) { return false; }
+    TestTrue(TEXT("time still belongs to Maya"), MtoUGetTimeControlView().Authority == EMtoUTimeAuthority::Maya);
+    TestTrue(TEXT("the editor can return to realtime"),
+        MtoURequestSequenceFollow(false, Error, Code) && Error.IsEmpty() && Code.IsEmpty());
+    TestTrue(TEXT("Maya receives the stop before a new start"),
+        Maya.ReadReply(TEXT("sequence_state"), Reply) && !Reply->GetBoolField(TEXT("enabled")));
+    TestTrue(TEXT("stopping following leaves preview connected"),
+        MtoUGetTimeControlView().bConnected && !MtoUGetTimeControlView().bFollowing);
+    if (!Maya.Control(*this, 2, true)) { return false; }
+    TestTrue(TEXT("end preview disconnects even while following"),
+        MtoURequestEndPreview(Error, Code) && Error.IsEmpty() && Code.IsEmpty());
+    TestTrue(TEXT("the preview connection closes"), Maya.PeerClosed() && F.WaitSessionOver());
+    TestEqual(TEXT("both starts have exactly one matching cleanup"), F.Hooks.EndCalls, 2);
     return true;
 }
 
