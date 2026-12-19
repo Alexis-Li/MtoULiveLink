@@ -13395,17 +13395,62 @@ bool FMtoUSequenceObjectSetTest::RunTest(const FString& Parameters)
     {
         return SendBytes(*Client, PacketBytes.GetData(), PacketBytes.Num());
     };
-    TestTrue(TEXT("Maya starts following with the current selection"),
-        Send(SequenceControlPacket(SessionId, 0, true))
-        && Reader.Next(*Client, TEXT("sequence_state"), Payload, Pump)
-        && MtoUGetTimeControlView().bFollowing);
+    // Replay the corpus transition with a real negotiated skeleton and session.
+    // The second object blocks a changed pose at the same time as the visible one.
+    const TArray<FRow> WaitingRows{PoseRow(TEXT("character"), Pose, 0.99), PoseRow(TEXT("secondary"), Pose, 0.01)};
+    USkeletalMeshComponent* WaitingDisplay = Prop->GetSkeletalMeshComponent();
+    WaitingDisplay->bEnableAnimation = false;
+    TestTrue(TEXT("the changed ordinary sample reaches the worker"),
+        Send(Realtime(CurrentSample(*Source, 1), WaitingRows)) && PollUntil([&]()
+        {
+            return FMtoUSessionIsolationTestAccess::HasRealtimePacket(*Source);
+        }));
+    Pump();
+    TestFalse(TEXT("the blocked ordinary pose leaves the intake"),
+        FMtoUSessionIsolationTestAccess::HasRealtimePacket(*Source));
+    TArray<uint8> CorpusBytes;
+    CorpusBytes.Append(GMtoUConformanceCorpus, UE_ARRAY_COUNT(GMtoUConformanceCorpus));
+    TSharedPtr<FJsonObject> Corpus;
+    bool bExercised = false;
+    if (JsonObjectFromBytes(CorpusBytes, Corpus))
+    {
+        for (const TSharedPtr<FJsonValue>& Scenario : Corpus->GetArrayField(TEXT("wire_scenarios")))
+        {
+            if (Scenario->AsObject()->GetStringField(TEXT("id")) != TEXT("realtime-pending-leave_realtime")) { continue; }
+            for (const TSharedPtr<FJsonValue>& Step : Scenario->AsObject()->GetArrayField(TEXT("steps")))
+            {
+                if (Step->AsObject()->GetStringField(TEXT("action")) != TEXT("enter_sequence")) { continue; }
+                const TSharedPtr<FJsonObject> Control = Step->AsObject()->GetObjectField(TEXT("message"));
+                Control->SetNumberField(TEXT("session_id"), SessionId);
+                const auto Message = Step->AsObject()->GetField<EJson::Object>(TEXT("message"));
+                const TSharedPtr<FJsonObject> Expected = Step->AsObject()->GetObjectField(TEXT("expected"));
+                bExercised = Send(MtoUPoseTestPackets::Frame(JsonBytes(Message)))
+                    && Reader.Next(*Client, TEXT("sequence_state"), Payload, Pump);
+                const FMtoUTimeControlView View = MtoUGetTimeControlView();
+                TestEqual(TEXT("the corpus starts following"), View.bFollowing,
+                    Expected->GetStringField(TEXT("mode")) == TEXT("sequence"));
+                TestEqual(TEXT("the corpus keeps Maya's clock"), View.Authority == EMtoUTimeAuthority::Maya,
+                    Expected->GetStringField(TEXT("time_owner")) == TEXT("maya"));
+            }
+        }
+    }
+    TestTrue(TEXT("the corpus request and state crossed a real connection"), bExercised);
+    WaitingDisplay->bEnableAnimation = true;
+    for (int32 Tick = 0; Tick < 2; ++Tick)
+    {
+        Pump();
+        TestTrue(TEXT("the transition discarded the old retry without displaying or seeking it"),
+            FMath::IsNearlyEqual(SubjectCurve(TEXT("character")), 0.25f, 1.0e-3f)
+            && FMath::IsNearlyEqual(SubjectCurve(TEXT("secondary")), 0.75f, 1.0e-3f)
+            && Hooks.Frames.IsEmpty());
+    }
     const auto PairPacket = [&](double Time, float Smile, uint32 Revision = 1)
     {
         TArray<FMatrix> Shifted = Pose;
         for (FMatrix& Bone : Shifted) { Bone.M[3][0] += Time; }
         const TArray<FRow> Objects{PoseRow(TEXT("character"), Shifted, Smile),
             PoseRow(TEXT("secondary"), Shifted, 1.0f - Smile)};
-        return Realtime(CurrentSample(*Source, Time), Objects, Revision);
+        return Realtime(CurrentSample(*Source, Time, Hooks.BeginFps), Objects, Revision);
     };
     TestTrue(TEXT("the complete pair advances the sequence"),
         Send(PairPacket(2.0, 0.1f)) && PollUntil([&]()
@@ -13623,7 +13668,7 @@ public:
     // An end request that arrives for a session the worker may have left.
     static void RequestEndOf(FMtoULiveLinkSource& Source, uint64 SessionId)
     {
-        Source.RequestSessionEndOnGameThread(SessionId);
+        Source.RequestSessionEndOnGameThread(SessionId, EMtoUSessionEndReason::SubjectChanged);
     }
     static void QueueHello(FMtoULiveLinkSource& Source, uint64 SessionId)
     {
@@ -14136,6 +14181,311 @@ bool ReadTestRootEvidence(TConstArrayView<const USkeletalMesh*> Meshes, double D
     OutEvidence = TestRootImportEvidence;
     return Meshes.Num() == 1;
 }
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUSequenceControlTest,
+    "MtoULiveLink.Sequence.BidirectionalControl",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUSequenceControlTest::RunTest(const FString&)
+{
+    FMtoUSessionEndFixture F;
+    ON_SCOPE_EXIT { F.Close(); };
+    if (!F.Open(*this)) { return false; }
+    FMtoUSessionEndMaya Maya(F);
+    if (!Maya.Connect(*this, true)) { return false; }
+    TSharedPtr<FJsonObject> Reply;
+    if (!TestTrue(TEXT("Ready advertises the current selection"), Maya.ReadReply(TEXT("sequence_scene"), Reply)))
+    {
+        return false;
+    }
+    TestTrue(TEXT("the scene describes the open selection and target"),
+        Reply->GetNumberField(TEXT("session_id")) == Maya.SessionId
+        && Reply->GetNumberField(TEXT("selection_revision")) == 1.0
+        && Reply->GetStringField(TEXT("level")) == F.Hooks.Selection.Level
+        && Reply->GetArrayField(TEXT("sublevels")).Num() == 1
+        && Reply->GetArrayField(TEXT("sublevels"))[0]->AsString() == F.Hooks.Selection.Sublevels[0]
+        && Reply->GetStringField(TEXT("sequence_name")) == F.Hooks.Selection.SequenceName
+        && Reply->GetStringField(TEXT("sequence_path")) == F.Hooks.Selection.SequencePath
+        && Reply->GetStringField(TEXT("target")) == F.Hooks.Selection.Target
+        && Reply->GetStringField(TEXT("shots_digest")).IsEmpty());
+
+    FString Error, Code;
+    const auto Request = [&](int32 Revision, int32 Selection)
+    {
+        return TestTrue(TEXT("the editor can request following without starting it"),
+                MtoURequestSequenceFollow(true, Error, Code)
+                && MtoUGetTimeControlView().bTransitioning && !MtoUGetTimeControlView().bFollowing)
+            && TestTrue(TEXT("the prompt names this exact selection and the current revision"),
+                Maya.ReadReply(TEXT("sequence_prompt"), Reply)
+                && Reply->GetNumberField(TEXT("session_id")) == Maya.SessionId
+                && Reply->GetNumberField(TEXT("selection_revision")) == Selection
+                && Reply->GetNumberField(TEXT("mode_revision")) == Revision);
+    };
+    const auto ReadState = [&](int32 Revision, bool bEnabled, const FString& ExpectedCode)
+    {
+        return TestTrue(TEXT("Maya observes the editor state"),
+            Maya.ReadReply(TEXT("sequence_state"), Reply)
+            && Reply->GetNumberField(TEXT("mode_revision")) == Revision
+            && Reply->GetBoolField(TEXT("enabled")) == bEnabled
+            && Reply->GetStringField(TEXT("code")) == ExpectedCode
+            && MtoUGetTimeControlView().bFollowing == bEnabled);
+    };
+    if (!Request(0, 1)) { return false; }
+    TestTrue(TEXT("a repeated click waits on the existing prompt"), MtoURequestSequenceFollow(true, Error, Code));
+    TestTrue(TEXT("the editor cancels locally before Maya answers"),
+        MtoURequestSequenceFollow(false, Error, Code) && !MtoUGetTimeControlView().bTransitioning);
+    if (!ReadState(1, false, {})) { return false; }
+    TestFalse(TEXT("the repeated click sends no duplicate prompt"), Maya.Reader.OtherTypes.Contains(TEXT("sequence_prompt")));
+    TestTrue(TEXT("the delayed answer is sent"), Maya.Send(SequenceControlPacket(Maya.SessionId, 0, true)));
+    if (!ReadState(1, false, {})) { return false; }
+    TestTrue(TEXT("a cancelled prompt borrows nothing"), F.Hooks.BeginCalls == 0 && F.Hooks.EndCalls == 0);
+
+    // A reopened root can have the very same path and frame rate.
+    if (!Request(1, 1)) { return false; }
+    ++F.Hooks.Selection.SelectionId;
+    if (!ReadState(2, false, TEXT("SEQUENCE_UNAVAILABLE"))) { return false; }
+    TestTrue(TEXT("a new selection is sent even when the path is unchanged"),
+        Maya.ReadReply(TEXT("sequence_scene"), Reply) && Reply->GetNumberField(TEXT("selection_revision")) == 2.0);
+    TestTrue(TEXT("Maya's late answer still names the previous root"),
+        Maya.Send(SequenceControlPacket(Maya.SessionId, 1, true)));
+    if (!ReadState(2, false, TEXT("SEQUENCE_UNAVAILABLE"))) { return false; }
+    if (!Maya.Control(*this, 2, true, TEXT("SEQUENCE_UNAVAILABLE"), 1)) { return false; }
+    TestEqual(TEXT("neither delayed start reaches the new root"), F.Hooks.BeginCalls, 0);
+
+    F.Hooks.bAcceptBegin = false;
+    if (!Maya.Control(*this, 3, true, TEXT("SEQUENCE_UNAVAILABLE"), 2)) { return false; }
+    TestEqual(TEXT("a failed activation has no release to perform"), F.Hooks.EndCalls, 0);
+    F.Hooks.bAcceptBegin = true;
+    if (!Request(4, 2) || !Maya.Control(*this, 4, true, {}, 2, 23.976)) { return false; }
+    TestTrue(TEXT("the requested scene rate reaches the editor"), FMath::IsNearlyEqual(F.Hooks.BeginFps, 23.976, 0.000001));
+    TestTrue(TEXT("an identical concurrent Maya request is sent"),
+        Maya.Send(SequenceControlPacket(Maya.SessionId, 4, true, 2, 23.976)));
+    if (!ReadState(5, true, {})) { return false; }
+    TestEqual(TEXT("the concurrent request did not activate the editor twice"), F.Hooks.BeginCalls, 2);
+    if (!Maya.DisplayPose(*this, 5, -7.5, 1.0, 23.976)
+        || !Maya.DisplayPose(*this, 5, -7.5, 2.0, 23.976)
+        || !Maya.DisplayPose(*this, 5, 33.0, 2.0, 23.976)) { return false; }
+
+    // Stall a real component, then leave the sequence with a pending retry.
+    USkeletalMeshComponent* Display = F.Actor->GetSkeletalMeshComponent();
+    Display->bEnableAnimation = false;
+    const TArray<uint8> StalePose = Maya.PosePacket(99.5, 5, 100.0, 23.976);
+    TestTrue(TEXT("a frame is waiting for the disabled component"),
+        Maya.Send(StalePose) && PollUntil([&]() { return FMtoUSessionIsolationTestAccess::HasRealtimePacket(*F.Source); }));
+    F.Pump();
+    MtoUStopSequenceFollow(TEXT("The user scrubbed the sequence."), TEXT("SEQUENCE_USER_CONTROL"));
+    TestEqual(TEXT("editor input releases the sequence immediately"), F.Hooks.EndCalls, 1);
+    Display->bEnableAnimation = true;
+    if (!ReadState(6, false, TEXT("SEQUENCE_USER_CONTROL"))) { return false; }
+    // A stale control bounds reception of the delayed pose without moving the clock.
+    TestTrue(TEXT("the delayed pose and control arrive after interruption"),
+        Maya.Send(StalePose) && Maya.Send(SequenceControlPacket(Maya.SessionId, 5, true, 2)));
+    if (!ReadState(6, false, TEXT("SEQUENCE_USER_CONTROL"))) { return false; }
+    F.Pump();
+    const FMtoUAppliedDisplayGroup* Last = F.Source->GetLastDisplayedSampleForTest(TEXT("character"));
+    TestTrue(TEXT("the retry and delayed revision cannot replace the last complete display"),
+        Last && Last->Group.SampleTime == 33.0 && F.Hooks.Frames.Num() == 3);
+    if (!Maya.DisplayPose(*this, 0, 10.5) || !Maya.Control(*this, 6, true, {}, 2)) { return false; }
+    TestTrue(TEXT("an old ordinary pose cannot overwrite a current same-batch sample"),
+        Maya.Send(Maya.PosePacket(8, 7, 8)) && Maya.Send(Maya.PosePacket(99, 0, 99))
+        && Maya.Send(SequenceControlPacket(Maya.SessionId, 6, false, 2)));
+    if (!ReadState(7, true, {})) { return false; }
+    TestTrue(TEXT("only the still-current sample advanced the sequence"),
+        F.Hooks.Frames.Num() == 4 && F.Hooks.Frames.Last() == 8.0);
+    // Stopping is always valid for this revision even with an older selection.
+    if (!Maya.Control(*this, 7, false, {}, 1) || !Maya.Control(*this, 8, true, {}, 2)) { return false; }
+    F.Hooks.bAcceptFrame = false;
+    TestTrue(TEXT("a failing editor evaluation follows a real display"), Maya.Send(Maya.PosePacket(9.0, 9)));
+    if (!ReadState(10, false, TEXT("SEQUENCE_EVALUATION_FAILED"))) { return false; }
+    TestEqual(TEXT("each activation has been released once"), F.Hooks.EndCalls, 3);
+    TestTrue(TEXT("a failed seek leaves realtime available"), Maya.DisplayPose(*this, 0, 11.5));
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUSequenceCacheOrderTest,
+    "MtoULiveLink.Sequence.CacheOrder",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUSequenceCacheOrderTest::RunTest(const FString&)
+{
+    FMtoUSessionEndFixture F;
+    ON_SCOPE_EXIT { F.Close(); };
+    if (!F.Open(*this)) { return false; }
+    FMtoUSessionEndMaya Maya(F);
+    if (!Maya.Connect(*this, true)) { return false; }
+    TSharedPtr<FJsonObject> Reply;
+    const TArray<uint8> Enter = Packet(TEXT("{\"type\":\"cache_enter\"}"));
+    const auto Clear = [](int32 Id)
+    {
+        return Packet(FString::Printf(TEXT("{\"type\":\"cache_clear\",\"clear_id\":%d}"), Id));
+    };
+    const auto Batch = [&](const TArray<TArray<uint8>>& Controls)
+    {
+        TArray<uint8> Bytes;
+        for (const TArray<uint8>& Control : Controls) { Bytes.Append(Control); }
+        const uint64 Expected = F.Source->GetReceivedTimeControlOrder() + Controls.Num();
+        return TestTrue(TEXT("the worker published the entire batch before the game thread drained it"),
+            Maya.Send(Bytes) && PollUntil([&]() { return F.Source->GetReceivedTimeControlOrder() >= Expected; }));
+    };
+    const auto IsCached = [&]()
+    {
+        return F.Source->GetTimeControlView().Authority == EMtoUTimeAuthority::Cache
+            && F.Source->GetCacheSessionState() == EMtoUCacheState::Entered;
+    };
+    const auto ReadState = [&](int32 ExpectedRevision, const FString& Code)
+    {
+        return TestTrue(TEXT("the peer sees the state at the command's receive position"),
+            Maya.ReadReply(TEXT("sequence_state"), Reply)
+            && Reply->GetNumberField(TEXT("mode_revision")) == ExpectedRevision
+            && Reply->GetStringField(TEXT("code")) == Code);
+    };
+    const auto Conflict = [&]()
+    {
+        return TestTrue(TEXT("following rejects cache commands while remaining connected"),
+            Maya.ReadReply(TEXT("error"), Reply) && Reply->GetStringField(TEXT("code")) == TEXT("MODE_CONFLICT"));
+    };
+    FString Error, Code;
+    if (!Batch({Enter})) { return false; }
+    TestTrue(TEXT("a cache entry queued before an editor click owns time immediately"),
+        !MtoURequestSequenceFollow(true, Error, Code) && Code == TEXT("CACHE_NOT_CLEARED") && IsCached());
+    if (!Maya.Control(*this, 0, true, TEXT("CACHE_NOT_CLEARED"))) { return false; }
+    TestEqual(TEXT("a cache refusal acquired no editor resources"), F.Hooks.BeginCalls, 0);
+
+    // A clear behind a start cannot retroactively release the lease for it.
+    if (!Batch({SequenceControlPacket(Maya.SessionId, 1, true), Clear(1)})
+        || !ReadState(2, TEXT("CACHE_NOT_CLEARED"))) { return false; }
+    TestTrue(TEXT("the later clear releases the cache"),
+        Maya.ReadReply(TEXT("cache_cleared"), Reply) && !IsCached() && !MtoUGetTimeControlView().bFollowing);
+    if (!Batch({Enter, Clear(2), SequenceControlPacket(Maya.SessionId, 2, true), Enter})
+        || !ReadState(3, {}) || !Conflict()) { return false; }
+    TestTrue(TEXT("an earlier clear allows a start and rejects the later cache entry"),
+        Maya.ReadReply(TEXT("cache_cleared"), Reply) && MtoUGetTimeControlView().bFollowing && !IsCached());
+
+    // A stale stop, or a stop behind the cache entry, grants no earlier access.
+    if (!Batch({SequenceControlPacket(Maya.SessionId, 2, false), Enter, SequenceControlPacket(Maya.SessionId, 3, false)})
+        || !ReadState(3, {}) || !Conflict() || !ReadState(4, {})) { return false; }
+    TestTrue(TEXT("the later stop leaves ordinary realtime active"),
+        !MtoUGetTimeControlView().bFollowing && !IsCached());
+    if (!Maya.Control(*this, 4, true)
+        || !Batch({SequenceControlPacket(Maya.SessionId, 5, false), Enter})
+        || !ReadState(6, {})) { return false; }
+    TestTrue(TEXT("a valid earlier stop permits the cache in the same batch"), IsCached());
+    if (!TestTrue(TEXT("the cache is cleared"), Maya.Send(Clear(3)) && Maya.ReadReply(TEXT("cache_cleared"), Reply)))
+    {
+        return false;
+    }
+    TestTrue(TEXT("the editor can ask for following again"),
+        MtoURequestSequenceFollow(true, Error, Code) && Maya.ReadReply(TEXT("sequence_prompt"), Reply));
+    if (!Batch({Enter, SequenceControlPacket(Maya.SessionId, 6, false)})
+        || !ReadState(7, TEXT("CACHE_NOT_CLEARED"))) { return false; }
+    TestTrue(TEXT("Maya can decline an outstanding prompt while caching"),
+        IsCached() && !MtoUGetTimeControlView().bTransitioning && !MtoUGetTimeControlView().bFollowing);
+    TestTrue(TEXT("the two successful activations were released exactly once"),
+        F.Hooks.BeginCalls == 2 && F.Hooks.EndCalls == 2);
+    TestEqual(TEXT("all mixed control slots were returned"), FMtoUSessionEndTestAccess::IncomingQueued(*F.Source), 0);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUSequenceCameraTest,
+    "MtoULiveLink.Sequence.CameraRequests",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUSequenceCameraTest::RunTest(const FString&)
+{
+    FMtoUSessionEndFixture F;
+    ON_SCOPE_EXIT { F.Close(); };
+    if (!F.Open(*this)) { return false; }
+    bool bChangeDuringExport = false;
+    FMtoUSequenceHooks Hooks = F.Hooks.Hooks;
+    Hooks.ExportCamera = [&](const FMtoUCameraReference& Reference, const FString& Path,
+        FString& Manifest, FString& Error, FString& Code)
+    {
+        const bool bOk = F.Hooks.Hooks.ExportCamera(Reference, Path, Manifest, Error, Code);
+        if (bChangeDuringExport) { ++F.Hooks.Selection.SelectionId; }
+        return bOk;
+    };
+    F.Source->SetSequenceHooks(Hooks);
+    FMtoUSessionEndMaya Maya(F);
+    if (!Maya.Connect(*this, true)) { return false; }
+
+    const FString Path = F.Hooks.Selection.SequencePath;
+    const FString OtherPath = TEXT("/Game/Other.Other");
+    TSharedPtr<FJsonObject> Reply;
+    if (!TestTrue(TEXT("the peer receives a scene before importing"), Maya.ReadReply(TEXT("sequence_scene"), Reply)))
+    {
+        return false;
+    }
+    const auto Reference = [&](const FString& Imported)
+    {
+        const FString Digest = Imported.IsEmpty() ? FString() : FString::ChrN(64, 'a');
+        return Maya.Send(Packet(FString::Printf(
+            TEXT("{\"type\":\"camera_reference\",\"session_id\":%d,\"sequence_path\":\"%s\","
+                "\"width\":%d,\"height\":%d,\"shots_digest\":\"%s\"}"),
+            Maya.SessionId, *Imported, Imported.IsEmpty() ? 0 : 1920, Imported.IsEmpty() ? 0 : 1080, *Digest)));
+    };
+    int32 RequestId = 0;
+    const auto Request = [&](const FString& Requested, int32 Selection, const FString& Code)
+    {
+        ++RequestId;
+        const TArray<uint8> Message = Packet(FString::Printf(
+            TEXT("{\"type\":\"camera_request\",\"session_id\":%d,\"selection_revision\":%d,"
+                 "\"request_id\":%d,\"sequence_path\":\"%s\"}"), Maya.SessionId, Selection, RequestId, *Requested));
+        if (!TestTrue(TEXT("a camera request receives its package"),
+            Maya.Send(Message) && Maya.ReadReply(TEXT("camera_package"), Reply))) { return false; }
+        return TestTrue(TEXT("the package identifies the exact request"),
+                Reply->GetNumberField(TEXT("session_id")) == Maya.SessionId
+                && Reply->GetNumberField(TEXT("request_id")) == RequestId
+                && Reply->GetNumberField(TEXT("selection_revision")) == Selection
+                && Reply->GetStringField(TEXT("sequence_path")) == Requested)
+            && TestEqual(TEXT("the package reports the expected result"), Reply->GetStringField(TEXT("code")), Code)
+            && TestEqual(TEXT("only a successful request carries a manifest"), Reply->GetStringField(TEXT("manifest")),
+                Code.IsEmpty() ? F.Hooks.Manifest : FString())
+            && TestEqual(TEXT("only failures carry a message"), Reply->GetStringField(TEXT("message")).IsEmpty(), Code.IsEmpty());
+    };
+
+    if (!Request(Path, 1, {})) { return false; }
+    TestEqual(TEXT("a first import uses the editor's default resolution"), F.Hooks.Reference.Width, 0);
+    TestTrue(TEXT("a different camera is advertised"), Reference(OtherPath));
+    if (!Request(Path, 1, TEXT("SEQUENCE_UNAVAILABLE")) || !Request(OtherPath, 1, TEXT("SEQUENCE_UNAVAILABLE")))
+    {
+        return false;
+    }
+    TestEqual(TEXT("neither mismatched source causes sampling"), F.Hooks.ExportCalls, 1);
+    TestTrue(TEXT("Maya reports a camera from the open sequence"), Reference(Path));
+    if (!Request(Path, 1, {})) { return false; }
+    TestTrue(TEXT("an update uses the imported camera's resolution and digest"),
+        F.Hooks.Reference.Width == 1920 && F.Hooks.Reference.Height == 1080
+        && F.Hooks.Reference.ShotsDigest == FString::ChrN(64, 'a'));
+    F.Hooks.Selection.ShotsDigest = FString::ChrN(64, 'b');
+    TestTrue(TEXT("a new digest changes the scene without invalidating the selection"),
+        Maya.ReadReply(TEXT("sequence_scene"), Reply)
+        && Reply->GetStringField(TEXT("shots_digest")) == F.Hooks.Selection.ShotsDigest
+        && Reply->GetNumberField(TEXT("selection_revision")) == 1.0);
+    TestEqual(TEXT("camera comparisons do not cause automatic export"), F.Hooks.ExportCalls, 2);
+
+    ++F.Hooks.Selection.SelectionId;
+    if (!Request(Path, 1, TEXT("SEQUENCE_UNAVAILABLE"))) { return false; }
+    TestEqual(TEXT("an expired selection cannot export from a reopened root"), F.Hooks.ExportCalls, 2);
+    TestTrue(TEXT("undo clears the imported reference"), Reference({}));
+    bChangeDuringExport = true;
+    if (!Request(Path, 2, TEXT("SEQUENCE_UNAVAILABLE"))) { return false; }
+    bChangeDuringExport = false;
+    TestTrue(TEXT("the cleared reference reached the editor"),
+        F.Hooks.Reference.SequencePath.IsEmpty() && F.Hooks.Reference.ShotsDigest.IsEmpty()
+        && F.Hooks.Reference.Width == 0 && F.Hooks.Reference.Height == 0);
+
+    // The string fits in the byte budget as characters. The outer UTF-8 message does not.
+    F.Hooks.Manifest = FString::ChrN(static_cast<int32>(FMtoUProtocol::MaxMessageBytes / 3), TCHAR(0x4e2d));
+    if (!Request(Path, 3, TEXT("CAMERA_PACKAGE_TOO_LARGE"))) { return false; }
+    F.Hooks.Manifest = TEXT("{\"scene\":{\"included\":false}}");
+    if (!Request(Path, 3, {})) { return false; }
+    TestTrue(TEXT("cache capture starts"), Maya.Send(Packet(TEXT("{\"type\":\"cache_enter\"}"))));
+    if (!Request(Path, 3, TEXT("CACHE_NOT_CLEARED"))) { return false; }
+    TestTrue(TEXT("a cache refusal causes no sampling or time change"),
+        F.Hooks.ExportCalls == 5 && F.Hooks.BeginCalls == 0 && MtoUGetTimeControlView().ModeRevision == 0
+        && MtoUGetTimeControlView().Authority == EMtoUTimeAuthority::Cache);
+    return true;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUMayaSequenceHostTest,
@@ -15485,7 +15835,7 @@ bool FMtoUSessionEndLateMessagesTest::RunTest(const FString& Parameters)
         TestEqual(TEXT("the late messages never started following"), F.Hooks.BeginCalls, 0);
         TestEqual(TEXT("the late messages returned their slots"),
             FMtoUSessionEndTestAccess::IncomingQueued(*F.Source), 0);
-        TestEqual(TEXT("the late leave was counted"), F.Source->GetPendingLeaveCount(), 0);
+        TestEqual(TEXT("late controls leave the current revision unchanged"), F.Source->GetTimeControlView().ModeRevision, 0);
         TestEqual(TEXT("the new session keeps its identity"),
             FMtoUSessionEndTestAccess::Greeting(*F.Source), Second.SessionId);
         TestTrue(TEXT("late messages keep the new background update demand"), F.Source->GetTimeControlView().bConnected);
