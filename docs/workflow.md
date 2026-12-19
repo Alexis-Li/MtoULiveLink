@@ -213,6 +213,24 @@ python tools/issue_report.py check "$scratch/issue-65-status.md" --json
   for multiline text, and `gh issue edit <n> --add-assignee @me` before tracker
   writes when authorized.
 
+## Local builds for Topia
+
+Use this Windows helper when a project uses a shared, customized Topia engine
+whose settings must stay unchanged. Topia builds are local to that project and
+excluded from release packaging.
+
+Install the plugin source under `Plugins/MtoULiveLink` in the project and close
+the editor using it. On a machine with the engine's C++ build tools, run
+[`build_mtou_topia_gui.cmd`](../tools/build_mtou_topia_gui.cmd), select the
+`.uproject` and Topia's `Engine/Binaries/Win64/UnrealEditor.exe`, then confirm
+the destination. The helper builds in a temporary project, checks the engine
+build ID and installs the DLLs, symbols and module manifest in the plugin's
+`Binaries/Win64`. Engine and project source and settings stay unchanged.
+
+For command-line use, [`build_mtou_topia.ps1`](../tools/build_mtou_topia.ps1)
+takes `-EngineRoot` (the directory containing `Engine`) and `-ProjectFile`
+(the `.uproject`). It checks inputs by default. Add `-Apply` to build and install.
+
 ## Versions, changelog and release
 
 - **Versions**: the product version (Maya `__version__`, Unreal `VersionName`

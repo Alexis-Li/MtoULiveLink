@@ -17,6 +17,14 @@ directory named by a Maya GUI fixture.
   required arguments fails and names them. Report any missing prerequisite
   (real Maya, fixture, preference template) as missing; never substitute a
   stand-in (such as an empty preference directory) or skip and claim a pass.
+- For any change to how Unreal updates the viewport or displayed poses, run
+  the affected workflow at least once with Maya in front and a visible,
+  rendering Unreal Editor in the background, without `-unattended`. Record the
+  observed updates and recovery after disconnect. See
+  [Ordinary Editor background updates](#ordinary-editor-background-updates).
+- Apply the [Real-time Preview performance](#real-time-preview-performance)
+  gate from #45 on the C04 reference setup. Check both Maya sends and Unreal
+  pose applications during motion and after the pose settles.
 - The Maya GUI tests (`MtoUOptIn.Editor.Linkage.ProductionSequence`,
   `MtoUOptIn.Editor.Linkage.WorldAlignment`, `MtoUOptIn.Editor.Workflow.GuiRegression`) fail on any unexpected Maya
   dialog; add a new expected dialog to the stage's list rather than skipping it.

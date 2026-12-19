@@ -11,7 +11,7 @@
 - [CONTEXT.md](../CONTEXT.md) — Canonical product terminology and exact definitions.
 - [architecture.md](architecture.md) — Module map, code entry points, and state ownership across Maya and Unreal.
 - [roadmap.md](roadmap.md) — Current branch scope, persistent constraints, known limits, and planned milestones.
-- [workflow.md](workflow.md) — Design, experiments, review, Issue/PR lifecycle, versioning, changelog, and release rules.
+- [workflow.md](workflow.md) — Design, experiments, review, Issue/PR lifecycle, [local Topia builds](workflow.md#local-builds-for-topia), versioning, changelog, and release rules.
 - [testing.md](testing.md) — Opt-in host tests, GUI acceptance procedures, performance baselines, and iteration rules.
 - [acceptance-fixtures/README.md](acceptance-fixtures/README.md) — Placeholder templates for opt-in production acceptance fixtures.
 
