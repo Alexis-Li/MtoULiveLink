@@ -117,6 +117,10 @@ POSE_WIRE = {}
 POSE_READY = {}
 POSE_DELIVERY = {"sent": 0}
 POSE_SEND_DELAY = 0.0
+# These stopped poses have no same-frame edits. Keep even the first send for
+# each one so a later correct evaluation cannot hide a mixed frame.
+SWAP_SENDS = {}
+SWAP_EXPECTED = {}
 
 
 def pose_content_sha256(identity, rows):
@@ -151,8 +155,6 @@ def install_pose_wire_recorder():
         global POSE_DELIVERY, POSE_SEND_DELAY
         payload = packet[8:]
         binary = payload[:4] == b"M2UP"
-        if binary and not FIXTURE.get("pose_evidence"):
-            return send_packet(worker, socket, packet, deadline, *args, **kwargs)
         kind = payload[5] if binary else None
         if kind == pose_wire.REALTIME:
             with POSE_LOCK:
@@ -170,6 +172,8 @@ def install_pose_wire_recorder():
             if kind == pose_wire.REALTIME:
                 pose = pose_wire.decode_pose_payload(payload)
                 digest = pose_content_sha256(pose[1:4], pose.objects)
+                if FIXTURE.get("morph_evidence"):
+                    SWAP_SENDS.setdefault((*pose[1:4], pose.maya_frame), []).append(digest)
                 POSE_WIRE["frame"] = payload
                 POSE_DELIVERY = {"sent": POSE_DELIVERY["sent"] + 1, "sha256": digest,
                                  "payload_sha256": hashlib.sha256(payload).hexdigest(),
@@ -666,6 +670,14 @@ def snapshot():
                 (FIXTURE.get("pose_evidence") and RESULT.get("stage") == "pose_reference_sequence")):
             scene = CONTROLLER._scene if object_id == "character" else CONTROLLER._secondary_scene
             objects[object_id]["morph_agreement"] = negotiated_morph_snapshot(object_id, scene, now)
+    if FIXTURE.get("morph_evidence") and RESULT.get("stage") in (
+            "composition_swaps", "composition_reconnect", "arms"):
+        from mtou_livelink.pose_wire import PoseObject
+
+        scenes = (CONTROLLER._scene, CONTROLLER._secondary_scene)
+        rows = [PoseObject.from_sample(slot, scene.sample_world()) for slot, scene in enumerate(scenes)]
+        identity = CONTROLLER._session.pose_identity
+        SWAP_EXPECTED[(*identity, now)] = pose_content_sha256(identity, rows)
     status = CONTROLLER.snapshot()["sequence"]
     return {"time": now, "joints": objects["character"]["joints"],
             "morphs": objects["character"]["morphs"], "objects": objects, "status": status}
@@ -1245,6 +1257,15 @@ def quit_maya():
             PANEL.close()
     except Exception:
         RESULT["errors"].append("close: " + traceback.format_exc()[-800:])
+    if SWAP_EXPECTED:
+        # Closing the panel has joined the sender. Compare every completed
+        # write, including any that raced with the main thread's snapshot.
+        RESULT["swap_packets"] = []
+        for key, expected in SWAP_EXPECTED.items():
+            observed = SWAP_SENDS.get(key, [])
+            RESULT["swap_packets"].append({"identity_frame": key, "expected": expected, "sent": observed})
+            if not observed or any(value != expected for value in observed):
+                RESULT["errors"].append(f"Sent poses do not match evaluated Maya joints and weights at {key}")
     # The supplied rig is never saved; the keyed copy only lived in memory.
     cmds.file(modified=False)
     RESULT["phase"] = "quit"
