@@ -517,42 +517,47 @@ class Controller:
             self._show_camera_result = True
             self._diagnostics.record(make_diagnostic("CAMERA_UPDATE_EXPIRED"), "camera_import")
 
-    def _receive_camera(self, session, reply):
-        request = self._sequence.camera_request
-        if request is None or reply["request_id"] != request.request_id:
-            return
-        self._sequence.camera_request = None
-        self._show_camera_result = True
-        if reply["code"]:
-            self._diagnostics.record(error_reply_diagnostic(reply), "camera_import")
-            return
-        try:
-            package = validate_camera_manifest(reply["manifest"], request.sequence_path)
-        except ShotPackageError as error:
-            self._diagnostics.record(make_diagnostic(error.code, details=error.detail), "camera_import")
-            return
-        # Validation can take time. Re-read the actual scene immediately before editing.
+    def _require_camera_request(self, session, request, reply):
         busy = self._camera_update_busy_code()
         if busy:
-            self._diagnostics.record(make_diagnostic(busy), "camera_import")
-            return
+            raise ShotPackageError(busy, "")
         self._refresh_camera_import()
         try:
             identity = self._camera_identity()
         except ShotPackageError as error:
-            self._diagnostics.record(make_diagnostic("CAMERA_UPDATE_EXPIRED", details=error.detail),
-                                     "camera_import")
-            return
+            raise ShotPackageError("CAMERA_UPDATE_EXPIRED", error.detail) from error
         if (self._session is not session or not self._session_ready()
+                or self._session_id_of(session) != reply["session_id"]
+                or self._sequence.camera_request is not request
                 or not request.matches(reply, identity)
                 or request.selection_revision != self._sequence.scene["selection_revision"]
-                or request.selection_revision < session.latest_selection_revision
-                or request.sequence_path != self._sequence.scene["sequence_path"]):
-            self._diagnostics.record(make_diagnostic("CAMERA_UPDATE_EXPIRED"), "camera_import")
-            return
+                or request.sequence_path != self._sequence.scene["sequence_path"]
+                or request.selection_revision < session.latest_selection_revision):
+            raise ShotPackageError("CAMERA_UPDATE_EXPIRED", "")
+
+    def _receive_camera(self, session, reply):
         from .camera_import import apply_shot_package
 
-        self._import_cameras(apply_shot_package, package)
+        request = self._sequence.camera_request
+        if request is None or reply["request_id"] != request.request_id:
+            return
+
+        def require_current():
+            self._require_camera_request(session, request, reply)
+
+        self._show_camera_result = True
+        try:
+            if reply["code"]:
+                self._diagnostics.record(error_reply_diagnostic(reply), "camera_import")
+                return
+            package = validate_camera_manifest(reply["manifest"], request.sequence_path)
+            require_current()
+            self._import_cameras(lambda: apply_shot_package(package, before_edit=require_current))
+        except ShotPackageError as error:
+            self._diagnostics.record(make_diagnostic(error.code, details=error.detail), "camera_import")
+        finally:
+            if self._sequence.camera_request is request:
+                self._sequence.camera_request = None
 
     def import_shot_package(self, path):
         """Import an offline camera package into the current Maya scene."""
@@ -563,21 +568,25 @@ class Controller:
             return
         from .camera_import import import_shot_package
 
-        self._import_cameras(import_shot_package, path)
+        def import_offline():
+            result = import_shot_package(path)
+            self._invalidate_camera_request()
+            return result
 
-    def _import_cameras(self, apply, package):
+        self._import_cameras(import_offline)
+
+    def _import_cameras(self, apply):
         self._show_camera_result = True
         session = self._session
         try:
             with session.importing_camera() if session is not None else nullcontext():
-                result = apply(package)
+                result = apply()
         except ShotPackageError as error:
             if error.code == "SHOT_IMPORT_ROLLBACK_FAILED":
                 self._refresh_camera_import()
                 self._refresh_fps()
             self._show_error(make_diagnostic(error.code, details=error.detail), operation="camera_import")
             return
-        self._invalidate_camera_request()
         self._camera_import = result.state
         diagnostic, outcome = shot_import_diagnostic(result)
         self._diagnostics.record(diagnostic, "camera_import", outcome)
