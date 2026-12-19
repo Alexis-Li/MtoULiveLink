@@ -34,6 +34,7 @@
 #include "Sections/MovieSceneBoolSection.h"
 #include "Sections/MovieSceneCameraCutSection.h"
 #include "Sections/MovieSceneSubSection.h"
+#include "SequencerSettings.h"
 #include "Slate/SceneViewport.h"
 #include "Tracks/MovieScene3DTransformTrack.h"
 #include "Tracks/MovieSceneCameraCutTrack.h"
@@ -392,6 +393,110 @@ bool FViewportTakeover::RunTest(const FString&)
     TestTrue(TEXT("the other viewport returns to its original lock on A"),
         !F.OtherViewport->IsLockedToCinematic() && F.OtherViewport->GetActorLock().GetLockedActor() == F.First
         && F.OtherViewport->bLockedCameraView);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FViewportPilot, "MtoULiveLink.Editor.Sequence.ViewportPilot", Flags)
+bool FViewportPilot::RunTest(const FString&)
+{
+    FFixture F(true);
+    auto* Manual = F.World->SpawnActor<ACameraActor>(FVector(250, 40, 20), FRotator::ZeroRotator);
+    F.Open();
+    auto& Editor = *F.Sequencer;
+    F.Viewport->SetActorLock(F.First);
+    F.OtherViewport->SetActorLock(F.First);
+    for (const bool bIdle : {false, true})
+    {
+        if (!TestTrue(TEXT("start on B with both original locks temporarily cleared"),
+            F.Begin() && F.Follow(3.0) && !F.Viewport->GetActorLock().HasValidLockedActor()
+            && !F.OtherViewport->GetActorLock().HasValidLockedActor()))
+        {
+            AddError(F.Error);
+            return false;
+        }
+        // PilotLevelActor sets only the manual lock. Cinematic B still takes precedence.
+        F.Viewport->SetActorLock(Manual);
+        TestTrue(TEXT("Pilot leaves B and the camera cut switch in place"),
+            Editor.IsPerspectiveViewportCameraCutEnabled() && F.Viewport->GetCinematicActorLock().GetLockedActor() == F.Second
+            && !F.Viewport->GetActiveActorLock().IsValid());
+        if (bIdle)
+        {
+            F.Preview.Check(&Editor);
+            TestFalse(TEXT("Pilot stops follow even without a new Maya frame"), F.Preview.Active());
+        }
+        else
+        {
+            TestFalse(TEXT("Pilot stops the next Maya sample before native cuts can clear C"), F.Follow(1.0));
+        }
+        TestEqual(TEXT("Pilot is a user takeover"), F.Code, FString(TEXT("SEQUENCE_USER_CONTROL")));
+        F.Preview.End();
+        TestTrue(TEXT("no seek or borrowed lock after Pilot"),
+            Editor.GetGlobalTime().Time == FFrameTime(3000) && !Editor.IsPerspectiveViewportCameraCutEnabled());
+        TestTrue(TEXT("the selected camera C drives the viewport after release"),
+            F.Viewport->GetActiveActorLock().Get() == Manual && F.Viewport->bLockedCameraView
+            && F.Viewport->GetViewLocation().Equals(Manual->GetActorLocation()));
+        TestTrue(TEXT("the untouched viewport recovers its original lock"),
+            F.OtherViewport->GetActiveActorLock().Get() == F.First);
+    }
+
+    F.OtherViewport->SetAllowCinematicControl(false);
+    F.OtherViewport->SetActorLock(Manual);
+    F.OtherViewport->bLockedCameraView = true;
+    TestTrue(TEXT("a non-participating viewport can stay piloted while following"), F.Begin() && F.Follow(3.0));
+    F.OtherViewport->SetAllowCinematicControl(true);
+    TestFalse(TEXT("enabling cuts on a piloted viewport cannot sacrifice its lock"), F.Follow(1.0));
+    TestEqual(TEXT("newly participating manual lock is a takeover"), F.Code, FString(TEXT("SEQUENCE_USER_CONTROL")));
+    F.Preview.End();
+    TestTrue(TEXT("the second viewport keeps the pilot and the user's cinema preference"),
+        F.OtherViewport->GetActiveActorLock().Get() == Manual && F.OtherViewport->bLockedCameraView
+        && F.OtherViewport->AllowsCinematicControl() && Editor.GetGlobalTime().Time == FFrameTime(3000));
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSubSequenceIsolation, "MtoULiveLink.Editor.Sequence.SubSequenceIsolation", Flags)
+bool FSubSequenceIsolation::RunTest(const FString&)
+{
+    FFixture F;
+    auto* Marker = F.World->SpawnActor<ACameraActor>();
+    F.AddMotion(*F.Root, F.Bind(*F.Root, *Marker));
+    auto* Child = F.MakeSequence(TEXT("IsolatedShot"), 0, 2000);
+    auto* Shot = F.World->SpawnActor<ACameraActor>();
+    F.CutA->SetRange(TRange<FFrameNumber>(-2000, 0));
+    F.AddCut(*Child, *Shot, 0, 2000);
+    auto* Section = F.Root->GetMovieScene()->AddTrack<UMovieSceneSubTrack>()->AddSequence(Child, FFrameNumber(0), 2000);
+    F.Open();
+    auto& Editor = *F.Sequencer;
+    auto* Settings = Editor.GetSequencerSettings();
+    const bool bOriginal = Settings->ShouldEvaluateSubSequencesInIsolation();
+    Settings->SetEvaluateSubSequencesInIsolation(true);
+    TestTrue(TEXT("the isolation preference alone is harmless at root"), F.Begin() && F.Follow(0.0));
+    F.Preview.End();
+    Editor.FocusSequenceInstance(*Section);
+    Editor.SetGlobalTime(FFrameTime(1000), false);
+    Editor.ForceEvaluate();
+    TestTrue(TEXT("native isolation still evaluates a camera but skips the root motion"),
+        Editor.GetFocusedMovieSceneSequence() == Child && Editor.GetLastEvaluatedCameraCut().Get() == Shot->GetCameraComponent()
+        && !FMath::IsNearlyEqual(Marker->GetActorLocation().X, 45.0));
+    TestFalse(TEXT("the isolated shot cannot be reported as a followed root frame"), F.Begin() && F.Follow(1.0));
+    TestTrue(TEXT("refuse before borrowing any controls and explain isolation"),
+        !F.Preview.Active() && !Editor.IsPerspectiveViewportCameraCutEnabled()
+        && F.Code == TEXT("SEQUENCE_UNAVAILABLE") && F.Error.Contains(TEXT("隔离")));
+    F.Preview.End();
+    TestTrue(TEXT("refusal leaves the user's isolation setting enabled"), Settings->ShouldEvaluateSubSequencesInIsolation());
+    Settings->SetEvaluateSubSequencesInIsolation(false);
+    TestTrue(TEXT("ordinary child focus follows the whole root at the displayed frame"),
+        F.Begin() && F.Follow(1.0) && F.Preview.GetView().Camera == Shot->GetCameraComponent()
+        && FMath::IsNearlyEqual(Marker->GetActorLocation().X, 45.0));
+    Settings->SetEvaluateSubSequencesInIsolation(true);
+    F.Preview.Check(&Editor);
+    TestTrue(TEXT("switching to isolation while idle releases follow and explains why"),
+        !F.Preview.Active() && !Editor.IsPerspectiveViewportCameraCutEnabled()
+        && F.Code == TEXT("SEQUENCE_UNAVAILABLE") && F.Error.Contains(TEXT("隔离")));
+    TestTrue(TEXT("stopping leaves the isolated shot selected"),
+        Settings->ShouldEvaluateSubSequencesInIsolation() && Editor.GetFocusedMovieSceneSequence() == Child);
+    F.Preview.End();
+    Settings->SetEvaluateSubSequencesInIsolation(bOriginal);
+    TestEqual(TEXT("restore the fixture's Sequencer preference"), Settings->ShouldEvaluateSubSequencesInIsolation(), bOriginal);
     return true;
 }
 
