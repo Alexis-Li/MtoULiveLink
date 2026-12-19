@@ -264,11 +264,10 @@ class GreetingCorpusTests(unittest.TestCase):
 
     def test_extension_before_greeting_and_retired_json_pose_types_close(self):
         scenario = SCENARIOS["extension-before-handshake-is-structural"]
-        messages = [scenario["steps"][0]["message"]]
-        messages.extend(case["payload"] for case in CORPUS["cases"]
-                        if case["id"].startswith("retired-json-"))
-        self.assertEqual(4, len(messages))
-        for message in messages:
+        retired = [case["payload"] for case in CORPUS["cases"]
+                   if case["id"].startswith("retired-json-")]
+        self.assertCountEqual(["frame", "cache_frame"], [msg["type"] for msg in retired])
+        for message in [scenario["steps"][0]["message"], *retired]:
             with self.subTest(kind=message["type"]):
                 unused, receiver, routed = self.start_worker({})
                 self.send(receiver, message)
