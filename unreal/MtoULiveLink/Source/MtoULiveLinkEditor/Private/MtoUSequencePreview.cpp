@@ -14,6 +14,7 @@
 #include "MovieScene.h"
 #include "SceneView.h"
 #include "SceneViewExtension.h"
+#include "SequencerSettings.h"
 #include "TrackInstances/MovieSceneCameraCutTrackInstance.h"
 
 namespace MtoUSequence
@@ -50,6 +51,17 @@ bool IsOperating(const ISequencer& Sequencer)
 {
     return Sequencer.GetPlaybackStatus() == EMovieScenePlayerStatus::Playing
         || Sequencer.GetPlaybackStatus() == EMovieScenePlayerStatus::Scrubbing;
+}
+
+bool CanEvaluateRoot(const ISequencer& Sequencer, FString& Error, FString& Code)
+{
+    // An isolated shot can report a valid cut while skipping all parent tracks.
+    if (Sequencer.GetFocusedTemplateID() != MovieSceneSequenceID::Root
+        && Sequencer.GetSequencerSettings()->ShouldEvaluateSubSequencesInIsolation())
+    {
+        return Fail(Error, Code, TEXT("UE 正在单独预览子序列。请返回根序列或关闭子序列隔离，再开始跟随。"), Unavailable);
+    }
+    return true;
 }
 
 bool HasViewport(UWorld* World, const AActor* Camera = nullptr)
@@ -151,6 +163,36 @@ struct FPreview::FState
     TMap<FLevelEditorViewportClient*, FOriginalLock> Locks;
     FDelegateHandle Play, Scrub, Evaluate, Cut, Close;
 
+    bool HasNewPilot(FLevelEditorViewportClient* Viewport) const
+    {
+        if (!Viewport || Viewport->GetWorld() != World.Get() || !Viewport->GetActorLock().HasValidLockedActor())
+        {
+            return false;
+        }
+        // The original manual lock remains in place until the first native cut.
+        // After that even piloting the same actor again is a user takeover.
+        const auto* Original = Locks.Find(Viewport);
+        return bHasFrame || !Original || Original->Actor.GetLockedActor() != Viewport->GetActorLock().GetLockedActor();
+    }
+
+    void ReleasePilotedViewports() const
+    {
+        if (!GEditor || !World.IsValid())
+        {
+            return;
+        }
+        // Level viewport Pilot leaves the cut above the new manual lock.
+        // Clear that cut first so native restore skips the user's camera view.
+        for (auto* Viewport : GEditor->GetLevelViewportClients())
+        {
+            if (HasNewPilot(Viewport) && Viewport->IsLockedToCinematic())
+            {
+                Viewport->SetCinematicActorLock(nullptr);
+                Viewport->UpdateViewForLockedActor();
+            }
+        }
+    }
+
     bool CameraLocked(ISequencer& Sequencer) const
     {
         const UCameraComponent* Camera = Sequencer.GetLastEvaluatedCameraCut().Get();
@@ -175,7 +217,7 @@ bool FPreview::Begin(ISequencer& Sequencer, UWorld& World, FBindings Bindings, d
     {
         return Fail(Error, Code, TEXT("请先停止操作 UE 序列，再开始跟随。"), TEXT("MODE_CONFLICT"));
     }
-    if (!MatchesRate(*Root->GetMovieScene(), SceneFps, Error, Code))
+    if (!CanEvaluateRoot(Sequencer, Error, Code) || !MatchesRate(*Root->GetMovieScene(), SceneFps, Error, Code))
     {
         return false;
     }
@@ -247,8 +289,16 @@ bool FPreview::Validate(ISequencer* Current, double SceneFps, FString& Error, FS
     {
         return Fail(Error, Code, TEXT("关卡、当前序列或透视视口已变化，已停止跟随。"), Unavailable);
     }
+    if (!CanEvaluateRoot(*Current, Error, Code))
+    {
+        return false;
+    }
     if (IsOperating(*Current) || Current->GetGlobalTime().Time != State->ExpectedTime
-        || !Current->IsPerspectiveViewportCameraCutEnabled())
+        || !Current->IsPerspectiveViewportCameraCutEnabled()
+        || GEditor->GetLevelViewportClients().ContainsByPredicate([this](FLevelEditorViewportClient* Viewport)
+        {
+            return State->HasNewPilot(Viewport) && Viewport->AllowsCinematicControl();
+        }))
     {
         return Fail(Error, Code, UserControlText, UserControlCode);
     }
@@ -348,9 +398,6 @@ void FPreview::End()
         Pinned->OnGlobalTimeChanged().Remove(Previous->Evaluate);
         Pinned->OnCameraCut().Remove(Previous->Cut);
         Pinned->OnCloseEvent().Remove(Previous->Close);
-        // Locking a camera track disables the global preference but releases
-        // only the active viewport. Native restore skips that manual lock and
-        // releases our remaining cinematic locks in the other viewports.
         if (Previous->bAcquired)
         {
             if (Previous->bClosed)
@@ -359,6 +406,7 @@ void FPreview::End()
             }
             else
             {
+                Previous->ReleasePilotedViewports();
                 SetCameraLock(*Pinned, false);
             }
         }
