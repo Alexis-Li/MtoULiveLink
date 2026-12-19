@@ -114,6 +114,8 @@ class MockUnrealPeer:
         kind = message["type"]
         if message.get("session_id") != self.session_id:
             raise ValueError(f"unexpected session for {kind}")
+        if kind == "restart_cancel" and message["code"] == "RESTART_CANCELLED":
+            return
         if kind == "sequence_control":
             if message["selection_revision"] != 1 or message["mode_revision"] != self.mode_revision:
                 raise ValueError("unexpected Sequence control revision")
