@@ -217,6 +217,7 @@ bool FTarget::Resolve(ISequencer* Sequencer, UWorld& World, AActor*& OutActor) c
         return true;
     }
     if (!Sequencer || Editor.Pin().Get() != Sequencer || !Sequence.IsValid()
+        || !Sequencer->GetPlaybackContext() || Sequencer->GetPlaybackContext()->GetWorld() != &World
         || FindSequence(*Sequencer, Instance) != Sequence.Get())
     {
         return false;
@@ -282,6 +283,11 @@ bool FTargets::Available(AMtoULiveLinkActor& Binding, ISequencer* Sequencer, con
 TArray<FTarget> FTargets::Candidates(AMtoULiveLinkActor& Binding, ISequencer* Sequencer) const
 {
     TArray<FTarget> Result;
+    UWorld* World = Binding.GetWorld();
+    if (!World || World->bIsTearingDown || Binding.IsActorBeingDestroyed())
+    {
+        return Result;
+    }
     if (Sequencer)
     {
         VisitInstances(*Sequencer, [&](UMovieSceneSequence& Sequence, FMovieSceneSequenceID Id)
@@ -307,7 +313,7 @@ TArray<FTarget> FTargets::Candidates(AMtoULiveLinkActor& Binding, ISequencer* Se
             }
         });
     }
-    for (TActorIterator<AActor> It(Binding.GetWorld()); It; ++It)
+    for (TActorIterator<AActor> It(World); It; ++It)
     {
         const FTarget Choice = FTarget::ForLevel(**It);
         if (Available(Binding, Sequencer, Choice))

@@ -389,7 +389,11 @@ TSharedRef<SWidget> FMtoUSequenceEditor::ReplacementPicker(TWeakObjectPtr<AMtoUL
 {
     return SNew(SComboButton)
         .Tag("MtoUReplacementPicker")
-        .IsEnabled_Lambda([Binding]() { return Binding.IsValid(); })
+        .IsEnabled_Lambda([Binding]()
+        {
+            UWorld* World = Binding.IsValid() ? Binding->GetWorld() : nullptr;
+            return World && World == MtoUSequence::EditorWorld() && !World->bIsTearingDown;
+        })
         .ToolTipText(LOCTEXT("ReplacementTip", "只在序列跟随时隐藏所选原角色。更换角色会停止跟随，选择不会保存到关卡或序列。"))
         .OnGetMenuContent_Lambda([Binding]() { return MtoUSequence::MakeTargetMenu(Binding); })
         .ButtonContent()

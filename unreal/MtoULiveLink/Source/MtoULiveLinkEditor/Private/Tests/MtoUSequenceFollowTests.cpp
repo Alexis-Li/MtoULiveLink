@@ -362,6 +362,11 @@ bool FReplacementTargets::RunTest(const FString&)
     }
     const FTarget FirstRole = FTarget::ForSequence(Editor, First, Original);
     const FTarget SecondRole = FTarget::ForSequence(Editor, Second, Original);
+    TestTrue(TEXT("a class default without a world has no replacement candidates"),
+        F.Targets.Candidates(*GetMutableDefault<AMtoULiveLinkActor>(), &Editor).IsEmpty());
+    AActor* WrongWorld = nullptr;
+    TestFalse(TEXT("a not-yet-spawned character still belongs to its playback world"),
+        SecondRole.Resolve(&Editor, *GEditor->GetEditorWorldContext().World(), WrongWorld));
     const auto Options = F.Targets.Candidates(*F.Primary, &Editor);
     TestTrue(TEXT("picker finds the current and not-yet-spawned instances separately"),
         Options.ContainsByPredicate([&](const FTarget& Item) { return Item.SameChoice(FirstRole); })
