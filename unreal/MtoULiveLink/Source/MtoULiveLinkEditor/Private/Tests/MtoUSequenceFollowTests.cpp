@@ -13,6 +13,7 @@
 #include "Camera/CameraComponent.h"
 #include "Channels/MovieSceneChannelProxy.h"
 #include "Channels/MovieSceneDoubleChannel.h"
+#include "Components/ChildActorComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Editor.h"
 #include "Editor/Transactor.h"
@@ -642,6 +643,59 @@ bool FReplacementTargets::RunTest(const FString&)
     F.Preview.Check(&Editor);
     TestTrue(TEXT("deleting a session Binding ends the preview"),
         !F.Preview.Active() && F.Exclusions(ViewExtensions).IsEmpty());
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSpawnedChildMesh, "MtoULiveLink.Editor.Sequence.SpawnedChildMesh", Flags)
+bool FSpawnedChildMesh::RunTest(const FString&)
+{
+    FFixture F;
+    auto* Movie = F.Root->GetMovieScene();
+    auto* Template = NewObject<AActor>(Movie);
+    auto* Part = NewObject<UChildActorComponent>(Template);
+    Template->AddInstanceComponent(Part);
+    Template->SetRootComponent(Part);
+    Part->SetChildActorClass(ASkeletalMeshActor::StaticClass());
+    const FGuid Id = Movie->AddSpawnable(TEXT("Child mesh only"), *Template);
+    auto* Spawn = Movie->AddTrack<UMovieSceneSpawnTrack>(Id);
+    auto* Section = CastChecked<UMovieSceneBoolSection>(Spawn->CreateNewSection());
+    Section->SetRange(TRange<FFrameNumber>::All());
+    Section->GetChannel().AddKeys({FFrameNumber(0), FFrameNumber(1000), FFrameNumber(2000)}, {true, false, true});
+    Spawn->AddSection(*Section);
+    F.Open();
+    const auto Role = FTarget::ForSequence(*F.Sequencer, MovieSceneSequenceID::Root, Id);
+    const auto Extensions = GEngine->ViewExtensions->GatherActiveExtensions(FSceneViewExtensionContext(F.World->Scene));
+    F.Package->SetDirtyFlag(false);
+    if (!TestTrue(TEXT("select the spawned parent whose mesh belongs to a child actor"),
+        F.Targets.Set(*F.Primary, F.Sequencer.Get(), Role, F.Error) && F.Begin()))
+    {
+        AddError(F.Error);
+        return false;
+    }
+    for (int32 Frame : {0, 1, 2})
+    {
+        AActor* Parent = nullptr;
+        if (!TestTrue(TEXT("retain the character across the spawn gap"),
+            F.Follow(Frame) && Role.Resolve(F.Sequencer.Get(), *F.World, Parent)))
+        {
+            AddError(F.Error);
+            return false;
+        }
+        const auto Hidden = F.Exclusions(Extensions);
+        if (Frame == 1)
+        {
+            TestTrue(TEXT("no instance or hidden mesh at the gap"), !Parent && Hidden.IsEmpty());
+            continue;
+        }
+        const auto* Child = Parent ? Parent->FindComponentByClass<UChildActorComponent>() : nullptr;
+        const auto* Mesh = Child ? Cast<ASkeletalMeshActor>(Child->GetChildActor()) : nullptr;
+        TestTrue(TEXT("only the child provides the excluded mesh"),
+            Mesh && !Parent->FindComponentByClass<USkeletalMeshComponent>()
+            && Hidden.Contains(Mesh->GetSkeletalMeshComponent()->GetPrimitiveSceneId()));
+    }
+    F.Preview.End();
+    TestTrue(TEXT("release restores the child without editing the sequence"),
+        F.Exclusions(Extensions).IsEmpty() && !F.Package->IsDirty());
     return true;
 }
 
