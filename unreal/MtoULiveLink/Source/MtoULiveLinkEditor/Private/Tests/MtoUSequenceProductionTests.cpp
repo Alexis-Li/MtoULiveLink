@@ -1189,12 +1189,19 @@ private:
             [this, Action, Target, Name]() { return SendOnce(Action, Target, Name); });
     }
 
-    void AddMayaTime(double Frame)
+    void AddMayaTime(double Frame, bool bRecordDisplay = false)
     {
-        Add(FString::Printf(TEXT("Maya drag to %.4f"), Frame), 90.0, [this, Frame, Id = -1]() mutable
+        Add(FString::Printf(TEXT("Maya drag to %.4f"), Frame), 90.0, [this, Frame, bRecordDisplay, Id = -1]() mutable
         {
             if (Id < 0)
             {
+                if (bRecordDisplay)
+                {
+                    const auto Source = MtoUGetActiveSource().Pin();
+                    const auto* Previous = Source ? Source->GetLastDisplayedSampleForTest(TEXT("character")) : nullptr;
+                    GenerationBeforeDrag = Previous ? Previous->Group.Generation : 0;
+                    EngineFrameBeforeDrag = GFrameCounter;
+                }
                 auto Fields = MakeShared<FJsonObject>();
                 Fields->SetNumberField(TEXT("frame"), Frame);
                 Fields->SetBoolField(TEXT("preserve_undo"), true);
@@ -2015,6 +2022,7 @@ private:
         const TSharedPtr<FJsonObject> Joints = Row->GetObjectField(TEXT("joints"));
         TMap<FName, FOracleRotation>& Rotations =
             (bSecondary ? SecondaryOracleRotations : OracleRotations).FindOrAdd(FrameIndex);
+        Rotations.Reset();
         const TSet<FName>& Required = RequiredOf(bSecondary);
         for (const TPair<FString, TSharedPtr<FJsonValue>>& Joint : Joints->Values)
         {
@@ -2116,23 +2124,23 @@ private:
     }
 
     /** The assertions of one object's oracle. */
-    void CheckObjectOracle(int32 FrameIndex, bool bSecondary, const FObjectOracle& Result)
+    void CheckObjectOracle(int32 FrameIndex, double Frame, bool bSecondary, const FObjectOracle& Result)
     {
         const FString Who = bSecondary ? TEXT("second object") : TEXT("character");
         Log(FString::Printf(TEXT("oracle frame %.1f %s: %d bones, max world %.4f cm"),
-            OracleFrames[FrameIndex], *Who, Result.Compared, Result.MaxWorld));
+            Frame, *Who, Result.Compared, Result.MaxWorld));
         Test->TestTrue(*FString::Printf(TEXT("oracle compares the %s's bones"), *Who), Result.Compared >= 3);
         if (Result.MissingAxes > 0)
         {
             Test->AddError(FString::Printf(TEXT("oracle frame %.1f: the Maya driver's snapshot has no world axes for %d bones of the %s; the fixture's maya.driver predates the bone-rotation oracle, so bone rotations are not compared"),
-                OracleFrames[FrameIndex], Result.MissingAxes, *Who));
+                Frame, Result.MissingAxes, *Who));
         }
         else if (FrameIndex > 0)
         {
             const double Tolerance = Fixture->HasField(TEXT("rotation_tolerance_deg"))
                 ? Fixture->GetNumberField(TEXT("rotation_tolerance_deg")) : 0.5;
-            Log(FString::Printf(TEXT("oracle frame %.1f, %s: %d bone rotations since frame %.1f, max error %.4f deg; Maya's pose differs from every earlier oracle frame's by at least %.2f deg"),
-                OracleFrames[FrameIndex], *Who, Result.ComparedRotations, OracleFrames[0], Result.MaxRotation,
+            Log(FString::Printf(TEXT("oracle frame %.1f, %s: %d bone rotations since the first sample, max error %.4f deg; Maya's pose differs from every earlier oracle frame's by at least %.2f deg"),
+                Frame, *Who, Result.ComparedRotations, Result.MaxRotation,
                 Result.MinMayaChange));
             Test->TestTrue(*FString::Printf(TEXT("oracle compares the %s's bone rotations"), *Who),
                 Result.ComparedRotations >= 3);
@@ -2140,7 +2148,7 @@ private:
                 Result.MinMayaChange > 10.0 * Tolerance))
             {
                 Log(FString::Printf(TEXT("oracle frame %.1f cannot be told from an earlier oracle frame for the %s: their Maya times lie a whole number of key periods (2 * maya.key_step) apart or symmetrically about a key, or the scene's own animation holds still there. Change maya.key_step or oracle_frames in the fixture."),
-                    OracleFrames[FrameIndex], *Who));
+                    Frame, *Who));
             }
             Test->TestTrue(*FString::Printf(TEXT("the %s's displays show Maya's bone rotations of the oracle frame"), *Who),
                 Result.MaxRotation < Tolerance);
@@ -2153,7 +2161,7 @@ private:
         if (bKeyed || MayaObject->HasField(TEXT("morph_namespace")))
         {
             Log(FString::Printf(TEXT("oracle frame %.1f, %s: %d morphs, max Maya weight %.3f, max delta %.5f"),
-                OracleFrames[FrameIndex], *Who, Result.ComparedMorphs, Result.MaxExpectedMorph, Result.MaxMorph));
+                Frame, *Who, Result.ComparedMorphs, Result.MaxExpectedMorph, Result.MaxMorph));
             if (bKeyed)
             {
                 Test->TestTrue(TEXT("every keyed Morph is shown by a display"), Result.ComparedMorphs >= KeyedMorphs->Num());
@@ -2229,39 +2237,152 @@ private:
         }
         Add(Label + TEXT(" inspect actual bones and Morphs"), 45.0, [this, Index, Frame, bArms]()
         {
-            const auto Snapshot = MayaResult->GetObjectField(TEXT("snapshot"));
-            if (!AtFrame(Frame) || !FMath::IsNearlyEqual(Snapshot->GetNumberField(TEXT("time")), Frame, 0.0001))
+            if (!AtFrame(Frame))
             {
                 return Fail(TEXT("The stopped Maya pose no longer matches the Unreal frame."));
             }
-            auto Record = MakeShared<FJsonObject>();
-            for (bool bSecondary : {false, true})
-            {
-                if (bSecondary && !HasSecondary())
-                {
-                    continue;
-                }
-                const auto Row = SnapshotRow(Snapshot, bSecondary);
-                if (!Row)
-                {
-                    return Fail(TEXT("An active character is missing from the Maya snapshot."));
-                }
-                auto Object = MakeShared<FJsonObject>();
-                const auto Check = CompareObjectOracle(Index, bSecondary, Row, Object);
-                CheckObjectOracle(Index, bSecondary, Check);
-                Record->SetObjectField(bSecondary ? SecondaryObjectId : TEXT("character"), Object);
-                if (bSecondary && bArms)
-                {
-                    Test->TestEqual(TEXT("the applied arms Binding requires exactly the arm bones"),
-                        RequiredOf(true).Num(), ArmsRequired.Num());
-                    Test->TestTrue(TEXT("the arm display shows animated Morphs"), Check.ComparedMorphs > 0);
-                }
-            }
-            Record->SetObjectField(TEXT("maya_snapshot"), Snapshot);
             const FString File = bArms ? TEXT("oracle-arms.json") : FString::Printf(TEXT("oracle-%d.json"), Index);
-            WriteJsonFile(FPaths::Combine(EvidenceDir, File), Record);
-            return true;
+            return InspectOracle(Index, Frame, File, bArms, MakeShared<FJsonObject>());
         });
+    }
+
+    bool InspectOracle(int32 Index, double Frame, const FString& File, bool bArms, const TSharedRef<FJsonObject>& Record)
+    {
+        const auto Snapshot = MayaResult->GetObjectField(TEXT("snapshot"));
+        if (!FMath::IsNearlyEqual(Snapshot->GetNumberField(TEXT("time")), Frame, 0.0001))
+        {
+            return Fail(TEXT("The Maya snapshot is for a different frame."));
+        }
+        for (bool bSecondary : {false, true})
+        {
+            if (bSecondary && !HasSecondary())
+            {
+                continue;
+            }
+            const auto Row = SnapshotRow(Snapshot, bSecondary);
+            if (!Row)
+            {
+                return Fail(TEXT("An active character is missing from the Maya snapshot."));
+            }
+            auto Object = MakeShared<FJsonObject>();
+            const auto Check = CompareObjectOracle(Index, bSecondary, Row, Object);
+            CheckObjectOracle(Index, Frame, bSecondary, Check);
+            Record->SetObjectField(bSecondary ? SecondaryObjectId : TEXT("character"), Object);
+            if (bSecondary && (bArms || (ArmsMesh.IsValid() && SecondaryBinding->SkeletalMesh == ArmsMesh.Get())))
+            {
+                CheckArmsDisplay(Frame, Object);
+                Test->TestTrue(TEXT("the arm display shows animated Morphs"), Check.ComparedMorphs > 0);
+            }
+        }
+        Record->SetObjectField(TEXT("maya_snapshot"), Snapshot);
+        WriteJsonFile(FPaths::Combine(EvidenceDir, File), Record);
+        return true;
+    }
+
+    bool MayaReadyOn(int32 Session) const
+    {
+        const TArray<TSharedPtr<FJsonValue>>* Connections = nullptr;
+        if (!MayaResult->TryGetArrayField(TEXT("connections"), Connections) || Connections->IsEmpty())
+        {
+            return false;
+        }
+        const auto Current = Connections->Last()->AsObject();
+        int32 Id = 0;
+        return Session > 0 && Current->TryGetNumberField(TEXT("session_id"), Id) && Id == Session
+            && Current->GetBoolField(TEXT("ready")) && !Current->GetBoolField(TEXT("reconnecting"));
+    }
+
+    static bool ShowsComposition(const AMtoULiveLinkActor& Owner, const UMtoULiveLinkBinding& Target)
+    {
+        const auto Displays = [](const USkeletalMeshComponent* Component, const USkeletalMesh* Mesh)
+        {
+            return Component && Mesh && Component->GetSkeletalMeshAsset() == Mesh && Component->IsRegistered()
+                && Component->IsVisible() && MtoUEditorPoseTest::UsesMayaPose(*Component);
+        };
+        if (Owner.GetBinding() != &Target || !Displays(Owner.GetSkeletalMeshComponent(), Target.SkeletalMesh))
+        {
+            return false;
+        }
+        TArray<USkeletalMesh*> Parts;
+        for (const auto& Part : Target.AdditionalParts)
+        {
+            if (Part.bEnabled && Part.SkeletalMesh)
+            {
+                Parts.Add(Part.SkeletalMesh);
+            }
+        }
+        for (const auto& Component : Owner.GetCharacterPartComponents())
+        {
+            USkeletalMesh* Mesh = Component ? Component->GetSkeletalMeshAsset() : nullptr;
+            if (!Displays(Component.Get(), Mesh) || !Parts.RemoveSingle(Mesh))
+            {
+                return false;
+            }
+        }
+        return Parts.IsEmpty();
+    }
+
+    /** Ordinary realtime deduplicates poses. Leave the starting pose, then return
+     * to it, requiring a new complete display for each of the two drags. */
+    void AddRealtimeOracles(const FString& Stage, bool bHoldRoot = false)
+    {
+        for (int32 Index : {1, 0})
+        {
+            const double Frame = OracleFrames[Index];
+            AddMayaTime(Frame, true);
+            AddButton(TEXT("snapshot"));
+            Add(Stage + FString::Printf(TEXT(": ordinary realtime at %.4f"), Frame), 60.0,
+                [this, Stage, Index, Frame, bHoldRoot]()
+            {
+                const auto Seq = SequencerWeak.Pin();
+                if (bHoldRoot && (!Seq || Seq->GetGlobalTime().Time != PausedRoot
+                    || Seq->GetPlaybackStatus() == EMovieScenePlayerStatus::Playing))
+                {
+                    return Fail(Stage + TEXT(": Maya moved the paused Unreal playhead."));
+                }
+                const auto Source = MtoUGetActiveSource().Pin();
+                const auto* Display = Source ? Source->GetLastDisplayedSampleForTest(TEXT("character")) : nullptr;
+                const auto View = MtoUGetPanelSessionView();
+                if (!SetConnected() || !View.bConnected || View.PrimarySessionId != uint64(EntrySession)
+                    || !MayaReadyOn(EntrySession) || !MayaFollowing(false) || !Released()
+                    || View.TimeControl.Authority != EMtoUTimeAuthority::Maya)
+                {
+                    return Fail(Stage + TEXT(": the expected ordinary realtime session did not persist."));
+                }
+                if (!Display || Display->Group.Session != View.PrimarySessionId
+                    || Display->Group.Generation <= GenerationBeforeDrag || Display->EngineFrame < EngineFrameBeforeDrag
+                    || !FMath::IsNearlyEqual(Display->Group.SampleTime, Frame, 0.0001))
+                {
+                    return false;
+                }
+                if (Display->Group.Rows.Num() != (HasSecondary() ? 2 : 1)
+                    || Source->FindNegotiatedActorOnGameThread(TEXT("character")) != Actor.Get()
+                    || !ShowsComposition(*Actor, *Binding)
+                    || (HasSecondary() && (Display != Source->GetLastDisplayedSampleForTest(SecondaryObjectId)
+                        || Source->FindNegotiatedActorOnGameThread(SecondaryObjectId) != SecondaryActor.Get()
+                        || !ShowsComposition(*SecondaryActor, *SecondaryBinding))))
+                {
+                    return Fail(Stage + TEXT(": the new group did not reach the configured displays together."));
+                }
+                auto Record = MakeShared<FJsonObject>();
+                Record->SetStringField(TEXT("stage"), Stage);
+                Record->SetNumberField(TEXT("session"), Display->Group.Session);
+                Record->SetNumberField(TEXT("epoch"), Display->Group.Epoch);
+                Record->SetNumberField(TEXT("prior_generation"), GenerationBeforeDrag);
+                Record->SetNumberField(TEXT("generation"), Display->Group.Generation);
+                Record->SetNumberField(TEXT("engine_frame"), Display->EngineFrame);
+                Record->SetNumberField(TEXT("objects"), Display->Group.Rows.Num());
+                Record->SetNumberField(TEXT("maya_frame"), Display->Group.SampleTime);
+                if (bHoldRoot)
+                {
+                    Record->SetNumberField(TEXT("root_frame"), Seq->GetGlobalTime().ConvertTo(Seq->GetRootDisplayRate()).AsDecimal());
+                }
+                const FString File = FString::Printf(TEXT("oracle-realtime-%02d.json"), RealtimeOracleIndex++);
+                Log(FString::Printf(TEXT("%s: session %d generation %llu -> %llu, %s"),
+                    *Stage, EntrySession, GenerationBeforeDrag, Display->Group.Generation, *File));
+                return InspectOracle(1 - Index, Frame, File, false, Record);
+            });
+        }
     }
 
     /** Refusals of an invalid set, each leaving the connected set as it was. */
@@ -2415,10 +2536,11 @@ private:
             {
                 const auto View = MtoUGetPanelSessionView();
                 if (!SetConnected() || !View.bConnected || int32(View.PrimarySessionId) == SwapSession
-                    || !Released() || !MayaFollowing(false))
+                    || !MayaReadyOn(int32(View.PrimarySessionId)) || !Released() || !MayaFollowing(false))
                 {
                     return false;
                 }
+                EntrySession = int32(View.PrimarySessionId);
                 Test->TestEqual(*(Label + TEXT(": the new set has both objects")), NegotiatedObjects(), 2);
                 Test->TestEqual(*(Label + TEXT(": exactly one automatic Maya attempt")), MayaAttempts(), SwapAttempts + 1);
                 if (bCheckRestore)
@@ -2433,6 +2555,7 @@ private:
                     *Label, SwapSession, int32(View.PrimarySessionId), SwapAttempts, MayaAttempts()));
                 return true;
             });
+            AddRealtimeOracles(Label);
         }
     }
 
@@ -2443,8 +2566,12 @@ private:
         UMtoULiveLinkBinding* Target = bSecondary ? SecondaryBinding.Get() : Binding.Get();
         if (RefusalPhase == 0)
         {
-            SwapAttempts = MayaAttempts();
             SwapSession = int32(MtoUGetPanelSessionView().PrimarySessionId);
+            if (!SetConnected() || !MayaReadyOn(SwapSession))
+            {
+                return false;
+            }
+            SwapAttempts = MayaAttempts();
             if (bApply)
             {
                 SavedMesh = Target->SkeletalMesh;
@@ -2504,6 +2631,8 @@ private:
         const FString What = bArms ? TEXT("[arms] full body replaced by arms") : TEXT("[arms] arms replaced by the full body");
         if (bArms)
         {
+            AddMayaTime(OracleFrames[0]);
+            AddButton(TEXT("snapshot"));
             Add(TEXT("[arms] build the synthetic arms target"), 300.0, [this]() { return BuildArmsTarget(); });
         }
         Add(What + TEXT(": retire the old set and automatically negotiate the replacement"), 120.0,
@@ -2518,7 +2647,7 @@ private:
                     bAbort = true;
                     return true;
                 }
-                if (!SetConnected() || int32(View.PrimarySessionId) == 0 || NegotiatedObjects() != 2)
+                if (!SetConnected() || !MayaReadyOn(int32(View.PrimarySessionId)) || NegotiatedObjects() != 2)
                 {
                     return false;
                 }
@@ -2529,30 +2658,15 @@ private:
                 RefusalPhase = 1;
                 return false;
             }
-            if (!SetConnected() || int32(View.PrimarySessionId) == 0 || int32(View.PrimarySessionId) == SwapSession
-                || !Released() || !MayaFollowing(false))
+            if (!SetConnected() || !View.bConnected || int32(View.PrimarySessionId) == SwapSession
+                || !MayaReadyOn(int32(View.PrimarySessionId)) || !Released() || !MayaFollowing(false))
             {
                 return false;
             }
-
-            const TArray<TSharedPtr<FJsonValue>>* Connections = nullptr;
-            if (!MayaResult->TryGetArrayField(TEXT("connections"), Connections) || Connections->IsEmpty())
-            {
-                return false;
-            }
-            const TSharedPtr<FJsonObject>& Current = Connections->Last()->AsObject();
-            int32 CurrentSession = 0;
-            bool bReady = false;
-            if (!Current->TryGetNumberField(TEXT("session_id"), CurrentSession)
-                || CurrentSession != int32(View.PrimarySessionId)
-                || !Current->TryGetBoolField(TEXT("ready"), bReady) || !bReady)
-            {
-                return false;
-            }
-
+            EntrySession = int32(View.PrimarySessionId);
             bool bSawOldSession = false;
             bool bSawOldStop = false;
-            for (const TSharedPtr<FJsonValue>& Entry : *Connections)
+            for (const TSharedPtr<FJsonValue>& Entry : MayaResult->GetArrayField(TEXT("connections")))
             {
                 const TSharedPtr<FJsonObject>& Observation = Entry->AsObject();
                 int32 SessionId = 0;
@@ -2577,20 +2691,64 @@ private:
                 Actor->GetBinding() == Binding.Get() && SecondaryActor->GetBinding() == SecondaryBinding.Get()
                 && MtoUGetPairedObject(*Actor) == Fixture->GetStringField(TEXT("object_id"))
                 && MtoUGetPairedObject(*SecondaryActor) == SecondaryObjectId && MayaPairingKept());
+            Test->TestTrue(*(What + TEXT(": the intended target and its complete bone requirements are installed")),
+                SecondaryBinding->SkeletalMesh == (bArms ? ArmsMesh.Get() : FullBodyMesh.Get())
+                && RequiredBones(SecondaryBinding.Get()) == (bArms ? ArmsRequired : FullRequired));
             Log(FString::Printf(TEXT("%s: session %d -> %d, automatic attempts %d -> %d"),
                 *What, SwapSession, int32(View.PrimarySessionId), SwapAttempts, MayaAttempts()));
             RefusalPhase = 0;
             return true;
         });
-        Add(What + TEXT(": required bones"), 30.0, [this, bArms, What]()
+        AddRealtimeOracles(What);
+    }
+
+    void CheckArmsDisplay(double Frame, const TSharedRef<FJsonObject>& Record)
+    {
+        const auto Source = MtoUGetActiveSource().Pin();
+        const auto* Applied = Source ? Source->GetLastDisplayedSampleForTest(SecondaryObjectId) : nullptr;
+        USkeletalMeshComponent* Display = SecondaryActor->GetSkeletalMeshComponent();
+        const FSkeletalMeshRenderData* Render = Display ? Display->GetSkeletalMeshRenderData() : nullptr;
+        if (!Test->TestTrue(TEXT("[arms] the current two-object group reached the second object's arm mesh"),
+            Applied && Applied->Group.Session == uint64(EntrySession) && Applied->Group.Rows.Num() == 2
+            && Applied == Source->GetLastDisplayedSampleForTest(TEXT("character"))
+            && FMath::IsNearlyEqual(Applied->Group.SampleTime, Frame, 0.0001)
+            && Source->FindNegotiatedActorOnGameThread(SecondaryObjectId) == SecondaryActor.Get()
+            && Display && Display->GetSkeletalMeshAsset() == ArmsMesh.Get()
+            && Display->IsRegistered() && Display->IsVisible() && MtoUEditorPoseTest::UsesMayaPose(*Display)
+            && Render && Render->LODRenderData.IsValidIndex(Display->GetPredictedLODLevel())))
         {
-            const TArray<FName> Required = RequiredBones(SecondaryBinding.Get());
-            Log(FString::Printf(TEXT("%s: the second object now requires %d bones (full body %d, arms %d)"),
-                *What, Required.Num(), FullRequired.Num(), ArmsRequired.Num()));
-            Test->TestTrue(*(What + TEXT(": the set negotiates the new target's required bones")),
-                Required == (bArms ? ArmsRequired : FullRequired));
-            return true;
-        });
+            return;
+        }
+        const FReferenceSkeleton& Skeleton = ArmsMesh->GetRefSkeleton();
+        const int32 Lod = Display->GetPredictedLODLevel();
+        TSet<FName> Used;
+        for (const FBoneIndexType Bone : Render->LODRenderData[Lod].ActiveBoneIndices)
+        {
+            for (int32 Index = Bone; Index != INDEX_NONE; Index = Skeleton.GetParentIndex(Index))
+            {
+                Used.Add(Skeleton.GetBoneName(Index));
+            }
+        }
+        Test->TestTrue(TEXT("[arms] the visible LOD uses the arm bones and their ancestors"),
+            Used.Num() == ArmsRequired.Num() && Used.Includes(TSet<FName>(ArmsRequired)));
+        Record->SetNumberField(TEXT("active_bones"), Used.Num());
+        Record->SetNumberField(TEXT("lod"), Lod);
+        Record->SetNumberField(TEXT("generation"), Applied->Group.Generation);
+
+        // The mesh retains the full skeleton. UE can evaluate extra bones for
+        // sockets etc., but their locals must not take the full body's motion.
+        const auto Locals = Display->GetBoneSpaceTransformsView();
+        auto Unstreamed = MakeShared<FJsonObject>();
+        for (const auto& Value : Fixture->GetObjectField(TEXT("arms"))->GetArrayField(TEXT("unstreamed")))
+        {
+            const FName Name(*Value->AsString());
+            const int32 Index = Display->GetBoneIndex(Name);
+            const bool bAtRest = !Used.Contains(Name) && FullRequired.Contains(Name) && Locals.IsValidIndex(Index)
+                && Locals[Index].Equals(Skeleton.GetRefBonePose()[Index], UE_KINDA_SMALL_NUMBER);
+            Test->TestTrue(*FString::Printf(TEXT("[arms] %s stays at its reference local pose"), *Name.ToString()), bAtRest);
+            Unstreamed->SetBoolField(Name.ToString(), bAtRest);
+        }
+        Record->SetObjectField(TEXT("unstreamed"), Unstreamed);
     }
 
     static TArray<FName> RequiredBones(const UMtoULiveLinkBinding* Target)
@@ -2619,16 +2777,15 @@ private:
         }
         // The Morphs Maya animates on this object at the first oracle frame.
         TArray<FName> MorphNames;
-        if (const TSharedPtr<FJsonObject> Record = ReadJsonFile(FPaths::Combine(EvidenceDir, TEXT("oracle-0.json"))))
+        const auto Snapshot = MayaResult->GetObjectField(TEXT("snapshot"));
+        const auto Row = SnapshotRow(Snapshot, true);
+        const TSharedPtr<FJsonObject>* Morphs = nullptr;
+        if (Row && FMath::IsNearlyEqual(Snapshot->GetNumberField(TEXT("time")), OracleFrames[0], 0.0001)
+            && Row->TryGetObjectField(TEXT("morphs"), Morphs))
         {
-            const TSharedPtr<FJsonObject> Row = SnapshotRow(Record->GetObjectField(TEXT("maya_snapshot")), true);
-            const TSharedPtr<FJsonObject>* Morphs = nullptr;
-            if (Row.IsValid() && Row->TryGetObjectField(TEXT("morphs"), Morphs))
+            for (const auto& Morph : (*Morphs)->Values)
             {
-                for (const TPair<FString, TSharedPtr<FJsonValue>>& Morph : (*Morphs)->Values)
-                {
-                    MorphNames.Add(FName(*Morph.Key));
-                }
+                MorphNames.Add(FName(*Morph.Key));
             }
         }
         if (!Test->TestTrue(TEXT("[arms] the first oracle frame names the second object's Maya Morphs"), MorphNames.Num() > 0))
@@ -2910,6 +3067,12 @@ private:
 
     void AddCache()
     {
+        AddMayaTime(OracleFrames[0]);
+        Add(TEXT("record the session before caching"), 30.0, [this]()
+        {
+            EntrySession = int32(MtoUGetPanelSessionView().PrimarySessionId);
+            return SetConnected() && MayaReadyOn(EntrySession);
+        });
         AddButton(TEXT("mode"), TEXT("cached"));
         Add(TEXT("enter Cached Playback from the Maya panel"), 60.0, [this, Id = -1]() mutable
         {
@@ -2947,6 +3110,7 @@ private:
             return Actor->GetCachePlaybackView().State == EMtoUCacheState::Idle && MayaFollowing(false)
                 && MayaControlEnabled(TEXT("sequence_start"));
         });
+        AddRealtimeOracles(TEXT("cache cleared"));
     }
 
     void AddInterrupt(bool bPlay)
@@ -2975,10 +3139,13 @@ private:
         AddReturnedToRealtime();
         Add(TEXT("Maya and Unreal identify who interrupted the preview"), 60.0, [this]()
         {
-            if (const auto Seq = SequencerWeak.Pin())
+            const auto Seq = SequencerWeak.Pin();
+            if (!Seq)
             {
-                Seq->Pause();
+                return Fail(TEXT("The interrupted sequence is no longer open."));
             }
+            Seq->Pause();
+            PausedRoot = Seq->GetGlobalTime().Time;
             Test->TestEqual(TEXT("Maya shows the interruption"), MayaStatus()->GetStringField(TEXT("code")),
                 FString(TEXT("SEQUENCE_USER_CONTROL")));
             Test->TestEqual(TEXT("Unreal shows the interruption"), MtoUGetTimeControlView().ErrorCode,
@@ -2986,6 +3153,7 @@ private:
             return true;
         });
         AddSceneCheck(false);
+        AddRealtimeOracles(bPlay ? TEXT("Unreal playback") : TEXT("Unreal scrub"), true);
     }
 
     void AddCensus(bool bConnected)
@@ -3196,14 +3364,23 @@ private:
             Record->SetNumberField(TEXT("new_session_id"), int32(Panel.PrimarySessionId));
             Record->SetStringField(TEXT("mode"), MayaPanelMode());
             Evidence->SetObjectField(TEXT("character_space_switch"), Record);
+            EntrySession = int32(Panel.PrimarySessionId);
             CheckPackages();
             return RenderDetails(TEXT("sequence-character-space-after"));
         });
         AddSceneCheck(false);
+        AddRealtimeOracles(TEXT("Level World selected"));
     }
 
     bool AddScenario(const FString& Name)
     {
+        if ((Name == TEXT("conflict") || Name == TEXT("time_control") || Name == TEXT("composition_swaps")
+             || Name == TEXT("composition_reconnect") || Name == TEXT("arms") || bSpaceSwitch)
+            && (OracleFrames.Num() < 2 || FMath::IsNearlyEqual(OracleFrames[0], OracleFrames[1], 0.0001)))
+        {
+            Test->AddError(Name + TEXT(" requires two distinct animated poses at the first two oracle_frames."));
+            return false;
+        }
         AddButton(TEXT("stage"), {}, Name);
         if (Name == TEXT("sequence") || Name == TEXT("pose_reference_sequence"))
         {
@@ -3327,8 +3504,24 @@ private:
                 Test->AddError(Name + TEXT(" needs a nonempty composition_swaps array."));
                 return false;
             }
-            if (Name == TEXT("composition_swaps"))
+            const bool bDuringFollow = Name == TEXT("composition_reconnect");
+            for (int32 Index = 0; Index < (bDuringFollow ? 1 : Swaps->Num()); ++Index)
             {
+                const auto& Value = (*Swaps)[Index];
+                const auto Swap = Value->Type == EJson::Object ? Value->AsObject() : nullptr;
+                FString ObjectId;
+                if (!Swap || !Swap->TryGetStringField(TEXT("object"), ObjectId)
+                    || (ObjectId != TEXT("character") && ObjectId != SecondaryObjectId)
+                    || (!Swap->HasTypedField<EJson::String>(TEXT("skeletal_mesh"))
+                        && !Swap->HasTypedField<EJson::Array>(TEXT("parts"))))
+                {
+                    Test->AddError(FString::Printf(TEXT("composition_swaps[%d] needs a valid object and skeletal_mesh or parts."), Index));
+                    return false;
+                }
+            }
+            if (!bDuringFollow)
+            {
+                AddMayaTime(OracleFrames[0]);
                 for (const auto& Swap : *Swaps)
                 {
                     AddCompositionSwap(Swap->AsObject(), false);
@@ -3353,6 +3546,15 @@ private:
         }
         else if (Name == TEXT("arms") && HasSecondary())
         {
+            const TSharedPtr<FJsonObject>* Arms = nullptr;
+            const TArray<TSharedPtr<FJsonValue>>* Bones = nullptr;
+            if (!Fixture->TryGetObjectField(TEXT("arms"), Arms)
+                || !(*Arms)->TryGetArrayField(TEXT("chains"), Bones) || Bones->IsEmpty()
+                || !(*Arms)->TryGetArrayField(TEXT("unstreamed"), Bones) || Bones->IsEmpty())
+            {
+                Test->AddError(TEXT("The arms scenario requires nonempty arms.chains and arms.unstreamed."));
+                return false;
+            }
             AddArmsReplacement(true);
             AddStart(false);
             AddOracle(0, true);
@@ -3489,6 +3691,9 @@ private:
     FString LastSecondaryStatus;
     int32 OnceId = -1, RefusalPhase = 0, DialogsBefore = 0;
     int32 SnapshotId = -1, QuitId = -1, EntrySession = 0;
+    int32 RealtimeOracleIndex = 0;
+    uint64 GenerationBeforeDrag = 0, EngineFrameBeforeDrag = 0;
+    FFrameTime PausedRoot;
     double RefusalStarted = 0.0;
     FString MayaCameraBefore;
     TStrongObjectPtr<ULevelSequence> Root, Shot, Other;
