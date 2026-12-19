@@ -153,6 +153,7 @@ object reaches the edge. Use `-RenderOffscreen` in place of `-NullRHI` and open
 sequence camera. The right uses the imported Maya master camera. The
 thumbnails focus on the selected geometry with simplified shading. Inspect
 picture placement and silhouettes within the frame. Keep this evidence local.
+
 ### ProductionSequence
 
 `MtoUOptIn.Editor.Sequence.ProductionSequence` uses a real Maya 2024 window
@@ -188,19 +189,24 @@ camera edits and for the standalone measurements below.
   Set `camera_frames` to include the frames before and after cuts and a return
   jump. Set `minimum_cameras` to the distinct cameras expected, at least two
   for the nested multi-camera case. Compare the locked cut to Maya's imported
-  master within two output pixels. `-MtoUSequencePictures` also saves viewport
-  images. Inspect the native and replacement views on the same production
-  assets. `camera_edit` additionally changes a camera key in memory on the
+  master using independent checkpoints and any in-frame oracle joints.
+  Require both the two-pixel limit and `screen_tolerance_ndc`. With
+  `-MtoUSequencePictures` inspect `native_`, `framing_` and `restored_`
+  images at the same frames. `camera_edit` changes a camera key in memory on the
   disposable copy, requests an in-place update, restores the key and updates
   again. Never save the map or sequence.
 - `playback` runs Maya playback for `play_seconds`. `conflict` exercises both
   Unreal scrubbing and playback, verifies the reason on both sides and starts
   again. The single-character `time_control` scenario uploads the inclusive
   `time_control.cache_range`, checks the refusal to follow during cache use,
-  clears it and follows again.
+  clears it and follows again. For these two cases, the arms case, coordinate
+  changes and automatic reconnection, supply distinct moving poses at the
+  first two `oracle_frames`. Confirm that ordinary preview displays new poses
+  without moving a paused Unreal playhead.
 - `disconnect`, `close_sequencer`, `switch_sequence`, `destroy_target` and
   `close_world` exercise release. Supply `switch_sequence` with another
-  original sequence. `lifecycle` checks callbacks, script jobs, threads,
+  original sequence. Open it directly while following, check the new root on
+  both hosts, then resume on the first root. `lifecycle` checks callbacks, script jobs, threads,
   sockets, nodes and windows across `lifecycle.cycles` connections plus
   closing the panel and changing Maya scenes during follow. Add
   `lifecycle_check` after the Unreal exits to repeat the census. Keep
@@ -210,10 +216,15 @@ For the ordinary editor check use a fresh fixture with `playback` and
 `disconnect`. Run in a dedicated process with Maya in front, the visible
 Unreal level viewport behind it and background throttling enabled. The
 explicit command runs the same steps on ordinary editor frames and exits.
+Use a separate run with `editor_exit` as the sole scenario to request a normal
+editor shutdown while the cut is locked and the selected original is excluded.
+Verify `following_at_quit` and `released_on_exit`, the editor's exit code
+and the same assets after reopening the project.
 
 ```powershell
 & '<UE5.7>/Engine/Binaries/Win64/UnrealEditor.exe' '<Project.uproject>' '<Level>' `
   -windowed -nop4 -nosplash -NoSaveConfig -NoAutoSave -MtoUSequenceOrdinary `
+  '-ini:EditorSettings:[/Script/UnrealEd.EditorPerformanceSettings]:bThrottleCPUWhenNotForeground=True' `
   '-MtoUSequenceProductionFixture=<local.json>' '-MtoULiveLinkPort=<test-port>' `
   '-ExecCmds=MtoU.RunOrdinarySequence' '-AbsLog=<scratch>/ordinary.log'
 ```
@@ -222,8 +233,9 @@ Check `progress.log`, `maya-result.json`, `ue-run.json` and the editor log.
 Verify that the volume of displayed samples is nonzero, Maya and root frames
 match, the correct cut is locked, only selected originals are excluded, and
 scene state, package dirty flags and camera locks recover. The ordinary run
-requires `unattended` and `automation` both false and multiple distinct
-background playback frames. Report any original content errors separately.
+requires `unattended` and `automation` both false, `background_throttling` true
+and multiple distinct playback frames with the Maya process in front
+(`maya_foreground`) while Unreal lacks focus. Report content errors separately.
 
 The smaller `MtoUOptIn.Source.MayaSequenceHost` test requires
 `-MtoUMayapy=<Maya2024>/bin/mayapy.exe`,
@@ -515,11 +527,12 @@ replacement/failure (no extra connect attempts until explicit Connect).
   `"new_joint"` as `maya.secondary_root` to create a disposable skinned root).
   The test also clears `part_name`'s mesh in an unsaved transaction and
   verifies `INVALID_BINDING` on both hosts before undoing.
-- **ProductionSequence**: add `composition_reconnect` to `scenarios` in a
-  two-object fixture to apply `composition_swaps[0]` during Sequence follow (leaving
-  and revisiting the Connection page), verifying view release, unchanged Maya state and
-  new realtime negotiation; `destroy_target` and `close_world` cover subject
-  exits during Sequence follow.
+- **ProductionSequence**: supply a non-empty `composition_swaps` array in a
+  two-object fixture. Use `composition_swaps` to check each change, and
+  `composition_reconnect` to apply the first change during Sequence follow
+  while leaving and revisiting the Connection page. Verify the released view,
+  unchanged Maya interaction state and two new poses on the reconnected
+  displays. `destroy_target` and `close_world` cover subject exits.
 - **Editor exit and relaunch**: keeps the original Maya open across both Editor
   processes and verifies stop reason and unchanged Maya attempt count. Set
   `maya.scripts` in the fixture to the extracted Maya package's `scripts`

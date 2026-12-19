@@ -182,7 +182,10 @@ public:
         }
         if (Step >= Steps.Num() || bAbort)
         {
-            Finish();
+            if (!bExitWhileFollowing)
+            {
+                Finish();
+            }
             return true;
         }
         const double Now = FPlatformTime::Seconds();
@@ -258,6 +261,26 @@ public:
             StepStarted = 0.0;
         }
         return false;
+    }
+
+    bool ExitingWhileFollowing() const { return bExitWhileFollowing; }
+
+    /** OnPreExit runs after the editor has closed its worlds and removed
+     * the Sequence hooks. Do not simulate that cleanup from the test. */
+    void ReportEditorExit()
+    {
+        const bool bReleased = Released();
+        Evidence->SetBoolField(TEXT("released_on_exit"), bReleased);
+        Test->TestTrue(TEXT("editor shutdown releases the active preview"), bReleased);
+        CheckPackages();
+        SendMaya(TEXT("quit"));
+        const double Deadline = FPlatformTime::Seconds() + 30.0;
+        while (Driver.IsRunning() && FPlatformTime::Seconds() < Deadline)
+        {
+            FPlatformProcess::Sleep(0.05f);
+        }
+        Test->TestFalse(TEXT("the test Maya closed normally"), Driver.IsRunning());
+        WriteEvidence();
     }
 
 private:
@@ -469,6 +492,28 @@ private:
             return true;
         }
         Add(TEXT("open the unmodified production sequence"), 120.0, [this]() { return OpenSequence(); });
+        if (Scenarios.Num() == 1 && Scenarios[0]->AsString() == TEXT("editor_exit"))
+        {
+            if (!bOrdinary || FApp::IsUnattended() || GIsAutomationTesting)
+            {
+                Test->AddError(TEXT("editor_exit runs alone in the dedicated ordinary editor."));
+                return false;
+            }
+            AddButton(TEXT("stage"), {}, TEXT("editor_exit"));
+            AddStart(true);
+            AddSceneCheck(false);
+            Add(TEXT("quit the editor directly while following"), 15.0, [this]()
+            {
+                if (!MayaFollowing(true) || !AtFrame(OracleFrames[0]))
+                {
+                    return Fail(TEXT("The editor must still be driving the cut and excluding the original at exit."));
+                }
+                Evidence->SetBoolField(TEXT("following_at_quit"), true);
+                bExitWhileFollowing = true;
+                return true;
+            });
+            return true;
+        }
         for (const auto& Entry : Scenarios)
         {
             if (!AddScenario(Entry->AsString()))
@@ -3755,6 +3800,11 @@ private:
         }
         CloseSequence();
         CheckPackages();
+        WriteEvidence();
+    }
+
+    void WriteEvidence()
+    {
         Evidence->SetArrayField(TEXT("sequence_samples"), Samples);
         Evidence->SetArrayField(TEXT("lifecycle"), LifecycleSamples);
         Evidence->SetBoolField(TEXT("unattended"), FApp::IsUnattended());
@@ -3772,6 +3822,7 @@ private:
                  {TEXT("destroy_target"), TEXT("STREAM_INTERRUPTED")},
                  {TEXT("destroy_secondary"), TEXT("STREAM_INTERRUPTED")},
                  {TEXT("close_world"), TEXT("STREAM_INTERRUPTED")},
+                 {TEXT("editor_exit"), TEXT("STREAM_INTERRUPTED")},
                  {TEXT("set_refusals"), TEXT("SECONDARY_ROOT_OVERLAP")},
                  {TEXT("wrong_skeleton"), TEXT("SKELETON_MISMATCH")}},
                 [this](const FString& Line) { Log(Line); });
@@ -3844,6 +3895,7 @@ private:
     FRequiredBones RequiredCache[2];
     TArray<FMtoUCharacterPart> SavedParts;
     bool bAbort = false;
+    bool bExitWhileFollowing = false;
     bool bOrdinary = FParse::Param(FCommandLine::Get(), TEXT("MtoUSequenceOrdinary"));
     bool bRealtimeReference = false;
     bool bSpaceSwitch = false;
@@ -3915,7 +3967,8 @@ void RunOrdinaryProductionSequence()
     int32 Port = 0;
     if (!FParse::Param(FCommandLine::Get(), TEXT("MtoUSequenceOrdinary"))
         || !FParse::Value(FCommandLine::Get(), TEXT("MtoUSequenceProductionFixture="), Fixture)
-        || !FParse::Value(FCommandLine::Get(), TEXT("MtoULiveLinkPort="), Port) || Port <= 0
+        || !FParse::Value(FCommandLine::Get(), TEXT("MtoULiveLinkPort="), Port)
+        || Port <= 0 || Port > 65535 || Port == 54321
         || FApp::IsUnattended() || GIsAutomationTesting || !FApp::CanEverRender())
     {
         UE_LOG(LogTemp, Error, TEXT("This check requires a dedicated ordinary editor, test port and production fixture."));
@@ -3932,8 +3985,22 @@ void RunOrdinaryProductionSequence()
         {
             if (GFrameCounter >= Start && Run->Update())
             {
+                const bool bTestExit = Run->ExitingWhileFollowing();
+                if (bTestExit)
+                {
+                    FCoreDelegates::OnPreExit.AddLambda([Pending = TSharedPtr<FProductionSequenceCommand>(Run)]() mutable
+                    {
+                        Pending->ReportEditorExit();
+                        Pending.Reset();
+                    });
+                }
                 FCoreDelegates::OnEndFrame.Remove(Handle);
                 Handle.Reset();
+                if (bTestExit)
+                {
+                    GEngine->Exec(nullptr, TEXT("QUIT_EDITOR"));
+                    return;
+                }
                 FAutomationTestExecutionInfo Result;
                 FMtoUProductionSequenceTestAutomationTestInstance.GetExecutionInfo(Result);
                 for (const FAutomationExecutionEntry& Entry : Result.GetEntries())
