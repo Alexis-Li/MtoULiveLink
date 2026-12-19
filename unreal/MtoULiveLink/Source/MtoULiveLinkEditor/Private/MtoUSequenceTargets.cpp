@@ -154,18 +154,7 @@ FString FTarget::Name() const
         return LevelActor.IsValid() ? LevelActor->GetActorNameOrLabel() : FString();
     }
     UMovieScene* Movie = Sequence.IsValid() ? Sequence->GetMovieScene() : nullptr;
-    if (Movie)
-    {
-        if (const auto* Possessed = Movie->FindPossessable(Guid))
-        {
-            return Possessed->GetName();
-        }
-        if (const auto* Spawned = Movie->FindSpawnable(Guid))
-        {
-            return Spawned->GetName();
-        }
-    }
-    return {};
+    return Movie && Movie->FindBinding(Guid) ? Movie->GetObjectDisplayName(Guid).ToString() : FString();
 }
 
 bool FTarget::SameChoice(const FTarget& Other) const
@@ -378,6 +367,11 @@ bool FTargets::Resolve(ISequencer& Sequencer, UWorld& World, const FBindings& Bi
             }
         }
     }
-    return !Bindings.IsEmpty();
+    if (Bindings.IsEmpty())
+    {
+        Error = TEXT("请先连接 Maya 角色。");
+        return false;
+    }
+    return true;
 }
 }

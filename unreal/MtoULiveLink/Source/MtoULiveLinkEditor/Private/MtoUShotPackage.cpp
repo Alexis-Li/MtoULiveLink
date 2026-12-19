@@ -884,7 +884,15 @@ bool FMtoUShotPackage::Parse(const FString& Json, FMtoUShotPackageData& OutData,
     return true;
 }
 
-bool FMtoUShotPackage::Serialize(const FMtoUShotPackageData& Data, FString& OutJson, FMtoUShotPackageError& OutError)
+FString FMtoUShotPackage::ShotsDigest(const FMtoUShotPackageData& Data)
+{
+    FMtoUShotPackageError Error;
+    TShotIdMap<FString> ShotDigests;
+    return ValidateCoverage(Data, Error) ? ComputeDigests(Data, ShotDigests) : FString();
+}
+
+bool FMtoUShotPackage::Serialize(const FMtoUShotPackageData& Data, FString& OutJson, FMtoUShotPackageError& OutError,
+    FString* OutShotsDigest)
 {
     OutError = {};
     if (!ValidateCoverage(Data, OutError))
@@ -908,8 +916,15 @@ bool FMtoUShotPackage::Serialize(const FMtoUShotPackageData& Data, FString& OutJ
     OutJson.Reset();
     const TSharedRef<TJsonWriter<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>> Writer =
         TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&OutJson);
-    return FJsonSerializer::Serialize(Root, Writer)
-        || Fail(OutError, InvalidField, TEXT("could not serialize shot_package.json"));
+    if (!FJsonSerializer::Serialize(Root, Writer))
+    {
+        return Fail(OutError, InvalidField, TEXT("could not serialize shot_package.json"));
+    }
+    if (OutShotsDigest)
+    {
+        *OutShotsDigest = ToWrite.Source.ShotsDigest;
+    }
+    return true;
 }
 
 bool FMtoUShotPackage::Write(const FString& Directory, const FMtoUShotPackageData& Data,
