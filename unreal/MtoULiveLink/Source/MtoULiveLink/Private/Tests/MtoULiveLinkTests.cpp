@@ -14338,6 +14338,72 @@ bool FMtoUSequenceControlTest::RunTest(const FString&)
     return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUSequenceKeepRealtimeTest,
+    "MtoULiveLink.Sequence.KeepRealtimeOnRefusal",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUSequenceKeepRealtimeTest::RunTest(const FString&)
+{
+    FMtoUSessionEndFixture F;
+    ON_SCOPE_EXIT { F.Close(); };
+    if (!F.Open(*this)) { return false; }
+    FMtoUSessionEndMaya Maya(F);
+    constexpr double Frame = 10.5;
+    if (!Maya.Connect(*this, true) || !Maya.DisplayPose(*this, 0, Frame, 1.0)) { return false; }
+    USkeletalMeshComponent* Display = F.Actor->GetSkeletalMeshComponent();
+    const FReferenceSkeleton& Skeleton = Display->GetSkeletalMeshAsset()->GetRefSkeleton();
+    const auto RootX = [&]()
+    {
+        return Display->GetBoneTransform(Skeleton.GetBoneName(0), RTS_Component).GetLocation().X
+            - Skeleton.GetRefBonePose()[0].GetLocation().X;
+    };
+    const auto Pending = [&]() { return FMtoUSessionIsolationTestAccess::HasRealtimePacket(*F.Source); };
+    TSharedPtr<FJsonObject> Reply;
+    // The artist edits a stationary pose, then asks to follow. Maya does not
+    // resample on refusal. Neither receive order may lose that final edit.
+    F.Hooks.bAcceptBegin = false;
+    for (int32 Revision = 0; Revision < 2; ++Revision)
+    {
+        const double Delta = 2.0 + Revision;
+        const TArray<uint8> Edit = Maya.PosePacket(Frame, 0, Delta);
+        const TArray<uint8> Start = SequenceControlPacket(Maya.SessionId, Revision, true);
+        TArray<uint8> Batch = Revision == 0 ? Edit : Start;
+        Batch.Append(Revision == 0 ? Start : Edit);
+        const uint64 Order = F.Source->GetReceivedTimeControlOrder() + 1;
+        if (!TestTrue(TEXT("the pose and request both arrived before the editor update"),
+                Maya.Send(Batch) && PollUntil([&]() { return Pending() && F.Source->GetReceivedTimeControlOrder() == Order; }))
+            || !TestTrue(TEXT("the editor refuses the start and advances the request revision"),
+                Maya.ReadReply(TEXT("sequence_state"), Reply) && !Reply->GetBoolField(TEXT("enabled"))
+                && Reply->GetNumberField(TEXT("mode_revision")) == Revision + 1
+                && Reply->GetStringField(TEXT("code")) == TEXT("SEQUENCE_UNAVAILABLE"))) { return false; }
+        F.Pump();
+        TestTrue(Revision == 0 ? TEXT("the last edit before a refused start is visible")
+                               : TEXT("the last edit after a refused start is visible"),
+            FMath::IsNearlyEqual(RootX(), Delta, 0.0001));
+    }
+
+    // Cancellation can happen after a different edit left intake and was
+    // deferred by a component. No new packet arrives to trigger this retry.
+    FString Error, Code;
+    if (!TestTrue(TEXT("the editor waits for Maya"), MtoURequestSequenceFollow(true, Error, Code)
+        && Maya.ReadReply(TEXT("sequence_prompt"), Reply))) { return false; }
+    Display->bEnableAnimation = false;
+    TestTrue(TEXT("a final ordinary pose reaches intake"), Maya.Send(Maya.PosePacket(Frame, 0, 4.0)) && PollUntil(Pending));
+    F.Pump();
+    TestTrue(TEXT("the display deferred this pose"), !Pending() && !FMath::IsNearlyEqual(RootX(), 4.0, 0.0001));
+    TestTrue(TEXT("cancelling invalidates the outstanding prompt"),
+        MtoURequestSequenceFollow(false, Error, Code) && Maya.ReadReply(TEXT("sequence_state"), Reply)
+        && Reply->GetNumberField(TEXT("mode_revision")) == 3.0 && !Reply->GetBoolField(TEXT("enabled")));
+    Display->bEnableAnimation = true;
+    F.Pump();
+    TestTrue(TEXT("the pending edit is retried after cancellation without a resend"),
+        FMath::IsNearlyEqual(RootX(), 4.0, 0.0001));
+    TestTrue(TEXT("ordinary preview stays connected without any sequence evaluation"),
+        MtoUGetTimeControlView().bConnected && !MtoUGetTimeControlView().bFollowing
+        && F.Hooks.Frames.IsEmpty() && F.Hooks.EndCalls == 0);
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUSequenceCacheOrderTest,
     "MtoULiveLink.Sequence.CacheOrder",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
