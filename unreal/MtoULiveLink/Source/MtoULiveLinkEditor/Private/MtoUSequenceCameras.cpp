@@ -20,7 +20,9 @@
 #include "MovieScenePossessable.h"
 #include "MovieSceneSpawnableAnnotation.h"
 #include "MovieSceneTrack.h"
+#include "Sections/MovieScene3DConstraintSection.h"
 #include "Sections/MovieSceneCameraCutSection.h"
+#include "Tracks/MovieSceneCameraShakeSourceShakeTrack.h"
 #include "Tracks/MovieSceneSubTrack.h"
 
 namespace MtoUSequence
@@ -61,7 +63,7 @@ void FCameras::Reset()
     Root.Reset();
     Actors.Reset();
     CameraBindings.Reset();
-    SequenceSignatures.Reset();
+    LastSignatures.Reset();
     Timing.Reset();
     CameraSignatures.Reset();
     CameraLocators.Reset();
@@ -78,7 +80,8 @@ void FCameras::Edited(UObject* Object)
     }
     const auto* Component = Cast<USceneComponent>(Object);
     auto* Actor = Component ? Component->GetOwner() : Cast<AActor>(Object);
-    if (!Actor)
+    const auto Pinned = Editor.Pin();
+    if (!Actor || !Pinned || Pinned->IsEvaluating() || Pinned->IsInSilentMode())
     {
         return;
     }
@@ -108,22 +111,18 @@ void FCameras::Watch(ISequencer& Sequencer)
 
     // Movie Scene bubbles an edited section's signature change up to its owning
     // sequence. A playhead move changes none of these authored signatures.
-    TArray<FGuid> Signatures;
-    VisitInstances(Sequencer, [&](UMovieSceneSequence& Sequence, FMovieSceneSequenceID)
-    {
-        Signatures.Add(Sequence.GetSignature());
-    });
-    if (Signatures == SequenceSignatures)
+    TArray<FGuid> Signatures = SequenceSignatures(Sequencer);
+    if (!bDirty && Signatures == LastSignatures)
     {
         return;
     }
-    SequenceSignatures = MoveTemp(Signatures);
+    LastSignatures = MoveTemp(Signatures);
     TArray<FTiming> Rates;
     TArray<FGuid> CameraInputs;
     TArray<uint32> Locators;
     CameraBindings.Reset();
     Actors.Reset();
-    VisitInstances(Sequencer, [&](UMovieSceneSequence& Sequence, FMovieSceneSequenceID)
+    VisitInstances(Sequencer, [&](UMovieSceneSequence& Sequence, FMovieSceneSequenceID Id)
     {
         const UMovieScene* Movie = Sequence.GetMovieScene();
         if (!Movie)
@@ -155,6 +154,36 @@ void FCameras::Watch(ISequencer& Sequencer)
             if (Class && (Class->IsChildOf<ACameraActor>() || Class->IsChildOf<UCameraComponent>()))
             {
                 CameraBindings.Add(Guid);
+                for (UObject* Bound : BoundObjects(Sequencer, Sequence, Id, Guid))
+                {
+                    const auto* Component = Cast<USceneComponent>(Bound);
+                    AActor* Actor = Component ? Component->GetOwner() : Cast<AActor>(Bound);
+                    for (; Actor && !Actors.Contains(Actor); Actor = Actor->GetAttachParentActor())
+                    {
+                        Actors.Add(Actor);
+                    }
+                }
+            }
+            for (const UMovieSceneTrack* Track : Binding.GetTracks())
+            {
+                if (!Track)
+                {
+                    continue;
+                }
+                if (Track->IsA<UMovieSceneCameraShakeSourceShakeTrack>())
+                {
+                    CameraBindings.Add(Guid);
+                }
+                if (CameraBindings.Contains(Guid))
+                {
+                    for (const auto* Section : Track->GetAllSections())
+                    {
+                        if (const auto* Constraint = Cast<UMovieScene3DConstraintSection>(Section))
+                        {
+                            CameraBindings.Add(Constraint->GetConstraintBindingID().GetGuid());
+                        }
+                    }
+                }
             }
         }
     });
@@ -173,7 +202,15 @@ void FCameras::Watch(ISequencer& Sequencer)
             const auto* Possessed = Movie->FindPossessable(Guid);
             if (!CameraBindings.Contains(Guid) && (!Possessed || !CameraBindings.Contains(Possessed->GetParent())))
             {
-                continue;
+                // A level actor can animate the whole camera rig while owning no camera component.
+                if (!Possessed || Possessed->GetParent().IsValid()
+                    || !BoundObjects(Sequencer, Sequence, Id, Guid).ContainsByPredicate([this](UObject* Object)
+                    {
+                        return Actors.Contains(Cast<AActor>(Object));
+                    }))
+                {
+                    continue;
+                }
             }
             CameraInputs.Add(Guid);
             for (const auto* Track : Binding.GetTracks())
@@ -190,10 +227,10 @@ void FCameras::Watch(ISequencer& Sequencer)
                     Locators.Add(GetTypeHash(Reference.Locator));
                 }
             }
-            for (const auto& Weak : Sequencer.FindBoundObjects(Guid, Id))
+            for (UObject* Bound : BoundObjects(Sequencer, Sequence, Id, Guid))
             {
-                const auto* Component = Cast<USceneComponent>(Weak.Get());
-                if (auto* Actor = Component ? Component->GetOwner() : Cast<AActor>(Weak.Get()))
+                const auto* Component = Cast<USceneComponent>(Bound);
+                if (auto* Actor = Component ? Component->GetOwner() : Cast<AActor>(Bound))
                 {
                     Actors.Add(Actor);
                 }

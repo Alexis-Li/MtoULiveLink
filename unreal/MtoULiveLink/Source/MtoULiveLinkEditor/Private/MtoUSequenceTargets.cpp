@@ -13,6 +13,7 @@
 #include "Engine/SimpleConstructionScript.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
+#include "Evaluation/MovieSceneEvaluationState.h"
 #include "Evaluation/MovieSceneEvaluationTemplateInstance.h"
 #include "Evaluation/MovieSceneSequenceHierarchy.h"
 #include "ISequencer.h"
@@ -24,6 +25,7 @@
 #include "MovieSceneSequence.h"
 #include "MovieSceneSpawnable.h"
 #include "MovieSceneSpawnableAnnotation.h"
+#include "UniversalObjectLocatorResolveParams.h"
 
 namespace MtoUSequence
 {
@@ -44,6 +46,43 @@ void VisitInstances(ISequencer& Sequencer,
             }
         }
     }
+}
+
+TArray<FGuid> SequenceSignatures(ISequencer& Sequencer)
+{
+    TArray<FGuid> Signatures;
+    VisitInstances(Sequencer, [&](UMovieSceneSequence& Sequence, FMovieSceneSequenceID)
+    {
+        Signatures.Add(Sequence.GetSignature());
+    });
+    return Signatures;
+}
+
+TArray<UObject*, TInlineAllocator<1>> BoundObjects(ISequencer& Sequencer,
+    UMovieSceneSequence& Sequence, FMovieSceneSequenceID Id, const FGuid& Guid)
+{
+    TArray<UObject*, TInlineAllocator<1>> Objects;
+    for (const auto& Weak : Sequencer.FindBoundObjects(Guid, Id))
+    {
+        if (UObject* Object = Weak.Get())
+        {
+            Objects.Add(Object);
+        }
+    }
+    // A child instance that has not played yet has no Sequencer object cache.
+    // Its ordinary level references are still resolvable in the playback world.
+    auto* State = Sequencer.GetEvaluationState();
+    if (Objects.IsEmpty() && State && !State->FindSequence(Id))
+    {
+        const auto* Refs = Sequence.GetBindingReferences();
+        const auto* Possessed = Sequence.GetMovieScene()->FindPossessable(Guid);
+        if (Possessed && !Possessed->GetParent().IsValid() && Refs && !Refs->GetCustomBinding(Guid, 0))
+        {
+            const UE::UniversalObjectLocator::FResolveParams Params(Sequencer.GetPlaybackContext());
+            Sequence.LocateBoundObjects(Guid, Params, Sequencer.GetSharedPlaybackState(), Objects);
+        }
+    }
+    return Objects;
 }
 
 namespace
@@ -115,10 +154,10 @@ bool IsInSequence(ISequencer& Sequencer, AMtoULiveLinkActor& Actor)
             {
                 continue;
             }
-            for (const auto& Weak : Sequencer.FindBoundObjects(Guid, Id))
+            for (UObject* Bound : BoundObjects(Sequencer, Sequence, Id, Guid))
             {
-                const UActorComponent* Component = Cast<UActorComponent>(Weak.Get());
-                if (Weak.Get() == &Actor || (Component && Component->GetOwner() == &Actor))
+                const UActorComponent* Component = Cast<UActorComponent>(Bound);
+                if (Bound == &Actor || (Component && Component->GetOwner() == &Actor))
                 {
                     bFound = true;
                     return;
@@ -193,13 +232,9 @@ bool FTarget::Resolve(ISequencer* Sequencer, UWorld& World, AActor*& OutActor) c
     {
         return false;
     }
-    for (const auto& Weak : Sequencer->FindBoundObjects(Guid, Instance))
+    for (UObject* Object : BoundObjects(*Sequencer, *Sequence, Instance, Guid))
     {
-        if (!Weak.IsValid())
-        {
-            continue;
-        }
-        AActor* Bound = Cast<AActor>(Weak.Get());
+        AActor* Bound = Cast<AActor>(Object);
         if (OutActor || !IsCharacter(Bound) || Bound->GetWorld() != &World)
         {
             return false;
@@ -336,6 +371,25 @@ FString FTargets::Name(const AMtoULiveLinkActor& Binding) const
     return Name.IsEmpty() ? TEXT("目标已失效，请重选") : Name;
 }
 
+bool FTargets::CheckBindings(ISequencer& Sequencer, const FBindings& Bindings,
+    TArray<FGuid>& LastChecked, FString& Error)
+{
+    TArray<FGuid> Inputs = SequenceSignatures(Sequencer);
+    if (Inputs != LastChecked)
+    {
+        for (const auto& Binding : Bindings)
+        {
+            if (Binding.IsValid() && IsInSequence(Sequencer, *Binding))
+            {
+                Error = TEXT("请将 Binding Actor 留在关卡中，不要加入序列。");
+                return false;
+            }
+        }
+        LastChecked = MoveTemp(Inputs);
+    }
+    return true;
+}
+
 bool FTargets::Resolve(ISequencer& Sequencer, UWorld& World, const FBindings& Bindings,
     TArray<TWeakObjectPtr<AActor>>& OutActors, FString& Error) const
 {
@@ -346,11 +400,6 @@ bool FTargets::Resolve(ISequencer& Sequencer, UWorld& World, const FBindings& Bi
         if (!Binding || Binding->IsActorBeingDestroyed() || Binding->GetWorld() != &World)
         {
             Error = TEXT("连接中的 Binding Actor 已不在当前关卡。");
-            return false;
-        }
-        if (IsInSequence(Sequencer, *Binding))
-        {
-            Error = TEXT("请将 Binding Actor 留在关卡中，不要加入序列。");
             return false;
         }
         if (const FTarget* Target = Choices.Find(Binding))

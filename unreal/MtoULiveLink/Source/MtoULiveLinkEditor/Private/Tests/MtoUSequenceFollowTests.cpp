@@ -458,6 +458,14 @@ bool FInSequenceRefusal::RunTest(const FString&)
     TestEqual(TEXT("actionable target refusal"), F.Code, FString(TEXT("SEQUENCE_TARGET_INVALID")));
     TestFalse(TEXT("nothing borrowed"), F.Preview.Active() || F.Sequencer->IsPerspectiveViewportCameraCutEnabled());
     TestFalse(TEXT("the rejected track remains unmodified"), F.Package->IsDirty());
+    F.Close();
+    F.Root->GetMovieScene()->RemovePossessable(Binding);
+    auto* Child = F.MakeSequence(TEXT("LateBinding"), 0, 1000);
+    F.Bind(*Child, *F.Secondary);
+    F.Root->GetMovieScene()->AddTrack<UMovieSceneSubTrack>()->AddSequence(Child, FFrameNumber(3000), 1000);
+    F.Open();
+    TestFalse(TEXT("a secondary bound by an inactive child sequence is also rejected"), F.Begin());
+    TestEqual(TEXT("nested binding refusal"), F.Code, FString(TEXT("SEQUENCE_TARGET_INVALID")));
     return true;
 }
 
@@ -468,7 +476,13 @@ bool FCameraUpdates::RunTest(const FString&)
     auto* Other = F.World->SpawnActor<ASkeletalMeshActor>();
     auto* Unrelated = F.AddMotion(*F.Root, F.Bind(*F.Root, *Other));
     ULevelSequence* Child = F.MakeSequence(TEXT("CameraShot"), 0, 3000);
+    auto* CameraRig = F.World->SpawnActor<AActor>();
+    auto* Rail = NewObject<USceneComponent>(CameraRig);
+    CameraRig->SetRootComponent(Rail);
+    Rail->RegisterComponent();
+    auto* RigMotion = F.AddMotion(*Child, F.Bind(*Child, *CameraRig));
     auto* CloseUp = F.World->SpawnActor<ACameraActor>();
+    CloseUp->AttachToActor(CameraRig, FAttachmentTransformRules::KeepRelativeTransform);
     auto* Cut = F.AddCut(*Child, *CloseUp, 0, 3000);
     auto* Motion = F.AddMotion(*Child, Cut->GetCameraBindingID().GetGuid());
     auto* Track = F.Root->GetMovieScene()->AddTrack<UMovieSceneSubTrack>();
@@ -526,6 +540,16 @@ bool FCameraUpdates::RunTest(const FString&)
     Channel->GetData().GetValues()[1].Value = 45.0;
     Motion->MarkAsChanged();
     TestEqual(TEXT("restoring that key clears the notification"), Digest(), Reference.ShotsDigest);
+
+    auto* ParentX = RigMotion->GetChannelProxy().GetChannel<FMovieSceneDoubleChannel>(0);
+    ParentX->GetData().GetValues()[1].Value = 55.0;
+    RigMotion->MarkAsChanged();
+    const FString ParentEdit = Digest();
+    TestTrue(TEXT("a camera driven by an animated parent changes with its parent's keys"),
+        !ParentEdit.IsEmpty() && ParentEdit != Reference.ShotsDigest);
+    ParentX->GetData().GetValues()[1].Value = 45.0;
+    RigMotion->MarkAsChanged();
+    TestEqual(TEXT("restoring the rig clears the notification"), Digest(), Reference.ShotsDigest);
 
     F.CutA->SetRange(TRange<FFrameNumber>(-2000, 1000));
     F.CutB->SetRange(TRange<FFrameNumber>(1000, 6000));

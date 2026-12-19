@@ -127,6 +127,7 @@ struct FPreview::FState
     TWeakObjectPtr<ULevelSequence> Root;
     TWeakObjectPtr<UWorld> World;
     FBindings Bindings;
+    TArray<FGuid> CheckedSignatures;
     uint64 Revision = 0;
     double SceneFps = 0.0;
     FFrameTime ExpectedTime;
@@ -167,7 +168,9 @@ bool FPreview::Begin(ISequencer& Sequencer, UWorld& World, FBindings Bindings, d
         return false;
     }
     TArray<TWeakObjectPtr<AActor>> Hidden;
-    if (!Targets.Resolve(Sequencer, World, Bindings, Hidden, Error))
+    TArray<FGuid> Checked;
+    if (!FTargets::CheckBindings(Sequencer, Bindings, Checked, Error)
+        || !Targets.Resolve(Sequencer, World, Bindings, Hidden, Error))
     {
         Code = TEXT("SEQUENCE_TARGET_INVALID");
         return false;
@@ -179,6 +182,7 @@ bool FPreview::Begin(ISequencer& Sequencer, UWorld& World, FBindings Bindings, d
     State->Editor = Sequencer.AsShared();
     State->ExpectedTime = Sequencer.GetGlobalTime().Time;
     State->Bindings = MoveTemp(Bindings);
+    State->CheckedSignatures = MoveTemp(Checked);
     State->Revision = Targets.GetRevision();
     State->SceneFps = SceneFps;
     State->Filter = FSceneViewExtensions::NewExtension<FCharacterFilter>(&World);
@@ -239,6 +243,11 @@ bool FPreview::Validate(ISequencer* Current, double SceneFps, FString& Error, FS
     if (Targets.GetRevision() != State->Revision)
     {
         return Fail(Error, Code, TEXT("替换角色已变化，请重新开始跟随。"), TEXT("SEQUENCE_TARGET_INVALID"));
+    }
+    if (!FTargets::CheckBindings(*Current, State->Bindings, State->CheckedSignatures, Error))
+    {
+        Code = TEXT("SEQUENCE_TARGET_INVALID");
+        return false;
     }
     return MatchesRate(*State->Root->GetMovieScene(), SceneFps, Error, Code);
 }

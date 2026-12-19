@@ -16,6 +16,9 @@ using FBindings = TArray<TWeakObjectPtr<AMtoULiveLinkActor>>;
 
 void VisitInstances(ISequencer& Sequencer,
     TFunctionRef<void(UMovieSceneSequence&, FMovieSceneSequenceID)> Visit);
+TArray<FGuid> SequenceSignatures(ISequencer& Sequencer);
+TArray<UObject*, TInlineAllocator<1>> BoundObjects(ISequencer& Sequencer,
+    UMovieSceneSequence& Sequence, FMovieSceneSequenceID Id, const FGuid& Guid);
 
 /** A place in the current root hierarchy, or a particular actor placed in the level. */
 struct FTarget
@@ -44,6 +47,8 @@ public:
     FString Name(const AMtoULiveLinkActor& Binding) const;
     uint64 GetRevision() const { return Revision; }
 
+    static bool CheckBindings(ISequencer& Sequencer, const FBindings& Bindings,
+        TArray<FGuid>& LastChecked, FString& Error);
     bool Resolve(ISequencer& Sequencer, UWorld& World, const FBindings& Bindings,
         TArray<TWeakObjectPtr<AActor>>& OutActors, FString& Error) const;
 

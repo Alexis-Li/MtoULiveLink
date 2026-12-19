@@ -34,7 +34,7 @@ private:
 
     TWeakPtr<ISequencer> Editor;
     TWeakObjectPtr<UMovieSceneSequence> Root;
-    TArray<FGuid> SequenceSignatures;
+    TArray<FGuid> LastSignatures;
     struct FTiming
     {
         uint32 Instance;
