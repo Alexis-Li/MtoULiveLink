@@ -2512,7 +2512,12 @@ private:
     {
         const FString Label = bArms ? TEXT("arms") : FString::Printf(TEXT("sequence-%d"), Index);
         const double Frame = OracleFrames[Index];
-        AddSeek(Frame);
+        // AddStart already sought and verified the first reference stop.
+        // Evaluating it twice changes stateful rig joints before the recording.
+        if (!bFull || Index != 0)
+        {
+            AddSeek(Frame);
+        }
         AddButton(TEXT("snapshot"));
         if (bFull)
         {

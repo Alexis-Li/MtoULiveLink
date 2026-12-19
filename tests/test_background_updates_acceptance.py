@@ -455,7 +455,7 @@ class BackgroundAcceptanceTests(unittest.TestCase):
 def driver_functions():
     tree = ast.parse(DRIVER.read_text(encoding="utf-8"))
     functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
-                 and node.name in ("connect_role", "open_scene", "record_connection",
+                 and node.name in ("connect_role", "observing_swap", "open_scene", "record_connection",
                                    "reopen_scene", "run_command", "start", "start_motion", "step_motion",
                                    "stop_motion", "tick", "poll_command")]
     controller = mock.Mock()

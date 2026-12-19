@@ -117,8 +117,9 @@ POSE_WIRE = {}
 POSE_READY = {}
 POSE_DELIVERY = {"sent": 0}
 POSE_SEND_DELAY = 0.0
-# These stopped poses have no same-frame edits. Keep even the first send for
-# each one so a later correct evaluation cannot hide a mixed frame.
+# A production rig can settle differently on the first visit and after a
+# return jump. Match all writes, including the first, to that specific stop.
+SWAP_STOP = 0
 SWAP_SENDS = {}
 SWAP_EXPECTED = {}
 
@@ -173,7 +174,7 @@ def install_pose_wire_recorder():
                 pose = pose_wire.decode_pose_payload(payload)
                 digest = pose_content_sha256(pose[1:4], pose.objects)
                 if FIXTURE.get("morph_evidence"):
-                    SWAP_SENDS.setdefault((*pose[1:4], pose.maya_frame), []).append(digest)
+                    SWAP_SENDS.setdefault((SWAP_STOP, *pose[1:4], pose.maya_frame), []).append(digest)
                 POSE_WIRE["frame"] = payload
                 POSE_DELIVERY = {"sent": POSE_DELIVERY["sent"] + 1, "sha256": digest,
                                  "payload_sha256": hashlib.sha256(payload).hexdigest(),
@@ -642,6 +643,27 @@ def world_axes(matrix):
     return axes
 
 
+def remember_swap_pose(now, required):
+    """Capture this stop before leaving it, including the initial pose on a fresh connection."""
+    from mtou_livelink.pose_wire import PoseObject
+
+    identity = CONTROLLER._session.pose_identity
+    key = (SWAP_STOP, *identity, now)
+    if key in SWAP_EXPECTED:
+        return
+    with POSE_LOCK:
+        if not required and key not in SWAP_SENDS:
+            return
+    scenes = (CONTROLLER._scene, CONTROLLER._secondary_scene)
+    rows = [PoseObject.from_sample(slot, scene.sample_world()) for slot, scene in enumerate(scenes)]
+    SWAP_EXPECTED[key] = pose_content_sha256(identity, rows)
+
+
+def observing_swap():
+    return FIXTURE.get("morph_evidence") and RESULT.get("stage") in (
+        "composition_swaps", "composition_reconnect", "arms")
+
+
 def snapshot():
     # The joints and weights are evaluated at the current time itself, so the
     # oracle does not depend on whether Maya re-evaluated the scene after the
@@ -670,14 +692,8 @@ def snapshot():
                 (FIXTURE.get("pose_evidence") and RESULT.get("stage") == "pose_reference_sequence")):
             scene = CONTROLLER._scene if object_id == "character" else CONTROLLER._secondary_scene
             objects[object_id]["morph_agreement"] = negotiated_morph_snapshot(object_id, scene, now)
-    if FIXTURE.get("morph_evidence") and RESULT.get("stage") in (
-            "composition_swaps", "composition_reconnect", "arms"):
-        from mtou_livelink.pose_wire import PoseObject
-
-        scenes = (CONTROLLER._scene, CONTROLLER._secondary_scene)
-        rows = [PoseObject.from_sample(slot, scene.sample_world()) for slot, scene in enumerate(scenes)]
-        identity = CONTROLLER._session.pose_identity
-        SWAP_EXPECTED[(*identity, now)] = pose_content_sha256(identity, rows)
+    if observing_swap():
+        remember_swap_pose(now, required=True)
     status = CONTROLLER.snapshot()["sequence"]
     return {"time": now, "joints": objects["character"]["joints"],
             "morphs": objects["character"]["morphs"], "objects": objects, "status": status}
@@ -1019,6 +1035,7 @@ def stop_motion():
 
 
 def run_command(command):
+    global SWAP_STOP
     action = command.get("action")
     if action in ("sequence_start", "sequence_stop", "camera_update"):
         gui.page(PANEL, gui.CAMERA)
@@ -1080,6 +1097,12 @@ def run_command(command):
         if not was_open:
             diagnostic_window.close()
     elif action == "time":
+        if observing_swap():
+            previous = cmds.currentTime(query=True)
+            if previous != float(command["frame"]):
+                remember_swap_pose(previous, required=False)
+                with POSE_LOCK:
+                    SWAP_STOP += 1
         preserve = command.get("preserve_undo") and cmds.undoInfo(query=True, state=True)
         if preserve:
             cmds.undoInfo(stateWithoutFlush=False)
@@ -1263,7 +1286,8 @@ def quit_maya():
         RESULT["swap_packets"] = []
         for key, expected in SWAP_EXPECTED.items():
             observed = SWAP_SENDS.get(key, [])
-            RESULT["swap_packets"].append({"identity_frame": key, "expected": expected, "sent": observed})
+            RESULT["swap_packets"].append({"stop": key[0], "identity_frame": key[1:],
+                                           "expected": expected, "sent": observed})
             if not observed or any(value != expected for value in observed):
                 RESULT["errors"].append(f"Sent poses do not match evaluated Maya joints and weights at {key}")
     # The supplied rig is never saved; the keyed copy only lived in memory.

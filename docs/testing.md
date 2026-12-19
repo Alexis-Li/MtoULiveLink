@@ -323,16 +323,19 @@ bones required at each LOD.
 
 ProductionSequence offers `pose_reference_realtime` and
 `pose_reference_sequence` over `oracle_frames`. Include adjacent repeated
-frames and a return to an earlier frame. The Maya test driver waits for each
-stopped time change to finish evaluating before invoking the ordinary sampler.
-Each real-time sample records the
-completed Maya send, Unreal's matching applied generation across all
+frames and a return to an earlier frame. The real-time reference invokes the
+ordinary sampler after each time change has finished evaluating. Each sample
+records the completed Maya send, Unreal's matching applied generation across all
 components, and the readback time. A repeated pose identifies the prior sample
 whose display it reuses. Set `pose_realtime_test_delay` in seconds to delay the
 second sample's send when checking the measurement. For an additional LOD
-run, set the zero-based `pose_force_lod`. The sequence case checks the complete
-displayed group against the matching Maya frame while the native cut is locked.
-Real-time and cache references retain the original Binding Origin placement.
+run, set the zero-based `pose_force_lod`. The sequence case uses normal follow
+notifications, and checks both objects, every negotiated Morph and the native
+cut in the same displayed frame. Record the first stop already established
+on entry. An extra evaluation can change stateful rig joints. Preserve every
+requested repeat and return jump. The references use Binding Origin so they
+can be compared with the same Maya input in the archived real-time samples.
+Regular production scenarios retain their level-world placement.
 The standalone `pose_reference_cache` scenario
 uses the same production Binding and Maya capture panel on an empty level.
 Specify the inclusive integer `pose_cache_range` and keep the saved Maya
@@ -532,7 +535,11 @@ replacement/failure (no extra connect attempts until explicit Connect).
   `composition_reconnect` to apply the first change during Sequence follow
   while leaving and revisiting the Connection page. Verify the released view,
   unchanged Maya interaction state and two new poses on the reconnected
-  displays. `destroy_target` and `close_world` cover subject exits.
+  displays. For swaps and arms, check `swap_packets` in the final Maya result.
+  Every send for a tested stop must match its fully evaluated source, including
+  the first send. Compare each visit separately. Check the active meshes against
+  the current negotiated weights and require unused targets to remain zero.
+  `destroy_target` and `close_world` cover subject exits.
 - **Editor exit and relaunch**: keeps the original Maya open across both Editor
   processes and verifies stop reason and unchanged Maya attempt count. Set
   `maya.scripts` in the fixture to the extracted Maya package's `scripts`
@@ -597,8 +604,10 @@ python maya/MtoULiveLink/tests/maya_gui_window_check.py --maya <Maya2024>/bin/ma
 (connection, BlendShape difference, Sequence follow, long error, elided names/tooltips,
 disabled system animation beam, scrolling/copying and before/after diagnostics
 comparison). Inspect all five PNGs at the default panel size for layout,
-typography, color, buttons and visible text. `scene_settings` runs two Maya processes on one isolated
-preference copy to verify per-scene restoration across scene switches, panel
+typography, color, buttons and visible text. Check the four `header-*.png`
+captures for the correct time owner and complete readout after repeated mode
+switches. `scene_settings` runs two Maya processes on one isolated preference
+copy to verify per-scene restoration across scene switches, panel
 reopen, restart and path-matched rig replacement without modifying scene files.
 
 ## Acceptance fixtures
