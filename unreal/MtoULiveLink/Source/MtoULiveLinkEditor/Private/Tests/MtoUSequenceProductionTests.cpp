@@ -2353,6 +2353,7 @@ private:
             RefusalPhase = 0;
             return true;
         });
+        AddButton(TEXT("stage"), {}, TEXT("manual_connect"));
         Add(TEXT("[set] the right skeleton connects again"), 600.0, [this]()
         {
             if (bStepReconnecting)
@@ -2389,25 +2390,6 @@ private:
             bStepReconnecting = true;
             return false;
         });
-    }
-
-    /**
-     * Change one object's full body or parts in the transient Binding. Each
-     * edit ends the old set. The next set must reach Ready automatically.
-     * The fixture names each swap's object and skeletal_mesh and/or parts.
-     */
-    void AddCompositionSwaps()
-    {
-        const TArray<TSharedPtr<FJsonValue>>* Swaps = nullptr;
-        if (!Fixture->TryGetArrayField(TEXT("composition_swaps"), Swaps) || Swaps->IsEmpty())
-        {
-            return;
-        }
-        Add(TEXT("[swap] dialog stage"), 30.0, [this]() { return SendOnce(TEXT("stage"), FString(), TEXT("composition_swaps")); });
-        for (const TSharedPtr<FJsonValue>& Value : *Swaps)
-        {
-            AddCompositionSwap(Value->AsObject(), false);
-        }
     }
 
     int32 MayaAttempts() const
@@ -2802,11 +2784,8 @@ private:
                     ? *UEnum::GetValueAsString(SecondaryActor->GetConnectionState()) : TEXT("no actor")));
             bReconnectWaitLogged = true;
         }
-        // A set that is connected before 连接 was clicked is the result
-        // already: a UE actor reads Connected only after a negotiation, and
-        // Maya never reconnects by itself, so it is a session that finished
-        // negotiating after the step's change (after the right Binding, for
-        // the refused session), never the set the step ended.
+        // A set that finished negotiating while we restored the correct
+        // Binding needs no additional click.
         if (RefusalPhase == 0 && !(OnceId < 0 && SetConnected()))
         {
             // The previous session must be gone before 连接 is clicked; once
@@ -3052,6 +3031,7 @@ private:
                 return true;
             });
         }
+        AddButton(TEXT("stage"), {}, TEXT("manual_connect"));
         Add(TEXT("user starts a new session"), 180.0, [this]() { return ReconnectSet(TEXT("explicit reconnect")); });
     }
 
@@ -3152,18 +3132,22 @@ private:
             AddSceneCheck(false);
             AddCensus(false);
             AddReconnect();
+            AddButton(TEXT("stage"), {}, TEXT("lifecycle"));
             AddCensus(true);
         }
         AddStart(true);
         AddButton(TEXT("close_panel"));
         AddDisconnected();
         AddSceneCheck(false);
+        AddButton(TEXT("stage"), {}, TEXT("manual_connect"));
         AddButton(TEXT("open_panel"));
         Add(TEXT("the reopened panel connects"), 120.0, [this]() { return SetConnected(); });
         AddCensus(true);
+        AddButton(TEXT("stage"), {}, TEXT("lifecycle"));
         AddStart(false);
         AddButton(TEXT("new_scene"));
         AddDisconnected();
+        AddButton(TEXT("stage"), {}, TEXT("manual_connect"));
         AddButton(TEXT("reopen_scene"));
         Add(TEXT("the same scene can connect again"), 300.0, [this]() { return SetConnected(); });
         AddCensus(true);
@@ -3335,17 +3319,21 @@ private:
         {
             AddSetRefusals();
         }
-        else if (Name == TEXT("composition_swaps") && HasSecondary())
+        else if ((Name == TEXT("composition_swaps") || Name == TEXT("composition_reconnect")) && HasSecondary())
         {
-            AddCompositionSwaps();
-        }
-        else if (Name == TEXT("composition_reconnect") && HasSecondary())
-        {
-            const auto& Swaps = Fixture->GetArrayField(TEXT("composition_swaps"));
-            if (Swaps.IsEmpty())
+            const TArray<TSharedPtr<FJsonValue>>* Swaps = nullptr;
+            if (!Fixture->TryGetArrayField(TEXT("composition_swaps"), Swaps) || Swaps->IsEmpty())
             {
-                Test->AddError(TEXT("A composition_reconnect scenario needs a swap."));
+                Test->AddError(Name + TEXT(" needs a nonempty composition_swaps array."));
                 return false;
+            }
+            if (Name == TEXT("composition_swaps"))
+            {
+                for (const auto& Swap : *Swaps)
+                {
+                    AddCompositionSwap(Swap->AsObject(), false);
+                }
+                return true;
             }
             AddStart(true);
             AddButton(TEXT("secondary_page"), TEXT("camera"));
@@ -3355,7 +3343,7 @@ private:
                 MayaCameraBefore = MayaResult->GetStringField(TEXT("panel_camera"));
                 return MayaPairingKept() || Fail(TEXT("Lost the object pairing on the camera page."));
             });
-            AddCompositionSwap(Swaps[0]->AsObject(), true);
+            AddCompositionSwap((*Swaps)[0]->AsObject(), true);
             AddButton(TEXT("secondary_page"), TEXT("connection"));
             Add(TEXT("the secondary is visible after renegotiation"), 30.0, [this]()
             {
@@ -3415,25 +3403,12 @@ private:
             // provokes may show a dialog.
             MtoUGuiAcceptance::CheckMayaDialogs(*Test, MayaResult,
                 {{TEXT("startup"), TEXT("BLENDSHAPE_MISMATCH")},
-                 {TEXT("destroy_target"), TEXT("BLENDSHAPE_MISMATCH")},
+                 {TEXT("manual_connect"), TEXT("BLENDSHAPE_MISMATCH")},
                  {TEXT("destroy_target"), TEXT("STREAM_INTERRUPTED")},
-                 {TEXT("close_world"), TEXT("STREAM_INTERRUPTED")},
-                 {TEXT("character_space_switch"), TEXT("BLENDSHAPE_MISMATCH")},
-                 {TEXT("lifecycle_check"), TEXT("BLENDSHAPE_MISMATCH")},
-                 {TEXT("set_refusals"), TEXT("SECONDARY_ROOT_OVERLAP")},
-                 {TEXT("wrong_skeleton"), TEXT("SKELETON_MISMATCH")},
-                 {TEXT("wrong_skeleton"), TEXT("BLENDSHAPE_MISMATCH")},
-                 {TEXT("disconnect"), TEXT("BLENDSHAPE_MISMATCH")},
-                 {TEXT("composition_swaps"), TEXT("BLENDSHAPE_MISMATCH")},
-                 {TEXT("composition_reconnect"), TEXT("BLENDSHAPE_MISMATCH")},
-                 {TEXT("arms"), TEXT("STREAM_INTERRUPTED")},
-                 {TEXT("arms"), TEXT("BLENDSHAPE_MISMATCH")},
-                 {TEXT("remove_secondary"), TEXT("BLENDSHAPE_MISMATCH")},
-                 {TEXT("ue_remove_secondary"), TEXT("BLENDSHAPE_MISMATCH")},
-                 {TEXT("destroy_secondary"), TEXT("BLENDSHAPE_MISMATCH")},
                  {TEXT("destroy_secondary"), TEXT("STREAM_INTERRUPTED")},
-                 {TEXT("lifecycle"), TEXT("BLENDSHAPE_MISMATCH")},
-                 {TEXT("lifecycle"), TEXT("STREAM_INTERRUPTED")}},
+                 {TEXT("close_world"), TEXT("STREAM_INTERRUPTED")},
+                 {TEXT("set_refusals"), TEXT("SECONDARY_ROOT_OVERLAP")},
+                 {TEXT("wrong_skeleton"), TEXT("SKELETON_MISMATCH")}},
                 [this](const FString& Line) { Log(Line); });
             Evidence->SetObjectField(TEXT("maya_final"), MayaResult);
         }
