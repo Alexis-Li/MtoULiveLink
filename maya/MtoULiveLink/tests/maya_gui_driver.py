@@ -1323,7 +1323,9 @@ def start():
         write_result()
         TIMER[0] = QtCore.QTimer()
         TIMER[0].timeout.connect(tick)
-        TIMER[0].start(50)
+        # Connect immediately, but take the first undo snapshot only after
+        # SceneOpened jobs have run, just as we do when reopening a scene.
+        cmds.evalDeferred(lambda: TIMER[0].start(50), lowestPriority=True)
     except Exception:
         fail(traceback.format_exc()[-2000:])
 
