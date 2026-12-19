@@ -14208,6 +14208,71 @@ bool ReadTestRootEvidence(TConstArrayView<const USkeletalMesh*> Meshes, double D
 }
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUWorldUnloadPostProcessTest,
+    "MtoULiveLink.Source.WorldUnloadPostProcess",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUWorldUnloadPostProcessTest::RunTest(const FString&)
+{
+    for (const bool bPeerDropped : {false, true})
+    {
+        FMtoUSessionEndFixture F;
+        ON_SCOPE_EXIT { F.Close(); };
+        if (!F.Open(*this)) { return false; }
+        UMtoULiveLinkBinding* Binding = F.Actor->GetBinding();
+        USkeletalMesh* Hair = MakeCharacterPartMesh(Binding->SkeletalMesh, *F.Actor);
+        if (!TestNotNull(TEXT("the test owns its hair mesh"), Hair)) { return false; }
+        Hair->SetPostProcessAnimBlueprint(UMtoULiveLinkConflictingPostProcess::StaticClass());
+        AddCharacterPart(*Binding, TEXT("Hair"), Hair);
+        F.Actor->NotifyCharacterPartsChanged();
+
+        FMtoUSessionEndMaya Maya(F);
+        if (!Maya.Connect(*this, true) || !Maya.Control(*this, 0, true)) { return false; }
+        const auto& Parts = F.Actor->GetCharacterPartComponents();
+        if (!TestTrue(TEXT("the hair has a disabled but instantiated post process"),
+                Parts.Num() == 1 && Parts[0] && Parts[0]->GetDisablePostProcessBlueprint()
+                && Parts[0]->GetPostProcessInstance())) { return false; }
+        TWeakObjectPtr<UAnimInstance> Original = Parts[0]->GetPostProcessInstance();
+        if (!Maya.DisplayPose(*this, 1)) { return false; }
+        TestNull(TEXT("the live display detached the original graph"), Parts[0]->GetPostProcessInstance());
+
+        UWorld* Other = UWorld::CreateWorld(EWorldType::Editor, false);
+        if (!TestNotNull(TEXT("another editor world is available"), Other)) { return false; }
+        Other->DestroyWorld(false);
+        CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
+        TestTrue(TEXT("another unload leaves the original graph available for handback"),
+            Original.IsValid() && F.HasDisplay() && F.Source->GetTimeControlView().bFollowing);
+
+        if (bPeerDropped)
+        {
+            Maya.Drop();
+            if (!TestTrue(TEXT("the worker has disconnected before the source update"),
+                    PollUntil([&]() { return FMtoURestartTestAccess::WorkerSession(*F.Source) == 0; })))
+            {
+                return false;
+            }
+        }
+
+        // EditorDestroyWorld collects and checks for leaked worlds in this
+        // same call. Do not pump the disconnect queue before collection.
+        TWeakObjectPtr<UWorld> Closing = F.World;
+        F.World->DestroyWorld(false);
+        GEngine->DestroyWorldContext(F.World);
+        F.World = nullptr;
+        F.Actor = nullptr;
+        CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
+        TestFalse(TEXT("the held hair graph was collectible before the next source update"), Original.IsValid());
+        TestFalse(TEXT("the old editor world was collectible before the next source update"), Closing.IsValid());
+        TestTrue(TEXT("the normal disconnect still drains after the world is gone"), PollUntil([&]()
+        {
+            F.Source->Update();
+            return FMtoUSessionEndTestAccess::Greeting(*F.Source) == 0;
+        }));
+        TestEqual(TEXT("the editor releases the sequence only once"), F.Hooks.EndCalls, 1);
+    }
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUSequenceControlTest,
     "MtoULiveLink.Sequence.BidirectionalControl",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
