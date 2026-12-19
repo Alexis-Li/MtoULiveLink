@@ -1406,8 +1406,19 @@ private:
         Add(TEXT("wait for the current camera source and explicit update control"), 90.0, [this]()
         {
             const auto Status = MayaStatus();
-            return Status && Status->GetStringField(TEXT("sequence_path")) == Root->GetPathName()
-                && !Status->GetBoolField(TEXT("camera_pending")) && MayaControlEnabled(TEXT("camera_update"));
+            const auto Panel = MtoUGetPanelSessionView();
+            if (!Status || Status->GetStringField(TEXT("sequence_path")) != Root->GetPathName()
+                || Status->GetBoolField(TEXT("camera_pending")) || !MayaControlEnabled(TEXT("camera_update"))
+                || !Panel.bConnected || !MayaReadyOn(int32(Panel.PrimarySessionId)))
+            {
+                return false;
+            }
+            if (ImportCount == 0)
+            {
+                CameraSession = int32(Panel.PrimarySessionId);
+            }
+            return int32(Panel.PrimarySessionId) == CameraSession
+                || Fail(TEXT("Reconnected between camera updates."));
         });
         Add(TEXT("request a camera update from the Maya panel"), 120.0, [this]()
         {
@@ -1450,6 +1461,12 @@ private:
             LastDigest = Digest;
             const auto Size = (*Summary)->GetObjectField(TEXT("output_resolution"));
             Resolution = FIntPoint(Size->GetIntegerField(TEXT("width")), Size->GetIntegerField(TEXT("height")));
+            const auto Panel = MtoUGetPanelSessionView();
+            if (!Panel.bConnected || int32(Panel.PrimarySessionId) != CameraSession || !MayaReadyOn(CameraSession))
+            {
+                return Fail(TEXT("The camera import did not keep its original connection on both hosts."));
+            }
+            Evidence->SetNumberField(FString::Printf(TEXT("import_session_%d"), ImportCount), CameraSession);
             Evidence->SetObjectField(FString::Printf(TEXT("import_%d"), ImportCount++), *Summary);
             return Resolution.X > 0 && Resolution.Y > 0;
         });
@@ -4245,7 +4262,7 @@ private:
     FString LastDigest, OriginalDigest, MasterIdentity;
     TSet<FName> ComparedCameras;
     uint64 CameraSamples = 0;
-    int32 ImportCount = 0, CameraDialogs = 0;
+    int32 ImportCount = 0, CameraDialogs = 0, CameraSession = 0;
     TWeakObjectPtr<UMovieScene3DTransformSection> EditSection;
     double OriginalX = 0.0;
     TArray<FVector2D> ExpectedPixels;
