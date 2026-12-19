@@ -114,9 +114,8 @@ class FMtoUCacheSession
 public:
     using FNow = TFunction<double()>;
 
-    // Publish applies one buffered pose exactly once, in order. Returns
-    // whether the publication path accepted the pose; applied evidence only
-    // advances on acceptance.
+    // Display cached poses in order. Advance playback only after the
+    // display accepts the current pose.
     using FPublish = TFunction<bool(TConstArrayView<uint8>)>;
 
     // Bounded informational progress for the current play segment.

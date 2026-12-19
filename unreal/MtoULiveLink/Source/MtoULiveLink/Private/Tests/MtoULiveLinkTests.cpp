@@ -243,10 +243,6 @@ public:
     {
         Source.QueuedOutgoingControls.Store(Count);
     }
-    static int32 IncomingQueued(const FMtoULiveLinkSource& Source)
-    {
-        return Source.CacheCommands.GetPendingControlCount();
-    }
     // A control reply that was queued while its session still lived and that
     // the worker has not taken yet when the session ends.
     static void QueueReplyOfSession(
@@ -2210,7 +2206,7 @@ bool FMtoUCacheSessionTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("stopped cache can be played again"), View.CanPlay());
     TestFalse(TEXT("stopped cache cannot be stopped again"), View.CanStop());
 
-    // Publication refusal must not advance applied evidence or complete.
+    // A refused display cannot advance or complete cached playback.
     TSharedRef<FMtoUCacheSession> RefusingSession =
         MakeSession(Clock, Applied, ProgressPlays);
     RefusingSession->SetPublish([](TConstArrayView<uint8>) -> bool
@@ -2226,7 +2222,7 @@ bool FMtoUCacheSessionTest::RunTest(const FString& Parameters)
         (Result = RefusingSession->HandleCommand(RefusingPlay)).bAccepted);
     Clock += Interval / 2.0;
     RefusingSession->Tick();
-    TestEqual(TEXT("refused publication advances no applied evidence"),
+    TestEqual(TEXT("a refused pose leaves the displayed frame count unchanged"),
         RefusingSession->GetAppliedFrameCount(), 0);
     Clock += Interval * 5.0;
     RefusingSession->Tick();
@@ -12811,7 +12807,7 @@ bool FMtoUControlBudgetConcurrencyTest::RunTest(const FString& Parameters)
         }
     });
     Source.GetControlQueuePeaks(OutgoingPeak, IncomingPeak);
-    TestEqual(TEXT("the intake budget loses no update"), Access::IncomingQueued(Source), 0);
+    TestEqual(TEXT("the intake budget loses no update"), Source.GetQueuedControlMessageCount(), 0);
     TestTrue(TEXT("the intake budget never counts a slot nobody holds"),
         IncomingPeak >= 1 && IncomingPeak <= Threads);
 
@@ -12837,7 +12833,7 @@ bool FMtoUControlBudgetConcurrencyTest::RunTest(const FString& Parameters)
         [&]() { return Access::TryAdmitIncoming(Source); },
         [&]() { Access::ReleaseIncoming(Source); });
     TestEqual(TEXT("every intake slot taken was returned"), Intake.Returned.Load(), Intake.Taken.Load());
-    TestEqual(TEXT("no intake slot is left"), Access::IncomingQueued(Source), 0);
+    TestEqual(TEXT("no intake slot is left"), Source.GetQueuedControlMessageCount(), 0);
 
     // Producers racing for the reply budget never pass the frozen limit.
     Source.ResetControlQueuePeaks();
@@ -12902,6 +12898,31 @@ bool FMtoUErrorKindEncodingTest::RunTest(const FString& Parameters)
             static_cast<int32>(Cache->GetNumberField(TEXT("upload_id"))), 2);
         TestEqual(TEXT("a cache error keeps its play"),
             static_cast<int32>(Cache->GetNumberField(TEXT("play_id"))), 5);
+    }
+    // A capability refusal may omit kind. If present, the spelling is exact.
+    const auto Diagnostic = [](const FString& Suffix)
+    {
+        FString Message, Details, Error;
+        return FMtoUProtocol::ParseCapabilityDiagnostic(Utf8(FString::Printf(
+            TEXT("{\"type\":\"error\",\"code\":\"CAPABILITY_NOT_NEGOTIATED\","
+                 "\"message\":\"disabled\",\"details\":\"sequence_follow\"%s}"), *Suffix)),
+            Message, Details, Error);
+    };
+    TestTrue(TEXT("a capability diagnostic may omit its kind"), Diagnostic({}));
+    TestTrue(TEXT("a capability diagnostic accepts failure"), Diagnostic(TEXT(",\"kind\":\"failure\"")));
+    TestFalse(TEXT("a different spelling is invalid"), Diagnostic(TEXT(",\"kind\":\"FAILURE\"")));
+    TestFalse(TEXT("a non-string kind is invalid"), Diagnostic(TEXT(",\"kind\":false")));
+
+    // Use raw input here. Re-serializing a parsed JSON number would lose its spelling.
+    for (const TCHAR* Token : {TEXT("1.0"), TEXT("1e0"), TEXT("\"1\""), TEXT("2147483648")})
+    {
+        FMtoUSequenceMessage Control;
+        FString Error;
+        TestFalse(TEXT("a revision is a JSON integer in int32 range"),
+            FMtoUProtocol::ParseSequenceMessage(Utf8(FString::Printf(
+                TEXT("{\"type\":\"sequence_control\",\"session_id\":1,\"selection_revision\":%s,"
+                    "\"mode_revision\":0,\"enabled\":true,\"scene_fps\":24}"), Token)),
+                TEXT("sequence_control"), Control, Error));
     }
     // The types Maya may send; a retired one is not among them.
     for (const TCHAR* Defined : {TEXT("hello"), TEXT("init"), TEXT("extension"), TEXT("error"),
@@ -13711,10 +13732,6 @@ public:
         Source.PendingControls.Enqueue(MoveTemp(Control));
         Source.PublishedTimeControlOrder.Store(Order);
     }
-    static int32 IncomingQueued(const FMtoULiveLinkSource& Source)
-    {
-        return Source.CacheCommands.GetPendingControlCount();
-    }
     // A reply the game thread queues for a session, as its own replies are.
     static void QueueReply(FMtoULiveLinkSource& Source, uint64 SessionId, TArray<uint8> Packet)
     {
@@ -14247,7 +14264,7 @@ bool FMtoUSequenceControlTest::RunTest(const FString&)
     TestFalse(TEXT("the repeated click sends no duplicate prompt"), Maya.Reader.OtherTypes.Contains(TEXT("sequence_prompt")));
     TestTrue(TEXT("the delayed answer is sent"), Maya.Send(SequenceControlPacket(Maya.SessionId, 0, true)));
     if (!ReadState(1, false, {})) { return false; }
-    TestTrue(TEXT("a cancelled prompt borrows nothing"), F.Hooks.BeginCalls == 0 && F.Hooks.EndCalls == 0);
+    TestTrue(TEXT("a cancelled prompt never activates the editor"), F.Hooks.BeginCalls == 0 && F.Hooks.EndCalls == 0);
 
     // A reopened root can have the very same path and frame rate.
     if (!Request(1, 1)) { return false; }
@@ -14294,7 +14311,13 @@ bool FMtoUSequenceControlTest::RunTest(const FString&)
     const FMtoUAppliedDisplayGroup* Last = F.Source->GetLastDisplayedSampleForTest(TEXT("character"));
     TestTrue(TEXT("the retry and delayed revision cannot replace the last complete display"),
         Last && Last->Group.SampleTime == 33.0 && F.Hooks.Frames.Num() == 3);
+    const FMtoUPanelSessionView Interrupted = MtoUGetPanelSessionView();
+    TestEqual(TEXT("the panel reports the interruption"), Interrupted.LastDiagnostic.Code,
+        FString(TEXT("SEQUENCE_USER_CONTROL")));
     if (!Maya.DisplayPose(*this, 0, 10.5) || !Maya.Control(*this, 6, true, {}, 2)) { return false; }
+    const FMtoUPanelSessionView Resumed = MtoUGetPanelSessionView();
+    TestTrue(TEXT("resuming clears the previous stop diagnostic"),
+        Resumed.LastDiagnostic.IsEmpty() && Resumed.DiagnosticRevision > Interrupted.DiagnosticRevision);
     TestTrue(TEXT("an old ordinary pose cannot overwrite a current same-batch sample"),
         Maya.Send(Maya.PosePacket(8, 7, 8)) && Maya.Send(Maya.PosePacket(99, 0, 99))
         && Maya.Send(SequenceControlPacket(Maya.SessionId, 6, false, 2)));
@@ -14302,7 +14325,11 @@ bool FMtoUSequenceControlTest::RunTest(const FString&)
     TestTrue(TEXT("only the still-current sample advanced the sequence"),
         F.Hooks.Frames.Num() == 4 && F.Hooks.Frames.Last() == 8.0);
     // Stopping is always valid for this revision even with an older selection.
-    if (!Maya.Control(*this, 7, false, {}, 1) || !Maya.Control(*this, 8, true, {}, 2)) { return false; }
+    if (!Maya.Control(*this, 7, false, {}, 1)) { return false; }
+    F.Source->RecordSequenceRefusal(TEXT("PAIRING_REFUSED"), TEXT("A different target was unavailable."));
+    if (!Maya.Control(*this, 8, true, {}, 2)) { return false; }
+    TestEqual(TEXT("a successful activation preserves unrelated pairing warnings"),
+        MtoUGetPanelSessionView().LastDiagnostic.Code, FString(TEXT("PAIRING_REFUSED")));
     F.Hooks.bAcceptFrame = false;
     TestTrue(TEXT("a failing editor evaluation follows a real display"), Maya.Send(Maya.PosePacket(9.0, 9)));
     if (!ReadState(10, false, TEXT("SEQUENCE_EVALUATION_FAILED"))) { return false; }
@@ -14391,7 +14418,7 @@ bool FMtoUSequenceCacheOrderTest::RunTest(const FString&)
         IsCached() && !MtoUGetTimeControlView().bTransitioning && !MtoUGetTimeControlView().bFollowing);
     TestTrue(TEXT("the two successful activations were released exactly once"),
         F.Hooks.BeginCalls == 2 && F.Hooks.EndCalls == 2);
-    TestEqual(TEXT("all mixed control slots were returned"), FMtoUSessionEndTestAccess::IncomingQueued(*F.Source), 0);
+    TestEqual(TEXT("all mixed control slots were returned"), F.Source->GetQueuedControlMessageCount(), 0);
     return true;
 }
 
@@ -14493,6 +14520,34 @@ bool FMtoUSequenceCameraTest::RunTest(const FString&)
     TestTrue(TEXT("a cache refusal causes no sampling or time change"),
         F.Hooks.ExportCalls == 5 && F.Hooks.BeginCalls == 0 && MtoUGetTimeControlView().ModeRevision == 0
         && MtoUGetTimeControlView().Authority == EMtoUTimeAuthority::Cache);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUSequencePartialPairTest,
+    "MtoULiveLink.Sequence.IncompletePair",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUSequencePartialPairTest::RunTest(const FString&)
+{
+    FMtoUSessionEndFixture F;
+    ON_SCOPE_EXIT { F.Close(); };
+    if (!F.Open(*this)) { return false; }
+    AMtoULiveLinkActor* Secondary = F.Place();
+    if (!TestTrue(TEXT("the second object is paired"), PairTestTarget(Secondary, TEXT("secondary")))) { return false; }
+    FMtoUSessionEndMaya Maya(F);
+    const TCHAR* Set = TEXT("[\"character\",\"secondary\"]");
+    TSharedPtr<FJsonObject> Reply;
+    if (!Maya.Connect(*this, false) || !Maya.Negotiate(*this, Set)
+        || !TestTrue(TEXT("the secondary becomes ready"), Maya.Send(F.InitPacket(Set, TEXT("secondary")))
+            && Maya.ReadReply(TEXT("ready"), Reply))
+        || !Maya.Control(*this, 0, true)) { return false; }
+    TestTrue(TEXT("a current-revision pose with one absent row is structural"),
+        Maya.Send(Maya.PosePacket(1, 1)) && Maya.ReadReply(TEXT("error"), Reply)
+        && Reply->GetStringField(TEXT("code")) == TEXT("INVALID_MESSAGE")
+        && Reply->GetStringField(TEXT("message")).Contains(TEXT("current set has 2")));
+    TestTrue(TEXT("the incomplete set closes the connection"), Maya.PeerClosed() && F.WaitSessionOver());
+    TestTrue(TEXT("no partial display moved the sequence and the editor was released"),
+        F.Hooks.Frames.IsEmpty() && F.Hooks.EndCalls == 1 && !F.HasDisplay());
     return true;
 }
 
@@ -15180,8 +15235,8 @@ bool FMtoUSessionEndDisconnectTest::RunTest(const FString& Parameters)
     TestFalse(TEXT("a late control cannot revive a closed connection"),
         MtoURequestSequenceFollow(true, Error, Code));
     TestEqual(TEXT("the late control cannot restart following"), F.Hooks.BeginCalls, 1);
-    TestEqual(TEXT("the late mode message returned its slot"),
-        FMtoUSessionEndTestAccess::IncomingQueued(*F.Source), 0);
+    TestEqual(TEXT("the late sequence control returned its slot"),
+        F.Source->GetQueuedControlMessageCount(), 0);
     return true;
 }
 
@@ -15756,7 +15811,7 @@ bool FMtoUSessionEndLateMessagesTest::RunTest(const FString& Parameters)
             FMtoUControlBudgetTestAccess::SendControl(*F.Source, ErrorPacket);
         }
         PollUntil([&F]() { F.Pump(); return false; }, 0.4);
-        TestEqual(TEXT("the late mode message never started following"), F.Hooks.BeginCalls, 0);
+        TestEqual(TEXT("the late sequence control never started following"), F.Hooks.BeginCalls, 0);
         TestEqual(TEXT("the ended session queues no reply"),
             FMtoUControlBudgetTestAccess::OutgoingQueued(*F.Source), 0);
         TestFalse(TEXT("the ended session reports no overflow"),
@@ -15767,7 +15822,7 @@ bool FMtoUSessionEndLateMessagesTest::RunTest(const FString& Parameters)
         TestFalse(TEXT("no refusal answers the late messages"),
             Maya.Reader.OtherTypes.Contains(TEXT("error")));
         TestEqual(TEXT("the late messages returned their slots"),
-            FMtoUSessionEndTestAccess::IncomingQueued(*F.Source), 0);
+            F.Source->GetQueuedControlMessageCount(), 0);
 
         // The held cleanup is released: the worker closes the connection.
         MtoUSetDeferStreamingSessionEndCleanup(false);
@@ -15832,7 +15887,7 @@ bool FMtoUSessionEndLateMessagesTest::RunTest(const FString& Parameters)
         TestEqual(TEXT("the new session is still the live one"),
             FMtoUSessionEndTestAccess::Greeting(*F.Source), Second.SessionId);
 
-        // The same holds for a request, a greeting and a mode message of the
+        // The same holds for a request, a greeting and a sequence control of the
         // old session that reach the game thread late.
         FMtoUSessionEndTestAccess::RequestEndOf(*F.Source, OldSession);
         FMtoUSessionEndTestAccess::QueueHello(*F.Source, OldSession);
@@ -15842,7 +15897,7 @@ bool FMtoUSessionEndLateMessagesTest::RunTest(const FString& Parameters)
             Second.StaysOpen(0.4));
         TestEqual(TEXT("the late messages never started following"), F.Hooks.BeginCalls, 0);
         TestEqual(TEXT("the late messages returned their slots"),
-            FMtoUSessionEndTestAccess::IncomingQueued(*F.Source), 0);
+            F.Source->GetQueuedControlMessageCount(), 0);
         TestEqual(TEXT("late controls leave the current revision unchanged"), F.Source->GetTimeControlView().ModeRevision, 0);
         TestEqual(TEXT("the new session keeps its identity"),
             FMtoUSessionEndTestAccess::Greeting(*F.Source), Second.SessionId);
@@ -17423,8 +17478,13 @@ bool FMtoUPanelSequenceTest::RunTest(const FString& Parameters)
                 FObservedPose Observed;
                 return ObserveDisplayedPose(*F.Source, TEXT("character"), Observed);
             }));
-        CorePeer.Drop();
-        if (!TestTrue(TEXT("the core-only peer disconnects"), F.WaitSessionOver())) { return false; }
+        TSharedPtr<FJsonObject> Invalid;
+        TestTrue(TEXT("an unsupported malformed control is structural even without the capability"),
+            CorePeer.Send(Packet(TEXT("{\"type\":\"sequence_control\",\"enabled\":true}")))
+            && CorePeer.ReadReply(TEXT("error"), Invalid)
+            && Invalid->GetStringField(TEXT("code")) == TEXT("INVALID_MESSAGE"));
+        if (!TestTrue(TEXT("the malformed control closes the core-only connection"),
+                CorePeer.PeerClosed() && F.WaitSessionOver())) { return false; }
     }
     AMtoULiveLinkActor* Secondary = F.Place();
     if (!TestNotNull(TEXT("a secondary Binding actor is placed"), Secondary)) { return false; }

@@ -320,6 +320,18 @@ FMtoUDiagnosticRecord FMtoULiveLinkSource::GetSessionEndReason(uint64 SessionId)
     return LastEndReasonSessionId == SessionId ? LastEndReason : FMtoUDiagnosticRecord();
 }
 
+void FMtoULiveLinkSource::ClearSequenceDiagnostic(uint64 SessionId)
+{
+    FScopeLock Lock(&DiagnosticMutex);
+    if (SessionId == LatestSessionId && LastDiagnostic.SessionId == SessionId
+        && LastDiagnostic.Source == TEXT("Sequence")
+        && LastDiagnostic.Code.StartsWith(TEXT("SEQUENCE_")))
+    {
+        LastDiagnostic = {};
+        ++DiagnosticRevision;
+    }
+}
+
 void FMtoULiveLinkSource::RecordSequenceRefusal(const FString& Code, const FString& Error)
 {
     check(IsInGameThread());
