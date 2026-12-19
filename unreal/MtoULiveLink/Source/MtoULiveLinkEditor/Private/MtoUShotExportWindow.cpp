@@ -5,6 +5,7 @@
 
 #include "MtoUDiagnostics.h"
 #include "MtoUSequenceCameraSampler.h"
+#include "MtoUSequenceEditor.h"
 #include "MtoUShotSceneExport.h"
 
 #include "DesktopPlatformModule.h"
@@ -13,7 +14,6 @@
 #include "Engine/World.h"
 #include "Framework/Application/SlateApplication.h"
 #include "IDesktopPlatform.h"
-#include "ILevelSequenceEditorToolkit.h"
 #include "ISequencer.h"
 #include "LevelSequence.h"
 #include "Misc/ConfigCacheIni.h"
@@ -21,7 +21,6 @@
 #include "Misc/Paths.h"
 #include "SequencerToolMenuContext.h"
 #include "Styling/AppStyle.h"
-#include "Subsystems/AssetEditorSubsystem.h"
 #include "ToolMenus.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SCheckBox.h"
@@ -49,45 +48,6 @@ TWeakPtr<ISequencer> ActiveWindowSequencer;
 TWeakObjectPtr<ULevelSequence> ActiveWindowSequence;
 
 const FText ExportTitle = LOCTEXT("WindowTitle", "导出相机到 Maya");
-
-TSharedPtr<ISequencer> MostRecentlyOpenedLevelSequencer()
-{
-    if (!GEditor)
-    {
-        return nullptr;
-    }
-    UAssetEditorSubsystem* Editors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
-    if (!Editors)
-    {
-        return nullptr;
-    }
-
-    TSharedPtr<ISequencer> Latest;
-    double LatestActivation = 0.0;
-    for (UObject* Asset : Editors->GetAllEditedAssets())
-    {
-        if (!Asset->IsA<ULevelSequence>())
-        {
-            continue;
-        }
-        for (IAssetEditorInstance* Editor : Editors->FindEditorsForAsset(Asset))
-        {
-            if (!Editor || Editor->GetEditorName() != TEXT("LevelSequenceEditor")
-                || (Latest.IsValid() && LatestActivation >= Editor->GetLastActivationTime()))
-            {
-                continue;
-            }
-            auto* Toolkit = static_cast<ILevelSequenceEditorToolkit*>(Editor);
-            TSharedPtr<ISequencer> Candidate = Toolkit->GetSequencer();
-            if (Candidate.IsValid())
-            {
-                Latest = MoveTemp(Candidate);
-                LatestActivation = Editor->GetLastActivationTime();
-            }
-        }
-    }
-    return Latest;
-}
 
 TSharedRef<STextBlock> Label(const FText& Text)
 {
@@ -156,15 +116,13 @@ public:
             FPaths::NormalizeDirectoryName(SaveRoot);
         }
 
-        int32 Height = 1080;
+        FIntPoint Resolution(1920, 1080);
         FMtoUShotPackageError Error;
-        double Aspect = 0.0;
-        if (Sequence && FMtoUSequenceCameraSampler::GetDefaultAspectRatio(*Args._Sequencer, Aspect, Error))
+        if (Sequence)
         {
-            Height = 2 * static_cast<int32>(FMath::Clamp(FMath::RoundToDouble(960.0 / Aspect), 1.0,
-                static_cast<double>(MAX_int32 / 2)));
+            FMtoUSequenceCameraSampler::GetDefaultResolution(*Args._Sequencer, Resolution, Error);
         }
-        else if (!Sequence)
+        else
         {
             Error = {NoSequenceCode, {}};
         }
@@ -212,7 +170,7 @@ public:
                         SNew(SBox).WidthOverride(90)
                         [
                             SAssignNew(WidthInput, SEditableTextBox).Tag("MtoUShotWidth")
-                            .Text(FText::FromString(TEXT("1920"))).SelectAllTextWhenFocused(true)
+                            .Text(FText::FromString(FString::FromInt(Resolution.X))).SelectAllTextWhenFocused(true)
                             .ToolTipText(LOCTEXT("Width", "宽度（像素）"))
                         ]
                     ]
@@ -223,7 +181,7 @@ public:
                         SNew(SBox).WidthOverride(90)
                         [
                             SAssignNew(HeightInput, SEditableTextBox).Tag("MtoUShotHeight")
-                            .Text(FText::FromString(FString::FromInt(Height))).SelectAllTextWhenFocused(true)
+                            .Text(FText::FromString(FString::FromInt(Resolution.Y))).SelectAllTextWhenFocused(true)
                             .ToolTipText(LOCTEXT("Height", "高度（像素）"))
                         ]
                     ]
@@ -681,7 +639,7 @@ TSharedRef<SWindow> MtoUShotExportWindow::Open(const TSharedPtr<ISequencer>& Seq
 
 void MtoUShotExportWindow::OpenFromPanel()
 {
-    Open(MostRecentlyOpenedLevelSequencer());
+    Open(FMtoUSequenceEditor::CurrentSequencer());
 }
 
 void MtoUShotExportWindow::Close()

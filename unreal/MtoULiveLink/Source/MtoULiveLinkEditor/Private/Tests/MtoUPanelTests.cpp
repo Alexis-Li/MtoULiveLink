@@ -6,8 +6,7 @@
 #include "MtoUDiagnostics.h"
 #include "MtoUEditorPoseTest.h"
 #include "MtoUGuiAcceptance.h"
-#include "MtoULinkage.h"
-#include "MtoULinkageEditor.h"
+#include "MtoUSequenceFollow.h"
 #include "MtoULiveLinkBinding.h"
 #include "MtoULiveLinkSource.h"
 #include "MtoUPanel.h"
@@ -23,13 +22,8 @@
 #include "IDetailsView.h"
 #include "Interfaces/IMainFrameModule.h"
 #include "IPAddress.h"
-#include "LevelSequence.h"
-#include "LevelSequencePlayer.h"
 #include "Misc/App.h"
 #include "Misc/CommandLine.h"
-#include "MovieScene.h"
-#include "MovieSceneSection.h"
-#include "Tracks/MovieScene3DTransformTrack.h"
 #include "Misc/ConfigCacheIni.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Parse.h"
@@ -141,10 +135,10 @@ public:
         // The pairing registry survives source changes and editor world swaps.
         for (const TCHAR* Role : {TEXT("character"), TEXT("secondary")})
         {
-            if (AMtoULiveLinkActor* Actor = MtoUFindLinkagePairedActor(Role))
+            if (AMtoULiveLinkActor* Actor = MtoUFindPairedActor(Role))
             {
                 PreviousPairings.Emplace(FString(Role), Actor);
-                MtoUClearLinkageTarget(*Actor);
+                MtoUClearTarget(*Actor);
             }
         }
 
@@ -167,7 +161,7 @@ public:
             {
                 if (AMtoULiveLinkActor* Actor = PairedActor.Get())
                 {
-                    MtoUClearLinkageTarget(*Actor);
+                    MtoUClearTarget(*Actor);
                 }
             }
             for (const TPair<FString, TWeakObjectPtr<AMtoULiveLinkActor>>& Pairing : PreviousPairings)
@@ -175,7 +169,7 @@ public:
                 if (AMtoULiveLinkActor* Actor = Pairing.Value.Get())
                 {
                     FString Error, Code;
-                    if (!MtoUPairLinkageTarget(*Actor, Pairing.Key, Error, Code))
+                    if (!MtoUPairTarget(*Actor, Pairing.Key, Error, Code))
                     {
                         TestCase->AddError(FString::Printf(TEXT("Could not restore pairing for '%s': [%s] %s"),
                             *Pairing.Key, *Code, *Error));
@@ -209,7 +203,7 @@ public:
         Actor->SetBinding(Binding);
         Skeleton = &Mesh->GetRefSkeleton();
         FString Error, Code;
-        const bool bPaired = MtoUPairLinkageTarget(*Actor, Role, Error, Code);
+        const bool bPaired = MtoUPairTarget(*Actor, Role, Error, Code);
         if (!Test.TestTrue(FString::Printf(TEXT("binding is paired with '%s' [%s] %s"), Role, *Code, *Error), bPaired))
         {
             return nullptr;
@@ -229,7 +223,7 @@ public:
         if (!Send(TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_POSE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD
             ",\"maya_subject_id\":\"panel-automation\",\"plugin_version\":\"panel-automation\",\"host\":\"maya\","
             "\"maya_version\":\"2024\",\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1,\"fps\":24},"
-            "\"capabilities\":{\"linkage\":true,\"cache\":true,\"model\":true,\"realtime_metrics\":true}}")))
+            "\"capabilities\":{\"cache\":true,\"model\":true,\"realtime_metrics\":true}}")))
         {
             Test.AddError(TEXT("Greeting could not be sent."));
             return false;
@@ -619,7 +613,7 @@ bool FMtoUPanelSessionLifecycle::RunTest(const FString&)
         return OpenPanel(TEXT("the panel reopens"));
     };
     if (!Reopen()) { return false; }
-    TestTrue(TEXT("paired target survives reopening"), MtoUGetLinkagePairedObject(*Hero) == TEXT("character"));
+    TestTrue(TEXT("paired target survives reopening"), MtoUGetPairedObject(*Hero) == TEXT("character"));
     TestTrue(TEXT("cache upload sent"), Fixture.UploadCache());
     if (!TestTrue(TEXT("session receives the cache"), Fixture.Wait([]()
         {
@@ -835,10 +829,10 @@ bool FMtoUPanelConsistency::RunTest(const FString&)
         !FirstTitle.EqualTo(Details.Get().Summary) && !FirstNextStep.EqualTo(Details.Get().NextStep));
 
     Actor->SetConnectionState(EMtoUConnectionState::Connected);
-    Fixture.Source->RecordLinkageRefusal(TEXT("EVAL_STALE"), Raw);
-    CheckBoth(TEXT("EVAL_STALE"));
+    Fixture.Source->RecordSequenceRefusal(TEXT("SEQUENCE_RATE_MISMATCH"), Raw);
+    CheckBoth(TEXT("SEQUENCE_RATE_MISMATCH"));
     const uint64 PreviousRevision = MtoUGetPanelSessionView().DiagnosticRevision;
-    Fixture.Source->RecordLinkageRefusal(TEXT("MODE_CONFLICT"), Raw);
+    Fixture.Source->RecordSequenceRefusal(TEXT("MODE_CONFLICT"), Raw);
     CheckBoth(TEXT("MODE_CONFLICT"));
     const FString RefusalTitle = TEXT("[SECOND_CLIENT_REJECTED] Unreal 已连接另一个 Maya");
     const TSharedPtr<STextBlock> Recent = FindText(Panel, RefusalTitle);
@@ -911,70 +905,27 @@ bool FMtoUPanelDiagnosticsLocalization::RunTest(const FString&)
     TestTrue(TEXT("editor action has original details and advances the revision"),
         !RefusalRaw.IsEmpty() && Refusal.Revision > PreviousRevision);
 
-    AMtoULiveLinkActor* Hero = Fixture.SpawnBinding(*this, TEXT("Recovery Hero"), TEXT("character"));
+    AMtoULiveLinkActor* Hero = Fixture.SpawnBinding(*this, TEXT("Diagnostic Hero"), TEXT("character"));
     if (!Hero) { return false; }
-    TStrongObjectPtr<ULevelSequence> Sequence(NewObject<ULevelSequence>(GetTransientPackage(), NAME_None, RF_Transient));
-    Sequence->Initialize();
-    UMovieScene* Scene = Sequence->GetMovieScene();
-    Scene->SetDisplayRate(FFrameRate(30, 1));
-    Scene->SetTickResolutionDirectly(FFrameRate(30000, 1));
-    const int32 EndTick = 100 * 30000 / 30;
-    Scene->SetPlaybackRange(0, EndTick);
-    const FGuid Binding = Scene->AddPossessable(TEXT("Track restore fixture"), Hero->GetClass());
-    Sequence->BindPossessableObject(Binding, *Hero, Fixture.World);
-    UMovieScene3DTransformTrack* Track = Scene->AddTrack<UMovieScene3DTransformTrack>(Binding);
-    if (!TestNotNull(TEXT("transform track"), Track)) { return false; }
-    UMovieSceneSection* Section = Track->CreateNewSection();
-    Section->SetRange(TRange<FFrameNumber>(0, EndTick));
-    Track->AddSection(*Section);
-    ALevelSequenceActor* PlayerActor = nullptr;
-    FMtoULinkageEditor::FEvaluationSource Evaluation;
-    Evaluation.World = Fixture.World;
-    Evaluation.Sequence = Sequence.Get();
-    Evaluation.Player = ULevelSequencePlayer::CreateLevelSequencePlayer(
-        Fixture.World, Sequence.Get(), FMovieSceneSequencePlaybackSettings(), PlayerActor);
-    if (!TestNotNull(TEXT("evaluation player"), Evaluation.Player)) { return false; }
-    Evaluation.Player->SetPlaybackPosition(FMovieSceneSequencePlaybackParams(
-        FFrameTime(FFrameNumber(10)), EUpdatePositionMethod::Jump));
-
-    const TArray<UObject*> Targets = FMtoULinkageEditor::ResolveTargetComponents(Hero);
-    FString RestoreError, RestoreCode;
-    if (!TestTrue(TEXT("fixture enters real writer takeover"),
-            FMtoULinkageEditor::TakeOverTarget(Evaluation, Targets, Hero, RestoreError, RestoreCode)))
-    {
-        AddError(RestoreCode + TEXT(": ") + RestoreError);
-        return false;
-    }
-    TestTrue(TEXT("the transform track is owned by the takeover"), Track->IsLocalEvalDisabled());
-    Scene->RemoveTrack(*Track);
-    Track->MarkAsGarbage();
-    TestFalse(TEXT("removed track causes the real restore to fail"),
-        FMtoULinkageEditor::RestoreTarget(RestoreError, RestoreCode));
-    TestEqual(TEXT("restore produced the stable recovery code"), RestoreCode, FString(TEXT("RECOVERY_REFUSED")));
-    TestTrue(TEXT("recovery provides original technical details"), RestoreError.Contains(TEXT("no longer exists")));
-
+    const FString SequenceError = TEXT("unavailable camera in editor viewport");
     const TSharedRef<FMtoUPanel::FTestState> State = MakeShared<FMtoUPanel::FTestState>();
     State->Inputs = MtoUCollectSetupCheckInput(Fixture.World);
-    State->Linkage.RecoveryResidual = RestoreError;
+    State->Inputs.Session.TimeControl.ErrorCode = TEXT("SEQUENCE_EVALUATION_FAILED");
+    State->Inputs.Session.TimeControl.Error = SequenceError;
     const TSharedRef<SWidget> Panel = FMtoUPanel::CreateWidgetForTesting(State);
-    const TSharedPtr<STextBlock> FromPanel = FindText(Panel, TEXT("[RECOVERY_REFUSED] 恢复未完成"));
-    if (TestTrue(TEXT("panel shows the localized recovery diagnosis"), FromPanel.IsValid()))
+    const TSharedPtr<STextBlock> FromPanel = FindText(Panel, TEXT("[SEQUENCE_EVALUATION_FAILED] 无法显示 Maya 当前帧的镜头"));
+    if (TestTrue(TEXT("panel shows the localized camera diagnosis"), FromPanel.IsValid()))
     {
         const FString Display = FromPanel->GetText().ToString();
         TestTrue(TEXT("panel shows the end-preview action refusal"), Display.Contains(TEXT("[NO_ACTIVE_SESSION] 没有活跃的预览会话")));
-        TestFalse(TEXT("panel body hides both original texts"), Display.Contains(RefusalRaw) || Display.Contains(RestoreError));
+        TestFalse(TEXT("panel body hides both original texts"), Display.Contains(RefusalRaw) || Display.Contains(SequenceError));
         const TSharedPtr<IToolTip> Tip = FromPanel->GetToolTip();
         TestTrue(TEXT("hover contains both Chinese coded diagnostics"),
-            Tip && FindText(Tip->GetContentWidget(), TEXT("[RECOVERY_REFUSED] 恢复未完成"))
+            Tip && FindText(Tip->GetContentWidget(), TEXT("[SEQUENCE_EVALUATION_FAILED] 无法显示 Maya 当前帧的镜头"))
                 && FindText(Tip->GetContentWidget(), TEXT("[NO_ACTIVE_SESSION] 没有活跃的预览会话")));
         TestTrue(TEXT("hover hides both technical messages"), Tip
-            && !FindText(Tip->GetContentWidget(), RefusalRaw) && !FindText(Tip->GetContentWidget(), RestoreError));
+            && !FindText(Tip->GetContentWidget(), RefusalRaw) && !FindText(Tip->GetContentWidget(), SequenceError));
     }
-    const FText DetailsRecovery = FMtoULiveLinkActorDetails::FormatLinkageRecovery(State->Linkage);
-    TestTrue(TEXT("Details uses the same localized recovery"),
-        DetailsRecovery.ToString().StartsWith(TEXT("[RECOVERY_REFUSED] 恢复未完成"))
-            && !DetailsRecovery.ToString().Contains(RestoreError));
-
     State->Inputs.Session.ListenerRawError = TEXT("original listener failure");
     State->Inputs.Session.LastDiagnostic = {1, TEXT("INVALID_MESSAGE"), Raw, TEXT("extra wire details"),
         EMtoUDiagnosticSeverity::Error, TEXT("Connection")};
@@ -982,8 +933,8 @@ bool FMtoUPanelDiagnosticsLocalization::RunTest(const FString&)
         EMtoUDiagnosticSeverity::Info, TEXT("Disconnect")};
     State->Inputs.BindingActors[0].StatusView.RawDiagnostics = FText::FromString(TEXT("original actor diagnostics"));
     State->Cache.ErrorDetails = TEXT("original cache failure");
-    const FString Report = MtoUBuildFullDiagnosticsReport(State->Inputs, State->Cache, State->Linkage, State->Metrics);
-    for (const FString& Expected : {RefusalRaw, RestoreError, Raw, FString(TEXT("extra wire details")),
+    const FString Report = MtoUBuildFullDiagnosticsReport(State->Inputs, State->Cache, State->Metrics);
+    for (const FString& Expected : {RefusalRaw, SequenceError, Raw, FString(TEXT("extra wire details")),
              FString(TEXT("original listener failure")), FString(TEXT("original end reason")),
              FString(TEXT("original actor diagnostics")), FString(TEXT("original cache failure"))})
     {
@@ -1010,7 +961,7 @@ bool RenderPanel(FAutomationTestBase& Test, const TSharedRef<SWidget>& Panel, co
         {
             Renderer.DrawWidget(Target, Panel, Size, 1.0f / 30.0f);
         }
-        const TSharedPtr<STextBlock> LastText = FindText(Panel, TEXT("当前暂未开放"));
+        const TSharedPtr<STextBlock> LastText = FindText(Panel, TEXT("导出相机到 Maya"));
         if (LastText && LastText->GetPaintSpaceGeometry().GetLocalSize().Y > 0.0f
             && LastText->GetPaintSpaceGeometry().GetAbsolutePosition().Y
                 + LastText->GetPaintSpaceGeometry().GetLocalSize().Y < Height)
@@ -1151,6 +1102,41 @@ bool IsPanelDockedWithLevelEditor(const FGlobalTabmanager& Tabs)
 }
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUPanelSequenceStatus, "MtoULiveLink.Editor.Sequence.Panel",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUPanelSequenceStatus::RunTest(const FString&)
+{
+    const auto State = MakeShared<FMtoUPanel::FTestState>();
+    const auto Panel = FMtoUPanel::CreateWidgetForTesting(State);
+    auto& Time = State->Inputs.Session.TimeControl;
+    const auto Check = [&](const TCHAR* Label, bool bEnabled)
+    {
+        FMtoUPanel::RefreshWidgetForTesting(*Panel);
+        const auto Button = FindButton(Panel, Label, TEXT("MtoUSequenceFollow"));
+        return Button && Button->IsEnabled() == bEnabled;
+    };
+    TestTrue(TEXT("disconnected"), Check(TEXT("开始跟随 Maya"), false));
+    Time.bConnected = true;
+    TestTrue(TEXT("no optional capability"), Check(TEXT("开始跟随 Maya"), false));
+    Time.bSequenceSupported = true;
+    TestTrue(TEXT("ready"), Check(TEXT("开始跟随 Maya"), true));
+    Time.Authority = EMtoUTimeAuthority::Cache;
+    TestTrue(TEXT("cache owns time"), Check(TEXT("开始跟随 Maya"), false));
+    Time.Authority = EMtoUTimeAuthority::Maya;
+    Time.bTransitioning = true;
+    TestTrue(TEXT("can cancel pending prompt"), Check(TEXT("取消跟随请求"), true));
+    Time.bTransitioning = false;
+    Time.bFollowing = true;
+    TestTrue(TEXT("Maya stays in charge"), Check(TEXT("停止跟随"), true)
+        && FindText(Panel, TEXT("Maya 控制时间")).IsValid());
+    Time.bFollowing = false;
+    Time.ErrorCode = TEXT("SEQUENCE_USER_CONTROL");
+    TestTrue(TEXT("manual control explains the interruption and offers restart"),
+        Check(TEXT("开始跟随 Maya"), true) && FindText(Panel, TEXT("已停止跟随，UE 正在控制序列")).IsValid());
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUPanelVisualRender, "MtoUOptIn.Editor.Panel.VisualRender",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
@@ -1179,6 +1165,7 @@ bool FMtoUPanelVisualRender::RunTest(const FString&)
     Session.ListenerState = EMtoUListenerState::Listening;
     Session.Phase = EMtoUSessionPhase::Connected;
     Session.TimeControl.bConnected = true;
+    Session.TimeControl.bSequenceSupported = true;
     Session.Port = 54321;
     Session.LastDiagnostic = {3, TEXT("SKELETON_MISMATCH"), TEXT("must not appear on screen"), {},
         EMtoUDiagnosticSeverity::Warning, TEXT("Visual fixture")};

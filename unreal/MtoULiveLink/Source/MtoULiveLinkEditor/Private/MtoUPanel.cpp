@@ -4,14 +4,16 @@
 #include "MtoUPanel.h"
 
 #include "MtoUDiagnostics.h"
-#include "MtoULinkage.h"
-#include "MtoULinkageEditor.h"
+#include "MtoUSequenceFollow.h"
+#include "MtoUSequenceEditor.h"
 #include "MtoUSetupCheck.h"
 #include "MtoUShotExportWindow.h"
 
 #include "Framework/Application/SlateApplication.h"
 #include "Framework/Docking/TabManager.h"
 #include "HAL/PlatformApplicationMisc.h"
+#include "ISequencer.h"
+#include "MovieSceneSequence.h"
 #include "Styling/AppStyle.h"
 #include "Widgets/Docking/SDockTab.h"
 #include "Widgets/Input/SButton.h"
@@ -106,6 +108,8 @@ public:
                 + SScrollBox::Slot().Padding(10.0f, 0.0f, 10.0f, 6.0f)
                 [BuildSessionSection()]
                 + SScrollBox::Slot().Padding(10.0f, 0.0f, 10.0f, 6.0f)
+                [BuildSequenceSection()]
+                + SScrollBox::Slot().Padding(10.0f, 0.0f, 10.0f, 6.0f)
                 [BuildActionSection()]
                 + SScrollBox::Slot().Padding(10.0f, 0.0f, 10.0f, 6.0f)
                 [
@@ -128,15 +132,12 @@ public:
                                 MtoUShotExportWindow::OpenFromPanel();
                                 return FReply::Handled();
                             })
-                        ]
-                        + SVerticalBox::Slot().AutoHeight().Padding(0, 6, 0, 0)
-                        [WrappedText(LOCTEXT("Reserved", "Sequence 联动（#50）将在这里接入，当前暂未开放。"))])
+                        ])
                 ]
             ]
         ];
         BuildActorRows();
         RegisterActiveTimer(0.25f, FWidgetActiveTimerDelegate::CreateSP(this, &SMtoUPanel::OnRefresh));
-        FMtoULinkageEditor::RegisterLinkagePanelWidget(SharedThis(this));
     }
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -186,11 +187,6 @@ private:
         {
             return Performance.IsEmpty() ? EVisibility::Collapsed : EVisibility::Visible;
         }));
-        const TSharedRef<STextBlock> LinkageLine = LiveText([this]() { return LinkageStatus; });
-        LinkageLine->SetVisibility(TAttribute<EVisibility>::CreateLambda([this]()
-        {
-            return LinkageStatus.IsEmpty() ? EVisibility::Collapsed : EVisibility::Visible;
-        }));
         const TSharedRef<STextBlock> DiagnosticLine = LiveText([this]() { return Diagnostic; });
         DiagnosticLine->SetToolTipText(TAttribute<FText>::CreateLambda([this]() { return Diagnostic; }));
         const TSharedRef<STextBlock> EndReasonLine = LiveText([this]() { return EndReason; });
@@ -211,13 +207,48 @@ private:
             + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 8.0f, 0.0f, 0.0f)
             [PerformanceLine]
             + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 8.0f, 0.0f, 0.0f)
-            [LinkageLine]
-            + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 8.0f, 0.0f, 2.0f)
             [WrappedText(LOCTEXT("Diagnostic", "最近诊断"), true)]
             + SVerticalBox::Slot().AutoHeight()
             [DiagnosticLine]
             + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 8.0f, 0.0f, 0.0f)
             [EndReasonLine]);
+    }
+
+    TSharedRef<SWidget> BuildSequenceSection()
+    {
+        return Section(SNew(SVerticalBox)
+            + SVerticalBox::Slot().AutoHeight()
+            [WrappedText(LOCTEXT("Sequence", "序列跟随"), true)]
+            + SVerticalBox::Slot().AutoHeight().Padding(0, 4, 0, 0)
+            [LiveText([this]() { return SequenceStatus; })]
+            + SVerticalBox::Slot().AutoHeight().Padding(0, 6, 0, 0)
+            [
+                SNew(SButton)
+                .Tag("MtoUSequenceFollow")
+                .IsEnabled_Lambda([this]()
+                {
+                    const FMtoUTimeControlView& Time = Inputs.Session.TimeControl;
+                    return Time.bFollowing || Time.bTransitioning
+                        || (Time.bConnected && Time.bSequenceSupported && Time.Authority == EMtoUTimeAuthority::Maya);
+                })
+                .OnClicked_Lambda([this]()
+                {
+                    const FMtoUTimeControlView& Time = Inputs.Session.TimeControl;
+                    FString Error, Code;
+                    const bool bSucceeded = MtoURequestSequenceFollow(!Time.bFollowing && !Time.bTransitioning, Error, Code);
+                    MtoUReportEditorActionResult(bSucceeded, Code, Error);
+                    ReadState();
+                    return FReply::Handled();
+                })
+                [
+                    LiveText([this]()
+                    {
+                        const FMtoUTimeControlView& Time = Inputs.Session.TimeControl;
+                        if (Time.bTransitioning) { return LOCTEXT("CancelFollow", "取消跟随请求"); }
+                        return Time.bFollowing ? LOCTEXT("StopFollow", "停止跟随") : LOCTEXT("StartFollow", "开始跟随 Maya");
+                    })
+                ]
+            ]);
     }
 
     TSharedRef<SButton> CacheButton(const TAttribute<FText>& Label,
@@ -253,11 +284,7 @@ private:
         EndButton->SetEnabled(TAttribute<bool>::CreateLambda([this]() { return CanEndPreview(); }));
         EndButton->SetToolTipText(TAttribute<FText>::CreateLambda([this]()
         {
-            if (Inputs.Session.TimeControl.bTransitioning)
-            {
-                return LOCTEXT("EndTransition", "正在切换镜头联动，请等待切换完成。");
-            }
-            return CanEndPreview() ? LOCTEXT("EndReady", "结束当前 Maya 预览并交还被接管的动画和轨道。")
+            return CanEndPreview() ? LOCTEXT("EndReady", "结束当前 Maya 预览，恢复被替换角色的显示。")
                 : LOCTEXT("EndUnavailable", "当前没有可以结束的预览，请先在 Maya 中连接。");
         }));
 
@@ -342,7 +369,7 @@ private:
                     PanelButton(LOCTEXT("Copy", "复制完整诊断"), FOnClicked::CreateLambda([this]()
                     {
                         ReadState();
-                        const FString Report = MtoUBuildFullDiagnosticsReport(Inputs, Cache, Linkage, Metrics);
+                        const FString Report = MtoUBuildFullDiagnosticsReport(Inputs, Cache, Metrics);
                         FPlatformApplicationMisc::ClipboardCopy(*Report);
                         Feedback = LOCTEXT("Copied", "已复制完整诊断");
                         FeedbackUntil = FPlatformTime::Seconds() + 3.0;
@@ -388,6 +415,8 @@ private:
                     [LiveText([this, Index]() { return FText::FromString(Inputs.BindingActors[Index].ActorLabel); })]
                     + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 3.0f, 0.0f, 0.0f)
                     [LiveText([this, Index]() { return BindingText(Inputs.BindingActors[Index]); })]
+                    + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 5.0f, 0.0f, 2.0f)
+                    [FMtoUSequenceEditor::ReplacementPicker(Actor)]
                     + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 3.0f, 0.0f, 0.0f)
                     [Status]
                     + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 3.0f, 0.0f, 0.0f)
@@ -437,9 +466,8 @@ private:
     bool CanEndPreview() const
     {
         const FMtoUPanelSessionView& Session = Inputs.Session;
-        return !Session.TimeControl.bTransitioning && (Session.TimeControl.bTakeoverHeld
-            || Session.Phase == EMtoUSessionPhase::Connected || Session.Phase == EMtoUSessionPhase::Validating
-            || Session.Phase == EMtoUSessionPhase::Reconnecting);
+        return Session.Phase == EMtoUSessionPhase::Connected || Session.Phase == EMtoUSessionPhase::Validating
+            || Session.Phase == EMtoUSessionPhase::Reconnecting;
     }
 
     void Seek(const FString& Text)
@@ -464,7 +492,6 @@ private:
         {
             NextInputs = TestState->Inputs;
             Cache = TestState->Cache;
-            Linkage = TestState->Linkage;
             Metrics = TestState->Metrics;
         }
         else
@@ -472,7 +499,6 @@ private:
         {
             NextInputs = MtoUCollectSetupCheckInput(MtoUGetPanelEditorWorld());
             Cache = MtoUGetSessionCachePlaybackView();
-            Linkage = MtoUGetLinkageView();
             Metrics = MtoUGetSessionRealtimeMetrics();
         }
         bool bRowsChanged = Inputs.BindingActors.Num() != NextInputs.BindingActors.Num();
@@ -498,21 +524,38 @@ private:
         Objects = MtoUDiagnostics::SessionObjects(Inputs.Session);
         Performance = MtoUDiagnostics::RealtimePerformance(Metrics);
         const FMtoUTimeControlView& Time = Inputs.Session.TimeControl;
-        LinkageStatus = FText::GetEmpty();
-        if (Time.Authority == EMtoUTimeAuthority::Sequence || Time.bTakeoverHeld || Time.bTransitioning)
+        if (!Time.bConnected)
         {
-            LinkageStatus = MtoUDiagnostics::LinkageStatusText(Linkage, Time);
-            const FText Lag = MtoUDiagnostics::LinkageLagText(Linkage);
-            if (!Lag.IsEmpty())
-            {
-                LinkageStatus = FText::Format(LOCTEXT("LinkageWithLag", "{0}\n{1}"), LinkageStatus, Lag);
-            }
+            SequenceStatus = LOCTEXT("ConnectBeforeFollow", "连接 Maya 后，即可用 Maya 时间轴控制当前序列。");
+        }
+        else if (!Time.bSequenceSupported)
+        {
+            SequenceStatus = LOCTEXT("FollowUnsupported", "当前连接不支持序列跟随，请更新两端插件。");
+        }
+        else if (Time.bTransitioning)
+        {
+            SequenceStatus = LOCTEXT("WaitingForMaya", "正在等待 Maya 确认…");
+        }
+        else if (Time.Authority == EMtoUTimeAuthority::Cache)
+        {
+            SequenceStatus = LOCTEXT("CacheActive", "请先在 Maya 返回实时预览。");
+        }
+        else if (!Time.bFollowing && Time.ErrorCode == TEXT("SEQUENCE_USER_CONTROL"))
+        {
+            SequenceStatus = LOCTEXT("ManualControl", "已停止跟随，UE 正在控制序列");
+        }
+        else
+        {
+            const TSharedPtr<ISequencer> Editor = FMtoUSequenceEditor::CurrentSequencer();
+            const UMovieSceneSequence* Root = Editor ? Editor->GetRootMovieSceneSequence() : nullptr;
+            SequenceStatus = Root ? FText::Format(LOCTEXT("SequenceName", "当前序列：{0}"), FText::FromString(Root->GetName()))
+                : LOCTEXT("OpenSequence", "请先打开关卡序列。");
         }
         if (FPlatformTime::Seconds() >= FeedbackUntil)
         {
             Feedback = FText::GetEmpty();
         }
-        Diagnostic = MtoUDiagnostics::Current(Inputs.Session, Cache, Linkage);
+        Diagnostic = MtoUDiagnostics::Current(Inputs.Session, Cache);
         const FMtoUFormattedDiagnostic End = MtoUFormatDiagnostic(Inputs.Session.LastEndReason);
         EndReason = End.Code.IsEmpty() ? FText::GetEmpty()
             : FText::Format(LOCTEXT("LastEnd", "上次断开或结束原因\n{0}"), End.FormatForDisplay());
@@ -529,13 +572,12 @@ private:
     FMtoUSetupCheckInput Inputs;
     FMtoUSetupCheckResult Setup;
     FMtoUCachePlaybackView Cache;
-    FMtoULinkageView Linkage;
     TOptional<FMtoURealtimeMetrics> Metrics;
     FText Connection;
     FText Authority;
     FText Objects;
     FText Performance;
-    FText LinkageStatus;
+    FText SequenceStatus;
     FText Diagnostic;
     FText EndReason;
     FText CacheStatus;
@@ -566,7 +608,7 @@ void FMtoUPanel::Register()
 {
     FGlobalTabmanager::Get()->RegisterNomadTabSpawner(TabId, FOnSpawnTab::CreateStatic(&SpawnPanel))
         .SetDisplayName(PanelTitle)
-        .SetTooltipText(LOCTEXT("MenuTooltip", "查看 Maya 连接、首次设置检查与缓存播放。"))
+        .SetTooltipText(LOCTEXT("MenuTooltip", "查看 Maya 连接、设置检查、序列跟随与缓存播放。"))
         .SetGroup(WorkspaceMenu::GetMenuStructure().GetToolsCategory());
 }
 

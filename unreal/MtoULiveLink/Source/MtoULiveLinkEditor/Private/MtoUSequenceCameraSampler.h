@@ -93,6 +93,9 @@ struct FMtoUCameraSample
 class FMtoUSequenceCameraSampler
 {
 public:
+    static bool GetDefaultResolution(
+        ISequencer& Sequencer, FIntPoint& OutResolution, FMtoUShotPackageError& OutError);
+
     static bool GetDefaultAspectRatio(
         ISequencer& Sequencer, double& OutAspectRatio, FMtoUShotPackageError& OutError);
 
@@ -105,7 +108,7 @@ public:
         ULevelSequence& Sequence, UWorld& World, const FIntPoint& OutputResolution,
         FMtoUShotPackageData& OutPackage, FMtoUShotPackageError& OutError);
 
-    /** Read an already evaluated camera once, shared by the exporter and the linked camera. */
+    /** Read an already evaluated camera for one frame of the shot package. */
     static bool CaptureCamera(
         UCameraComponent& Camera, const FIntPoint& OutputResolution,
         FMtoUCameraSample& Out, FMinimalViewInfo& OutView, FString& OutError);
