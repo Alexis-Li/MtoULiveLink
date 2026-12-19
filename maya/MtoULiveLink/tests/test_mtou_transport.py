@@ -19,7 +19,7 @@ SCRIPTS = pathlib.Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-from character_space_fixture import level_world, linkage_space
+from character_space_fixture import level_world
 from pose_fixture import realtime_packet
 from mtou_livelink import pose_wire
 from mtou_livelink import config as mtou_config  # noqa: E402
@@ -48,6 +48,56 @@ class EndpointTests(unittest.TestCase):
         self.assertEqual("127.0.0.1", address[0])
         # The worker's own socket points at the listener the config reported.
         self.assertEqual(("127.0.0.1", port), sock.getpeername())
+
+
+class StreamingReadTests(unittest.TestCase):
+    """A Maya scene edit can deschedule the reader between header and body."""
+
+    REPLY = {"type": "sequence_state", "session_id": 17, "mode_revision": 1,
+             "enabled": True, "code": "", "message": ""}
+
+    def receive(self, *, partial=False, handshake=False):
+        local, peer = socket.socketpair()
+        self.addCleanup(peer.close)
+        self.addCleanup(local.close)
+        local.setblocking(False)
+        packet = mtou_protocol.encode_message(self.REPLY)
+        peer.sendall(packet[:-1] if partial else packet)
+        clock = mock.Mock(return_value=1.0)
+        replies = []
+
+        def receive_then_yield(size):
+            chunk = local.recv(size)
+            # The whole packet (or all but its last byte) is queued already.
+            # Only advance the worker clock, without making the test sleep.
+            clock.return_value = 1.5
+            return chunk
+
+        def accept(reply):
+            replies.append(reply)
+            worker.stop()
+            return True
+
+        sock = mock.Mock(wraps=local)
+        sock.recv.side_effect = receive_then_yield
+        worker = mtou_session.SenderWorker({}, on_reply=accept)
+        with mock.patch.object(mtou_session.time, "monotonic", clock):
+            if handshake:
+                worker._receive(sock, 1.25, "waiting for ready")
+            else:
+                worker._run_connected(sock)
+        return replies
+
+    def test_buffered_reply_survives_a_local_scheduling_pause(self):
+        self.assertEqual([self.REPLY], self.receive())
+
+    def test_missing_tail_still_times_out_without_a_new_wait(self):
+        with self.assertRaisesRegex(socket.timeout, "receiving streaming data"):
+            self.receive(partial=True)
+
+    def test_handshake_deadline_remains_absolute(self):
+        with self.assertRaisesRegex(socket.timeout, "waiting for ready"):
+            self.receive(handshake=True)
 
 
 class RealtimeMetricsTests(unittest.TestCase):
@@ -81,7 +131,7 @@ class RealtimeMetricsTests(unittest.TestCase):
         self.addCleanup(self.peer.close)
         self.peer.settimeout(5.0)
         self.assertEqual(hello, mtou_protocol.recv_message(self.peer))
-        caps = {"cache": True, "linkage": True}
+        caps = {"cache": True, "sequence_follow": True}
         ack = {"type": "hello_ack", "pose_contract": "world_matrix_v1", "version": mtou_config.PROTOCOL_VERSION,
                "session_id": self.SESSION_ID, "source_instance_id": "test-source",
                "capabilities": caps, "targets": [], "space": level_world() if space is None else space}
@@ -100,7 +150,7 @@ class RealtimeMetricsTests(unittest.TestCase):
         return worker
 
     def exchange(self, *replies):
-        barrier = {"type": "error", "code": "GROUP_NOT_READY", "kind": "scheduling",
+        barrier = {"type": "error", "code": "INTERNAL_ERROR", "kind": "failure",
                    "message": "test marker", "details": ""}
         self.peer.sendall(b"".join(mtou_protocol.encode_message(reply)
                                    for reply in (*replies, barrier)))
@@ -130,7 +180,7 @@ class RealtimeMetricsTests(unittest.TestCase):
         self.assert_metrics(worker)
         self.exchange({"type": "object_removed", "session_id": self.SESSION_ID,
                        "set_revision": 2, "object_id": "secondary",
-                       "restored": True, "detail": ""}, self.SNAPSHOT)
+                       "detail": ""}, self.SNAPSHOT)
         self.assert_metrics(worker)
         self.exchange(dict(self.SNAPSHOT, set_revision=2, apply_ms=1.25))
         self.assert_metrics(worker, 56, 1.25)
@@ -149,7 +199,7 @@ class RealtimeMetricsTests(unittest.TestCase):
             self.assertTrue(received.wait(5.0))
         self.assertIsNone(worker.realtime_metrics())
 
-    def test_mode_acknowledgements_fence_in_flight_snapshots(self):
+    def test_cache_clear_blocks_old_metrics_and_sequence_keeps_live_metrics(self):
         worker = self.connect()
         self.exchange(self.SNAPSHOT)
         self.assert_metrics(worker, 56)
@@ -163,45 +213,12 @@ class RealtimeMetricsTests(unittest.TestCase):
                       self.SNAPSHOT)
         self.assert_metrics(worker, 56)
 
-        linkage = {"type": "mode_state", "session_id": self.SESSION_ID, "mode_revision": 1,
-                   "mode": "linkage", "control": "unreal", "detail": "",
-                   **linkage_space()}
-        self.exchange(linkage, self.SNAPSHOT)
-        self.assert_metrics(worker)
-        worker.begin_ordered()
-        worker.submit_control(mtou_protocol.make_leave_linkage_message(
-            self.SESSION_ID, 2, "end", ""))
-        worker.end_ordered(discard_pending=False)
-        self.assertEqual("leave_linkage", mtou_protocol.recv_message(self.peer)["type"])
-        self.exchange(dict(linkage, mode="realtime", control="maya"), self.SNAPSHOT)
-        self.assert_metrics(worker)
-        self.exchange(dict(linkage, mode="realtime", control="maya", mode_revision=2),
-                      dict(self.SNAPSHOT, apply_ms=0.5))
+        state = {"type": "sequence_state", "session_id": self.SESSION_ID, "mode_revision": 1,
+                 "enabled": True, "code": "", "message": ""}
+        self.exchange(state, dict(self.SNAPSHOT, apply_ms=0.5))
         self.assert_metrics(worker, 56, 0.5)
         worker.stop()
         self.assertIsNone(worker.realtime_metrics())
-
-    def test_linkage_repeats_the_greeting_space_even_if_the_binding_moved(self):
-        space = level_world(7)
-        space["mode"] = "binding_origin"
-        space["anchor"]["location_cm"] = [42, 70, 15]
-        space["anchor"]["rotation_deg"]["yaw"] = 47
-        space["anchor"]["scale"] = [2, 3, 4]
-        for changed in (level_world(7), dict(space, space_revision=8),
-                        dict(space, anchor=dict(space["anchor"], scale=[4, 3, 2]))):
-            with self.subTest(changed=changed):
-                worker = self.connect(space=space)
-                entering = {"type": "mode_state", "session_id": self.SESSION_ID,
-                            "mode_revision": 1, "mode": "linkage", "control": "unreal",
-                            "detail": "", **linkage_space(space)}
-                self.exchange(entering, entering)
-                self.peer.sendall(mtou_protocol.encode_message(
-                    dict(entering, **linkage_space(changed))))
-                self.assertEqual("INVALID_MESSAGE", mtou_protocol.recv_message(self.peer)["code"])
-                self.assertEqual(b"", self.peer.recv(1))
-                self.assertEqual("error", worker.status()[0])
-                self.assertEqual("INVALID_MESSAGE", worker.status()[3]["code"])
-                self.assertIn("hello_ack", worker.status()[3]["details"])
 
     def test_a_previous_unreal_greeting_leaves_metrics_unknown(self):
         worker = self.connect(peer_capability=None)
@@ -221,11 +238,11 @@ class ControlDeliveryTests(unittest.TestCase):
     def test_control_in_latest_mode_precedes_live_frames(self):
         worker = mtou_session.SenderWorker({"type": "init", "revision": 1})
         worker.submit(realtime_packet(1))
-        worker.submit_control({"type": "leave_linkage", "target": "end"})
+        worker.submit_control(mtou_protocol.make_sequence_control(1, 1, 0, True, 24))
         # Latest mode never drains the ordered queue; the carryover does.
         self.assertEqual(0, worker.ordered_pending())
         packet, pending, realtime = worker._pop_stream_packet()
-        self.assertIn(b"leave_linkage", packet)
+        self.assertIn(b"sequence_control", packet)
         self.assertFalse(realtime)
         pending.task_done()
 

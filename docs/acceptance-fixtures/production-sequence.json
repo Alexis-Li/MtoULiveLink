@@ -12,9 +12,14 @@
     "rotation": [3.0, -4.0, 37.0]
   },
   "oracle_frames": [120, 260, 400],
+  "camera_frames": [120, 260, 400, 120],
+  "minimum_cameras": 1,
   "scenarios": [
-    "realtime",
-    "maya_end",
+    "sequence",
+    "playback",
+    "camera",
+    "conflict",
+    "disconnect",
     "time_control",
     "lifecycle",
     "close_sequencer",
@@ -38,7 +43,7 @@
   "details_height": 1600,
   "maya": {
     "exe": "<Maya2024>/bin/maya.exe",
-    "driver": "<checkout>/maya/MtoULiveLink/tests/maya_gui_linkage_driver.py",
+    "driver": "<checkout>/maya/MtoULiveLink/tests/maya_gui_driver.py",
     "scripts": "<maya-install>/scripts",
     "app_dir_template": "<fixtures>/maya-prefs-minimal",
     "allow_scene_load_warnings": true,

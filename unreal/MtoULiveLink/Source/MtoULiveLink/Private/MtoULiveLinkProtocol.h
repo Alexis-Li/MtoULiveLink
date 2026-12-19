@@ -8,7 +8,7 @@
 #include "MtoUPoseMath.h"
 #include "MtoUCharacterSpace.h"
 #include "MtoUConnectionNegotiator.h"
-#include "MtoULinkageTypes.h"
+#include "MtoUSequenceFollow.h"
 
 struct FMtoUWeightedBoneReference;
 struct FMtoUStructuralRootImportEvidence;
@@ -33,17 +33,6 @@ struct FMtoUCharacterSpace
     FTransform Anchor = FTransform::Identity;
 };
 
-/**
- * `error.kind`: whether an error answers scheduling noise (a group the
- * scheduling of the two hosts made obsolete) or a real failure. The peer
- * decides only by this value; the code and text do not.
- */
-enum class ESendErrorKind : uint8
-{
-    Failure,
-    Scheduling
-};
-
 struct FMtoUInitMessage
 {
     TArray<FMtoUDescriptionBone> Bones;
@@ -54,8 +43,7 @@ struct FMtoUInitMessage
     // Authoritative character snapshot revision established by Maya during
     // connection negotiation; echoed in the ready outcome.
     int32 Revision = 0;
-    // v10 identity: the explicitly paired Maya object, its object-set revision
-    // and the common-space revision both adapters must agree on.
+    // The Maya object and the set and space revisions shared by both hosts.
     FString ObjectId;
     int32 SetRevision = 0;
     int32 SpaceRevision = 0;
@@ -75,12 +63,6 @@ struct FMtoUObjectIds
 };
 
 /** Connection greeting: version, scene units and declared capabilities. */
-struct FMtoULinkageEndAck
-{
-    int32 SessionId = 0;
-    int32 ModeRevision = 0;
-};
-
 struct FMtoUHelloMessage
 {
     int32 Version = 0;
@@ -97,11 +79,10 @@ struct FMtoUHelloMessage
     FString LinearUnit;
     double UnitScaleCm = 0.0;
     double Fps = 0.0;
-    bool bLinkage = false;
+    bool bSequenceFollow = false;
     bool bCache = false;
     bool bModel = false;
     bool bRealtimeMetrics = false;
-    bool bLinkageEndAck = false;
 };
 
 /** Coordination shape only: the Source owns session/phase/token admission. */
@@ -116,24 +97,19 @@ struct FMtoURestartMessage
     FString RestartToken;
 };
 
-/** Maya's authority statement after one time-control transition. */
-struct FMtoUModeMessage
+/** One of the three optional controls sent by Maya to a Ready session. */
+struct FMtoUSequenceMessage
 {
+    enum class EKind : uint8 { Control, CameraReference, CameraRequest };
+    EKind Kind = EKind::Control;
     int32 SessionId = 0;
+    int32 SelectionRevision = 0;
     int32 ModeRevision = 0;
-    FString Mode;
-    FString Control;
-    FString Transition;
-    FString Detail;
-};
-
-/** Maya confirms it restored its own timeline, view and gate. */
-struct FMtoULeaveLinkageMessage
-{
-    int32 SessionId = 0;
-    int32 ModeRevision = 0;
-    FString Target;
-    FString Detail;
+    bool bEnabled = false;
+    double SceneFps = 0.0;
+    FMtoUCameraReference Reference;
+    int32 RequestId = 0;
+    FString SequencePath;
 };
 
 /** Maya removes the second object; SetRevision names the new set. */
@@ -143,6 +119,9 @@ struct FMtoURemoveObjectMessage
     FString ObjectId;
     int32 SetRevision = 0;
     FString Detail;
+
+    bool Validate(int32 CurrentSession, int32 CurrentRevision, const TArray<FString>& Objects,
+        FString& OutCode, FString& OutError) const;
 };
 
 /** One explicitly paired target the greeting names. */
@@ -152,15 +131,6 @@ struct FMtoUHelloTarget
     FString Kind;
     FString BindingPath;
     FString Generation;
-};
-
-/** One `applied.components` row: actual completion evidence of one object. */
-struct FMtoUAppliedComponent
-{
-    FString ObjectId;
-    int32 BoneCount = 0;
-    int32 MorphCount = 0;
-    int32 PartCount = 0;
 };
 
 struct FMtoUWorkflows
@@ -225,19 +195,9 @@ public:
     // decoder before any JSON parse or allocation; oversized messages close
     // the connection. Pinned by limits.max_message_bytes in the corpus.
     static constexpr int64 MaxMessageBytes = 32ll * 1024ll * 1024ll;
-    // The linkage group budget is metered over the whole group message, not
-    // per object; it shares the framing ceiling and is enforced before the
-    // group gains any staged ownership.
-    static constexpr int64 MaxLinkageGroupBytes = 32ll * 1024ll * 1024ll;
     // Undelivered control messages per direction; overflow is an error instead
     // of an unbounded backlog.
     static constexpr int32 MaxControlQueue = 16;
-    // At most one linkage target is in flight and one replaceable target
-    // waits; an advancing target never cancels the issued one.
-    static constexpr int32 MaxPendingCameraTargets = 2;
-    // After the last desired target an applied group must be observed within
-    // this window before the view reports a non-converged linkage.
-    static constexpr double LinkageConvergenceSeconds = 2.0;
     // Bounded admission budget for parsed cache frames queued between the
     // network worker and the Game Thread. A stalled Game Thread can never
     // grow queued parsed-frame ownership beyond these limits; the producer
@@ -261,7 +221,7 @@ public:
         FString& OutError,
         FString* OutErrorCode = nullptr);
     // The connection greeting. A differing version is refused with
-    // PROTOCOL_VERSION_MISMATCH before any target or writer is touched,
+    // PROTOCOL_VERSION_MISMATCH before any target is touched,
     // because the greeting is the first message of a connection. The check
     // comes first: the optional `plugin_version` is validated only for
     // a greeting of this version, and read (when it is a string) only to name
@@ -286,19 +246,9 @@ public:
     // carries a non-empty token; ending/permitted use an empty code.
     static TArray<uint8> EncodeRestartState(int32 SessionId, const FString& State,
         const FString& Code, const FString& Detail, const FString& RestartToken = FString());
-    // Refuses with INVALID_MESSAGE, keeping the connection, a mode that is not
-    // a wire mode (`cached` is not) and a mode, control and transition that do
-    // not pair up: linkage is Unreal's and `ready`, realtime is Maya's.
-    static bool ParseMode(
-        const TArray<uint8>& Payload,
-        FMtoUModeMessage& OutMessage,
-        FString& OutError,
-        FString* OutErrorCode = nullptr);
-    static bool ParseLeaveLinkage(
-        const TArray<uint8>& Payload,
-        FMtoULeaveLinkageMessage& OutMessage,
-        FString& OutError,
-        FString* OutErrorCode = nullptr);
+    static bool IsSequenceMessageType(const FString& Type);
+    static bool ParseSequenceMessage(const TArray<uint8>& Payload, const FString& Type,
+        FMtoUSequenceMessage& OutMessage, FString& OutError);
     static bool ParseRemoveObject(
         const TArray<uint8>& Payload,
         FMtoURemoveObjectMessage& OutMessage,
@@ -311,16 +261,13 @@ public:
      * whatever state the connection is in.
      */
     static bool IsDefinedMessageType(const FString& Type);
-    static bool ParseExtension(const TArray<uint8>& Payload, FString& OutCapability, FString& OutError,
-        FMtoULinkageEndAck* OutEndAck = nullptr);
+    static bool ParseExtension(const TArray<uint8>& Payload, FString& OutCapability, FString& OutError);
     static bool ParseCapabilityDiagnostic(const TArray<uint8>& Payload,
         FString& OutMessage, FString& OutDetails, FString& OutError);
     /** The diagnostic for a `type` that is not defined. */
     static bool ValidateOptionalControlShape(const TArray<uint8>& Payload,
         const FString& Type, FString& OutError);
     static FString UndefinedTypeError(const FString& Type);
-    /** The wire spelling of an error kind. */
-    static const TCHAR* ErrorKindName(ESendErrorKind Kind);
     static bool ParseCacheEnter(const TArray<uint8>& Payload, FString& OutError);
     static bool ParseCacheBegin(
         const TArray<uint8>& Payload,
@@ -344,16 +291,16 @@ public:
         const FString& TargetInstanceId = FString());
     // Answer to the greeting: the session identity, the declared capabilities,
     // the explicitly selected target (empty until the user pairs) and the
-    // common space the pose groups must match.
+    // common space each sample must match.
     static TArray<uint8> EncodeHelloAck(
         int32 SessionId,
-        bool bLinkage,
+        bool bSequenceFollow,
         bool bCache,
         bool bModel,
         const TArray<FMtoUHelloTarget>& Targets,
         const FMtoUCharacterSpace& CharacterSpace,
         const FString& SourceInstanceId = FString(),
-        bool bRealtimeMetrics = false, bool bLinkageEndAck = false);
+        bool bRealtimeMetrics = false);
     static TArray<uint8> EncodeRealtimeMetrics(
         int32 SessionId, int32 SetRevision, int32 EditorFPS, TOptional<double> ApplyMs);
     /** Unreal removed the second object and confirms the new set revision. */
@@ -361,37 +308,14 @@ public:
         int32 SessionId,
         const FString& ObjectId,
         int32 SetRevision,
-        bool bRestored,
         const FString& Detail);
-    /**
-     * Unreal's authority statement for the current time-control state. A
-     * linkage statement repeats the character space accepted at hello.
-     */
-    static TArray<uint8> EncodeModeState(
-        int32 SessionId,
-        int32 ModeRevision,
-        const FString& Mode,
-        const FString& Control,
-        const FString& Detail,
-        const FMtoUCharacterSpace& CharacterSpace, const FString& LeaveTarget = FString());
-    /** The current linkage target the editor evaluated from its sequence. */
-    static TArray<uint8> EncodeCameraTime(
-        int32 SessionId,
-        int32 SetRevision,
-        int32 ModeRevision,
-        int32 SpaceRevision,
-        const FMtoUCameraTimeTarget& Target);
-    /** Actual component completion evidence for one applied group. */
-    static TArray<uint8> EncodeApplied(
-        int32 SessionId,
-        int32 ModeRevision,
-        const FString& EvalId,
-        int32 SampleSerial,
-        bool bApplied,
-        double AppliedDisplayFrame,
-        double LagSeconds,
-        const TArray<FMtoUAppliedComponent>& Components,
-        const FString& Reason);
+    static TArray<uint8> EncodeSequencePrompt(int32 SessionId, int32 SelectionRevision, int32 ModeRevision);
+    static TArray<uint8> EncodeSequenceState(int32 SessionId, int32 ModeRevision,
+        bool bEnabled, const FString& Code, const FString& Message);
+    static TArray<uint8> EncodeSequenceScene(int32 SessionId, int32 SelectionRevision,
+        const FMtoUSequenceScene& Scene);
+    static TArray<uint8> EncodeCameraPackage(const FMtoUSequenceMessage& Request,
+        const FString& Manifest, const FString& Code, const FString& Message);
     static TArray<uint8> EncodeCacheReady(int32 UploadId, int32 NegotiatedRevision, int32 FrameCount);
     static TArray<uint8> EncodeCachePlaying(int32 UploadId, int32 PlayId, bool bLoopEnabled);
     static TArray<uint8> EncodeCacheProgress(int32 PlayId, int32 AppliedFrames);
@@ -416,9 +340,6 @@ public:
     // dropped so Maya can discard late outcomes from older operations.
     static TArray<uint8> EncodeCacheCleared(int32 UploadId, int32 PlayId, int32 ClearId);
     /**
-     * Every error names its `kind` (failure unless the caller says otherwise).
-     * An error that refuses a parsed group repeats that group's `eval_id` and
-     * `sample_serial`, so Maya frees the slot of exactly that sample.
      * PROTOCOL_VERSION_MISMATCH also names this side's release: its
      * `protocol_version`, and its `plugin_version` when the plugin's version is
      * known (see PluginVersionName).
@@ -428,8 +349,5 @@ public:
         const FString& Message,
         const FString& Details = FString(),
         int32 UploadId = INDEX_NONE,
-        int32 PlayId = INDEX_NONE,
-        ESendErrorKind Kind = ESendErrorKind::Failure,
-        const FString& EvalId = FString(),
-        int32 SampleSerial = INDEX_NONE);
+        int32 PlayId = INDEX_NONE);
 };

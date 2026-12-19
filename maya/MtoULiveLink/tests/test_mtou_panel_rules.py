@@ -17,7 +17,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 from mtou_livelink.controller import Controller
 from mtou_livelink.config import CACHED_MODE, CONTROL_MAYA, CONTROL_UNREAL
-from mtou_livelink.diagnostics import linkage_diagnostic_text, make_diagnostic
+from mtou_livelink.diagnostics import make_diagnostic
 from mtou_livelink.preferences import ScenePreferences, SceneSettings
 from mtou_livelink.session import StreamingSessionEvent
 from mtou_livelink.shot_package import ShotPackageError
@@ -51,6 +51,28 @@ class CameraPageRulesTests(unittest.TestCase):
         fps_patch = mock.patch.object(self.controller, "_refresh_fps", side_effect=self.controller._publish)
         fps_patch.start()
         self.addCleanup(fps_patch.stop)
+
+    def test_ready_reads_the_actual_scene_and_undo_sends_only_changed_references(self):
+        panel = self.controller
+        panel._camera_import = dict(self.camera, sequence_path="/Game/Old.Old")
+        self.camera.update(sequence_path="/Game/New.New", camera_count=3,
+                           shots_digest="b" * 64, output_resolution={"width": 1920, "height": 1080})
+        session = SimpleNamespace(
+            is_ready=True, secondary_scene=object(), submit_sequence=mock.Mock(),
+            hello_reply={"session_id": 7, "capabilities": {"sequence_follow": True}})
+        panel._session = session
+        panel._on_streaming_session_event(session, StreamingSessionEvent("ready"))
+        session.submit_sequence.assert_called_once_with({
+            "type": "camera_reference", "session_id": 7, "sequence_path": "/Game/New.New",
+            "width": 1920, "height": 1080, "shots_digest": "b" * 64})
+        self.host.read_imported_camera_state.return_value = dict(self.camera, scene_visible=False)
+        panel._on_undo_redo()
+        session.submit_sequence.assert_called_once()
+        self.host.read_imported_camera_state.return_value = {}
+        panel._on_undo_redo()
+        session.submit_sequence.assert_called_with({
+            "type": "camera_reference", "session_id": 7, "sequence_path": "",
+            "width": 0, "height": 0, "shots_digest": ""})
 
     def test_offline_import_reports_settings_retained_shots_and_threshold(self):
         for error, outcome in ((2.0, "success"), (2.01, "warning")):
@@ -186,7 +208,7 @@ class PanelRulesTests(unittest.TestCase):
         operations._report_runtime_error(
             {"type": "error", "code": "STREAM_INTERRUPTED", "details": "old frame"})
         failure = make_diagnostic("PREVIEW_BUILD_FAILED", details="latest operation")
-        operations._show_error(failure, operation="linkage")
+        operations._show_error(failure, operation="sequence")
         deferred.pop()()
         operations._on_streaming_session_event(session, ready)
         after = received[-1]
@@ -295,7 +317,7 @@ class PanelRulesTests(unittest.TestCase):
         operations._defer_ui = deferred.append
         operations._interact = popup = mock.Mock()
         session._route_reply({"type": "error", "code": "INVALID_BINDING", "details": "old target"})
-        operations._show_error(make_diagnostic("PREVIEW_BUILD_FAILED"), operation="linkage")
+        operations._show_error(make_diagnostic("PREVIEW_BUILD_FAILED"), operation="sequence")
         operations._on_streaming_session_event(
             session, StreamingSessionEvent("failed", diagnostic=worker._close_reason()))
         deferred.pop(0)()
@@ -303,18 +325,15 @@ class PanelRulesTests(unittest.TestCase):
         self.assertEqual("PREVIEW_BUILD_FAILED", operations.snapshot()["diagnostic"]["code"])
         self.assertEqual(1, popup.call_count)
 
-    def test_single_character_cache_shares_unreal_authority_with_full_diagnostics(self):
+    def test_single_character_cache_gives_time_control_to_unreal(self):
         operations = Controller()
         operations._session = SimpleNamespace(time_control=TimeControl())
         state = operations.snapshot()
         self.assertEqual(CONTROL_MAYA, state["authority"])
-        self.assertEqual(state["authority"], state["linkage"]["control"])
         operations._session.time_control.acquire(CACHED_MODE, self)
         state = operations.snapshot()
         self.assertEqual(CACHED_MODE, state["mode"])
         self.assertEqual(CONTROL_UNREAL, state["authority"])
-        self.assertEqual(state["authority"], state["linkage"]["control"])
-        self.assertIn("控制方：Unreal", linkage_diagnostic_text(state["linkage"]))
 
     def test_controller_and_actual_entry_import_without_maya_or_qt_work(self):
         script = """

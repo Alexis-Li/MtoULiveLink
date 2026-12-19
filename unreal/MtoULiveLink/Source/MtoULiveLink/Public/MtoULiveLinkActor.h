@@ -351,14 +351,6 @@ private:
     void ApplyCharacterPartDisplay();
     void ReconcileCharacterPartComponents(const FMtoUCharacterComposition& Composition);
     void DestroyCharacterPartComponent(UMtoUCharacterPartComponent& Component);
-    /** Point every display at one object's subject and evaluate it; the source negotiates it. */
-    /** The actor left the set: its displays stop evaluating any subject. */
-    /**
-     * While the actor is in the set, every display evaluates its subject
-     * again if something replaced its anim instance or stopped its Live Link
-     * evaluation (a Sequencer restoring the state a muted track saved before
-     * the takeover does both). Returns the displays it reconfigured.
-     */
     void InheritPrimaryDisplaySettings(USkeletalMeshComponent& Component);
     void HandleCharacterPartMeshChanged();
     void MigrateLegacyPlacement();

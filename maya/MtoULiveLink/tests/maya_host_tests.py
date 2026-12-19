@@ -151,11 +151,11 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
 
     def _ready_pose_session(self, scene, secondary=None):
         worker = mtou_session.SenderWorker(None)
-        worker._hello_reply = {"session_id": 71}
+        worker._hello_reply = {"session_id": 71, "capabilities": {"sequence_follow": True}}
         space = level_world()
         worker._space = mtou_protocol.character_space(
             space["mode"], space["space_revision"], space["anchor"])
-        worker._peer_capabilities = frozenset(("cache", "linkage"))
+        worker._peer_capabilities = frozenset(("cache", "sequence_follow"))
         worker._set_status("ready", "Host test")
         session = mtou_session.StreamingSession(
             scene, 24.0, None, playback_state=lambda: False, secondary_scene=secondary)
@@ -260,6 +260,8 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             cached = mtou_cache.CachedPlayback(character, session, temp_dir=directory)
             self.addCleanup(cached.discard)
+            session._sample_and_submit(immediate=True)
+            original, = drain()
             cached.capture(capture_range=(-2, -1))
             self.assertTrue(cached._capture_step())
             self.assertTrue(cached._capture_step())
@@ -291,9 +293,20 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
 
             cached.leave()
             cleared = next(row for row in drain() if isinstance(row, dict) and row["type"] == "cache_clear")
+            events = []
+            session._on_event = events.append
+            cmds.setAttr(root + ".translateX", float("inf"))
             session._route_reply({"type": "cache_cleared", "clear_id": cleared["clear_id"],
                                   "upload_id": 0, "play_id": 0})
             cached._poll()
+            self.assertIn("pose_rejected", [event.kind for event in events])
+            self.assertEqual([], drain())
+            cmds.setAttr(root + ".translateX", 0.0)
+            session._sample_and_submit(immediate=True)
+            self.assertEqual([original], drain())
+            session._sample_and_submit(immediate=True)
+            self.assertEqual([], drain())
+
             cached.capture(capture_range=(-2, -1))
             self.assertTrue(cached._capture_step())
             cmds.currentUnit(time="film")
@@ -955,19 +968,29 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         self.assertEqual(4, metrics["stages"]["enqueue"]["count"])
         self.assertEqual(3, metrics["unchanged_samples"])
 
-        for mode in (mtou_config.CACHED_MODE, mtou_config.LINKAGE_MODE):
-            lease = session.time_control.acquire(mode, self)
-            self.assertIsNone(tick())
-            first = scene.sample_world()
-            second = scene.sample_world()
-            self.assertIsNot(first, second)
-            self.assertEqual((0.75,), values(first)[1])
-            self.assertEqual((0.75,), values(second)[1])
-            self.assertTrue(lease.release())
-            self.assertIsNotNone(worker._pop_stream_packet()[0])
-            self.assertIsNone(tick())
+        lease = session.time_control.acquire(mtou_config.CACHED_MODE, self)
+        self.assertIsNone(tick())
+        first = scene.sample_world()
+        second = scene.sample_world()
+        self.assertIsNot(first, second)
+        self.assertEqual((0.75,), values(first)[1])
+        self.assertEqual((0.75,), values(second)[1])
+        self.assertTrue(lease.release())
+        self.assertIsNotNone(worker._pop_stream_packet()[0])
+        self.assertIsNone(tick())
 
-        self.assertEqual(6, session.realtime_metrics()["stages"]["encoding"]["count"])
+        lease = session.time_control.acquire(mtou_config.SEQUENCE_MODE, self)
+        session.set_sequence_revision(2)
+        packet = pose_wire.decode_pose_payload(worker._pop_stream_packet()[0][8:])
+        self.assertEqual({"mode_revision": 2}, packet.metadata)
+        self.assertIsNone(tick())
+        cmds.currentTime(9.25)
+        self.assertEqual(9.25, pose_wire.decode_pose_payload(tick()[8:]).maya_frame)
+        self.assertTrue(lease.release())
+        session.set_sequence_revision(None)
+        self.assertEqual({}, pose_wire.decode_pose_payload(worker._pop_stream_packet()[0][8:]).metadata)
+        self.assertIsNone(tick())
+        self.assertEqual(8, session.realtime_metrics()["stages"]["encoding"]["count"])
         session.stop()
         self.assertIsNone(session.realtime_metrics())
 
@@ -1766,6 +1789,8 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
                 old_hello, init = self._restart_peer_init(old_session, old_peer, 19)
                 self._ready_restart_peer(old_session, old_peer, 19, init)
                 old_session._sample_and_submit(force=True)
+                self.assertEqual(mtou_protocol.make_camera_reference(19),
+                                 mtou_protocol.recv_message(old_peer))
                 self.assertEqual("realtime_pose", outgoing_type(recv_outgoing(old_peer)))
 
                 controller.set_workflow(mtou_config.WORKFLOW_MODEL)
@@ -1801,6 +1826,8 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
                 self.assertEqual("model", new_init["workflow"])
                 self._ready_restart_peer(fresh, new_peer, 20, new_init, ["MayaOnly"])
                 fresh._sample_and_submit(force=True)
+                self.assertEqual(mtou_protocol.make_camera_reference(20),
+                                 mtou_protocol.recv_message(new_peer))
                 self.assertEqual("realtime_pose", outgoing_type(recv_outgoing(new_peer)))
                 self.assertIsNone(controller._restart)
                 self.assertEqual("BLENDSHAPE_MISMATCH", controller._last_diagnostic["code"])
@@ -1834,6 +1861,8 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
                 self.assertEqual("secondary", secondary_init["object_id"])
                 self._ready_restart_peer(active, peer, 19, init, secondary_init=secondary_init)
                 active._sample_and_submit(force=True)
+                self.assertEqual(mtou_protocol.make_camera_reference(19),
+                                 mtou_protocol.recv_message(peer))
                 self.assertEqual("realtime_pose", outgoing_type(recv_outgoing(peer)))
 
                 deformer = edited_mesh + "BS"
@@ -2173,28 +2202,16 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
             [second_root, second_mid, second_tip],
             [bone["path"] for bone in second["bones"]])
 
-    # ------------------------------------------------- linkage scene safety
-    def _linkage_host(self):
-        from mtou_livelink import link_host
+    def test_sequence_samples_the_current_frame_in_dg_mode(self):
+        self._assert_sequence_sampling("off")
 
-        return link_host.MayaLinkageHost(None, ["character"])
+    def test_sequence_samples_the_current_frame_in_serial_mode(self):
+        self._assert_sequence_sampling("serial")
 
-    # Each evaluation mode keeps a different part of the last evaluated pose
-    # until the scene is evaluated again: DG mode the bones, the Evaluation
-    # Manager modes the Morph weights. A stale sample is certain in every mode.
-    def test_linkage_samples_the_pose_of_the_applied_frame_in_dg_mode(self):
-        self._assert_linkage_samples_the_applied_frame("off")
+    def test_sequence_samples_the_current_frame_in_parallel_mode(self):
+        self._assert_sequence_sampling("parallel")
 
-    def test_linkage_samples_the_pose_of_the_applied_frame_in_serial_mode(self):
-        self._assert_linkage_samples_the_applied_frame("serial")
-
-    def test_linkage_samples_the_pose_of_the_applied_frame_in_parallel_mode(self):
-        self._assert_linkage_samples_the_applied_frame("parallel")
-
-    def _assert_linkage_samples_the_applied_frame(self, evaluation_mode):
-        import test_mtou_camera as payloads
-        from mtou_livelink import link_host
-
+    def _assert_sequence_sampling(self, evaluation_mode):
         group, root, unused_display = self._create_character_group()
         del unused_display
         base = cmds.polyCube(name="body")[0]
@@ -2216,334 +2233,49 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         scene = mtou_scene.CharacterScene.capture(cmds.ls(root, long=True)[0])
         self.addCleanup(scene.close)
         scene.sample_world()
-        host = link_host.MayaLinkageHost(scene, ["character"])
-        host.set_origin_frame(0.0)
-        self.addCleanup(lambda: cmds.objExists(mtou_config.LINK_CAMERA_NAME)
-                        and cmds.delete(mtou_config.LINK_CAMERA_NAME))
-        for frame, weight, translate_x in ((50.0, 0.5, 5.0), (100.0, 1.0, 10.0)):
-            applied, unused_readback, rate = host.apply_target(
-                {"display_frame": frame, "playback_range": {"start": 0, "end": 100},
-                 "display_rate": {"numerator": 24, "denominator": 1}},
-                payloads.camera_payload(), payloads.gate_payload())
-            self.assertEqual(frame, applied["maya_frame"])
-            row = host.sample_group(["character"])[0]
-            matrices, weights = pose_wire.pose_values(row)
-            self.assertEqual(24.0, rate)
+        session, worker = self._ready_pose_session(scene)
+        controller = mtou_controller.Controller()
+        controller._session = session
+        controller._scene = scene
+        controller._receive_sequence(session, {
+            "type": "sequence_scene", "session_id": 71, "selection_revision": 1,
+            "level": "Map", "sublevels": [], "sequence_name": "Clip",
+            "sequence_path": "/Game/Clip.Clip", "target": "Hero", "shots_digest": "",
+            "digest_width": 0, "digest_height": 0})
+
+        def untouched():
+            return (cmds.currentTime(query=True), tuple(cmds.ls(type="camera", long=True)),
+                    tuple(cmds.getAttr("defaultResolution." + plug)
+                          for plug in ("width", "height", "pixelAspect", "deviceAspectRatio")),
+                    tuple(cmds.playbackOptions(query=True, **{field: True}) for field in (
+                        "minTime", "maxTime", "animationStartTime", "animationEndTime")),
+                    cmds.play(query=True, state=True),
+                    cmds.undoInfo(query=True, state=True), cmds.undoInfo(query=True, undoName=True),
+                    cmds.undoInfo(query=True, redoName=True), cmds.undoInfo(query=True, length=True))
+
+        before = untouched()
+        controller.start_sequence()
+        controller._receive_sequence(session, {"type": "sequence_state", "session_id": 71,
+                                     "mode_revision": 1, "enabled": True, "code": "", "message": ""})
+        self.assertTrue(controller.snapshot()["sequence"]["enabled"])
+        self.assertEqual(before, untouched())
+        for frame, weight, translate_x in ((50.0, 0.5, 5.0), (100.0, 1.0, 10.0),
+                                           (25.5, 0.255, 2.55)):
+            cmds.currentTime(frame)
+            before = untouched()
+            session._sample_and_submit(immediate=True)
+            packet = pose_wire.decode_pose_payload(worker._latest.take()[8:])
+            self.assertEqual((frame, 24.0), (packet.maya_frame, packet.scene_fps))
+            self.assertEqual({"mode_revision": 1}, packet.metadata)
+            matrices, weights = pose_wire.pose_values(packet.objects[0])
             self.assertAlmostEqual(weight, weights[0], places=5)
             self.assertAlmostEqual(translate_x, matrices[0][12], places=4)
-
-    def _foreign_scene_file(self):
-        """A saved scene with its own MtoU_LinkCamera, gate and frame."""
-        folder = tempfile.mkdtemp(prefix="mtou-linkage-scene-")
-        self.addCleanup(lambda: __import__("shutil").rmtree(folder, ignore_errors=True))
-        path = str(pathlib.Path(folder) / "foreign.ma")
-        cmds.file(new=True, force=True)
-        self._create_foreign_state()
-        cmds.file(rename=path)
-        cmds.file(save=True, type="mayaAscii", force=True)
-        return path
-
-    def _create_foreign_state(self):
-        transform = cmds.createNode("transform", name=mtou_config.LINK_CAMERA_NAME)
-        cmds.createNode("camera", name=mtou_config.LINK_CAMERA_NAME + "Shape",
-                        parent=transform)
-        cmds.setAttr("defaultResolution.width", 2048)
-        cmds.playbackOptions(minTime=1, maxTime=100)
-        cmds.currentTime(48)
-
-    def _assert_foreign_state_kept(self):
-        self.assertTrue(cmds.objExists(mtou_config.LINK_CAMERA_NAME))
-        self.assertEqual(2048, cmds.getAttr("defaultResolution.width"))
-        self.assertEqual(48.0, cmds.currentTime(query=True))
-
-    def _start_linkage_state(self, host):
-        cmds.setAttr("defaultResolution.width", 960)
-        cmds.currentTime(1)
-        state = host.capture_state()
-        # The tool camera exists, as after the first applied target.
-        host._camera_adapter()._ensure_camera()
-        cmds.setAttr("defaultResolution.width", 1280)
-        return state
-
-    def test_linkage_restore_reports_a_locked_camera_it_cannot_delete(self):
-        host = self._linkage_host()
-        state = self._start_linkage_state(host)
-        camera_node = mtou_config.LINK_CAMERA_NAME
-        cmds.lockNode(camera_node, lock=True)
-        self.addCleanup(lambda: cmds.objExists(camera_node)
-                        and cmds.lockNode(camera_node, lock=False))
-        residual = host.restore_state(state)
-        self.assertTrue(any(entry.startswith("camera:") and camera_node in entry
-                            for entry in residual), residual)
-        # The other resources are still restored.
-        self.assertEqual(960, cmds.getAttr("defaultResolution.width"))
-
-    def test_linkage_restore_writes_nothing_into_an_opened_scene(self):
-        path = self._foreign_scene_file()
-        cmds.file(new=True, force=True)
-        host = self._linkage_host()
-        state = self._start_linkage_state(host)
-        cmds.file(path, open=True, force=True)
-        residual = host.restore_state(state)
-        self.assertEqual(1, len(residual))
-        self.assertTrue(residual[0].startswith("scene:"))
-        self._assert_foreign_state_kept()
-
-    def test_linkage_restore_writes_nothing_into_a_new_scene(self):
-        host = self._linkage_host()
-        state = self._start_linkage_state(host)
-        cmds.file(new=True, force=True)
-        self._create_foreign_state()
-        residual = host.restore_state(state)
-        self.assertTrue(residual and residual[0].startswith("scene:"))
-        self._assert_foreign_state_kept()
-
-    def test_linkage_refuses_locked_or_driven_inputs_and_restores_every_resource(self):
-        # Real camera, gate and timeline: a locked or driven input is refused
-        # before anything is written; a target that applies is undone by the
-        # restore (time, playback range, gate, undo state, tool camera).
-        import test_mtou_camera as payloads
-        from mtou_livelink import link_camera as mtou_camera
-        host = self._linkage_host()
-        cmds.playbackOptions(minTime=10, maxTime=90)
-        cmds.currentTime(37)
-        cmds.setAttr("defaultResolution.width", 1024)
-        cmds.setAttr("defaultResolution.height", 768)
-        undo_before = cmds.undoInfo(query=True, state=True)
-        self.addCleanup(lambda: cmds.objExists(mtou_config.LINK_CAMERA_NAME)
-                        and cmds.delete(mtou_config.LINK_CAMERA_NAME))
-        state = host.capture_state()
-        host.set_origin_frame(37.0)
-        time_payload = {"display_frame": 12.0, "playback_range": {"start": 0, "end": 100},
-                        "display_rate": {"numerator": 24, "denominator": 1}}
-
-        def assert_refused(category):
-            with self.assertRaises(mtou_camera.CameraSyncRefused) as caught:
-                host.apply_target(time_payload, payloads.camera_payload(),
-                                  payloads.gate_payload())
-            self.assertEqual(category, caught.exception.category)
-            self.assertEqual(37.0, cmds.currentTime(query=True))
-            self.assertEqual(1024, cmds.getAttr("defaultResolution.width"))
-            self.assertEqual(768, cmds.getAttr("defaultResolution.height"))
-
-        cmds.setAttr("defaultResolution.width", lock=True)
-        assert_refused(mtou_camera.CATEGORY_LOCKED_ATTRIBUTE)
-        self.assertFalse(cmds.objExists(mtou_config.LINK_CAMERA_NAME))
-        cmds.setAttr("defaultResolution.width", lock=False)
-
-        driver = cmds.expression(
-            string="defaultResolution.deviceAspectRatio = 1.5;", name="gateDriver")
-        assert_refused(mtou_camera.CATEGORY_CAMERA_INPUT_DRIVEN)
-        cmds.delete(driver)
-
-        applied, unused_readback, rate = host.apply_target(
-            time_payload, payloads.camera_payload(), payloads.gate_payload())
-        self.assertEqual(49.0, applied["maya_frame"])
-        self.assertEqual(49.0, cmds.currentTime(query=True))
-        self.assertEqual(1920, cmds.getAttr("defaultResolution.width"))
-        self.assertTrue(cmds.objExists(mtou_config.LINK_CAMERA_NAME))
-
-        self.assertEqual([], host.restore_state(state))
-        self.assertEqual(37.0, cmds.currentTime(query=True))
-        self.assertEqual((10.0, 90.0), (cmds.playbackOptions(query=True, minTime=True),
-                                        cmds.playbackOptions(query=True, maxTime=True)))
-        self.assertEqual(1024, cmds.getAttr("defaultResolution.width"))
-        self.assertEqual(768, cmds.getAttr("defaultResolution.height"))
-        self.assertEqual(undo_before, cmds.undoInfo(query=True, state=True))
-        self.assertFalse(cmds.objExists(mtou_config.LINK_CAMERA_NAME))
-
-        # A camera of the tool's name the scene owns, with a locked focal
-        # length, is refused and kept exactly as it was.
-        transform, shape = self._camera(mtou_config.LINK_CAMERA_NAME, 35.0, 4.0)
-        cmds.setAttr(shape + ".focalLength", lock=True)
-        host = self._linkage_host()
-        state = host.capture_state()
-        host.set_origin_frame(37.0)
-        assert_refused(mtou_camera.CATEGORY_LOCKED_ATTRIBUTE)
-        self.assertEqual((35.0, 4.0), self._camera_values(transform))
-        self.assertEqual([], host.restore_state(state))
-        self.assertEqual((35.0, 4.0), self._camera_values(transform))
-
-    def test_linkage_restores_the_whole_gate_once_and_skips_a_locked_unchanged_plug(self):
-        # The camera adapter alone captures and restores the resolution gate:
-        # all four attributes return to their pre-linkage values, and a plug the
-        # user locked that still holds its value is not a residual.
-        import test_mtou_camera as payloads
-
-        gate_plugs = ("width", "height", "pixelAspect", "deviceAspectRatio")
-
-        def gate():
-            return tuple(round(cmds.getAttr("defaultResolution." + name), 6)
-                         for name in gate_plugs)
-
-        cmds.setAttr("defaultResolution.width", 1024)
-        cmds.setAttr("defaultResolution.height", 768)
-        cmds.setAttr("defaultResolution.pixelAspect", 1.1)
-        cmds.setAttr("defaultResolution.deviceAspectRatio", 1024 * 1.1 / 768)
-        before = gate()
-        self.addCleanup(lambda: cmds.objExists(mtou_config.LINK_CAMERA_NAME)
-                        and cmds.delete(mtou_config.LINK_CAMERA_NAME))
-        time_payload = {"display_frame": 12.0, "playback_range": {"start": 0, "end": 100},
-                        "display_rate": {"numerator": 24, "denominator": 1}}
-        host = self._linkage_host()
-        state = host.capture_state()
-        self.assertNotIn("gate", state)
-        host.apply_target(time_payload, payloads.camera_payload(),
-                          payloads.gate_payload())
-        self.assertNotEqual(before, gate())
-        self.assertEqual([], host.restore_state(state))
-        self.assertEqual(before, gate())
-
-        # Locked before entering and never written: restoring reports nothing.
-        host = self._linkage_host()
-        state = host.capture_state()
-        cmds.setAttr("defaultResolution.width", lock=True)
-        self.addCleanup(lambda: cmds.setAttr("defaultResolution.width", lock=False))
-        self.assertEqual([], host.restore_state(state))
-        self.assertEqual(before, gate())
-
-    def _camera(self, name, focal, x):
-        transform = cmds.createNode("transform", name=name)
-        shape = cmds.createNode("camera", name=name + "Shape", parent=transform)
-        cmds.setAttr(shape + ".focalLength", focal)
-        cmds.setAttr(transform + ".translateX", x)
-        return transform, shape
-
-    def _camera_values(self, transform):
-        shape = cmds.listRelatives(transform, shapes=True, type="camera", fullPath=True)[0]
-        return (round(cmds.getAttr(shape + ".focalLength"), 3),
-                round(cmds.getAttr(transform + ".translateX"), 3))
-
-    def test_borrowed_camera_restore_follows_a_rename(self):
-        from mtou_livelink import link_camera as mtou_camera
-
-        name = mtou_config.LINK_CAMERA_NAME
-        self._camera(name, 35.0, 0.0)
-        link = mtou_camera.LinkCamera()
-        snapshot = link.capture_state()
-        cmds.rename(name, "BorrowedRenamed")
-        renamed = "BorrowedRenamed"
-        cmds.setAttr(cmds.listRelatives(renamed, shapes=True, fullPath=True)[0]
-                     + ".focalLength", 50.0)
-        cmds.setAttr(renamed + ".translateX", 20.0)
-        # Another camera now carries the old name.
-        self._camera(name, 85.0, 100.0)
-        residual = link.restore_state(snapshot)
-        self.assertEqual([], residual)
-        self.assertEqual((85.0, 100.0), self._camera_values(name))
-        self.assertEqual((35.0, 0.0), self._camera_values(renamed))
-
-    def test_borrowed_camera_with_a_replaced_shape_is_refused(self):
-        from mtou_livelink import link_camera as mtou_camera
-
-        name = mtou_config.LINK_CAMERA_NAME
-        transform, shape = self._camera(name, 35.0, 0.0)
-        link = mtou_camera.LinkCamera()
-        snapshot = link.capture_state()
-        cmds.delete(shape)
-        replacement = cmds.createNode("camera", name="ReplacementShape", parent=transform)
-        cmds.setAttr(replacement + ".focalLength", 85.0)
-        cmds.setAttr(transform + ".translateX", 100.0)
-        residual = link.restore_state(snapshot)
-        self.assertEqual(1, len(residual))
-        self.assertIn("shape was replaced", residual[0])
-        self.assertEqual((85.0, 100.0), self._camera_values(name))
-
-    def _captured_and_applied_camera(self):
-        """A borrowed tool camera after capture and one real apply."""
-        import test_mtou_camera as payloads
-        from mtou_livelink import link_camera as mtou_camera
-
-        self._camera(mtou_config.LINK_CAMERA_NAME, 35.0, 0.0)
-        link = mtou_camera.LinkCamera()
-        snapshot = link.capture_state()
-        link.apply(payloads.camera_payload(), payloads.gate_payload())
-        return link, snapshot, payloads
-
-    def test_apply_keeps_writing_the_borrowed_camera_after_a_rename(self):
-        name = mtou_config.LINK_CAMERA_NAME
-        link, snapshot, payloads = self._captured_and_applied_camera()
-        cmds.rename(name, "OriginalRenamed")
-        self._camera(name, 85.0, 1000.0)
-        foreign_matrix = cmds.xform(name, query=True, worldSpace=True, matrix=True)
-        report, unused_values = link.apply(
-            payloads.camera_payload(focal_length_mm=60.0), payloads.gate_payload())
-        self.assertEqual(cmds.ls("OriginalRenamed", long=True)[0],
-                         cmds.ls(report["camera"], long=True)[0])
-        self.assertEqual((60.0, 100.0), self._camera_values("OriginalRenamed"))
-        self.assertEqual((85.0, 1000.0), self._camera_values(name))
-        self.assertEqual(foreign_matrix,
-                         cmds.xform(name, query=True, worldSpace=True, matrix=True))
-        self.assertEqual([], link.restore_state(snapshot))
-        self.assertEqual((35.0, 0.0), self._camera_values("OriginalRenamed"))
-        self.assertEqual((85.0, 1000.0), self._camera_values(name))
-
-    def test_apply_refuses_a_camera_that_replaced_the_deleted_one(self):
-        from mtou_livelink import link_camera as mtou_camera
-
-        name = mtou_config.LINK_CAMERA_NAME
-        link, snapshot, payloads = self._captured_and_applied_camera()
-        cmds.delete(name)
-        self._camera(name, 85.0, 1000.0)
-        with self.assertRaises(mtou_camera.CameraSyncRefused) as caught:
-            link.apply(payloads.camera_payload(focal_length_mm=60.0),
-                       payloads.gate_payload())
-        self.assertEqual(mtou_camera.CATEGORY_CAMERA_REPLACED, caught.exception.category)
-        self.assertEqual((85.0, 1000.0), self._camera_values(name))
-        self.assertEqual([], link.restore_state(snapshot))
-        self.assertEqual((85.0, 1000.0), self._camera_values(name))
-
-    def test_apply_refuses_a_borrowed_camera_whose_shape_was_replaced(self):
-        from mtou_livelink import link_camera as mtou_camera
-
-        name = mtou_config.LINK_CAMERA_NAME
-        link, snapshot, payloads = self._captured_and_applied_camera()
-        transform = cmds.ls(name, long=True)[0]
-        cmds.delete(cmds.listRelatives(transform, shapes=True, fullPath=True))
-        replacement = cmds.createNode("camera", name="ReplacementShape", parent=transform)
-        cmds.setAttr(replacement + ".focalLength", 85.0)
-        cmds.setAttr(transform + ".translateX", 1000.0)
-        with self.assertRaises(mtou_camera.CameraSyncRefused) as caught:
-            link.apply(payloads.camera_payload(focal_length_mm=60.0),
-                       payloads.gate_payload())
-        self.assertEqual(mtou_camera.CATEGORY_CAMERA_REPLACED, caught.exception.category)
-        self.assertEqual((85.0, 1000.0), self._camera_values(name))
-        residual = link.restore_state(snapshot)
-        self.assertTrue(residual and "shape was replaced" in residual[0], residual)
-        self.assertEqual((85.0, 1000.0), self._camera_values(name))
-
-    def test_panel_restores_linkage_before_the_scene_is_replaced(self):
-        import maya.api.OpenMaya as om
-        from mtou_livelink import linkage
-
-        class Session(object):
-            messages = []
-            time_control = timecontrol.TimeControl()
-
-            def submit_linkage(self, message):
-                self.messages.append(message)
-                return True
-
-        path = self._foreign_scene_file()
-        cmds.file(new=True, force=True)
-        host = self._linkage_host()
-        controller = mtou_controller.Controller()
-        session = linkage.LinkageSession(host, Session())
-        session.set_session_id(1)
-        cmds.setAttr("defaultResolution.width", 960)
-        cmds.currentTime(1)
-        session.enter(1)
-        host._camera_adapter()._ensure_camera()
-        controller._linkage = session
-        callback = om.MSceneMessage.addCallback(
-            om.MSceneMessage.kBeforeOpen, controller._on_before_scene_replaced)
-        self.addCleanup(om.MMessage.removeCallback, callback)
-        cmds.file(path, open=True, force=True)
-        # The old scene was restored while it was still open...
-        self.assertIsNone(controller._linkage)
-        self.assertEqual((), session.recovery_records())
-        # ...and the opened scene keeps its own camera, gate and frame.
-        self._assert_foreign_state_kept()
+            self.assertEqual(before, untouched())
+        controller.stop_sequence()
+        controller._receive_sequence(session, {"type": "sequence_state", "session_id": 71,
+                                     "mode_revision": 2, "enabled": False, "code": "", "message": ""})
+        self.assertEqual({}, pose_wire.decode_pose_payload(worker._latest.take()[8:]).metadata)
+        self.assertEqual(before, untouched())
 
     def test_qt_windows_wrap_and_select_diagnostics_and_keep_long_names(self):
         # Maya Standalone owns a different Qt application. Use Maya's Python

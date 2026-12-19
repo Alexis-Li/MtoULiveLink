@@ -29,7 +29,6 @@ public:
     {
         FMtoUSetupCheckInput Inputs;
         FMtoUCachePlaybackView Cache;
-        FMtoULinkageView Linkage;
         TOptional<FMtoURealtimeMetrics> Metrics;
     };
     static TSharedRef<SWidget> CreateWidgetForTesting(const TSharedRef<FTestState>& State);

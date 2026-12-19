@@ -531,7 +531,7 @@ def run(args):
             shutil.copytree(spec["app_dir_template"], directory / "appdir")
             write_json(directory / "fixture.json", spec)
             maya_env = dict(os.environ, MAYA_APP_DIR=str(directory / "appdir"),
-                            MTOU_LINKAGE_DRIVER_FIXTURE=str(directory / "fixture.json"),
+                            MTOU_GUI_DRIVER_FIXTURE=str(directory / "fixture.json"),
                             MTOU_LIVELINK_PORT=str(args.port))
             startup = 'python(%s)' % json.dumps("import runpy; runpy.run_path(%r)" % Path(spec["driver"]).as_posix())
             maya_command = [spec["exe"], "-command", startup]

@@ -52,9 +52,9 @@ int64 MtoUCacheMemory::Required(int64 PayloadBytes, int32 SourceBones, int32 Sou
     // The decoder can resize while retaining the old allocation. It receives
     // at most one chunk past the end of an incomplete maximum-sized frame.
     const int64 Decoder = 2 * Array<uint8>(Message + sizeof(uint64) + ReceiveChunkBytes);
-    // One raw held cache record, one consumed record, and the latest live and
-    // linkage packets can coexist while intake has already refilled.
-    const int64 PendingPackets = (4 + FMtoUProtocol::MaxPendingCameraTargets) * Array<uint8>(Message);
+    // The held and consumed cache records can coexist with a live packet
+    // in the latest slot and a second packet being received.
+    const int64 PendingPackets = 4 * Array<uint8>(Message);
     // Each cache frame is decoded once, then source evaluation retains the
     // decoded matrices, local transforms, and calculated component matrices.
     const int64 DecodeAndEvaluate = 2 * Array<FMatrix>(SourceBones)
@@ -871,8 +871,8 @@ FMtoUCacheSession::EStep FMtoUCacheSession::ApplyNextPose()
     }
     if (!bAccepted)
     {
-        // Applied evidence never advances past a refused publication; the
-        // next update either publishes it in window or fails on the window.
+        // Keep the displayed frame count unchanged. The next update
+        // retries the same pose if still within its playback window.
         return EStep::None;
     }
     LastAppliedIndex = NextFrame;

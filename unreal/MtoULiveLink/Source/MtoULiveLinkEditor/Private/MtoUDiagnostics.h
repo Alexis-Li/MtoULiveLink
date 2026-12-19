@@ -52,20 +52,13 @@ FText RealtimePerformance(const TOptional<FMtoURealtimeMetrics>& Metrics);
 FText CacheStateText(const FMtoUCachePlaybackView& View);
 FText CacheSummaryText(const FMtoUCachePlaybackView& View);
 bool ParseSeekSourceFrame(const FString& Input, int32& OutFrame);
-FText LinkageStatusText(const FMtoULinkageView& View, const FMtoUTimeControlView& Time);
-FText LinkageLagText(const FMtoULinkageView& View);
-FText LinkageRestoreText(const FMtoULinkageView& View);
-FText LinkageErrorText(const FMtoULinkageView& View);
-/** Technical read-back for the clipboard report. */
-FText LinkageDiagnosticsText(const FMtoULinkageView& View);
-FText Current(const FMtoUPanelSessionView& Session, const FMtoUCachePlaybackView& Cache,
-    const FMtoULinkageView& Linkage);
+FText Current(const FMtoUPanelSessionView& Session, const FMtoUCachePlaybackView& Cache);
 FMtoULiveLinkActorDetails::FStatusView BuildStatusView(
     const AMtoULiveLinkActor& Target, const FMtoUPreviewReadiness& Readiness,
     const FMtoUPanelSessionView& Session);
 }
 
 FString MtoUBuildFullDiagnosticsReport(const FMtoUSetupCheckInput& Input,
-    const FMtoUCachePlaybackView& Cache, const FMtoULinkageView& Linkage,
+    const FMtoUCachePlaybackView& Cache,
     const TOptional<FMtoURealtimeMetrics>& Metrics);
 FString MtoUBuildFullDiagnosticsReport(UWorld* World);

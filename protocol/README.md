@@ -96,13 +96,11 @@ commit and display submission, so replacement after hello cannot gain authority.
   A receiver sends only the declared payload to its parser. Binary matrix and
   curve bytes are never scanned as UTF-8 or JSON.
 - A JSON control has a string `type`. Ignore unknown ordinary fields while
-  validating every known field and enum. Invalid UTF-8, malformed JSON,
-  unknown core types and the retired JSON `frame`, `cache_frame` and `group`
-  close the connection with `INVALID_MESSAGE`. This also applies before
-  negotiation. The only optional notification form is `extension`.
-- Structural errors close the connection with `INVALID_MESSAGE`; send the
-  diagnostic where the connection is still writable. An illegal `mode`
-  statement keeps the existing refusal behavior in [Camera linkage](#camera-linkage).
+  validating every known field and enum. Invalid UTF-8, malformed JSON and
+  unknown core types are structural errors, including before negotiation.
+  The only optional notification form is `extension`.
+- Structural errors close the connection with `INVALID_MESSAGE`. Send the
+  diagnostic where the connection is still writable.
 
 ## Capabilities and optional notifications
 
@@ -114,9 +112,8 @@ with only that core can connect and stream.
 | --- | --- |
 | `cache` | Cached Playback commands and outcomes, including binary kind 2 |
 | `model` | Model init and the corresponding Model negotiation result |
-| `linkage` | Mode, target, binary kind 3, applied and leave messages |
+| `sequence_follow` | Sequence controls, scene context, camera comparison and update, and the mode revision in a realtime packet |
 | `realtime_metrics` | Realtime performance snapshots |
-| `linkage_end_ack` | Confirms that returning the original animation writers is complete before accepting realtime poses again. Requires `linkage`. |
 
 An omitted capability or `false` means unsupported. Capability values are
 JSON booleans. Hello advertises the local set. The acknowledgement advertises
@@ -131,7 +128,7 @@ without its capability is rejected before it changes scene state or time
 ownership. The receiver replies once with the core diagnostic
 `{"type":"error","code":"CAPABILITY_NOT_NEGOTIATED","kind":"failure","message":"Capability not negotiated","details":"realtime_metrics"}`.
 Message and details are diagnostic strings. Details identifies the refused
-capability. This diagnostic carries no linkage, cache or version reply fields.
+capability. This diagnostic carries no cache or version reply fields.
 Both hosts consume it before checking optional capabilities or handling
 ordinary errors, including while Maya waits for init results or Ready. The
 recipient records it and keeps the connection, current authority and feature
@@ -169,40 +166,32 @@ Unreal preflights the cache's resident binary records, input queue, current
 worker packet, index and the maximum additional bytes for the current playback
 group, previous complete group and display staging using checked arithmetic
 and actual storage capacity bounds. It moves ownership through the pipeline.
-At most one linkage target is issued plus one replaceable pending target.
 The common pose rate is 1–60 fps. Bone and curve counts have no separate
 numeric quota beyond complete fitting records and the negotiated manifests.
 
 ## Roles and authority
 
-- **Maya** owns the object scenes, the evaluated pose sample and its own
-  timeline. It never commands Unreal time or camera.
-- **Unreal** owns the targets, their writers, the Level Sequence time, the
-  evaluated camera, the cache playback clock and the output gate. It never
-  edits Maya scene data.
-- Exactly one host controls time in each mode. `mode` is the authority
-  statement; both hosts display it and refuse work that contradicts it. The
-  whole object set follows that one authority.
+- **Maya** owns the character scenes, evaluated samples and realtime frame.
+  That frame also drives the Unreal sequence during Sequence follow.
+- **Unreal** owns the targets, evaluated camera, view filter and cache clock.
+  A cache controls playback locally until cleared.
+- The whole object set shares one time authority. Cache entry and Sequence
+  follow are mutually exclusive.
 
 ## Identity
 
 | Field | Owner | Meaning |
 | --- | --- | --- |
 | `revision` | Maya | the positive character snapshot revision `init` establishes and `ready` echoes; cache uploads and binary row `snapshot_revision` name it |
-| `session_id` | Unreal | positive int32 for one TCP connection; every binary packet and later linkage and removal messages repeat it |
+| `session_id` | Unreal | positive int32 for one TCP connection, repeated on binary packets, sequence, camera and removal messages |
 | `set_revision` | Maya | the object set's revision: 1 for the set a connection negotiates, +1 for every accepted removal |
 | `set_objects` | Maya | the ordered object ids of the negotiated set, primary first |
 | `object_id` | both | stable object identifier, never a display name, bone short name or list position: `character` for the primary character, `secondary` for the independent object |
 | `upload_id`, `play_id`, `clear_id` | Maya (`upload_id`, `clear_id`), Unreal (`play_id`) | positive, increasing per connection; every cache outcome echoes the identity it belongs to, and reused or older identities are refused or ignored. A new connection starts again from 1 |
-| `mode_revision` | Unreal | increments per accepted mode transition |
-| `space_revision` | Unreal | positive int32 from `hello_ack.space`, fixed for the session; every `init`, `ready` and pose group echoes it |
-| `eval_id` | Unreal | opaque evaluation identity: time plus cut plus camera content, at 1/1000 tick precision, plus the editor's discrete-event count, so a pause or edit that keeps the time names new work |
-| `transport_serial` | Unreal | monotonically increasing send counter; ordering only |
-| `sample_serial` | Maya | increments per new sample of one `eval_id`; a paused edit produces a new sample |
-| `frame_serial` | Unreal | counts publications of one connection, including heartbeats |
-
-A message naming an old session, set, space, mode or cancelled target is refused
-with its specific code and changes no host state.
+| `mode_revision` | Unreal | starts at 0, advances with each current Sequence follow decision or local interruption |
+| `space_revision` | Unreal | positive int32 from `hello_ack.space`, fixed for the session and echoed by each `init`, `ready` and pose |
+| `selection_revision` | Unreal | identifies one world, root sequence instance and replacement selection, starting at 1 |
+| `request_id` | Maya | positive int32 identifying an explicit camera request in this session |
 
 ## Connection and negotiation
 
@@ -281,7 +270,7 @@ integers; `f32` and `f64` are IEEE 754.
 | --- | --- |
 | 0–3 | ASCII `M2UP` (`4d 32 55 50`). |
 | 4 | `layout:u8`, always 1. |
-| 5 | `kind:u8`, 1 realtime, 2 cache frame, 3 linkage group. |
+| 5 | `kind:u8`, 1 realtime or 2 cache frame. |
 | 6–7 | `object_count:u16`, either 1 or 2. |
 | 8–19 | In order, `session_id:u32`, `set_revision:u32`, `space_revision:u32`, each positive int32. |
 | 20–23 | `metadata_bytes:u32`, the size of the metadata slice. |
@@ -290,9 +279,8 @@ integers; `f32` and `f64` are IEEE 754.
 
 | Kind | Metadata |
 | --- | --- |
-| 1 | Empty, so `metadata_bytes = 0`. |
+| 1 | Empty for ordinary realtime. During Sequence follow, exactly 4 bytes holding the active `mode_revision:u32` (positive int32). |
 | 2 | Exactly 8 bytes, `upload_id:u32` then `index:u32`. Upload identity is positive int32. The zero-based index increases by one per cache frame. |
-| 3 | One UTF-8 JSON object occupying the slice. Required fields are `mode_revision`, `eval_id`, `transport_serial`, `sample_serial`, `camera` and `time`. Mode revision is positive int32, evaluation identity is a nonempty string and serials are nonnegative int32. `camera` is the existing linkage camera object. `time` has finite numeric `maya_frame` and `ue_display_frame`; its Maya frame must equal the binary header. |
 
 Each object starts with four `u32` values in order, `slot`,
 `snapshot_revision`, `bone_count`, `curve_count`. It then carries
@@ -329,14 +317,11 @@ Unreal frame counter have no effect on these fields.
    `INVALID_MESSAGE` and closes the connection. Read individual fields from
    bytes without alignment or struct layout assumptions.
 2. Check any required capability before dispatching the complete packet.
-   Check the session. For linkage, then check mode transition, time owner and
-   mode revision, in that order. Next, check the set revision. A complete
-   realtime packet of an older set in the same session is discarded without
-   reply. An older linkage group that reaches this check answers
-   `SET_REVISION_STALE` with `kind: "scheduling"` and the original
-   `eval_id` and `sample_serial`. These refusals preserve the connection
-   and the last complete display. A structurally incomplete old packet
-   still closes at step 1.
+   Check the session. For realtime, discard packets whose mode revision
+   differs from the current one, treating an absent revision as ordinary
+   realtime. Discard an older set revision within the same session. Neither
+   discard changes the display or generates a reply. Structural errors in a
+   stale packet still close at step 1.
 3. For a structurally complete kind-2 packet, check its `upload_id` before
    comparing its rows with the active upload. Silently drop packets for
    an already refused `cache_begin`. For any other non-active ID, reply
@@ -346,13 +331,10 @@ Unreal frame counter have no effect on these fields.
 
    Compare the packet's object count, slot order, snapshot revisions,
    bone counts and curve counts with the negotiated state. Realtime
-   current-set mismatch is `INVALID_MESSAGE` and closes. For linkage it
-   is a whole-group `INVALID_MESSAGE` failure with the original reply
-   identities and an open connection. For a matching cache upload it is
-   `CACHE_FRAME_CONTENTS_INVALID` and discards that upload. Check the
-   applicable space, evaluation identity and index before allocating or
-   decoding matrices and curves. Linkage uses the five
-   [scheduling gates](#error-kinds) and checks space before evaluation.
+   current-set mismatch is `INVALID_MESSAGE` and closes. For a matching
+   cache upload it is `CACHE_FRAME_CONTENTS_INVALID` and discards that
+   upload. Check the space revision and applicable cache index before
+   allocating or decoding matrices and curves.
 4. Validate decoded values before applying any object. Realtime nonfinite,
    nonaffine or out-of-output-range values drop the whole sample with an
    `INVALID_MESSAGE` diagnostic identifying the object and index, keeping
@@ -360,27 +342,24 @@ Unreal frame counter have no effect on these fields.
    matrix elements themselves use the double-precision input range. A finite affine matrix whose required parent inverse is
    singular ends realtime with `BIND_POSE_INVALID`. Cache content, order
    and capacity failures discard the upload and cannot produce
-   `cache_ready`. Refused or failed linkage preserves the last complete
-   display with its existing failure and applied-reply rules.
+   `cache_ready`.
 
 ## Realtime preview
 
 Maya samples every object once during one main-thread evaluation and sends
 binary kind 1. It sends the first pose, any changed pose and explicit forced
 refreshes. Normal realtime suppresses a duplicate based on the complete
-pose content and snapshot identities. Unchanged content remains a duplicate
-during playback, reverse scrubbing and rate changes. An edit at the same
-time sends a new packet. A sample whose object invalidates during capture is
-discarded as a whole.
+pose content and snapshot identities. With Sequence follow enabled, a
+change of the frame or scene rate also sends a pose even with unchanged
+content. An edit at the same time sends a new packet in either case. A
+sample whose object invalidates during capture is discarded as a whole.
 
-Unreal may replace older pending realtime with the newest complete valid
-group. The current session holds a group after it leaves the transport. If
-any participating component is temporarily unable to show it, Unreal
-keeps the last complete display and retries the pending group on later
-ticks without waiting for Maya. A newer valid group supersedes it. A
-successful group is cleared and counted once. Leaving realtime, disconnecting
-or invalidating the session, set, space, snapshot or target clears the
-affected pending group in both transport and session.
+Unreal may replace an older pending sample with the newest complete valid
+one. If a component is temporarily unable to display a sample, Unreal keeps
+the last complete display and retries on later ticks without waiting for
+Maya. A newer valid sample supersedes it. Each successful display counts
+once. Mode changes, disconnection or invalidation of the session, set, space,
+snapshot or target clear affected work in both transport and session.
 
 ### Realtime metrics
 
@@ -437,19 +416,16 @@ The removal is a set transition inside one connection, in any mode:
    poses of set N once it sends `remove_object`. Unreal cancels pending
    old-set poses and keeps the primary on its last complete display. After
    the transition, incoming packets follow [Validation order](#validation-order).
-2. Unreal restores the removed object: while it holds the object's writers it
-   hands back exactly that target's writers and re-evaluates the sequence; it
-   stops driving the removed object's displays.
+2. Unreal stops driving the removed object's displays. If Sequence follow
+   is active or starting, Unreal ends it, releases the preview's filters
+   and camera lock, and reports the new mode revision. The primary stays
+   connected in ordinary Real-time Preview.
 3. Unreal raises its set revision to N + 1 and answers `object_removed` N + 1.
    When the Unreal user removed the object, the same `object_removed` is
    unsolicited and Maya adopts it.
-4. Maya adopts set N + 1 with the primary only. In linkage Unreal issues the
-   current target again so the next group already belongs to the new set; the
-   primary's takeover is never interrupted.
+4. Maya adopts set N + 1 and samples just the primary.
 
-A removal that cannot restore the object ends the whole connection with
-`RECOVERY_REFUSED` and keeps the residual in both panels; no new set is
-confirmed. `remove_object` naming `character`, an object outside the set, or a
+`remove_object` naming `character`, an object outside the set, or a
 revision other than current + 1 is refused (`INVALID_MESSAGE`,
 `SET_REVISION_STALE`) and changes nothing.
 
@@ -481,7 +457,7 @@ playback-segment semantics are in
 5. `cache_clear` with a new `clear_id` releases the cache; Unreal echoes the
    identities it dropped in `cache_cleared`. Maya waits for the matching
    acknowledgement before resuming realtime, starting another capture or
-   entering linkage. If the clear cannot be queued or the acknowledgement
+   starting Sequence follow. If the clear cannot be queued or the acknowledgement
    times out, Maya ends the connection so Unreal releases its cache.
 
 Cache errors are routed by identity like the other outcomes. Only a
@@ -550,163 +526,117 @@ published atomically. Damage, truncation, an invalid index, cancellation
 and interruption cannot leave a playable partial cache. Data from an older
 local format must be recaptured.
 
-## Camera linkage
+## Sequence follow
 
-### Mode transitions
+This optional feature uses `sequence_follow` after all objects are Ready.
+The message reference lists the required fields in each direction. Session,
+selection and request identities are positive int32 values. The mode revision
+is a nonnegative int32. An enabled state requires a positive revision.
+`enabled` is boolean. `scene_fps` is a finite number in [1, 60]. Text fields
+are strings. A successful result has empty `code` and `message`. On refusal
+the code identifies the cause and the message gives the reason.
 
-| From | To | Preconditions | Failure and recovery |
-| --- | --- | --- | --- |
-| realtime | linkage | every object of the set paired and writer-isolatable, matching placements in `binding_origin`; Maya has no cached playback active; either host may start it | Maya keeps realtime, Unreal restores every writer it took; both report the code (see below) |
-| cached | linkage | the user cleared the cache and Maya saw the matching `cache_cleared` | no new mode; the old cache is never revived (`CACHE_NOT_CLEARED`) |
-| linkage | realtime | linkage active | Maya restores time/view/gate and stays paused; Unreal keeps its takeover of every object; a failed restore ends the session and reports the residual |
-| linkage | end | linkage active or already left | every borrowed resource of every object is restored per resource, idempotently; the original writers return; an exit that already happened is confirmed with `mode_state`, not refused |
-| linkage | realtime | the takeover's Level Sequence was closed or switched, its world closed, a paired target destroyed, or the targets in `binding_origin` no longer share one placement | Unreal restores the writers, drops the last synchronisation and sends `mode_state` realtime at a new revision with `TARGET_UNKNOWN` (`ANCHOR_MISMATCH` for a moved target); Maya restores itself |
-| any | disconnected | socket loss | gate first, then restore; no automatic reconnect |
+### Starting and stopping
 
-`mode_revision` increments on every accepted transition and is echoed by both
-sides. During a transition the pose gate is closed: no `group` and no `applied`
-is accepted for the previous revision.
+1. Unreal reports the current selection in `sequence_scene`. Its level,
+   loaded sublevel names, root sequence name and asset path, replacement
+   name and camera digest are read-only context in Maya. Missing text uses
+   empty strings and an empty list represents no loaded sublevels. Publish
+   changes even when following is off. Changing the world, root instance or
+   replacement selection advances `selection_revision`. Opening the same
+   asset again counts as a new instance. A cut or a respawn within an
+   instance keeps its identity.
+2. Maya starts with `sequence_control` using the selection and mode revisions
+   it observed. The Unreal button sends `sequence_prompt` for the same action.
+   Maya reserves time control before asking to start. While reserved, ordinary
+   sampling continues and cache entry is refused. An active or clearing cache
+   prevents entry. An unavailable Maya side answers a prompt with
+   `enabled: false`. Simultaneous starts use the same observed revision.
+3. Unreal owns `mode_revision`. An obsolete mode request only receives the
+   current state. At the current revision, either acceptance or refusal
+   advances the revision and sends `sequence_state`. An obsolete selection
+   cannot start a different sequence. Stopping remains available when the
+   selection changes. Local cancellation or interruption invalidates pending
+   work by advancing the revision. Maya follows newer decisions in the
+   current session and samples again on entry and exit.
+4. Both editors can stop. If the Unreal user scrubs or plays the sequence,
+   Unreal ends following immediately and reports the reason to Maya.
+   Internal evaluation never counts as a user takeover. The ordinary
+   realtime connection remains available. Loss of the sequence or
+   replacement, a rate change or an evaluation failure also ends following.
+   Disconnect, world teardown, shutdown and input restart release the view
+   filter and any camera lock acquired for this preview.
 
-### Legal statements
+### Time and display
 
-`mode` names a wire mode, `control` the one host that controls it and, in the
-`mode` message only, `transition` the outcome. Cached Playback holds time from
-`cache_enter` to its clear without a `mode` statement, so `cached` is not a
-wire mode.
+The Maya frame is the root display frame, including negative and fractional
+frames. Convert it to root ticks with the sequence's display rate and tick
+resolution. Never offset by the playback start. Compare frame rates at entry
+and during preview to within 0.001 fps to allow rounded fractional rates.
+For example, 23.976 and 24000/1001 match, while 24 and 24000/1001 differ.
 
-| `mode` | `control` | `transition` | Legal |
-| --- | --- | --- | --- |
-| `linkage` | `unreal` | `ready` | yes |
-| `realtime` | `maya` | `ready` or `failed` | yes |
-| `linkage` | `unreal` | `failed` | no: Maya reports a failed transition as `realtime` |
-| `linkage` | `maya` | any | no |
-| `realtime` | `unreal` | any | no |
-| any other `mode`, `cached` included | any | any | no |
+Maya streams the current object set in kind 1 with the active mode revision.
+Only a successful display of the complete sample in the target world advances
+the sequence, in that same game-thread update. Pending retries, dropped
+samples and superseded poses cannot move the sequence. Unreal evaluates the
+root at this time and follows its native camera cut. Bindings stay in the
+level. A replacement is a selected level actor or a binding in a particular
+sequence instance. Resolve generated actors again on evaluation. Filter
+their primitives in level views while following, preserving authored tracks,
+visibility and assets. There is no time change, view change, camera edit,
+playback command or undo operation in Maya as a result of following.
 
-Unreal refuses an illegal `mode` with `INVALID_MESSAGE` and keeps the
-connection; it never adopts a `control` the pairing does not give. Maya
-refuses an illegal `mode_state` with `INVALID_MESSAGE` and ends the connection.
+### Camera comparison and explicit update
 
-### Starting and ending from either host
+Maya sends `camera_reference` at Ready and when the imported reference
+changes, including Undo and Redo. The tuple is either an empty path, two
+zero dimensions and an empty digest, or a nonempty sequence asset path,
+positive int32 width and height and the imported `shots_digest`. A digest is
+exactly 64 lowercase hexadecimal digits. Compare the current Unreal sequence
+at those dimensions using the [shot fingerprints](#fingerprints) when the
+path matches. In `sequence_scene`, a valid `shots_digest` requires a nonempty
+sequence path and the positive int32 pixel dimensions `digest_width` and
+`digest_height` used for that comparison. When unavailable, send an empty
+digest and two zeros. A change in dimensions leaves `selection_revision`
+unchanged. Show a notice only when the source and dimensions match the
+current Maya reference and both digests are valid and different. A late
+comparison for another resolution can still carry current level information.
+Sampling a whole range is tied to comparison, edits and explicit requests.
+Ordinary timeline movement needs no full-range sampling.
 
-- Unreal starts: it takes every target of the set over, sends `mode_state`
-  linkage at the new revision N and keeps the pose gate closed until Maya
-  answers `mode` linkage N `ready`, which Unreal echoes with `mode_state`
-  linkage N. Maya refuses with `mode` realtime N `failed` and Unreal restores
-  its writers at once; without an answer Unreal fails the transition after
-  5 s, and Maya rolls back when the echo does not arrive within 5 s. A target
-  that cannot be taken over hands back every target taken before it; no
-  object is left half-entered. Unreal uses a revision above the Maya entry it
-  last refused, so Maya can distinguish the new request from a late reply.
-- Maya starts: its `mode` linkage revision must be newer than every revision of
-  the connection. Unreal confirms with `mode_state` linkage N; a refusal is a
-  `mode_state` realtime at Unreal's current revision, and Maya restores itself
-  and adopts that revision. After Maya sends an exit, an older realtime state
-  can also be a reply to the exit or Unreal's own exit. Maya holds that state
-  until Unreal confirms the pending entry, starts a newer one or the existing
-  5 s deadline expires. A newer entry supersedes the pending request, and
-  Maya restores the previous state before following the new entry. If that
-  restore fails, Maya reports the residual, refuses the newer revision as
-  above and ends the session.
-  If the deadline expires, Maya restores itself and sends `mode` realtime N
-  `failed`, so a late takeover at N is restored as well. Unreal can disregard
-  that failure when it already refused entry N.
-- Unreal leaves: `mode_state` realtime at a newer revision. Maya restores its
-  time, view and gate, stays paused and does not answer with `leave_linkage`.
-- When both peers negotiate `linkage_end_ack` with `linkage`, an explicitly
-  accepted newer exit carries `leave_target` (`realtime` or `end`) on its
-  realtime mode statement. An accepted `end` returns the native writers and
-  fences realtime input until Unreal receives `extension` with capability
-  `linkage_end_ack`, name `end_ack` and positive `session_id` and
-  `mode_revision` in its payload. Acknowledging the matching end discards old
-  poses ahead of the acknowledgement on that connection. Repeats, older
-  revisions and missing acknowledgements do not open the fence. A newer
-  accepted transition invalidates an earlier fence. Disconnect still ends
-  the session. Maya keeps the restored pose as its comparison baseline, so
-  only an actual subsequent change publishes a live pose. An unnegotiated
-  peer and an exit to `realtime` still immediately publish the current pose.
-- A `mode_state` is followed only for the connection that received it and only
-  when it names that connection's `session_id`. Once linkage is confirmed, a
-  realtime statement at the same or an older revision is stale and ignored; it
-  can roll Maya back only while its entry is still unconfirmed. Each linkage
-  statement, including an echo and a later entry on the same connection, copies
-  the first `hello_ack.space` mode, space revision and anchor. Maya validates the
-  declaration and ends the connection with `INVALID_MESSAGE` if it differs.
+A button click sends `camera_request` with the observed selection and a
+nonempty sequence path. Only one request may be outstanding. Unreal checks
+the selected instance and path and returns `camera_package` with matching
+identities. On success `manifest` is the complete UTF-8 shot manifest as a
+JSON **string**, with `scene.included` false. With no previous reference,
+use the camera exporter's default output size. No scene attachment or
+filesystem path is accepted in place of the manifest. On refusal `manifest`
+is empty and both diagnostic strings are nonempty. The entire encoded reply
+must fit the message budget.
 
-### Targets, groups and application
-
-Unreal sends `camera_time` for the target it wants answered; heartbeats repeat
-an unchanged target. Maya applies its time and camera, samples the full set
-at that evaluated time and answers with one binary kind-3 group naming the
-target's `eval_id` and carrying the camera and time with the pose.
-
-Unreal prepares all poses and curves of all actual components from the same
-sample first. It submits them together on the game thread of the target
-editor world before render submission, at most once per engine frame. A
-missing or invalid component, mapping or sample leaves the last complete
-display. A failure during application restores every surviving component to
-that display before render submission, or to its original state on the first
-application. The same preparation and submission boundary applies to
-realtime and cache.
-
-`applied` reports the result for the whole set with one component row per
-object. Success requires reading the actual bones and Morph values of all
-participating displays. Failure names a missing or disagreeing display and
-preserves the last complete application. One group is in application at a
-time. The linkage continues using its existing time ownership and camera
-target; the pose header does not change how Sequencer is driven.
-
-### Scheduling (Unreal side)
-
-- `desired` is the newest target the editor wants displayed, `issued` is the
-  target Maya is answering, `applied` is the last group whose components were
-  read back on the game thread.
-- At most one `issued` and one replaceable `desired`. Continuous playback
-  replaces only the pending target; an advancing `desired` never cancels an
-  `issued` target. Pause, cut, camera edit and explicit discontinuity (a jump or
-  scrub, also within one shot, and a loop wrap) cancel the issued and the waiting
-  target and issue the new one at once. The editor marks such a target as
-  discontinuous on a pause (even when the time stays), any change while the
-  sequence is not playing, a backward step, a step during playback that the
-  elapsed playback time does not explain, and an edit of the evaluated camera,
-  its actor or the open sequence. Such an event cancels the issued target even
-  when it names the same `eval_id`, and the target is issued again as new work.
-  Before a published group is resolved Unreal asks the editor for the current
-  target, so an event that happened after the publication cancels the group
-  before any display commits it; such a group is never confirmed. An ordinary
-  camera move along continuous time does not cancel the target.
-- A `group` whose `eval_id` is no longer current is refused with `EVAL_STALE`
-  and changes nothing; the last complete display stays. A second publication of
-  a sample whose application was already confirmed is such a group, because the
-  confirmation ends the issue.
-- After the last desired target, Unreal must observe an applied group within
-  2 s and only then report 已同步; otherwise it reports 未收敛 with the last
-  target and the elapsed time.
-
-### Time mapping
-
-```
-maya_time = maya_origin + (ue_display_frame - playback_range.start)
-            * maya_fps / display_rate
-```
-
-`display_rate` is a rational (`numerator`/`denominator`); frames are never
-rounded to integers. `ue_display_frame` is always the root Level Sequence's
-time; a subsequence contributes no second offset. `maya_origin` is captured when
-linkage starts, so returning to realtime restores the frame the artist had.
+Before writing, Maya rechecks the pending request, session, selection, source,
+imported camera identity, live time unit, output dimensions, aspect and
+editability. Reject updates during Maya playback or from entry into Cached
+Playback until the clear is confirmed. Unreal refuses a request while the
+cache is active. Otherwise run the normal shot-package validation and import
+transaction. A superseded response cannot replace the current cameras.
+Failure leaves the existing cameras available and permits a new request.
+On success publish the updated reference and sample the current pose,
+skipping intermediate import frames.
+An explicit import is independent of the follow controls.
 
 ## Coordinated restart after an input change
 
 A restart ends the old streaming session and opens a genuinely new TCP
-connection with a new `session_id` and full negotiation. No pose, cache,
-`camera_time` or group traffic is accepted or sent once ending starts. The old
-TCP remains briefly for coordination alone; a new client never displaces it.
+connection with a new `session_id` and full negotiation. Pose, cache,
+sequence and camera traffic stop as soon as ending starts. The old TCP
+connection remains briefly for coordination. A new client cannot displace it.
 The listener owns at most one bounded operation and one unconsumed permission.
 The Maya controller owns one existing connection intent, never a fresh choice
 of subject. Both sides merge concurrent input changes into that operation.
 Changing the primary Actor’s character space uses this path, including Undo or
 Redo. The new connection negotiates the new choice and starts in realtime.
-The previous cache is cleared and the borrowed linkage resources are returned.
+The previous cache is cleared and sequence preview resources are released.
 
 | Direction | Message | Required fields |
 | --- | --- | --- |
@@ -722,7 +652,7 @@ exactly `input_changed`. `detail` is a diagnostic string, possibly empty.
 `state` is exactly `ending`, `permitted` or `stopped`. For `ending` and
 `permitted`, `code` is the empty string; for `stopped` and `restart_cancel`, it
 is a defined stable rejection code, including `SUBJECT_CHANGED`,
-`RESTART_TIMEOUT`, `RESTART_CANCELLED`, `RECOVERY_REFUSED`,
+`RESTART_TIMEOUT`, `RESTART_CANCELLED`,
 `PREVIEW_NOT_READY` or `INVALID_BINDING`. Text never determines the category.
 `permitted` requires a non-empty opaque `restart_token`; other states must omit
 that known field.
@@ -730,15 +660,16 @@ Unknown enum values, missing fields, empty identities and wrong JSON types
 are structural `INVALID_MESSAGE` and close the connection.
 
 1. The first input change synchronously fences old sampling/publication. Maya
-   releases cache/time/camera ownership and captures the latest complete
-   snapshot before `restart_prepared`. Unreal fences the old session before
-   restoring its queued data, display ownership and writers. A Maya change
+   releases time control, cancels camera requests and captures the latest
+   complete snapshot before `restart_prepared`. Unreal stops accepting
+   the old session's work and releases display and sequence state. A Maya change
    starts with `restart_request`; an Unreal change may start with `ending`.
 2. Unreal sends `permitted` only after its old resources are restored and a
    matching latest `restart_prepared` has arrived, then closes the old TCP.
-   Capture/restoration failure sends cancel or stopped with its concrete code;
-   restoration failure never grants a permit. Explicit Refresh remains a
-   separate stop, requiring user action rather than automatic reconnection.
+   If Maya cannot restore cached playback state or capture the new snapshot,
+   it cancels the restart with the specific failure code. Unreal cannot grant
+   permission without successful preparation. Explicit Refresh remains a
+   separate stop and requires user action.
 3. Permission fixes all old actual subjects, pairing identities, old session
    and the one new intent. It is consumed once when the new automatic hello
    is admitted. Unknown, stale, consumed or expired tokens and changed subject
@@ -748,8 +679,9 @@ are structural `INVALID_MESSAGE` and close the connection.
 4. After permission Maya makes exactly one new TCP attempt with the latest
    snapshot, workflow, BS choice and full set. All objects must become Ready.
    No rejection, EOF, timeout, protocol failure or failed connect is retried.
-   Subject replacement, manual cancellation, listener exit or recovery failure
-   revokes any unconsumed permission and dominates later input changes.
+   Subject replacement, manual cancellation, listener exit or failure to
+   restore Maya's cache state revokes any unconsumed permission and takes
+   precedence over later input changes.
 
 Coordination messages name the old session. A structurally valid message from
 another or already terminated session is harmlessly discarded and never
@@ -780,10 +712,10 @@ callbacks or UI timers. Expiry atomically stops with `RESTART_TIMEOUT`, clears
 intent/permission, closes the operation's active TCP and releases client
 occupancy. A cancel/stopped reason is attempted once without blocking; sending
 it cannot delay shutdown. Local diagnostics keep the timed-out phase and what
-it awaited. Late work is discarded; mandatory resource restoration still runs
-when the host thread resumes, and a residual recovery failure stays a failure
-and keeps publication fenced. A host reports only the reason it actually
-observed, never assumes its peer received the same text.
+it awaited. Late work is discarded. Required cleanup still runs when the
+host thread resumes. A failed cache restoration on Maya still blocks
+publication. Each host reports only the reason it observed and cannot assume
+its peer received the same text.
 
 ## Space
 
@@ -807,22 +739,13 @@ observed, never assumes its peer received the same text.
 - `binding_origin` declares the primary Actor’s world placement at greeting,
   including scale. The displayed skeleton uses the historical retargeted root
   and descendants, under each object’s Binding Actor. The two Actors must
-  share placement (0.01 cm, 0.01° and 1e-4 scale tolerance) at negotiation and
-  while entering and holding linkage. A mismatch is `ANCHOR_MISMATCH`. Each
-  object continues to follow its own Actor if moved during regular realtime
-  preview.
+  share placement (0.01 cm, 0.01° and 1e-4 scale tolerance) at negotiation.
+  A mismatch is `ANCHOR_MISMATCH`. Each object continues to follow its
+  own Actor if moved during realtime preview.
 - The mode and revision stay fixed for the session, starting at revision 1.
   An init or ready revision that differs from the greeting is
-  `INVALID_MESSAGE` and ends the session. A linkage group with a stale
-  revision is `SPACE_REVISION_STALE`. Retargeting uses the same root policy in
-  realtime, cache playback and linkage poses.
-- The temporary linkage camera uses the primary Actor’s current rigid
-  placement at evaluation time. `camera_time.camera` sends it relative to
-  that placement in Unreal axes, using basis vectors. The character anchor
-  echoed by `mode_state` remains the snapshot from `hello_ack`. The editor
-  refuses a target parented at a socket during linkage (`MOVING_SOCKET`).
-  `gate.pixel_aspect_ratio` describes one pixel (1 for Unreal). Offline shot
-  packages retain level-world camera placement.
+  `INVALID_MESSAGE` and ends the session. Realtime and cache use the same
+  root policy. Imported cameras retain level-world placement.
 
 ### Pose conversion
 
@@ -887,7 +810,7 @@ bind pose already sent in `init` and the Unreal asset reference poses.
   component-space retargeted pose. Derive its published local transform
   against its evaluated target parent, including the corrected root. Publish
   the root's world translation directly from Maya in centimetres. This applies
-  to realtime, cache and linkage poses. `binding_origin` uses the historical
+  to all samples in this space. `binding_origin` uses the historical
   retargeting for both root and descendants.
 
 ## Message reference
@@ -909,8 +832,9 @@ Other Unreal errors use the row below.
 | `cache_begin` | `upload_id`, `revision`, `fps`, `start_frame`, `end_frame`, `frame_count`, `payload_size` | starts one upload |
 | `cache_end` | — | finishes the upload |
 | `cache_clear` | `clear_id` | releases the cache; answered by `cache_cleared` |
-| `mode` | `session_id`, `mode_revision`, `mode`, `control`, `transition`, `detail` | Maya's authority statement after a transition; `transition` is `ready` or `failed`; the combinations are in [Legal statements](#legal-statements) |
-| `leave_linkage` | `session_id`, `mode_revision`, `target` (`realtime` or `end`), `detail` | Maya confirms it restored its own state |
+| `sequence_control` | `session_id`, `selection_revision`, `mode_revision`, `enabled`, `scene_fps` | start or stop [Sequence follow](#sequence-follow) |
+| `camera_reference` | `session_id`, `sequence_path`, `width`, `height`, `shots_digest` | current imported reference or a cleared reference |
+| `camera_request` | `session_id`, `selection_revision`, `request_id`, `sequence_path` | explicit camera update |
 | `remove_object` | `session_id`, `object_id`, `set_revision`, `detail` | the user removes the second object; `set_revision` is the new set's revision (current + 1) and `object_id` must be `secondary` |
 
 ### Unreal → Maya
@@ -921,7 +845,7 @@ Other Unreal errors use the row below.
 | `hello_ack` | `version`, `session_id`, `source_instance_id`, `pose_contract`, `capabilities`, `targets[{object_id, kind, binding_path, generation}]`, `space{mode, space_revision, anchor{location_cm[3], rotation_deg{roll, pitch, yaw}, scale[3]}}`; optional `ue_host_version`, `ue_plugin_version` | `targets` lists the explicitly paired targets, primary first; empty until the user pairs |
 | `realtime_metrics` | `session_id`, `set_revision`, `editor_fps`; optional `apply_ms` | optional negotiated snapshot for realtime preview |
 | `ready` | `revision`, `workflow`, `missing_in_unreal`, `missing_in_maya`, `bone_name_remaps`, `target_morph_count`, `accepted_morph_count`, `session_id`, `object_id`, `set_revision`, `space_revision`, `target_instance_id` | negotiation result for one object |
-| `error` | `code`, `message`, `details`, `kind`; `eval_id` and `sample_serial` for a refused `group`; `upload_id` and/or `play_id` for a cache error; `protocol_version` and `plugin_version` for `PROTOCOL_VERSION_MISMATCH` | a stable code from the table below; text is diagnostic only. `kind` is `scheduling` or `failure` (see [Error kinds](#error-kinds)). A recoverable cache error carries the positive identity of the upload or play attempt it belongs to; each field is omitted when the error has none, including a refused stale `cache_clear` and structural errors (see [Cached playback](#cached-playback)). The routing by `upload_id` and `play_id` does not depend on `kind`, `eval_id` or `sample_serial`. `protocol_version` and `plugin_version` name the refusing release (see [Version pairing](#version-pairing)) |
+| `error` | `code`, `message`, `details`, optional `kind` (`failure`) | Recoverable cache errors carry `upload_id` and/or `play_id` when applicable. `PROTOCOL_VERSION_MISMATCH` carries `protocol_version` and `plugin_version` as described in [Version pairing](#version-pairing). |
 | `cache_ready` | `upload_id`, `revision`, `frame_count` | the complete upload was accepted |
 | `cache_playing` | `upload_id`, `play_id`, `loop` | an attempt started; precedes its other outcomes |
 | `cache_progress` | `play_id`, `applied` | bounded progress of applied poses |
@@ -932,22 +856,24 @@ Other Unreal errors use the row below.
 | `cache_complete` | `play_id`, `applied_frame_count`, `elapsed_seconds`, `scope` (`cache` or `segment`), `start_frame`, `end_frame` | |
 | `cache_stopped` | `play_id` | the attempt stopped; cache and held pose remain |
 | `cache_cleared` | `upload_id`, `play_id`, `clear_id` | echoes the identities that were dropped |
-| `camera_time` | `session_id`, `set_revision`, `mode_revision`, `space_revision`, `eval_id`, `eval_serial`, `transport_serial`, `frame_serial`, `time{display_frame, source_frame, seconds, tick, display_rate{n,d}, tick_resolution{n,d}, playback_range{start,end}}`, `camera{...}`, `gate{...}`, `cut{stage, name}` | the current linkage target |
-| `applied` | `session_id`, `mode_revision`, `eval_id`, `sample_serial`, `applied`, `applied_display_frame`, `lag_seconds`, `components[{object_id, bones, morphs, parts}]`, `reason` | completion evidence for the whole set |
-| `mode_state` | `session_id`, `mode_revision`, `mode`, `control`, `detail`; optional `leave_target` for an accepted negotiated explicit realtime exit; `space_mode`, `space_revision` and `anchor{location_cm[3], rotation_deg{roll, pitch, yaw}, scale[3]}` when `mode` is `linkage` | Unreal’s authority statement. A linkage statement repeats the negotiated character space (see [Space](#space)) |
-| `object_removed` | `session_id`, `object_id`, `set_revision`, `restored`, `detail` | Unreal removed the second object (asked by Maya or by the Unreal user) and confirms the new set revision; `restored: false` names the residual and is followed by `RECOVERY_REFUSED`, which ends the connection |
+| `sequence_prompt` | `session_id`, `selection_revision`, `mode_revision` | request the same start as the Maya button |
+| `sequence_state` | `session_id`, `mode_revision`, `enabled`, `code`, `message` | accepted, refused or interrupted following |
+| `sequence_scene` | `session_id`, `selection_revision`, `level`, `sublevels` (array of strings), `sequence_name`, `sequence_path`, `target`, `shots_digest`, `digest_width`, `digest_height` | current scene and comparison |
+| `camera_package` | `session_id`, `selection_revision`, `request_id`, `sequence_path`, `manifest`, `code`, `message` | camera-only package or refusal |
+| `object_removed` | `session_id`, `object_id`, `set_revision`, `detail` | Unreal confirms the new set after either host removed the secondary object |
 
 ## Rejection codes
 
-Codes are stable; the message text is diagnostic only. Unless a row says
-otherwise, a negotiation or structural failure closes the connection, while
-linkage, removal and semantic cache refusals answer that one message and
-keep it. Unknown core types are structural failures.
+Codes are stable. Unless stated otherwise, negotiation and structural
+failures close the connection. A semantic refusal of a sequence, camera,
+removal or cache request leaves it open. Diagnostic text does not determine
+the action. An omitted `error.kind` reads as `failure`. Any other value
+is `INVALID_MESSAGE` and closes the connection.
 
 | Code | Trigger |
 | --- | --- |
 | `PROTOCOL_VERSION_MISMATCH` | version field or `hello` version differs, or Maya receives a `hello_ack` of another `version`; the `error` Unreal sends names its `protocol_version` and `plugin_version` |
-| `INVALID_MESSAGE` | malformed framing, JSON, binary header, metadata or record boundaries; unknown core type; an invalid known field, greeting declaration or identity; current realtime row identity/count mismatch. Realtime data value refusals and illegal Maya `mode` statements keep the connection |
+| `INVALID_MESSAGE` | Close on malformed framing, JSON, binary headers, metadata or record boundaries, unknown core types, invalid known fields, greeting declarations or identities, or current realtime row identity or count mismatches. Invalid decoded realtime values drop the sample and keep the connection open. |
 | `CAPABILITY_NOT_NEGOTIATED` | a structurally complete known optional message arrived after greeting without its negotiated capability; sends one diagnostic and keeps the connection |
 | `SUBJECT_CHANGED` | automatic permission or a fixed subject no longer matches, including an unknown, consumed or expired restart token; closes without fallback target discovery |
 | `RESTART_TIMEOUT` | immutable coordination or total restart deadline expired; stops and revokes permission |
@@ -958,23 +884,21 @@ keep it. Unknown core types are structural failures.
 | `SKELETON_MISMATCH` | the Maya bones cannot drive the required Unreal bones of every enabled display |
 | `BIND_POSE_INVALID` | a bind or a finite affine pose matrix needed for retargeting cannot be inverted; a required singular realtime parent closes the connection |
 | `PREVIEW_NOT_READY`, `PREVIEW_MORPH_MISMATCH` | Model needs a ready generated preview; a non-empty BlendShape manifest shares no name with the Morphs of the Generated Preview, Primary Driver and enabled Additional Parts together |
-| `PAIRING_REQUIRED` | linkage requested (Unreal entry or Maya `mode`) for an object the user has not paired, or a second object without a pairing |
+| `PAIRING_REQUIRED` | an object needs an explicit target pairing |
 | `TARGET_UNKNOWN` | paired target no longer resolves (destroyed, level unloaded) |
 | `TARGET_ALREADY_PAIRED` | a second object claims one target |
-| `WRITER_NOT_ISOLATABLE` | the target's writers cannot be muted without touching unrelated tracks |
-| `SHARED_WRITER` | a writer drives the target and another object, also the other object of the set |
-| `MOVING_SOCKET` | the target is parented to a moving socket |
-| `ANCHOR_MISMATCH` | targets in `binding_origin` are at different placements during negotiation, linkage entry or active linkage |
+| `ANCHOR_MISMATCH` | targets in `binding_origin` are at different placements during negotiation |
 | `OBJECT_SET_UNSUPPORTED` | the set is larger than `max_set_objects`, or the workflow (Model, Cached Playback) keeps the single-character contract |
 | `MODE_CONFLICT` | the requested transition contradicts the current mode or revision |
-| `CACHE_NOT_CLEARED` | linkage requested while a cache is still owned |
-| `SET_REVISION_STALE` | message names another object set than the current one; an older linkage group of a set a removal closed is `scheduling`, a newer one or a wrongly numbered `remove_object` is a `failure`. A complete old realtime packet of the same session is discarded silently |
-| `SPACE_REVISION_STALE` | message names an older common space |
-| `EVAL_STALE` | group answers a cancelled or superseded target |
-| `LINKAGE_APPLY_FAILED` | Unreal could not display a group on every display of the set |
-| `LINKAGE_NOT_ACTIVE` | a linkage-only message arrived in another mode |
+| `CACHE_NOT_CLEARED` | a cache still owns time when Sequence follow or an online camera update is requested |
+| `SET_REVISION_STALE` | `remove_object` names an unexpected set revision |
+| `SEQUENCE_RATE_MISMATCH` | the sequence and Maya use different frame rates |
+| `SEQUENCE_UNAVAILABLE` | the selected sequence, world or view is unavailable or has changed |
+| `SEQUENCE_TARGET_INVALID` | an invalid or ambiguous replacement |
+| `SEQUENCE_USER_CONTROL` | user control of Sequencer interrupted following |
+| `SEQUENCE_EVALUATION_FAILED` | the frame or its active cut cannot be evaluated |
+| `CAMERA_PACKAGE_TOO_LARGE` | the encoded reply would exceed the message limit |
 | `RESOURCE_LIMIT` | a control queue or bounded operation exceeds a resource budget. An oversized outer length is structurally invalid |
-| `RECOVERY_REFUSED` | a previous writer state cannot be restored safely; for a removal it ends the connection |
 | `CACHE_METADATA_INVALID` | `cache_begin` declares a nonpositive upload ID or an invalid range, rate, count or size |
 | `CACHE_PAYLOAD_TOO_LARGE` | declared or metered payload bytes, frame count or preflighted cache memory exceed the budget |
 | `CACHE_FRAME_INDEX_INVALID` | a kind-2 index differs from the next expected index or exceeds the declared range |
@@ -985,23 +909,6 @@ keep it. Unknown core types are structural failures.
 | `CACHE_SEEK_INVALID`, `CACHE_SEEK_FAILED` | the requested source frame was not sampled; the sampled frame could not be displayed |
 | `CACHED_PLAYBACK_PERFORMANCE` | a pose missed its window or the run exceeded its duration bound |
 | `INTERNAL_ERROR` | an internal Unreal streaming operation cannot be completed |
-
-### Error kinds
-
-Every `error` a current peer sends names its `kind`, and a receiver decides between
-the two values by this field alone: neither `code` nor the text decides.
-
-| `kind` | Meaning | Maya |
-| --- | --- | --- |
-| `scheduling` | Unreal refused a `group` that its own scheduling made obsolete. Exactly five gates are scheduling: a group that arrives during a mode transition (`MODE_CONFLICT`), a group that arrives while another host owns time (`LINKAGE_NOT_ACTIVE`), a group of an older mode revision (`MODE_CONFLICT`), a group of an older set revision (`SET_REVISION_STALE`) and a group answering a cancelled or superseded target (`EVAL_STALE`). It never closes the connection | counts the refusal, shows no error and does not record it as the reason a connection ends; frees the issued sample when `eval_id` and `sample_serial` name it |
-| `failure` | every other error, including the same codes where the group is ahead of the session (a newer mode or set revision) | reports it, and a failure that closes the connection is the reason the connection ended |
-
-A linkage refusal after structural and capability checks carries the group's `eval_id`
-(string) and `sample_serial` (integer), whatever its kind. Maya's issued sample
-is released only when both match it. A missing `kind` reads as `failure` (an
-earlier peer's `PROTOCOL_VERSION_MISMATCH` carries neither `kind` nor the
-release fields); a `kind` that is neither value, or is not a string, is
-`INVALID_MESSAGE` and ends the connection. Only Unreal sends linkage refusal identities.
 
 ## Shot package file contract
 
@@ -1153,13 +1060,13 @@ test files do not ship with either product.
   truncate a literal to keep the reference bytes visible once. The
   generator applies these edits directly to bytes. Tests
   consume the expanded `wire_hex`. Each case states the negotiated
-  identities, row shapes and any cache or linkage context. The expectations
+  identities, row shapes and any cache or Sequence follow state. Expectations
   state acceptance, connection, display and upload outcome, any reply
   identity and selected decoded values. `chunk_sizes` gives TCP delivery
   splits; `eof` closes the input after the listed bytes.
 - `wire_scenarios` refers to the same bytes and real control messages for
   stateful checks. It covers pending display, removing the second object,
-  linkage refusal identity, cache upload isolation, and the handshake and
+  mode changes, cache upload isolation, and the handshake and
   capability diagnostics on both sides of a connection.
 
 The generator's `--check` verifies both Unreal projections, including the

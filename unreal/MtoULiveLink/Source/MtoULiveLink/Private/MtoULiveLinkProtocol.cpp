@@ -137,8 +137,6 @@ bool GetNumber(const TSharedPtr<FJsonValue>& Value, double& OutValue)
     return Value.IsValid() && Value->Type == EJson::Number && Value->TryGetNumber(OutValue);
 }
 
-// v10 identity helpers. A linkage message that cannot name its identity is
-// structurally invalid, because no later message could be matched to it.
 bool GetIdentityInt(
     const TSharedPtr<FJsonObject>& Object,
     const TCHAR* Name,
@@ -156,8 +154,8 @@ bool GetIdentityInt(
     return true;
 }
 
-// The binary linkage contract requires an integer token, as read by Maya's JSON decoder.
-bool GetLinkageMetadataInt(const TSharedPtr<FJsonObject>& Object, const TCHAR* Name,
+// Preserve the JSON token so that Maya and Unreal reject fractional or exponent notation alike.
+bool GetIntegerToken(const TSharedPtr<FJsonObject>& Object, const TCHAR* Name,
     int32& OutValue, FString& OutError)
 {
     const TSharedPtr<FJsonValue> Value = Object->TryGetField(Name);
@@ -169,19 +167,6 @@ bool GetLinkageMetadataInt(const TSharedPtr<FJsonObject>& Object, const TCHAR* N
         return false;
     }
     return true;
-}
-
-bool GetOptionalIdentityInt(
-    const TSharedPtr<FJsonObject>& Object,
-    const TCHAR* Name,
-    int32& OutValue,
-    FString& OutError)
-{
-    if (!Object->HasField(Name))
-    {
-        return true;
-    }
-    return GetIdentityInt(Object, Name, OutValue, OutError);
 }
 
 bool GetOptionalString(
@@ -258,50 +243,6 @@ TArray<uint8> EncodeObject(const TSharedRef<FJsonObject>& Object)
     return Packet;
 }
 
-}
-
-bool ParseMtoULinkagePoseMetadata(TConstArrayView<uint8> Payload, double MayaFrame,
-    FMtoULinkagePoseMetadata& OutMetadata, FString& OutError)
-{
-    OutMetadata = {};
-    TSharedPtr<FJsonObject> Object;
-    FMtoULinkagePoseMetadata Metadata;
-    if (!ParseObject(Payload, Object, OutError, FJsonSerializer::EFlags::StoreNumbersAsStrings)
-        || !GetLinkageMetadataInt(Object, TEXT("mode_revision"), Metadata.ModeRevision, OutError)
-        || !GetStringField(Object, TEXT("eval_id"), Metadata.EvalId, OutError)
-        || !GetLinkageMetadataInt(Object, TEXT("transport_serial"), Metadata.TransportSerial, OutError)
-        || !GetLinkageMetadataInt(Object, TEXT("sample_serial"), Metadata.SampleSerial, OutError))
-    {
-        return false;
-    }
-    if (Metadata.ModeRevision < 1 || Metadata.EvalId.IsEmpty()
-        || Metadata.TransportSerial < 0 || Metadata.SampleSerial < 0)
-    {
-        OutError = TEXT("Linkage metadata has an invalid mode revision, evaluation id or serial.");
-        return false;
-    }
-    if (!GetOptionalObject(Object, TEXT("camera"), Metadata.Camera, OutError)
-        || !GetOptionalObject(Object, TEXT("time"), Metadata.Time, OutError)
-        || !Metadata.Camera.IsValid() || !Metadata.Time.IsValid())
-    {
-        OutError = TEXT("Linkage metadata requires camera and time objects.");
-        return false;
-    }
-    if (!GetNumber(Metadata.Time->TryGetField(TEXT("ue_display_frame")), Metadata.UeDisplayFrame)
-        || !FMath::IsFinite(Metadata.UeDisplayFrame))
-    {
-        OutError = TEXT("Linkage time.ue_display_frame must be a finite number.");
-        return false;
-    }
-    double DeclaredFrame = 0.0;
-    if (!GetNumber(Metadata.Time->TryGetField(TEXT("maya_frame")), DeclaredFrame)
-        || !FMath::IsFinite(DeclaredFrame) || DeclaredFrame != MayaFrame)
-    {
-        OutError = TEXT("Linkage time.maya_frame must be finite and match the binary header.");
-        return false;
-    }
-    OutMetadata = MoveTemp(Metadata);
-    return true;
 }
 
 bool ParseMtoURawBind(const TSharedPtr<FJsonValue>& Value, int32 BoneIndex,
@@ -511,10 +452,7 @@ bool FMtoUProtocol::ParseInit(
     OutMessage.Workflow = Workflow;
     OutMessage.bBlendshapesEnabled = bBlendshapesEnabled;
 
-    // v10 identity: the explicitly paired object, its set revision and the
-    // common space both adapters agreed on. A message that cannot name them
-    // is structurally invalid, because a v10 group or mode message that later
-    // answers this negotiation could not be matched to it.
+    // Bind this snapshot to one object in the negotiated set and common space.
     if (!GetStringField(Object, TEXT("object_id"), OutMessage.ObjectId, OutError)
         || OutMessage.ObjectId.IsEmpty())
     {
@@ -721,9 +659,7 @@ bool FMtoUProtocol::ParseHello(
         return false;
     }
 
-    // The greeting is answered before anything else is discovered, so a peer
-    // with a different protocol version never borrows a camera or mutes a
-    // writer.
+    // Refuse a version mismatch before discovering any target.
     if (!GetIdentityInt(Object, TEXT("version"), OutMessage.Version, OutError))
     {
         OutError = TEXT("Field 'version' must be an integer JSON number.");
@@ -840,15 +776,13 @@ bool FMtoUProtocol::ParseHello(
         }
         return true;
     };
-    if (!ReadCapability(TEXT("linkage"), OutMessage.bLinkage)
+    if (!ReadCapability(TEXT("sequence_follow"), OutMessage.bSequenceFollow)
         || !ReadCapability(TEXT("cache"), OutMessage.bCache)
         || !ReadCapability(TEXT("model"), OutMessage.bModel)
-        || !ReadCapability(TEXT("realtime_metrics"), OutMessage.bRealtimeMetrics)
-        || !ReadCapability(TEXT("linkage_end_ack"), OutMessage.bLinkageEndAck))
+        || !ReadCapability(TEXT("realtime_metrics"), OutMessage.bRealtimeMetrics))
     {
         return false;
     }
-    OutMessage.bLinkageEndAck &= OutMessage.bLinkage;
     return true;
 }
 
@@ -868,14 +802,10 @@ bool FMtoUProtocol::IsRestartStopCode(const FString& Code)
         TEXT("CACHE_REVISION_MISMATCH"),
         TEXT("CACHE_SEEK_FAILED"),
         TEXT("CACHE_SEEK_INVALID"),
-        TEXT("EVAL_STALE"),
         TEXT("INTERNAL_ERROR"),
         TEXT("INVALID_BINDING"),
         TEXT("INVALID_MESSAGE"),
-        TEXT("LINKAGE_APPLY_FAILED"),
-        TEXT("LINKAGE_NOT_ACTIVE"),
         TEXT("MODE_CONFLICT"),
-        TEXT("MOVING_SOCKET"),
         TEXT("MULTIPLE_BINDING_ACTORS"),
         TEXT("NO_BINDING_ACTOR"),
         TEXT("OBJECT_SET_UNSUPPORTED"),
@@ -883,19 +813,15 @@ bool FMtoUProtocol::IsRestartStopCode(const FString& Code)
         TEXT("PREVIEW_MORPH_MISMATCH"),
         TEXT("PREVIEW_NOT_READY"),
         TEXT("PROTOCOL_VERSION_MISMATCH"),
-        TEXT("RECOVERY_REFUSED"),
         TEXT("RESOURCE_LIMIT"),
         TEXT("RESTART_CANCELLED"),
         TEXT("RESTART_TIMEOUT"),
         TEXT("SECOND_CLIENT_REJECTED"),
         TEXT("SET_REVISION_STALE"),
-        TEXT("SHARED_WRITER"),
         TEXT("SKELETON_MISMATCH"),
-        TEXT("SPACE_REVISION_STALE"),
         TEXT("SUBJECT_CHANGED"),
         TEXT("TARGET_ALREADY_PAIRED"),
         TEXT("TARGET_UNKNOWN"),
-        TEXT("WRITER_NOT_ISOLATABLE")
     };
     return Codes.Contains(Code);
 }
@@ -1021,133 +947,90 @@ TArray<uint8> FMtoUProtocol::EncodeRestartState(int32 SessionId, const FString& 
     return EncodeObject(Object);
 }
 
-bool FMtoUProtocol::ParseMode(
-    const TArray<uint8>& Payload,
-    FMtoUModeMessage& OutMessage,
-    FString& OutError,
-    FString* OutErrorCode)
+bool FMtoUProtocol::IsSequenceMessageType(const FString& Type)
 {
-    OutMessage = FMtoUModeMessage();
+    return MatchesMessageType(Type, TEXT("sequence_control"))
+        || MatchesMessageType(Type, TEXT("camera_reference"))
+        || MatchesMessageType(Type, TEXT("camera_request"));
+}
+
+bool FMtoUProtocol::ParseSequenceMessage(const TArray<uint8>& Payload, const FString& Type,
+    FMtoUSequenceMessage& OutMessage, FString& OutError)
+{
+    OutMessage = {};
     OutError.Reset();
-    if (OutErrorCode)
-    {
-        *OutErrorCode = TEXT("INVALID_MESSAGE");
-    }
     TSharedPtr<FJsonObject> Object;
-    if (!ParseObject(Payload, Object, OutError))
+    FString ActualType;
+    if (!ParseObject(Payload, Object, OutError, FJsonSerializer::EFlags::StoreNumbersAsStrings)
+        || !GetStringField(Object, TEXT("type"), ActualType, OutError)
+        || !IsSequenceMessageType(Type) || !MatchesMessageType(ActualType, *Type)
+        || !GetIntegerToken(Object, TEXT("session_id"), OutMessage.SessionId, OutError)
+        || OutMessage.SessionId <= 0)
     {
+        OutError = TEXT("Sequence messages require a valid type and positive session_id.");
         return false;
     }
-    FString Type;
-    if (!GetStringField(Object, TEXT("type"), Type, OutError) || !MatchesMessageType(Type, TEXT("mode")))
+    if (MatchesMessageType(Type, TEXT("camera_reference")))
     {
-        OutError = TEXT("Message type must be 'mode'.");
-        return false;
-    }
-    if (!GetIdentityInt(Object, TEXT("session_id"), OutMessage.SessionId, OutError)
-        || !GetIdentityInt(Object, TEXT("mode_revision"), OutMessage.ModeRevision, OutError)
-        || !GetStringField(Object, TEXT("mode"), OutMessage.Mode, OutError)
-        || !GetStringField(Object, TEXT("control"), OutMessage.Control, OutError)
-        || !GetStringField(Object, TEXT("transition"), OutMessage.Transition, OutError))
-    {
-        return false;
-    }
-    if (OutMessage.SessionId < 1 || OutMessage.ModeRevision < 1)
-    {
-        OutError = TEXT("Fields 'session_id' and 'mode_revision' must be positive integers.");
-        return false;
-    }
-    if (OutMessage.Mode != TEXT("realtime") && OutMessage.Mode != TEXT("linkage"))
-    {
-        OutError = TEXT("Field 'mode' must be 'realtime' or 'linkage'.");
-        return false;
-    }
-    if (OutMessage.Control != TEXT("maya") && OutMessage.Control != TEXT("unreal"))
-    {
-        OutError = TEXT("Field 'control' must be 'maya' or 'unreal'.");
-        return false;
-    }
-    if (OutMessage.Transition != TEXT("ready") && OutMessage.Transition != TEXT("failed"))
-    {
-        OutError = TEXT("Field 'transition' must be 'ready' or 'failed'.");
-        return false;
-    }
-    // A mode has exactly one controller: linkage is Unreal's and realtime is
-    // Maya's. A statement that pairs them otherwise contradicts itself, and
-    // a linkage statement is `ready`: Maya reports a failed transition as
-    // realtime.
-    const bool bLinkage = OutMessage.Mode == TEXT("linkage");
-    if (OutMessage.Control != (bLinkage ? TEXT("unreal") : TEXT("maya")))
-    {
-        OutError = FString::Printf(
-            TEXT("Field 'control' must be '%s' when mode is '%s'."),
-            bLinkage ? TEXT("unreal") : TEXT("maya"), *OutMessage.Mode);
-        return false;
-    }
-    if (bLinkage && OutMessage.Transition != TEXT("ready"))
-    {
-        OutError = TEXT("Field 'transition' must be 'ready' when mode is 'linkage'.");
-        return false;
-    }
-    // detail is diagnostic text; an absent one names no failure, but a
-    // transition that failed must name its reason.
-    if (Object->HasField(TEXT("detail")))
-    {
-        if (!GetStringField(Object, TEXT("detail"), OutMessage.Detail, OutError))
+        OutMessage.Kind = FMtoUSequenceMessage::EKind::CameraReference;
+        FMtoUCameraReference& Reference = OutMessage.Reference;
+        if (!GetStringField(Object, TEXT("sequence_path"), Reference.SequencePath, OutError)
+            || !GetIntegerToken(Object, TEXT("width"), Reference.Width, OutError)
+            || !GetIntegerToken(Object, TEXT("height"), Reference.Height, OutError)
+            || !GetStringField(Object, TEXT("shots_digest"), Reference.ShotsDigest, OutError))
         {
             return false;
         }
+        if (Reference.SequencePath.IsEmpty() && Reference.Width == 0 && Reference.Height == 0
+            && Reference.ShotsDigest.IsEmpty())
+        {
+            return true;
+        }
+        if (Reference.SequencePath.IsEmpty() || Reference.Width <= 0 || Reference.Height <= 0
+            || Reference.ShotsDigest.Len() != 64)
+        {
+            OutError = TEXT("A camera reference must be empty or include its path, resolution and digest.");
+            return false;
+        }
+        for (TCHAR Digit : Reference.ShotsDigest)
+        {
+            if (!(Digit >= '0' && Digit <= '9') && !(Digit >= 'a' && Digit <= 'f'))
+            {
+                OutError = TEXT("shots_digest must be a lowercase hexadecimal digest.");
+                return false;
+            }
+        }
+        return true;
     }
-    if (OutMessage.Transition == TEXT("failed") && OutMessage.Detail.IsEmpty())
+    if (!GetIntegerToken(Object, TEXT("selection_revision"), OutMessage.SelectionRevision, OutError)
+        || OutMessage.SelectionRevision <= 0)
     {
-        OutError = TEXT("Field 'detail' must name the reason a transition failed.");
+        OutError = TEXT("selection_revision must be a positive integer.");
         return false;
     }
-    return true;
-}
-
-bool FMtoUProtocol::ParseLeaveLinkage(
-    const TArray<uint8>& Payload,
-    FMtoULeaveLinkageMessage& OutMessage,
-    FString& OutError,
-    FString* OutErrorCode)
-{
-    OutMessage = FMtoULeaveLinkageMessage();
-    OutError.Reset();
-    if (OutErrorCode)
+    if (MatchesMessageType(Type, TEXT("camera_request")))
     {
-        *OutErrorCode = TEXT("INVALID_MESSAGE");
+        OutMessage.Kind = FMtoUSequenceMessage::EKind::CameraRequest;
+        if (!GetIntegerToken(Object, TEXT("request_id"), OutMessage.RequestId, OutError)
+            || OutMessage.RequestId <= 0
+            || !GetStringField(Object, TEXT("sequence_path"), OutMessage.SequencePath, OutError)
+            || OutMessage.SequencePath.IsEmpty())
+        {
+            OutError = TEXT("Camera requests require a positive request_id and a non-empty sequence_path.");
+            return false;
+        }
+        return true;
     }
-    TSharedPtr<FJsonObject> Object;
-    if (!ParseObject(Payload, Object, OutError))
+    TSharedPtr<FJsonValue> Enabled;
+    if (!GetIntegerToken(Object, TEXT("mode_revision"), OutMessage.ModeRevision, OutError)
+        || OutMessage.ModeRevision < 0
+        || !GetTypedField(Object, TEXT("enabled"), EJson::Boolean, Enabled, OutError)
+        || !Enabled->TryGetBool(OutMessage.bEnabled)
+        || !GetNumber(Object->TryGetField(TEXT("scene_fps")), OutMessage.SceneFps)
+        || !FMath::IsFinite(OutMessage.SceneFps)
+        || OutMessage.SceneFps < MinCacheFps || OutMessage.SceneFps > MaxCacheFps)
     {
-        return false;
-    }
-    FString Type;
-    if (!GetStringField(Object, TEXT("type"), Type, OutError) || !MatchesMessageType(Type, TEXT("leave_linkage")))
-    {
-        OutError = TEXT("Message type must be 'leave_linkage'.");
-        return false;
-    }
-    if (!GetIdentityInt(Object, TEXT("session_id"), OutMessage.SessionId, OutError)
-        || !GetIdentityInt(Object, TEXT("mode_revision"), OutMessage.ModeRevision, OutError)
-        || !GetStringField(Object, TEXT("target"), OutMessage.Target, OutError))
-    {
-        return false;
-    }
-    if (OutMessage.SessionId < 1 || OutMessage.ModeRevision < 1)
-    {
-        OutError = TEXT("Fields 'session_id' and 'mode_revision' must be positive integers.");
-        return false;
-    }
-    if (OutMessage.Target != TEXT("realtime") && OutMessage.Target != TEXT("end"))
-    {
-        OutError = TEXT("Field 'target' must be 'realtime' or 'end'.");
-        return false;
-    }
-    if (Object->HasField(TEXT("detail"))
-        && !GetStringField(Object, TEXT("detail"), OutMessage.Detail, OutError))
-    {
+        OutError = TEXT("sequence_control requires non-negative mode_revision, boolean enabled and scene_fps in [1,60].");
         return false;
     }
     return true;
@@ -1190,6 +1073,24 @@ bool FMtoUProtocol::ParseRemoveObject(
     if (Object->HasField(TEXT("detail"))
         && !GetStringField(Object, TEXT("detail"), OutMessage.Detail, OutError))
     {
+        return false;
+    }
+    return true;
+}
+
+bool FMtoURemoveObjectMessage::Validate(int32 CurrentSession, int32 CurrentRevision,
+    const TArray<FString>& Objects, FString& OutCode, FString& OutError) const
+{
+    if (SessionId != CurrentSession || ObjectId != FMtoUObjectIds::Secondary || !Objects.Contains(ObjectId))
+    {
+        OutCode = TEXT("INVALID_MESSAGE");
+        OutError = FString::Printf(TEXT("Cannot remove '%s'. Only the current secondary object is removable."), *ObjectId);
+        return false;
+    }
+    if (CurrentRevision == MAX_int32 || SetRevision != CurrentRevision + 1)
+    {
+        OutCode = TEXT("SET_REVISION_STALE");
+        OutError = TEXT("remove_object must name the next set revision.");
         return false;
     }
     return true;
@@ -1267,7 +1168,11 @@ bool FMtoUProtocol::IsDefinedMessageType(const FString& Type)
         TEXT("restart_request"), TEXT("restart_prepared"), TEXT("restart_cancel"),
         TEXT("cache_enter"), TEXT("cache_begin"),
         TEXT("cache_end"), TEXT("cache_clear"),
-        TEXT("mode"), TEXT("leave_linkage"), TEXT("remove_object")};
+        TEXT("remove_object")};
+    if (IsSequenceMessageType(Type))
+    {
+        return true;
+    }
     for (const TCHAR* Name : Defined)
     {
         if (MatchesMessageType(Type, Name))
@@ -1278,8 +1183,7 @@ bool FMtoUProtocol::IsDefinedMessageType(const FString& Type)
     return false;
 }
 
-bool FMtoUProtocol::ParseExtension(const TArray<uint8>& Payload, FString& OutCapability, FString& OutError,
-    FMtoULinkageEndAck* OutEndAck)
+bool FMtoUProtocol::ParseExtension(const TArray<uint8>& Payload, FString& OutCapability, FString& OutError)
 {
     TSharedPtr<FJsonObject> Object;
     FString Type, Name;
@@ -1294,25 +1198,6 @@ bool FMtoUProtocol::ParseExtension(const TArray<uint8>& Payload, FString& OutCap
         OutError = TEXT("Extension requires non-empty capability and name strings and an object payload.");
         return false;
     }
-    if (OutEndAck)
-    {
-        *OutEndAck = {};
-    }
-    if (OutCapability == TEXT("linkage_end_ack") && Name == TEXT("end_ack"))
-    {
-        FMtoULinkageEndAck End;
-        if (!GetIdentityInt(Body, TEXT("session_id"), End.SessionId, OutError)
-            || !GetIdentityInt(Body, TEXT("mode_revision"), End.ModeRevision, OutError)
-            || End.SessionId < 1 || End.ModeRevision < 1)
-        {
-            OutError = TEXT("end_ack requires a positive session_id and mode_revision.");
-            return false;
-        }
-        if (OutEndAck)
-        {
-            *OutEndAck = End;
-        }
-    }
     return true;
 }
 
@@ -1320,15 +1205,15 @@ bool FMtoUProtocol::ParseCapabilityDiagnostic(const TArray<uint8>& Payload,
     FString& OutMessage, FString& OutDetails, FString& OutError)
 {
     TSharedPtr<FJsonObject> Object;
-    FString Type, Code, Kind;
+    FString Type, Code;
+    FString Kind = TEXT("failure");
     if (!ParseObject(Payload, Object, OutError)
         || !GetStringField(Object, TEXT("type"), Type, OutError) || !MatchesMessageType(Type, TEXT("error"))
         || !GetStringField(Object, TEXT("code"), Code, OutError) || Code != TEXT("CAPABILITY_NOT_NEGOTIATED")
-        || !GetStringField(Object, TEXT("kind"), Kind, OutError) || Kind != TEXT("failure")
+        || !GetOptionalString(Object, TEXT("kind"), Kind, OutError) || !MatchesMessageType(Kind, TEXT("failure"))
         || !GetStringField(Object, TEXT("message"), OutMessage, OutError)
         || !GetStringField(Object, TEXT("details"), OutDetails, OutError)
         || Object->HasField(TEXT("upload_id")) || Object->HasField(TEXT("play_id"))
-        || Object->HasField(TEXT("eval_id")) || Object->HasField(TEXT("sample_serial"))
         || Object->HasField(TEXT("protocol_version")) || Object->HasField(TEXT("plugin_version")))
     {
         OutError = TEXT("Unexpected error message from Maya.");
@@ -1390,15 +1275,10 @@ bool FMtoUProtocol::ValidateOptionalControlShape(const TArray<uint8>& Payload,
     {
         return ValidateCacheBeginShape(Payload, OutError);
     }
-    if (MatchesMessageType(Type, TEXT("mode")))
+    if (IsSequenceMessageType(Type))
     {
-        FMtoUModeMessage Mode;
-        return ParseMode(Payload, Mode, OutError);
-    }
-    if (MatchesMessageType(Type, TEXT("leave_linkage")))
-    {
-        FMtoULeaveLinkageMessage Leave;
-        return ParseLeaveLinkage(Payload, Leave, OutError);
+        FMtoUSequenceMessage Message;
+        return ParseSequenceMessage(Payload, Type, Message, OutError);
     }
     return false;
 }
@@ -1406,11 +1286,6 @@ bool FMtoUProtocol::ValidateOptionalControlShape(const TArray<uint8>& Payload,
 FString FMtoUProtocol::UndefinedTypeError(const FString& Type)
 {
     return FString::Printf(TEXT("Message type '%s' is not defined by the protocol."), *Type);
-}
-
-const TCHAR* FMtoUProtocol::ErrorKindName(ESendErrorKind Kind)
-{
-    return Kind == ESendErrorKind::Scheduling ? TEXT("scheduling") : TEXT("failure");
 }
 
 bool FMtoUProtocol::ParseCacheBegin(
@@ -1657,8 +1532,7 @@ TArray<uint8> FMtoUProtocol::EncodeReady(
     Object->SetStringField(TEXT("type"), TEXT("ready"));
     Object->SetStringField(TEXT("target_instance_id"), TargetInstanceId);
     Object->SetNumberField(TEXT("revision"), NegotiatedRevision);
-    // v10 echoes the negotiated identity so a peer can refuse a reply that
-    // belongs to another session, object set or common space.
+    // Echo the identity so Maya can reject a reply for a different session, set or space.
     if (SessionId != INDEX_NONE)
     {
         Object->SetNumberField(TEXT("session_id"), SessionId);
@@ -1727,13 +1601,13 @@ TSharedRef<FJsonObject> MakeAnchorObject(const FTransform& Placement)
 
 TArray<uint8> FMtoUProtocol::EncodeHelloAck(
     int32 SessionId,
-    bool bLinkage,
+    bool bSequenceFollow,
     bool bCache,
     bool bModel,
     const TArray<FMtoUHelloTarget>& Targets,
     const FMtoUCharacterSpace& CharacterSpace,
     const FString& SourceInstanceId,
-    bool bRealtimeMetrics, bool bLinkageEndAck)
+    bool bRealtimeMetrics)
 {
     const TSharedRef<FJsonObject> Object = MakeShared<FJsonObject>();
     Object->SetStringField(TEXT("type"), TEXT("hello_ack"));
@@ -1749,21 +1623,17 @@ TArray<uint8> FMtoUProtocol::EncodeHelloAck(
     }
 
     const TSharedRef<FJsonObject> Capabilities = MakeShared<FJsonObject>();
-    Capabilities->SetBoolField(TEXT("linkage"), bLinkage);
+    Capabilities->SetBoolField(TEXT("sequence_follow"), bSequenceFollow);
     Capabilities->SetBoolField(TEXT("cache"), bCache);
     Capabilities->SetBoolField(TEXT("model"), bModel);
     if (bRealtimeMetrics)
     {
         Capabilities->SetBoolField(TEXT("realtime_metrics"), true);
     }
-    if (bLinkage && bLinkageEndAck)
-    {
-        Capabilities->SetBoolField(TEXT("linkage_end_ack"), true);
-    }
     Object->SetObjectField(TEXT("capabilities"), Capabilities);
 
     // The targets are the explicitly paired targets, primary first; the list
-    // stays empty until the user pairs one, so nothing names a takeover early.
+    // stays empty until the user pairs one.
     TArray<TSharedPtr<FJsonValue>> TargetValues;
     for (const FMtoUHelloTarget& Target : Targets)
     {
@@ -1803,7 +1673,6 @@ TArray<uint8> FMtoUProtocol::EncodeObjectRemoved(
     int32 SessionId,
     const FString& ObjectId,
     int32 SetRevision,
-    bool bRestored,
     const FString& Detail)
 {
     const TSharedRef<FJsonObject> Object = MakeShared<FJsonObject>();
@@ -1811,127 +1680,80 @@ TArray<uint8> FMtoUProtocol::EncodeObjectRemoved(
     Object->SetNumberField(TEXT("session_id"), SessionId);
     Object->SetStringField(TEXT("object_id"), ObjectId);
     Object->SetNumberField(TEXT("set_revision"), SetRevision);
-    Object->SetBoolField(TEXT("restored"), bRestored);
     Object->SetStringField(TEXT("detail"), Detail);
     return EncodeObject(Object);
 }
 
-TArray<uint8> FMtoUProtocol::EncodeModeState(
-    int32 SessionId,
-    int32 ModeRevision,
-    const FString& Mode,
-    const FString& Control,
-    const FString& Detail,
-    const FMtoUCharacterSpace& CharacterSpace, const FString& LeaveTarget)
+TArray<uint8> FMtoUProtocol::EncodeSequencePrompt(int32 SessionId, int32 SelectionRevision, int32 ModeRevision)
 {
     const TSharedRef<FJsonObject> Object = MakeShared<FJsonObject>();
-    Object->SetStringField(TEXT("type"), TEXT("mode_state"));
+    Object->SetStringField(TEXT("type"), TEXT("sequence_prompt"));
     Object->SetNumberField(TEXT("session_id"), SessionId);
+    Object->SetNumberField(TEXT("selection_revision"), SelectionRevision);
     Object->SetNumberField(TEXT("mode_revision"), ModeRevision);
-    Object->SetStringField(TEXT("mode"), Mode);
-    Object->SetStringField(TEXT("control"), Control);
-    Object->SetStringField(TEXT("detail"), Detail);
-    if (Mode == TEXT("linkage"))
-    {
-        Object->SetStringField(TEXT("space_mode"), CharacterSpaceName(CharacterSpace.Mode));
-        Object->SetNumberField(TEXT("space_revision"), CharacterSpace.Revision);
-        Object->SetObjectField(TEXT("anchor"), MakeAnchorObject(CharacterSpace.Anchor));
-    }
-    if (!LeaveTarget.IsEmpty())
-    {
-        Object->SetStringField(TEXT("leave_target"), LeaveTarget);
-    }
     return EncodeObject(Object);
 }
 
-TArray<uint8> FMtoUProtocol::EncodeCameraTime(
-    int32 SessionId,
-    int32 SetRevision,
-    int32 ModeRevision,
-    int32 SpaceRevision,
-    const FMtoUCameraTimeTarget& Target)
+TArray<uint8> FMtoUProtocol::EncodeSequenceState(int32 SessionId, int32 ModeRevision,
+    bool bEnabled, const FString& Code, const FString& Message)
 {
     const TSharedRef<FJsonObject> Object = MakeShared<FJsonObject>();
-    Object->SetStringField(TEXT("type"), TEXT("camera_time"));
+    Object->SetStringField(TEXT("type"), TEXT("sequence_state"));
     Object->SetNumberField(TEXT("session_id"), SessionId);
-    Object->SetNumberField(TEXT("set_revision"), SetRevision);
     Object->SetNumberField(TEXT("mode_revision"), ModeRevision);
-    Object->SetNumberField(TEXT("space_revision"), SpaceRevision);
-    Object->SetStringField(TEXT("eval_id"), Target.EvalId);
-    Object->SetNumberField(TEXT("eval_serial"), Target.EvalSerial);
-    Object->SetNumberField(TEXT("transport_serial"), Target.TransportSerial);
-    Object->SetNumberField(TEXT("frame_serial"), Target.FrameSerial);
-
-    const TSharedRef<FJsonObject> Time = MakeShared<FJsonObject>();
-    Time->SetNumberField(TEXT("display_frame"), Target.DisplayFrame);
-    Time->SetNumberField(TEXT("source_frame"), Target.DisplayFrame);
-    Time->SetNumberField(TEXT("seconds"), Target.Seconds);
-    Time->SetNumberField(TEXT("tick"), Target.DisplayFrame);
-    {
-        const TSharedRef<FJsonObject> DisplayRate = MakeShared<FJsonObject>();
-        DisplayRate->SetNumberField(TEXT("numerator"), Target.DisplayRateNumerator);
-        DisplayRate->SetNumberField(TEXT("denominator"), Target.DisplayRateDenominator);
-        Time->SetObjectField(TEXT("display_rate"), DisplayRate);
-        const TSharedRef<FJsonObject> TickResolution = MakeShared<FJsonObject>();
-        TickResolution->SetNumberField(TEXT("numerator"), Target.TickNumerator);
-        TickResolution->SetNumberField(TEXT("denominator"), Target.TickDenominator);
-        Time->SetObjectField(TEXT("tick_resolution"), TickResolution);
-        const TSharedRef<FJsonObject> PlaybackRange = MakeShared<FJsonObject>();
-        PlaybackRange->SetNumberField(TEXT("start"), Target.PlaybackRangeStart);
-        PlaybackRange->SetNumberField(TEXT("end"), Target.PlaybackRangeEnd);
-        Time->SetObjectField(TEXT("playback_range"), PlaybackRange);
-    }
-    Object->SetObjectField(TEXT("time"), Time);
-    Object->SetObjectField(TEXT("camera"), Target.Camera.IsValid()
-        ? Target.Camera.ToSharedRef()
-        : MakeShared<FJsonObject>());
-    Object->SetObjectField(TEXT("gate"), Target.Gate.IsValid()
-        ? Target.Gate.ToSharedRef()
-        : MakeShared<FJsonObject>());
-    if (!Target.CutStage.IsEmpty() || !Target.CutName.IsEmpty())
-    {
-        const TSharedRef<FJsonObject> Cut = MakeShared<FJsonObject>();
-        Cut->SetStringField(TEXT("stage"), Target.CutStage);
-        Cut->SetStringField(TEXT("name"), Target.CutName);
-        Object->SetObjectField(TEXT("cut"), Cut);
-    }
+    Object->SetBoolField(TEXT("enabled"), bEnabled);
+    Object->SetStringField(TEXT("code"), Code);
+    Object->SetStringField(TEXT("message"), Message);
     return EncodeObject(Object);
 }
 
-TArray<uint8> FMtoUProtocol::EncodeApplied(
-    int32 SessionId,
-    int32 ModeRevision,
-    const FString& EvalId,
-    int32 SampleSerial,
-    bool bApplied,
-    double AppliedDisplayFrame,
-    double LagSeconds,
-    const TArray<FMtoUAppliedComponent>& Components,
-    const FString& Reason)
+TArray<uint8> FMtoUProtocol::EncodeSequenceScene(int32 SessionId, int32 SelectionRevision,
+    const FMtoUSequenceScene& Scene)
 {
     const TSharedRef<FJsonObject> Object = MakeShared<FJsonObject>();
-    Object->SetStringField(TEXT("type"), TEXT("applied"));
+    Object->SetStringField(TEXT("type"), TEXT("sequence_scene"));
     Object->SetNumberField(TEXT("session_id"), SessionId);
-    Object->SetNumberField(TEXT("mode_revision"), ModeRevision);
-    Object->SetStringField(TEXT("eval_id"), EvalId);
-    Object->SetNumberField(TEXT("sample_serial"), SampleSerial);
-    Object->SetBoolField(TEXT("applied"), bApplied);
-    Object->SetNumberField(TEXT("applied_display_frame"), AppliedDisplayFrame);
-    Object->SetNumberField(TEXT("lag_seconds"), LagSeconds);
-    TArray<TSharedPtr<FJsonValue>> ComponentValues;
-    ComponentValues.Reserve(Components.Num());
-    for (const FMtoUAppliedComponent& Component : Components)
+    Object->SetNumberField(TEXT("selection_revision"), SelectionRevision);
+    Object->SetStringField(TEXT("level"), Scene.Level);
+    TArray<TSharedPtr<FJsonValue>> Sublevels;
+    for (const FString& Name : Scene.Sublevels)
     {
-        const TSharedRef<FJsonObject> Row = MakeShared<FJsonObject>();
-        Row->SetStringField(TEXT("object_id"), Component.ObjectId);
-        Row->SetNumberField(TEXT("bones"), Component.BoneCount);
-        Row->SetNumberField(TEXT("morphs"), Component.MorphCount);
-        Row->SetNumberField(TEXT("parts"), Component.PartCount);
-        ComponentValues.Add(MakeShared<FJsonValueObject>(Row));
+        Sublevels.Add(MakeShared<FJsonValueString>(Name));
     }
-    Object->SetArrayField(TEXT("components"), ComponentValues);
-    // A failed application must name its reason; an applied one reports none.
-    Object->SetStringField(TEXT("reason"), Reason);
+    Object->SetArrayField(TEXT("sublevels"), Sublevels);
+    Object->SetStringField(TEXT("sequence_name"), Scene.SequenceName);
+    Object->SetStringField(TEXT("sequence_path"), Scene.SequencePath);
+    Object->SetStringField(TEXT("target"), Scene.Target);
+    Object->SetStringField(TEXT("shots_digest"), Scene.ShotsDigest);
+    Object->SetNumberField(TEXT("digest_width"), Scene.DigestSize.X);
+    Object->SetNumberField(TEXT("digest_height"), Scene.DigestSize.Y);
+    return EncodeObject(Object);
+}
+
+TArray<uint8> FMtoUProtocol::EncodeCameraPackage(const FMtoUSequenceMessage& Request,
+    const FString& Manifest, const FString& Code, const FString& Message)
+{
+    const TSharedRef<FJsonObject> Object = MakeShared<FJsonObject>();
+    Object->SetStringField(TEXT("type"), TEXT("camera_package"));
+    Object->SetNumberField(TEXT("session_id"), Request.SessionId);
+    Object->SetNumberField(TEXT("selection_revision"), Request.SelectionRevision);
+    Object->SetNumberField(TEXT("request_id"), Request.RequestId);
+    Object->SetStringField(TEXT("sequence_path"), Request.SequencePath);
+    Object->SetStringField(TEXT("code"), Code);
+    Object->SetStringField(TEXT("message"), Message);
+    Object->SetStringField(TEXT("manifest"), Manifest);
+    // Count the escaped outer UTF-8 payload, excluding the framing header.
+    if (Manifest.Len() <= MaxMessageBytes)
+    {
+        TArray<uint8> Packet = EncodeObject(Object);
+        if (Packet.Num() - 8 <= MaxMessageBytes)
+        {
+            return Packet;
+        }
+    }
+    Object->SetStringField(TEXT("manifest"), FString());
+    Object->SetStringField(TEXT("code"), TEXT("CAMERA_PACKAGE_TOO_LARGE"));
+    Object->SetStringField(TEXT("message"), TEXT("The camera package exceeds the 32 MiB message limit."));
     return EncodeObject(Object);
 }
 
@@ -2065,17 +1887,14 @@ TArray<uint8> FMtoUProtocol::EncodeError(
     const FString& Message,
     const FString& Details,
     int32 UploadId,
-    int32 PlayId,
-    ESendErrorKind Kind,
-    const FString& EvalId,
-    int32 SampleSerial)
+    int32 PlayId)
 {
     const TSharedRef<FJsonObject> Object = MakeShared<FJsonObject>();
     Object->SetStringField(TEXT("type"), TEXT("error"));
     Object->SetStringField(TEXT("code"), Code);
     Object->SetStringField(TEXT("message"), Message);
     Object->SetStringField(TEXT("details"), Details.IsEmpty() ? Message : Details);
-    Object->SetStringField(TEXT("kind"), ErrorKindName(Kind));
+    Object->SetStringField(TEXT("kind"), TEXT("failure"));
     // A refused protocol version names this side's release, so Maya can show
     // both. The plugin version is left out when the descriptor was not read,
     // never replaced by a constant.
@@ -2086,13 +1905,6 @@ TArray<uint8> FMtoUProtocol::EncodeError(
         {
             Object->SetStringField(TEXT("plugin_version"), GPluginVersionName);
         }
-    }
-    // An error that refuses a parsed group repeats the group's identity; Maya
-    // frees the issued slot only when both name the sample it issued.
-    if (!EvalId.IsEmpty() && SampleSerial != INDEX_NONE)
-    {
-        Object->SetStringField(TEXT("eval_id"), EvalId);
-        Object->SetNumberField(TEXT("sample_serial"), SampleSerial);
     }
     // Cache-operation errors echo the owning identity so Maya can discard
     // late errors from older uploads or play attempts.

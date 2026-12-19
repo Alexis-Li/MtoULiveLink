@@ -3,7 +3,7 @@
 // Licensed under the GPL with additional terms; see NOTICE.
 #include "MtoUDiagnostics.h"
 
-#include "MtoULinkage.h"
+#include "MtoUSequenceFollow.h"
 #include "MtoUCharacterComposition.h"
 #include "MtoUSetupCheck.h"
 #include "MtoUShotPackage.h"
@@ -60,7 +60,7 @@ const TMap<FString, FDiagnosticText>& DiagnosticTexts()
         MTOU_DIAGNOSTIC(NO_BINDING_ACTOR, "UE 关卡中没有 MtoU Binding Actor",
             "当前关卡找不到可供 Maya 驱动的对象。", "请创建 Binding 资产，指定主体骨骼网格并拖入关卡。"),
         MTOU_DIAGNOSTIC(MULTIPLE_BINDING_ACTORS, "UE 关卡中有多个 MtoU Binding Actor",
-            "未配对时，单角色连接无法自动确定目标。", "请只保留一个 Binding Actor，或在细节面板的“镜头联动”中配对主角色。"),
+            "未配对时，单角色连接无法自动确定目标。", "请只保留一个 Binding Actor，或在细节面板的“Maya 对象配对”中配对主角色。"),
         MTOU_DIAGNOSTIC(INVALID_BINDING, "UE Binding 资产无效",
             "目标缺少可用的角色配置。", "请确认 Binding 已指定有效的主体骨骼网格，并检查启用的附加部件。"),
         MTOU_DIAGNOSTIC(SKELETON_MISMATCH, "骨架与 Unreal Skeletal Mesh 不匹配",
@@ -87,7 +87,7 @@ const TMap<FString, FDiagnosticText>& DiagnosticTexts()
             "至少一个启用的附加部件无法加入角色组成。", "请在 Binding 资产中修正或停用该部件。"),
         MTOU_DIAGNOSTIC(REMOVED_FROM_SET, "已移出对象集合",
             "此副对象已退出当前预览，主角色可以继续。", "如需再次预览副对象，请确认配对并重新连接。"),
-        MTOU_DIAGNOSTIC(CACHE_NOT_CLEARED, "缓存播放尚未清除，无法进入镜头联动",
+        MTOU_DIAGNOSTIC(CACHE_NOT_CLEARED, "请先清除缓存播放，再跟随 Maya",
             "当前仍由缓存控制时间。", "请先在 Maya 返回实时预览并等待缓存清除完成。"),
         MTOU_DIAGNOSTIC(CACHE_FRAME_INDEX_INVALID, "缓存源帧编号无效",
             "收到的源帧不在缓存应有的位置。", "请在 Maya 重新捕获并上传缓存。"),
@@ -97,40 +97,38 @@ const TMap<FString, FDiagnosticText>& DiagnosticTexts()
             "UE 未能应用本次播放操作。", "确认缓存已完整上传。若仍失败，请复制完整诊断。"),
         MTOU_DIAGNOSTIC(CACHE_SEEK_INVALID, "无法定位到指定源帧",
             "定位需要缓存已包含的整数 Maya 源帧。", "请根据当前源帧范围输入整数，再点击“定位”。"),
-        MTOU_DIAGNOSTIC(PAIRING_REQUIRED, "UE 尚未配对镜头联动目标",
-            "当前对象缺少用于连接或联动的配对。", "请在细节面板的“镜头联动”中配对主角色，有副对象时也配对副对象。"),
+        MTOU_DIAGNOSTIC(PAIRING_REQUIRED, "UE 尚未配对 Maya 对象",
+            "当前对象尚未指定对应的 Binding Actor。", "请在细节面板的“Maya 对象配对”中配对主角色，有副对象时也配对副对象。"),
         MTOU_DIAGNOSTIC(TARGET_ALREADY_PAIRED, "Binding Actor 已用于配对",
             "一个 Binding Actor 只能服务一个对象。", "请解除已有配对，或为该对象选择另一个 Binding Actor。"),
         MTOU_DIAGNOSTIC(TARGET_UNKNOWN, "UE 配对目标已不存在",
             "当前关卡找不到该对象的配对目标。", "请确认 Binding Actor 仍在关卡中，然后重新配对。"),
         MTOU_DIAGNOSTIC(INVALID_OBJECT_ID, "配对对象无效",
             "当前操作无法识别这个 Maya 对象。", "请在细节面板选择“配对为主角色”或“配对为副对象”。"),
-        MTOU_DIAGNOSTIC(PAIRING_REFUSED, "无法配对镜头联动目标",
+        MTOU_DIAGNOSTIC(PAIRING_REFUSED, "无法配对 Maya 对象",
             "当前 Actor 或会话状态不允许这次配对。", "请确认 Actor 已放入关卡并指定有效的绑定资产，再重试。"),
-        MTOU_DIAGNOSTIC(WRITER_NOT_ISOLATABLE, "UE 目标的动画来源无法安全隔离",
-            "联动无法单独接管目标的动画或轨道。", "请复制完整诊断查看对应轨道或动画，处理后重新进入镜头联动。"),
-        MTOU_DIAGNOSTIC(SHARED_WRITER, "UE 目标与其他对象共享动画来源",
-            "联动无法接管共享轨道而保持其他对象的动画。", "请解除共享轨道或改用独立目标，再重新进入镜头联动。"),
-        MTOU_DIAGNOSTIC(MOVING_SOCKET, "UE 目标挂在会移动的插槽上",
-            "父级运动会影响目标的联动位置。", "请把目标改为世界锚定的 Actor 后重试。"),
         MTOU_DIAGNOSTIC(ANCHOR_MISMATCH, "副对象与主角色在 UE 中的放置不一致",
             "以 Binding 为原点时，两个目标需要使用同一位置、朝向和缩放。", "请对齐两个 Binding Actor，或将主目标的角色坐标切换为关卡坐标。"),
         MTOU_DIAGNOSTIC(OBJECT_SET_UNSUPPORTED, "当前操作只支持单个角色",
             "双对象连接无法使用当前工作流或缓存播放。", "请在 Maya 的“连接”页移除副对象后重试。"),
-        MTOU_DIAGNOSTIC(MODE_CONFLICT, "镜头联动模式冲突",
+        MTOU_DIAGNOSTIC(MODE_CONFLICT, "当前操作与时间控制冲突",
             "当前时间控制方或切换状态不允许这个操作。", "请等待切换完成，或先返回实时预览后重试。"),
-        MTOU_DIAGNOSTIC(LINKAGE_NOT_ACTIVE, "镜头联动尚未开始",
-            "当前会话没有可结束或切换的镜头联动。", "请确认 Maya 已连接，并在细节面板检查镜头联动状态。"),
         MTOU_DIAGNOSTIC(SET_REVISION_STALE, "角色集合修订号不一致",
             "这次操作对应的角色集合已过期。", "请重新连接以建立当前对象集合。"),
-        MTOU_DIAGNOSTIC(SPACE_REVISION_STALE, "UE 使用了过期的共同空间",
-            "这次操作对应的目标位置已失效。", "请确认目标放置后重新建立会话。"),
-        MTOU_DIAGNOSTIC(EVAL_STALE, "UE 已取消该求值目标",
-            "该结果已被更新的镜头时间取代。", "无需操作，预览会继续等待最新结果。"),
-        MTOU_DIAGNOSTIC(RESOURCE_LIMIT, "镜头联动数据超出资源上限",
-            "角色或表情数据量超出当前联动可处理的范围。", "请减少参与联动的骨骼或 BlendShape 后重试。"),
-        MTOU_DIAGNOSTIC(RECOVERY_REFUSED, "恢复未完成",
-            "部分被接管的动画或轨道无法安全交还。", "请点击「复制完整诊断」查看未恢复的项目，在 Sequencer 中手动恢复，或重新打开关卡。"),
+        MTOU_DIAGNOSTIC(SEQUENCE_UNAVAILABLE, "无法跟随当前序列",
+            "当前序列或关卡视口无法显示完整过场。", "请打开目标序列并让透视视口允许电影控制。若已隔离子序列，请返回根序列或关闭隔离。"),
+        MTOU_DIAGNOSTIC(SEQUENCE_RATE_MISMATCH, "Maya 与序列帧率不一致",
+            "跟随时，两端使用相同的帧号和帧率。", "请将 Maya 帧率设为序列显示帧率，再开始跟随。"),
+        MTOU_DIAGNOSTIC(SEQUENCE_TARGET_INVALID, "无法替换指定的角色",
+            "替换目标无效、重复，或 Binding Actor 已加入序列。", "请把 Binding Actor 留在关卡中，并为每个对象单独选择要替换的角色。"),
+        MTOU_DIAGNOSTIC(SEQUENCE_USER_CONTROL, "已停止跟随，UE 正在控制序列",
+            "拖动或播放序列、手动锁定视口时会停止跟随，角色仍保持实时预览。", "停止操作后，点击“开始跟随 Maya”即可继续。"),
+        MTOU_DIAGNOSTIC(SEQUENCE_EVALUATION_FAILED, "无法显示 Maya 当前帧的镜头",
+            "序列可能无法定位到此帧，或此帧没有可用的镜头。", "请检查镜头切换轨道、相机绑定和 Maya 的当前帧，再开始跟随。"),
+        MTOU_DIAGNOSTIC(CAMERA_PACKAGE_TOO_LARGE, "相机数据超过传输上限",
+            "当前序列的相机包过大，无法直接更新。", "请使用“导出相机到 Maya”，再到 Maya 导入相机包。"),
+        MTOU_DIAGNOSTIC(RESOURCE_LIMIT, "预览数据超出接收上限",
+            "当前会话中等待处理的消息过多。", "请暂停播放，等待预览完成后重试。"),
         MTOU_DIAGNOSTIC(CACHED_PLAYBACK_PERFORMANCE, "缓存回放跟不上捕获帧率，已停止",
             "缓存已完整保留。", "请关闭占用性能的程序后在 UE 中再次播放。"),
         MTOU_DIAGNOSTIC(CACHE_INVALID_STATE, "当前状态无法操作缓存",
@@ -147,8 +145,6 @@ const TMap<FString, FDiagnosticText>& DiagnosticTexts()
             "UE 未能应用指定源帧。", "请确认缓存范围；若仍失败，请复制完整诊断。"),
         MTOU_DIAGNOSTIC(FRAME_DROPPED, "已跳过一个实时预览帧",
             "该帧未能用于更新 UE 预览。", "若持续出现，请复制完整诊断查看原因。"),
-        MTOU_DIAGNOSTIC(LINKAGE_APPLY_FAILED, "镜头联动未能应用姿势",
-            "UE 未能完整应用 Maya 返回的姿势。", "若持续出现，请复制完整诊断并检查已配对的角色。"),
         MTOU_DIAGNOSTIC(NO_SECONDARY_OBJECT, "当前连接没有副对象",
             "当前对象集合中没有可移除的副对象。", "请检查连接中的对象列表。"),
         MTOU_DIAGNOSTIC(PREVIEW_BONE_ONLY, "已连接（仅骨骼）",
@@ -356,10 +352,9 @@ FText TimeAuthority(const FMtoUTimeControlView& Time)
     {
     case EMtoUTimeAuthority::Cache:
         return LOCTEXT("TimeCache", "UE 缓存播放");
-    case EMtoUTimeAuthority::Sequence:
-        return LOCTEXT("TimeSequence", "UE 镜头联动");
     default:
-        return LOCTEXT("TimeMaya", "Maya 实时");
+        return Time.bFollowing ? LOCTEXT("Following", "Maya 控制时间 · 序列跟随中")
+            : LOCTEXT("TimeMaya", "Maya 实时");
     }
 }
 
@@ -395,8 +390,7 @@ FText SessionObjects(const FMtoUPanelSessionView& Session)
     return FText::FromString(FString::Join(Lines, TEXT("\n\n")));
 }
 
-FText Current(const FMtoUPanelSessionView& Session, const FMtoUCachePlaybackView& Cache,
-    const FMtoULinkageView& Linkage)
+FText Current(const FMtoUPanelSessionView& Session, const FMtoUCachePlaybackView& Cache)
 {
     TArray<FString> Lines;
     const auto Add = [&Lines](const FText& Value)
@@ -417,8 +411,7 @@ FText Current(const FMtoUPanelSessionView& Session, const FMtoUCachePlaybackView
     {
         Add(DiagnosticText(TEXT("CACHE_PLAYBACK_FAILED"), Cache.ErrorDetails));
     }
-    Add(LinkageErrorText(Linkage));
-    Add(LinkageRestoreText(Linkage));
+    Add(DiagnosticText(Session.TimeControl.ErrorCode, Session.TimeControl.Error));
     Add(MtoUFormatDiagnostic(MtoUGetLastEditorActionDiagnostic().ActiveRecord).FormatForDisplay());
     return Lines.IsEmpty() ? LOCTEXT("NoRecentDiagnostic", "暂无诊断")
         : FText::FromString(FString::Join(Lines, TEXT("\n\n")));
@@ -738,78 +731,6 @@ bool ParseSeekSourceFrame(const FString& Input, int32& OutFrame)
     return true;
 }
 
-namespace
-{
-// The applied lag the panel reports: below it Maya keeps up and the lag row
-// stays hidden. Display only; the protocol's convergence window is unchanged.
-constexpr double LinkageLagNoticeSeconds = 0.5;
-
-/** True while Maya does not keep up with the Level Sequence time. */
-bool LinkageLagging(const FMtoULinkageView& View)
-{
-    if (View.Mode != TEXT("linkage") || View.bTransitioning || View.bConverged)
-    {
-        return false;
-    }
-    // A target waiting past the convergence window, or a slow but complete
-    // application, both mean Maya is behind.
-    return View.TargetOverdueSeconds > 0.0
-        || (!View.AppliedEvalId.IsEmpty() && View.AppliedLagSeconds >= LinkageLagNoticeSeconds);
-}
-
-/** The lag in effect: an overdue target has waited longer than the last application took. */
-double LinkageBehindSeconds(const FMtoULinkageView& View)
-{
-    return FMath::Max(View.TargetOverdueSeconds,
-        View.AppliedEvalId.IsEmpty() ? 0.0 : View.AppliedLagSeconds);
-}
-
-FText LinkageSecondsText(double Seconds)
-{
-    FNumberFormattingOptions Options;
-    Options.MinimumFractionalDigits = Seconds < 10.0 ? 1 : 0;
-    Options.MaximumFractionalDigits = Seconds < 10.0 ? 1 : 0;
-    return FText::AsNumber(Seconds, &Options);
-}
-
-}
-
-FText LinkageStatusText(const FMtoULinkageView& View, const FMtoUTimeControlView& Time)
-{
-    if (Time.bTransitioning)
-    {
-        return LOCTEXT("LinkageStatusTransitioning", "正在切换镜头联动，请稍候");
-    }
-    if (Time.Authority == EMtoUTimeAuthority::Sequence)
-    {
-        if (LinkageLagging(View))
-        {
-            return LOCTEXT("LinkageStatusLagging", "镜头联动中 · Unreal 控制时间 · Maya 跟不上");
-        }
-        return View.AppliedEvalId.IsEmpty()
-            ? LOCTEXT("LinkageStatusSyncing", "镜头联动中 · Unreal 控制时间 · 正在同步")
-            : LOCTEXT("LinkageStatusSynced", "镜头联动中 · Unreal 控制时间 · 同步正常");
-    }
-    if (Time.Authority == EMtoUTimeAuthority::Cache)
-    {
-        return LOCTEXT("LinkageStatusCached", "未进入联动 · 缓存播放中");
-    }
-    return Time.bTakeoverHeld
-        ? LOCTEXT("LinkageStatusHeld", "未进入联动 · 仍接管目标，点击“结束预览”交还原动画")
-        : LOCTEXT("LinkageStatusIdle", "未进入联动");
-}
-
-FText LinkageLagText(const FMtoULinkageView& View)
-{
-    if (!LinkageLagging(View))
-    {
-        return FText::GetEmpty();
-    }
-    return FText::Format(
-        LOCTEXT("LinkageLagValue", "Maya 跟不上，滞后 {0} 秒。可暂停 Sequencer 等待 Maya 追上，或关闭占用性能的程序。"),
-        LinkageSecondsText(LinkageBehindSeconds(View)));
-}
-
 FText RealtimePerformance(const TOptional<FMtoURealtimeMetrics>& Metrics)
 {
     if (!Metrics.IsSet())
@@ -846,61 +767,6 @@ FText RealtimePerformance(const TOptional<FMtoURealtimeMetrics>& Metrics)
         return FText::GetEmpty();
     }
     Lines.Insert(LOCTEXT("RealtimePerformanceHeading", "实时预览性能").ToString(), 0);
-    return FText::FromString(FString::Join(Lines, TEXT("\n")));
-}
-
-FText LinkageDiagnosticsText(const FMtoULinkageView& View)
-{
-    const bool bHasLinkage = View.bPaired || View.Mode != TEXT("realtime") || View.bTakeoverHeld
-        || View.bTransitioning || View.Identity.ModeRevision > 0 || !View.TargetEvalId.IsEmpty()
-        || !View.AppliedEvalId.IsEmpty() || !View.RecoveryResidual.IsEmpty()
-        || !View.Error.IsEmpty() || !View.ErrorCode.IsEmpty() || !View.Detail.IsEmpty()
-        || !View.RefusedMessage.IsEmpty() || View.RefusedGroupCount > 0;
-    if (!bHasLinkage)
-    {
-        return FText::GetEmpty();
-    }
-    // Diagnostic lines keep the protocol's own names and exact values, so a
-    // copied report matches both hosts' logs.
-    TArray<FString> Lines;
-    Lines.Add(TEXT("镜头联动诊断"));
-    Lines.Add(FString::Printf(TEXT("控制方：%s · 模式：%s%s"), *View.Control, *View.Mode,
-        View.bTransitioning ? TEXT(" · 切换中") : TEXT("")));
-    Lines.Add(FString::Printf(TEXT("session %d · set_revision %d · space_revision %d · mode_revision %d"),
-        View.Identity.SessionId, View.Identity.SetRevision, View.Identity.SpaceRevision,
-        View.Identity.ModeRevision));
-    Lines.Add(FString::Printf(TEXT("配对：%s · %s %s"),
-        View.bPaired ? *View.PairedObjectId : TEXT("未配对"), *View.TargetKind, *View.TargetPath));
-    for (const FMtoULinkageObjectView& Object : View.Objects)
-    {
-        Lines.Add(FString::Printf(TEXT("对象 %s：%s · %s%s"),
-            *Object.ObjectId,
-            Object.bPaired ? *Object.TargetPath : TEXT("未配对"),
-            Object.bNegotiated ? TEXT("已协商") : TEXT("未协商"),
-            Object.ObjectId == TEXT("secondary") && View.bRemovingObject ? TEXT(" · 移除中") : TEXT("")));
-    }
-    Lines.Add(FString::Printf(TEXT("目标时间：%s · 帧 %s"),
-        View.TargetEvalId.IsEmpty() ? TEXT("—") : *View.TargetEvalId,
-        *FString::SanitizeFloat(View.TargetDisplayFrame)));
-    Lines.Add(FString::Printf(TEXT("最新完整应用时间：%s · 帧 %s · 样本 %d"),
-        View.AppliedEvalId.IsEmpty() ? TEXT("—") : *View.AppliedEvalId,
-        *FString::SanitizeFloat(View.AppliedDisplayFrame), View.AppliedSampleSerial));
-    Lines.Add(FString::Printf(TEXT("滞后：%s 秒（%s）· 目标超时等待 %s 秒"),
-        *FString::SanitizeFloat(View.AppliedLagSeconds),
-        View.bConverged ? TEXT("已同步") : TEXT("未收敛"),
-        *FString::SanitizeFloat(View.TargetOverdueSeconds)));
-    Lines.Add(FString::Printf(TEXT("恢复结果：%s"),
-        !View.RecoveryResidual.IsEmpty() ? *View.RecoveryResidual
-        : View.bWritersRestored ? TEXT("已恢复被接管的 writer") : TEXT("无待处理恢复")));
-    Lines.Add(FString::Printf(TEXT("接管中：%s"), View.bTakeoverHeld ? TEXT("是") : TEXT("否")));
-    Lines.Add(FString::Printf(TEXT("调度拒绝：%d%s"), View.RefusedGroupCount,
-        (View.RefusedCode.IsEmpty() && View.RefusedMessage.IsEmpty()) ? TEXT("")
-        : *FString::Printf(TEXT("（%s：%s）"), *View.RefusedCode, *View.RefusedMessage)));
-    Lines.Add(FString::Printf(TEXT("详情：%s"), View.Detail.IsEmpty() ? TEXT("—") : *View.Detail));
-    if (!View.Error.IsEmpty() || !View.ErrorCode.IsEmpty())
-    {
-        Lines.Add(FString::Printf(TEXT("错误：%s（%s）"), *View.Error, *View.ErrorCode));
-    }
     return FText::FromString(FString::Join(Lines, TEXT("\n")));
 }
 
@@ -1048,21 +914,10 @@ FMtoULiveLinkActorDetails::FStatusView BuildStatusView(
     View.RawDiagnostics = FText::FromString(FString::Join(RawMessages, TEXT("\n\n")));
     return View;
 }
-
-FText LinkageRestoreText(const FMtoULinkageView& View)
-{
-    return View.RecoveryResidual.IsEmpty() ? FText::GetEmpty()
-        : DiagnosticText(TEXT("RECOVERY_REFUSED"), View.RecoveryResidual);
-}
-
-FText LinkageErrorText(const FMtoULinkageView& View)
-{
-    return DiagnosticText(View.ErrorCode, View.Error);
-}
 }
 
 FString MtoUBuildFullDiagnosticsReport(const FMtoUSetupCheckInput& Input,
-    const FMtoUCachePlaybackView& Cache, const FMtoULinkageView& Linkage,
+    const FMtoUCachePlaybackView& Cache,
     const TOptional<FMtoURealtimeMetrics>& Metrics)
 {
     using namespace MtoUDiagnostics;
@@ -1089,7 +944,7 @@ FString MtoUBuildFullDiagnosticsReport(const FMtoUSetupCheckInput& Input,
     {
         Lines.Add(FString::Printf(TEXT("%s · %s · %s"), *Object.ObjectId, *Object.Workflow, *Object.ActorPath));
     }
-    Lines.Add(TEXT("\n最近诊断\n") + Current(Session, Cache, Linkage).ToString());
+    Lines.Add(TEXT("\n最近诊断\n") + Current(Session, Cache).ToString());
     Lines.Add(TEXT("\n上次断开或结束原因"));
     Lines.Add(Session.LastEndReason.IsEmpty() ? TEXT("无")
         : MtoUFormatDiagnostic(Session.LastEndReason).FormatForDisplay().ToString());
@@ -1143,10 +998,10 @@ FString MtoUBuildFullDiagnosticsReport(const FMtoUSetupCheckInput& Input,
     {
         Lines.Add(TEXT("缓存错误\n") + Cache.ErrorDetails);
     }
-    const FText LinkageRaw = LinkageDiagnosticsText(Linkage);
-    if (!LinkageRaw.IsEmpty())
+    const FMtoUTimeControlView& Time = Session.TimeControl;
+    if (!Time.ErrorCode.IsEmpty() || !Time.Error.IsEmpty())
     {
-        Lines.Add(LinkageRaw.ToString());
+        Lines.Add(FString::Printf(TEXT("序列跟随：[%s] %s"), *Time.ErrorCode, *Time.Error));
     }
     AddRaw(TEXT("界面操作拒绝"), MtoUGetLastEditorActionDiagnostic().LastRefusalRecord);
     return FString::Join(Lines, TEXT("\n"));
@@ -1155,7 +1010,7 @@ FString MtoUBuildFullDiagnosticsReport(const FMtoUSetupCheckInput& Input,
 FString MtoUBuildFullDiagnosticsReport(UWorld* World)
 {
     return MtoUBuildFullDiagnosticsReport(MtoUCollectSetupCheckInput(World),
-        MtoUGetSessionCachePlaybackView(), MtoUGetLinkageView(), MtoUGetSessionRealtimeMetrics());
+        MtoUGetSessionCachePlaybackView(), MtoUGetSessionRealtimeMetrics());
 }
 
 #undef LOCTEXT_NAMESPACE

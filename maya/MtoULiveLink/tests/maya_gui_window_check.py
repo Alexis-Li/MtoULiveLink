@@ -416,6 +416,21 @@ def _in_maya():
         yield from close_panel(snapshot("camera-only persistent nodes")["nodes"])
 
     def visual_scenario():
+        # Let Maya finish its startup callbacks before measuring the undo queue.
+        yield from until_idle("Maya startup")
+
+        def capture_header(name, header):
+            result["header_images"][name] = gui.save_image(header, evidence / ("header-" + name + ".png"))
+
+        result.update(header_cycles=0, header_images={})
+        for _ in range(2):
+            yield from open_panel()
+            stage("repeat header time authority transitions")
+            for _ in range(10):
+                gui.exercise_header(panel, capture_header if not result["header_images"] else None)
+                result["header_cycles"] += 1
+                yield wait("header repainted", panel.isVisible)
+            yield from close_panel()
         yield from open_panel()
         yield from panel_visuals(panel, listener, evidence, result, stage, wait)
         yield from close_panel()

@@ -13,7 +13,8 @@ import unittest
 
 
 REPO = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(REPO / "maya" / "MtoULiveLink" / "scripts"))
+if "mtou_livelink" not in sys.modules:
+    sys.path.insert(0, str(REPO / "maya" / "MtoULiveLink" / "scripts"))
 from mtou_livelink import camera, shot_package  # noqa: E402
 
 

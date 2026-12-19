@@ -407,7 +407,7 @@ struct FDisplayRun
             SecondDisplay->bEnableAnimation = true;
             break;
         case 4:
-            // A Sequencer writer restoring its animation can replace the
+            // Rebuilding the component can replace its
             // transient graph even while the display holds the last result.
             FirstDisplay->AnimScriptInstance = NaturalGraph;
             FirstDisplay->SetComponentTickEnabled(true);
@@ -454,7 +454,7 @@ struct FDisplayRun
                 && Weight(*FirstDisplay, FollowerMorph) == 0.25f);
             Second->SetActorLocation(FVector(0, 1000, 0));
             Main->ShowGeneratedPreview(false);
-            Test.TestFalse(TEXT("selecting Generated Preview preserves the user's enabled post-process before takeover"),
+            Test.TestFalse(TEXT("selecting Generated Preview preserves the user's enabled post-process before live display"),
                 FirstDisplay->GetDisablePostProcessBlueprint());
             Targets.SetNum(1);
             ++Epoch;
@@ -507,7 +507,7 @@ struct FDisplayRun
             PartDisplay->UnregisterComponent();
             Display.End();
             PartDisplay->RegisterComponent();
-            VerifyOriginalPart(TEXT("successful takeover, unregister, end, register"));
+            VerifyOriginalPart(TEXT("successful display, unregister, end, register"));
             BeginSingleDriver();
             Submit(1, 8);
             break;
@@ -530,16 +530,17 @@ struct FDisplayRun
             break;
         case 22:
             Submit(2, 7);
-            Display.ReturnWriters();
-            Test.TestTrue(TEXT("ending preview returns all writers without closing the display session"),
-                Main->IsPoseDisplayActive() && !Display.GetLastApplied() && FirstDisplay->IsComponentTickEnabled());
-            VerifyOriginalPart(TEXT("ending preview while the connection stays open"));
+            Display.End();
+            Test.TestTrue(TEXT("ending display clears queued work and restores the native tick"),
+                !Main->IsPoseDisplayActive() && !Display.GetLastApplied() && FirstDisplay->IsComponentTickEnabled());
+            VerifyOriginalPart(TEXT("ending preview with a pending sample"));
+            BeginSingleDriver();
             Submit(3, 8);
             break;
         case 23:
             Test.TestTrue(TEXT("Refresh builds a new Generated Preview while a Driver session held the display"),
                 FMtoUPoseDisplayTestAccess::InstallGenerated(*Main, *PartDisplay->GetSkeletalMeshAsset()));
-            Test.TestTrue(TEXT("Refresh returns the display to the writer it held before takeover"),
+            Test.TestTrue(TEXT("Refresh returns the display to the writer it held before live display"),
                 !Main->IsPoseDisplayActive() && FirstDisplay->GetAnimInstance() == RefreshOriginalGraph);
             Main->ShowGeneratedPreview(false);
             Display.End();
@@ -558,20 +559,24 @@ struct FDisplayRun
         case 25:
             Test.TestFalse(TEXT("the held Model pose suppresses the actor's comparison refresh"),
                 Main->ShouldTickIfViewportsOnly());
-            Display.ReturnWriters();
-            Test.TestTrue(TEXT("the comparison keeps its connection and exact native graph and update settings"),
-                Main->IsPoseDisplayActive() && FirstDisplay->GetAnimInstance() == ComparisonGraph
+            Display.End();
+            Test.TestTrue(TEXT("ending comparison restores the exact native graph and update settings"),
+                !Main->IsPoseDisplayActive() && FirstDisplay->GetAnimInstance() == ComparisonGraph
                 && !FirstDisplay->GetUpdateAnimationInEditor() && !FirstDisplay->IsComponentTickEnabled());
             Test.TestTrue(TEXT("ending preview restores the original garment's editor tick"),
                 Main->ShouldTickIfViewportsOnly());
             TickNativeComparison(13.0);
+            // Drive is called by this display's world tick. Reconnect now, but
+            // leave native animation in control until the next sample.
+            Test.TestTrue(TEXT("Model can reconnect after preview ended"),
+                Display.Begin(World, 15, ++Epoch, EMtoUCharacterSpace::BindingOrigin, Targets));
             break;
         case 26:
             TickNativeComparison(17.0);
             Submit(2, 7);
             break;
         case 27:
-            Test.TestTrue(TEXT("a new Model group takes over the original garment on the same connection"),
+            Test.TestTrue(TEXT("a new Model session displays the original garment"),
                 Display.GetLastApplied() && Display.GetLastApplied()->Group.Generation == 2
                 && Main->IsPoseDisplayActive() && !Main->ShouldTickIfViewportsOnly()
                 && FirstDisplay->GetAnimInstance() != ComparisonGraph);

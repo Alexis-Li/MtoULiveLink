@@ -134,9 +134,14 @@ inline TArray<uint8> Frame(TConstArrayView<uint8> Payload)
     return Packet;
 }
 
-inline TArray<uint8> Realtime(const FSample& Sample, TConstArrayView<FRow> Rows)
+inline TArray<uint8> Realtime(const FSample& Sample, TConstArrayView<FRow> Rows, uint32 ModeRevision = 0)
 {
-    return Frame(Private::Payload(1, Sample, Rows, {}));
+    TArray<uint8> Metadata;
+    if (ModeRevision != 0)
+    {
+        Private::AppendLittleEndian(Metadata, ModeRevision, 4);
+    }
+    return Frame(Private::Payload(1, Sample, Rows, Metadata));
 }
 
 inline TArray<uint8> CachePayload(const FSample& Sample, const FRow& Row, uint32 UploadId,
@@ -152,13 +157,5 @@ inline TArray<uint8> Cache(const FSample& Sample, const FRow& Row, uint32 Upload
     uint32 Index)
 {
     return Frame(CachePayload(Sample, Row, UploadId, Index));
-}
-
-inline TArray<uint8> Linkage(const FSample& Sample, TConstArrayView<FRow> Rows,
-    const FString& MetadataJson)
-{
-    const FTCHARToUTF8 Metadata(*MetadataJson);
-    return Frame(Private::Payload(3, Sample, Rows, MakeArrayView(
-        reinterpret_cast<const uint8*>(Metadata.Get()), Metadata.Length())));
 }
 }

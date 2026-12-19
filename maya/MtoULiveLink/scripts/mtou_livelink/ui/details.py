@@ -8,7 +8,7 @@ from html import escape
 
 from ..diagnostics import (
     camera_import_time_text, camera_quality_text, camera_range_text, camera_retained_text,
-    diagnostic_parts, linkage_diagnostic_text, object_set_diagnostic_text, realtime_diagnostic_text,
+    diagnostic_parts, object_set_diagnostic_text, realtime_diagnostic_text,
 )
 from ..strings import text
 from ..qt_compat import QtCore, QtGui, QtWidgets
@@ -111,7 +111,7 @@ class DiagnosticWindow(QtWidgets.QDialog):
             _section(text("performance"), _performance(state)),
             _section(text("camera"), camera_summary or text("camera_list_empty")),
             _section(text("previous_difference"), difference_text or text("no_connection_difference")),
-            _section(text("sequence_linkage"), linkage_diagnostic_text(state["linkage"])),
+            _section(text("sequence_follow"), state["sequence"]["message"]),
         ]
         performance = realtime_diagnostic_text(state["metrics"])
         if performance:

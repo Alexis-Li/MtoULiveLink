@@ -254,7 +254,7 @@ class InstallTests(unittest.TestCase):
         (scripts / "mtou_livelink" / "__pycache__").mkdir()
         (scripts / "mtou_livelink" / "__pycache__" / "config.cpython-37.pyc").write_bytes(b"x")
         self.assertEqual(digest, install.content_digest(str(scripts)))
-        with open(scripts / "mtou_livelink" / "linkage.py", "a", encoding="utf-8") as handle:
+        with open(scripts / "mtou_livelink" / "sequence.py", "a", encoding="utf-8") as handle:
             handle.write("\n")
         self.assertNotEqual(digest, install.content_digest(str(scripts)))
 
@@ -324,7 +324,7 @@ class InstallTests(unittest.TestCase):
 
     def test_package_missing_an_imported_module_is_refused_before_any_write(self):
         (self.user_scripts / "MtoULiveLink.py").write_text("old", encoding="utf-8")
-        for relative in ("mtou_livelink/linkage.py", "mtou_livelink/ui/style.py",
+        for relative in ("mtou_livelink/sequence.py", "mtou_livelink/ui/style.py",
                          "mtou_livelink/ui/__init__.py"):
             root = self.component("partial-" + relative.replace("/", "-") + "/MtoULiveLink")
             (root / "scripts" / relative).unlink()
@@ -448,14 +448,14 @@ class InstallCheckEvaluationTests(unittest.TestCase):
                 "changed_package": {"installed": True, "restart_required": "e.py"},
                 "loaded": new, "imported_version_after": self.VERSION, "mod_text": mod},
             "broken_package": {
-                "install": None, "copy_linkage_kept": True, "mod_text": mod,
+                "install": None, "copy_sequence_kept": True, "mod_text": mod,
                 "tool_buttons_after": ["s"],
                 "dialogs": [{"message": "scripts/mtou_livelink/install.py"}]},
             "partial_package": {
-                "install": {"installed": False}, "copy_linkage_kept": True, "mod_text": mod,
-                "dialogs": [{"message": "scripts/mtou_livelink/linkage.py"}]},
+                "install": {"installed": False}, "copy_sequence_kept": True, "mod_text": mod,
+                "dialogs": [{"message": "scripts/mtou_livelink/sequence.py"}]},
             "missing_module": {"opened": False, "error_type": "ImportError",
-                               "error": "MtoU_LiveLink 安装不完整：找不到 mtou_livelink.linkage。"},
+                               "error": "MtoU_LiveLink 安装不完整：找不到 mtou_livelink.sequence。"},
             "missing_package": {"opened": False, "error_type": "ImportError",
                                 "error": "MtoU_LiveLink 安装不完整：找不到 mtou_livelink。"},
             "rollback": {"loaded": old, "windows": panel},
@@ -508,9 +508,9 @@ class InstallCheckEvaluationTests(unittest.TestCase):
                          self.evaluate("missing_module", results))
         results = self.results()
         results["missing_module"]["error"] = "mtou_livelink is missing."
-        self.assertEqual(["the report does not name mtou_livelink.linkage"],
+        self.assertEqual(["the report does not name mtou_livelink.sequence"],
                          self.evaluate("missing_module", results))
-        results["missing_package"]["error"] = "找不到 mtou_livelink.linkage。"
+        results["missing_package"]["error"] = "找不到 mtou_livelink.sequence。"
         self.assertEqual(["the report does not name mtou_livelink"],
                          self.evaluate("missing_package", results))
 
@@ -535,7 +535,7 @@ class InstallCheckEvaluationTests(unittest.TestCase):
                 package = pathlib.Path(app_dir, "modules", "MtoULiveLink", "scripts",
                                        "mtou_livelink")
                 package.mkdir(parents=True)
-                (package / "linkage.py").write_text("", encoding="utf-8")
+                (package / "sequence.py").write_text("", encoding="utf-8")
                 pathlib.Path(app_dir, "modules", "MtoULiveLink.mod").write_text(
                     "", encoding="utf-8")
             (pathlib.Path(evidence) / (step + ".json")).write_text(

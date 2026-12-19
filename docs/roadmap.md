@@ -12,7 +12,7 @@
 
 - **实时预览**：Animation 与 Model 两种工作流，单角色或主角色加一个独立
   骨骼对象（道具或副角色），Additional Parts 属于同一角色的组成。
-- **姿势传输与显示**：实时预览、缓存和镜头联动使用同一套骨骼与表情记录。
+- **姿势传输与显示**　实时预览、缓存和 Sequence 联动使用同一套骨骼与表情记录。
   UE 直接更新 Binding Actor 上的完整姿势，连接独立于引擎 Live Link
   （[ADR 0016](adr/0016-apply-complete-world-matrix-pose-groups.md)）。
 - **角色坐标**：默认让 Maya 的角色世界坐标对齐 UE 关卡。需要沿用旧摆放时，
@@ -20,8 +20,9 @@
 - **缓存播放**：Maya 捕获并完整上传单角色缓存。在 UE 的 MtoU 面板中可以播放、
   暂停、定位、循环和停止（[ADR 0013](adr/0013-upload-the-cache-before-local-replay.md)）。
 - **服装比较**：同一 Model 会话中切换原始服装与生成服装。
-- **镜头联动**：Maya 跟随 UE Level Sequence 的时间与求值相机，互斥时间控制，
-  整组姿势一致显示，两端都可返回实时或结束预览
+- **Sequence 联动**　在 Maya 拖动或播放，UE 在显示整组姿势时定位当前序列，按原生镜头切换。
+  Binding 在关卡中顶替选定角色。停止跟随、手动操作 UE 时间轴或断开连接时恢复原角色。
+  Maya 可在连接时查看关卡和序列，收到镜头变更提示后手动更新相机
   （[ADR 0014](adr/0014-one-time-authority-and-staged-pose-groups.md)）。
 - **离线相机导入**：UE 的 Level Sequence 通过相机包单向导入 Maya，独立于角色和连接。
   相机与可选场景模型使用 UE 关卡世界坐标，导入结果报告画框偏差和近似项。
@@ -48,13 +49,15 @@
 
 - 从含中文的路径编译 UE 插件源码会失败（MSVC 无法打开 PCH），属于工具链
   限制；已编译的插件可在此类工程中加载。
+- 按真实时间推进的环境特效在倒拖时会继续前进，部分模拟效果跳帧后需要时间追上。
 - 1.1 预览工作流联合验收未覆盖交互视口逐帧观察和生产规模下生成预览后的失败内存测量。
 
 ## 1.2 开发计划
 
-姿势传输的八项验收已通过，改动已合入开发分支（[PR #66](https://github.com/Alexis-Li/MtoULiveLink/pull/66)）。
-下一项是[由 Maya 控制时间的镜头联动 #50](https://github.com/Alexis-Li/MtoULiveLink/issues/50)，先用原型验证序列求值与角色替换，再评审设计。
-随后做交付收尾（#52）。直接驱动关卡角色的调研（#51）排在 1.2 之后。各项需求和依赖见[产品方向总工单 #43](https://github.com/Alexis-Li/MtoULiveLink/issues/43)。
+[Sequence 联动 #50](https://github.com/Alexis-Li/MtoULiveLink/issues/50) 在现有的世界坐标、相机包和整组姿势显示基础上提供过场预览。
+[交付收尾 #52](https://github.com/Alexis-Li/MtoULiveLink/issues/52) 涵盖官方引擎预编译安装包和配套文档。
+[直接驱动关卡角色 #51](https://github.com/Alexis-Li/MtoULiveLink/issues/51) 属于 1.2 之后的调研。
+各项需求与依赖见[产品方向总工单 #43](https://github.com/Alexis-Li/MtoULiveLink/issues/43)。
 
 ## 下一阶段候选
 

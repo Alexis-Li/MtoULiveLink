@@ -1114,6 +1114,19 @@ bool ResolveSequencerSource(ISequencer& Sequencer, ULevelSequence*& Sequence, UO
 }
 }
 
+bool FMtoUSequenceCameraSampler::GetDefaultResolution(
+    ISequencer& Sequencer, FIntPoint& OutResolution, FMtoUShotPackageError& Error)
+{
+    double Aspect = 0.0;
+    if (!GetDefaultAspectRatio(Sequencer, Aspect, Error))
+    {
+        return false;
+    }
+    OutResolution = FIntPoint(1920, 2 * static_cast<int32>(FMath::Clamp(FMath::RoundToDouble(960.0 / Aspect),
+        1.0, static_cast<double>(MAX_int32 / 2))));
+    return true;
+}
+
 bool FMtoUSequenceCameraSampler::GetDefaultAspectRatio(
     ISequencer& Sequencer, double& OutAspectRatio, FMtoUShotPackageError& Error)
 {

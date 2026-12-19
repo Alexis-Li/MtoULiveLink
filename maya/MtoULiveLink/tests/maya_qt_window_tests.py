@@ -3,13 +3,14 @@
 # Licensed under the GPL with additional terms; see NOTICE.
 """Qt widget tests under Maya's Python, without the Standalone application."""
 
+import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+sys.path.insert(0, os.environ.get("MTOU_MAYA_SCRIPTS", str(Path(__file__).resolve().parent.parent / "scripts")))
 
 
 class QtWindowTests(unittest.TestCase):
@@ -26,6 +27,15 @@ class QtWindowTests(unittest.TestCase):
         self.controller = Controller()
         self.window = PanelWindow(self.controller, lambda _: None)
         self.addCleanup(self.window.close)
+
+    def test_header_switches_authority_without_restyling_visible_marks(self):
+        import maya_gui_controls as gui
+
+        self.window.show()
+        self.app.processEvents()
+        for _ in range(5):
+            gui.exercise_header(self.window)
+            self.app.processEvents()
 
     def test_qt_windows_wrap_and_select_diagnostics_and_keep_long_names(self):
         from mtou_livelink.diagnostics import make_diagnostic

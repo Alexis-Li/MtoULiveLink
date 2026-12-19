@@ -7,11 +7,11 @@
 #include "MtoULiveLinkBinding.h"
 #include "MtoULiveLinkPreview.h"
 
-#include "MtoULinkage.h"
+#include "MtoUSequenceFollow.h"
 #include "MtoUDiagnostics.h"
 #include "MtoUPanel.h"
 #include "MtoUSetupCheck.h"
-#include "MtoULinkageEditor.h"
+#include "MtoUSequenceEditor.h"
 
 #include "DetailCategoryBuilder.h"
 #include "DetailLayoutBuilder.h"
@@ -121,171 +121,49 @@ FText GarmentComparisonTooltip(TWeakObjectPtr<AMtoULiveLinkActor> Actor)
         : LOCTEXT("ComparisonShowOriginal", "显示原始服装；保持当前会话、姿势和角色部件。");
 }
 
-// Longest run without a space one line shows; the row wraps only at spaces,
-// so an object path's '/' is no break. An eval_id carries the
-// whole camera description and runs to kilobytes; the row keeps both ends of
-// each long run and its tooltip keeps the full text.
-constexpr int32 LinkageRunLimit = 52;
-
-FText CompactLinkageRuns(const FText& Text)
-{
-    const FString Full = Text.ToString();
-    FString Out;
-    Out.Reserve(FMath::Min(Full.Len(), 512));
-    int32 Start = 0;
-    while (Start < Full.Len())
-    {
-        int32 End = Start;
-        while (End < Full.Len() && Full[End] != TEXT(' ') && Full[End] != TEXT('\n'))
-        {
-            ++End;
-        }
-        const int32 Length = End - Start;
-        if (Length > LinkageRunLimit)
-        {
-            const int32 Tail = LinkageRunLimit / 4;
-            Out += Full.Mid(Start, LinkageRunLimit - Tail - 1);
-            Out += TEXT("…");
-            Out += Full.Mid(End - Tail, Tail);
-        }
-        else
-        {
-            Out += Full.Mid(Start, Length);
-        }
-        if (End < Full.Len())
-        {
-            Out.AppendChar(Full[End]);
-        }
-        Start = End + 1;
-    }
-    return FText::FromString(Out);
-}
-
-FText LinkageEnterTooltip(TWeakObjectPtr<AMtoULiveLinkActor> Actor, const FMtoULinkageView& View,
-    const FMtoUTimeControlView& Time)
-{
-    if (!Actor.IsValid())
-    {
-        return LOCTEXT("LinkageEnterNoActor", "选择绑定 Actor 后进入镜头联动。");
-    }
-    if (Time.bTransitioning)
-    {
-        return LOCTEXT("LinkageEnterTransitioning", "正在切换镜头联动，请等待 Maya 确认。");
-    }
-    if (!View.bPaired)
-    {
-        return LOCTEXT("LinkageEnterUnpaired", "先点击“配对”，把这个角色与 Maya 配对。");
-    }
-    if (Time.Authority == EMtoUTimeAuthority::Sequence)
-    {
-        return LOCTEXT("LinkageEnterAlready", "已在镜头联动中：Level Sequence 控制时间和相机。");
-    }
-    if (Time.Authority == EMtoUTimeAuthority::Cache)
-    {
-        return LOCTEXT("LinkageEnterCached", "缓存播放中：先在 Maya 返回实时预览，再进入镜头联动。");
-    }
-    return LOCTEXT("LinkageEnterReady", "进入联动后，由 Level Sequence 控制时间和相机，Maya 跟随显示角色姿势。");
-}
-
-FText LinkageRealtimeTooltip(TWeakObjectPtr<AMtoULiveLinkActor> Actor, const FMtoULinkageView& View)
-{
-    if (!Actor.IsValid())
-    {
-        return LOCTEXT("LinkageRealtimeNoActor", "选择绑定 Actor 后返回实时。");
-    }
-    if (View.Mode != TEXT("linkage"))
-    {
-        return LOCTEXT("LinkageRealtimeWrongMode", "进入镜头联动后可返回实时。");
-    }
-    return LOCTEXT("LinkageRealtimeReady", "返回实时预览：Maya 恢复自己的时间和视图并暂停；目标仍由预览接管，点击“结束预览”交还。");
-}
-
-/**
- * Every Details transition names the next mode revision: the runtime accepts
- * only a revision newer than the one it holds, so passing the current one would
- * be refused as MODE_CONFLICT.
- */
-int32 NextLinkageModeRevision(const FMtoULinkageView& View)
-{
-    return View.Identity.ModeRevision + 1;
-}
-
-FText LinkageEndTooltip(TWeakObjectPtr<AMtoULiveLinkActor> Actor, const FMtoULinkageView& View)
-{
-    if (!Actor.IsValid())
-    {
-        return LOCTEXT("LinkageEndNoActor", "选择绑定 Actor 后结束预览。");
-    }
-    if (View.Mode != TEXT("linkage") && !View.bTakeoverHeld)
-    {
-        return LOCTEXT("LinkageEndNothing", "没有需要结束的镜头联动。");
-    }
-    return LOCTEXT("LinkageEndReady", "结束预览：交还被接管的动画和轨道，恢复原来的播放；没能恢复的部分会在这里提示。");
-}
-
 FString PairedObjectOf(TWeakObjectPtr<AMtoULiveLinkActor> Actor)
 {
-    return Actor.IsValid() ? MtoUGetLinkagePairedObject(*Actor) : FString();
+    return Actor.IsValid() ? MtoUGetPairedObject(*Actor) : FString();
 }
 
-FText LinkagePairStateText(TWeakObjectPtr<AMtoULiveLinkActor> Actor)
+FText PairStateText(TWeakObjectPtr<AMtoULiveLinkActor> Actor)
 {
     const FString Paired = PairedObjectOf(Actor);
     if (Paired == TEXT("character"))
     {
-        return LOCTEXT("LinkagePairedPrimary", "已配对为主角色");
+        return LOCTEXT("PairedPrimary", "已配对为主角色");
     }
     if (Paired == TEXT("secondary"))
     {
-        return LOCTEXT("LinkagePairedSecondary", "已配对为副对象");
+        return LOCTEXT("PairedSecondary", "已配对为副对象");
     }
-    return LOCTEXT("LinkageUnpairedState", "未配对 Maya 对象");
+    return LOCTEXT("PairingUnpairedState", "未配对 Maya 对象");
 }
 
-FText LinkagePairTooltip(TWeakObjectPtr<AMtoULiveLinkActor> Actor, const FString& ObjectId)
+FText PairTooltip(TWeakObjectPtr<AMtoULiveLinkActor> Actor, const FString& ObjectId)
 {
     if (!Actor.IsValid())
     {
-        return LOCTEXT("LinkagePairNoActor", "选择绑定 Actor 后配对 Maya 对象。");
+        return LOCTEXT("PairNoActor", "选择绑定 Actor 后配对 Maya 对象。");
     }
     if (!PairedObjectOf(Actor).IsEmpty())
     {
-        return LOCTEXT("LinkagePairPaired", "解除配对后，需要重新配对才能进入镜头联动；进行中的连接不受影响。");
+        return LOCTEXT("PairPaired",
+            "解除已连接对象的配对会断开整个连接，需手动重新连接。"
+            "只想停止副对象预览并保留主角色时，请用“移除副对象”。");
     }
     return ObjectId == TEXT("secondary")
-        ? LOCTEXT("LinkagePairSecondaryReady",
+        ? LOCTEXT("PairSecondaryReady",
             "把这个 Actor 配对为 Maya 中的副对象（骨骼道具或第二个角色）。"
-            "副对象与主角色放在同一位置，重新连接后一起预览。")
-        : LOCTEXT("LinkagePairReady", "把这个角色与 Maya 中连接的角色配对，配对后才能进入镜头联动。");
+            "使用绑定原点时，副对象与主角色放在同一位置。重新连接后一起预览。")
+        : LOCTEXT("PairReady", "把这个角色与 Maya 中的主角色配对。");
 }
 
-/** The second object's row: what the running set does with it. */
-FText LinkageSecondaryText(const FMtoULinkageView& View)
+bool HasSecondary(const FMtoUPanelSessionView& Session)
 {
-    const FMtoULinkageObjectView* Secondary = View.Objects.FindByPredicate(
-        [](const FMtoULinkageObjectView& Object) { return Object.ObjectId == TEXT("secondary"); });
-    if (!Secondary)
-    {
-        return FText::GetEmpty();
-    }
-    if (View.bRemovingObject)
-    {
-        return LOCTEXT("LinkageSecondaryRemoving", "正在移除副对象，交还它原来的动画…");
-    }
-    if (Secondary->bNegotiated)
-    {
-        return LOCTEXT("LinkageSecondaryStreaming", "副对象已连接，随主角色一起预览");
-    }
-    return LOCTEXT("LinkageSecondaryPaired", "副对象已配对，Maya 重新连接后生效");
+    return Session.bConnected && Session.Objects.ContainsByPredicate(
+        [](const FMtoUSessionObjectSummary& Object) { return Object.ObjectId == TEXT("secondary"); });
 }
-
-bool CanRemoveSecondary(const FMtoULinkageView& View)
-{
-    const FMtoULinkageObjectView* Secondary = View.Objects.FindByPredicate(
-        [](const FMtoULinkageObjectView& Object) { return Object.ObjectId == TEXT("secondary"); });
-    return Secondary && Secondary->bNegotiated && !View.bRemovingObject && !View.bTransitioning;
-}
-
 }
 
 TSharedRef<IDetailCustomization> FMtoULiveLinkActorDetails::MakeInstance()
@@ -298,41 +176,9 @@ FText FMtoULiveLinkActorDetails::FormatCacheSummary(const FMtoUCachePlaybackView
     return MtoUDiagnostics::CacheSummaryText(View);
 }
 
-FText FMtoULiveLinkActorDetails::CompactLinkageText(const FText& Text)
-{
-    return CompactLinkageRuns(Text);
-}
-
 FText FMtoULiveLinkActorDetails::FormatCacheState(const FMtoUCachePlaybackView& View)
 {
     return MtoUDiagnostics::CacheStateText(View);
-}
-
-FText FMtoULiveLinkActorDetails::FormatLinkageStatus(
-    const FMtoULinkageView& View, const FMtoUTimeControlView& Time)
-{
-    return MtoUDiagnostics::LinkageStatusText(View, Time);
-}
-
-bool FMtoULiveLinkActorDetails::CanEnterLinkage(
-    const FMtoULinkageView& View, const FMtoUTimeControlView& Time)
-{
-    return View.bPaired && !Time.bTransitioning && Time.Authority == EMtoUTimeAuthority::Maya;
-}
-
-FText FMtoULiveLinkActorDetails::FormatLinkageLag(const FMtoULinkageView& View)
-{
-    return MtoUDiagnostics::LinkageLagText(View);
-}
-
-FText FMtoULiveLinkActorDetails::FormatLinkageRecovery(const FMtoULinkageView& View)
-{
-    return MtoUDiagnostics::LinkageRestoreText(View);
-}
-
-FText FMtoULiveLinkActorDetails::FormatLinkageDiagnostics(const FMtoULinkageView& View)
-{
-    return MtoUDiagnostics::LinkageDiagnosticsText(View);
 }
 
 bool FMtoULiveLinkActorDetails::bExpandAllGroups = false;
@@ -603,19 +449,13 @@ void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBui
             ]
         ];
 
-    IDetailCategoryBuilder& Linkage = DetailBuilder.EditCategory(
-        "MtoU Linkage", LOCTEXT("LinkageCategory", "镜头联动"), ECategoryPriority::Important);
-    Linkage.InitiallyCollapsed(false);
+    IDetailCategoryBuilder& Pairing = DetailBuilder.EditCategory(
+        "MtoU Pairing", LOCTEXT("PairingCategory", "Maya 对象配对"), ECategoryPriority::Important);
+    Pairing.InitiallyCollapsed(false);
 
-    // Every linkage row reads MtoUGetLinkageView() through a Slate attribute, so a
-    // row that is not invalidated keeps the text it was last painted with. Each row
-    // therefore registers itself with the editor module, which invalidates the
-    // registered rows whenever the runtime publishes a new view.
-    auto AddLinkageRow = [&Linkage](const FText& FilterText, TSharedRef<SWidget> Widget)
+    auto AddPairingRow = [&Pairing](const FText& FilterText, TSharedRef<SWidget> Widget)
     {
-        FDetailWidgetRow& Row = Linkage.AddCustomRow(FilterText);
-        Row.WholeRowContent()[Widget];
-        FMtoULinkageEditor::RegisterLinkagePanelWidget(Row.WholeRowWidget.Widget);
+        Pairing.AddCustomRow(FilterText).WholeRowContent()[Widget];
     };
     // The protocol pairs the primary character ("character") and at most one
     // second object ("secondary"); each actor of the set serves one of them,
@@ -628,11 +468,7 @@ void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBui
             return FReply::Handled();
         }
         FString Error, Code;
-        const bool bPaired = MtoUPairLinkageTarget(*Target, ObjectId, Error, Code);
-        if (bPaired && ObjectId == TEXT("character"))
-        {
-            FMtoULinkageEditor::SetObservedLinkageActor(Target);
-        }
+        const bool bPaired = MtoUPairTarget(*Target, ObjectId, Error, Code);
         MtoUReportEditorActionResult(bPaired, Code, Error);
         return FReply::Handled();
     };
@@ -640,19 +476,19 @@ void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBui
     {
         return PairedObjectOf(Actor).IsEmpty() ? EVisibility::Visible : EVisibility::Collapsed;
     };
-    AddLinkageRow(LOCTEXT("LinkagePairingFilter", "配对 Maya 对象"),
+    AddPairingRow(LOCTEXT("PairingFilter", "配对 Maya 对象"),
         SNew(SHorizontalBox)
             + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center).Padding(0.0f, 0.0f, 8.0f, 0.0f)
             [
                 SNew(STextBlock)
                 .AutoWrapText(true)
-                .Text_Lambda([Actor]() { return LinkagePairStateText(Actor); })
+                .Text_Lambda([Actor]() { return PairStateText(Actor); })
             ]
             + SHorizontalBox::Slot().AutoWidth().Padding(0.0f, 0.0f, 4.0f, 0.0f)
             [
                 SNew(SButton)
-                .Text(LOCTEXT("LinkagePair", "配对为主角色"))
-                .ToolTipText_Lambda([Actor]() { return LinkagePairTooltip(Actor, TEXT("character")); })
+                .Text(LOCTEXT("Pair", "配对为主角色"))
+                .ToolTipText_Lambda([Actor]() { return PairTooltip(Actor, TEXT("character")); })
                 .Visibility_Lambda(UnpairedVisibility)
                 .IsEnabled_Lambda([Actor]() { return Actor.IsValid(); })
                 .OnClicked_Lambda([PairAs]() { return PairAs(TEXT("character")); })
@@ -660,8 +496,8 @@ void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBui
             + SHorizontalBox::Slot().AutoWidth()
             [
                 SNew(SButton)
-                .Text(LOCTEXT("LinkagePairSecondary", "配对为副对象"))
-                .ToolTipText_Lambda([Actor]() { return LinkagePairTooltip(Actor, TEXT("secondary")); })
+                .Text(LOCTEXT("PairSecondary", "配对为副对象"))
+                .ToolTipText_Lambda([Actor]() { return PairTooltip(Actor, TEXT("secondary")); })
                 .Visibility_Lambda(UnpairedVisibility)
                 .IsEnabled_Lambda([Actor]() { return Actor.IsValid(); })
                 .OnClicked_Lambda([PairAs]() { return PairAs(TEXT("secondary")); })
@@ -669,8 +505,8 @@ void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBui
             + SHorizontalBox::Slot().AutoWidth()
             [
                 SNew(SButton)
-                .Text(LOCTEXT("LinkageClearPair", "解除配对"))
-                .ToolTipText_Lambda([Actor]() { return LinkagePairTooltip(Actor, FString()); })
+                .Text(LOCTEXT("PairingClearPair", "解除配对"))
+                .ToolTipText_Lambda([Actor]() { return PairTooltip(Actor, FString()); })
                 .Visibility_Lambda([Actor]()
                 {
                     return PairedObjectOf(Actor).IsEmpty() ? EVisibility::Collapsed : EVisibility::Visible;
@@ -682,37 +518,36 @@ void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBui
                     {
                         return FReply::Handled();
                     }
-                    if (PairedObjectOf(Actor) == TEXT("character"))
-                    {
-                        FMtoULinkageEditor::SetObservedLinkageActor(nullptr);
-                    }
-                    MtoUClearLinkageTarget(*Target);
+                    MtoUClearTarget(*Target);
                     MtoUDismissEditorActionDiagnostic();
                     return FReply::Handled();
                 })
             ]
         );
 
-    AddLinkageRow(LOCTEXT("LinkageSecondaryFilter", "副对象"),
+    AddPairingRow(LOCTEXT("PairingSecondaryFilter", "副对象"),
         SNew(SHorizontalBox)
             .Visibility_Lambda([]()
             {
-                return LinkageSecondaryText(MtoUGetLinkageView()).IsEmpty()
-                    ? EVisibility::Collapsed : EVisibility::Visible;
+                return HasSecondary(MtoUGetPanelSessionView()) ? EVisibility::Visible : EVisibility::Collapsed;
             })
             + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center).Padding(0.0f, 0.0f, 8.0f, 0.0f)
             [
                 SNew(STextBlock)
                 .AutoWrapText(true)
-                .Text_Lambda([]() { return LinkageSecondaryText(MtoUGetLinkageView()); })
+                .Text(LOCTEXT("SecondaryConnected", "副对象已连接，随主角色一起预览"))
             ]
             + SHorizontalBox::Slot().AutoWidth()
             [
                 SNew(SButton)
-                .Text(LOCTEXT("LinkageRemoveSecondary", "移除副对象"))
-                .ToolTipText(LOCTEXT("LinkageRemoveSecondaryTooltip",
-                    "在当前连接内移除副对象：交还它原来的动画和轨道，主角色继续预览，不需要重新连接。"))
-                .IsEnabled_Lambda([]() { return CanRemoveSecondary(MtoUGetLinkageView()); })
+                .Text(LOCTEXT("PairingRemoveSecondary", "移除副对象"))
+                .ToolTipText(LOCTEXT("PairingRemoveSecondaryTooltip",
+                    "移除副对象后，主角色继续实时预览，无需重新连接。"))
+                .IsEnabled_Lambda([]()
+                {
+                    const FMtoUPanelSessionView Session = MtoUGetPanelSessionView();
+                    return HasSecondary(Session) && !Session.TimeControl.bTransitioning;
+                })
                 .OnClicked_Lambda([]()
                 {
                     FString Error, Code;
@@ -723,139 +558,27 @@ void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBui
             ]
         );
 
-    AddLinkageRow(LOCTEXT("LinkageActionsFilter", "联动操作"),
-        SNew(SHorizontalBox)
-            + SHorizontalBox::Slot().AutoWidth().Padding(0.0f, 0.0f, 8.0f, 0.0f)
-            [
-                SNew(SButton)
-                .Text(LOCTEXT("LinkageEnter", "进入联动"))
-                .ToolTipText_Lambda([Actor]()
-                {
-                    return LinkageEnterTooltip(Actor, MtoUGetLinkageView(), MtoUGetTimeControlView());
-                })
-                .IsEnabled_Lambda([Actor]()
-                {
-                    return Actor.IsValid() && FMtoULiveLinkActorDetails::CanEnterLinkage(
-                        MtoUGetLinkageView(), MtoUGetTimeControlView());
-                })
-                .OnClicked_Lambda([Actor]()
-                {
-                    if (!Actor.IsValid())
-                    {
-                        return FReply::Handled();
-                    }
-                    const FMtoULinkageView View = MtoUGetLinkageView();
-                    FString Error, Code;
-                    const bool bSucceeded = MtoURequestLinkageEnter(NextLinkageModeRevision(View), Error, Code);
-                    MtoUReportEditorActionResult(bSucceeded, Code, Error);
-                    return FReply::Handled();
-                })
-            ]
-            + SHorizontalBox::Slot().AutoWidth().Padding(0.0f, 0.0f, 8.0f, 0.0f)
-            [
-                SNew(SButton)
-                .Text(LOCTEXT("LinkageRealtime", "返回实时"))
-                .ToolTipText_Lambda([Actor]()
-                {
-                    return LinkageRealtimeTooltip(Actor, MtoUGetLinkageView());
-                })
-                .IsEnabled_Lambda([Actor]()
-                {
-                    const FMtoULinkageView View = MtoUGetLinkageView();
-                    return Actor.IsValid() && View.Mode == TEXT("linkage") && !View.bTransitioning;
-                })
-                .OnClicked_Lambda([Actor]()
-                {
-                    if (!Actor.IsValid())
-                    {
-                        return FReply::Handled();
-                    }
-                    const FMtoULinkageView View = MtoUGetLinkageView();
-                    FString Error, Code;
-                    const bool bSucceeded = MtoURequestLinkageLeave(TEXT("realtime"), NextLinkageModeRevision(View), Error, Code);
-                    MtoUReportEditorActionResult(bSucceeded, Code, Error);
-                    return FReply::Handled();
-                })
-            ]
-            + SHorizontalBox::Slot().AutoWidth()
-            [
-                SNew(SButton)
-                .Text(LOCTEXT("LinkageEnd", "结束预览"))
-                .ToolTipText_Lambda([Actor]()
-                {
-                    return LinkageEndTooltip(Actor, MtoUGetLinkageView());
-                })
-                .IsEnabled_Lambda([Actor]()
-                {
-                    const FMtoULinkageView View = MtoUGetLinkageView();
-                    return Actor.IsValid()
-                        && (View.Mode == TEXT("linkage") || View.bTakeoverHeld) && !View.bTransitioning;
-                })
-                .OnClicked_Lambda([Actor]()
-                {
-                    if (!Actor.IsValid())
-                    {
-                        return FReply::Handled();
-                    }
-                    const FMtoULinkageView View = MtoUGetLinkageView();
-                    FString Error, Code;
-                    const bool bSucceeded = MtoURequestLinkageLeave(TEXT("end"), NextLinkageModeRevision(View), Error, Code);
-                    MtoUReportEditorActionResult(bSucceeded, Code, Error);
-                    return FReply::Handled();
-                })
-            ]
-        );
+    if (Objects.Num() == 1 && Actor.IsValid() && !Actor->IsTemplate())
+    {
+        AddPairingRow(LOCTEXT("ReplacementFilter", "替换角色"), FMtoUSequenceEditor::ReplacementPicker(Actor));
+    }
 
-    AddLinkageRow(LOCTEXT("LinkageStatusRow", "联动状态"),
-        SNew(STextBlock)
-            .AutoWrapText(true)
-            .Text_Lambda([]()
-            {
-                return MtoUDiagnostics::LinkageStatusText(MtoUGetLinkageView(), MtoUGetTimeControlView());
-            })
-        );
-
-    AddLinkageRow(LOCTEXT("LinkageLagRow", "滞后"),
-        SNew(STextBlock)
-            .AutoWrapText(true)
-            .ColorAndOpacity(FSlateColor(FLinearColor(1.0f, 0.75f, 0.25f)))
-            .Text_Lambda([]() { return MtoUDiagnostics::LinkageLagText(MtoUGetLinkageView()); })
-            .Visibility_Lambda([]()
-            {
-                return MtoUDiagnostics::LinkageLagText(MtoUGetLinkageView()).IsEmpty()
-                    ? EVisibility::Collapsed : EVisibility::Visible;
-            })
-        );
-
-    AddLinkageRow(LOCTEXT("LinkageRecoveryRow", "恢复结果"),
-        SNew(STextBlock)
-            .AutoWrapText(true)
-            .ColorAndOpacity(FSlateColor(FLinearColor(1.0f, 0.75f, 0.25f)))
-            .Text_Lambda([]() { return MtoUDiagnostics::LinkageRestoreText(MtoUGetLinkageView()); })
-            .ToolTipText_Lambda([]() { return MtoUDiagnostics::LinkageRestoreText(MtoUGetLinkageView()); })
-            .Visibility_Lambda([]()
-            {
-                return MtoUDiagnostics::LinkageRestoreText(MtoUGetLinkageView()).IsEmpty()
-                    ? EVisibility::Collapsed : EVisibility::Visible;
-            })
-        );
-
-    const auto LinkageError = []()
+    const auto PairingError = []()
     {
         const FMtoUEditorActionDiagnostic& Action = MtoUGetLastEditorActionDiagnostic();
-        return Action.ActiveRecord.IsEmpty() ? MtoUDiagnostics::LinkageErrorText(MtoUGetLinkageView())
+        return Action.ActiveRecord.IsEmpty() ? FText::GetEmpty()
             : MtoUFormatDiagnostic(Action.ActiveRecord).FormatForDisplay();
     };
-    AddLinkageRow(LOCTEXT("LinkageDiagnosticsRow", "错误"),
+    AddPairingRow(LOCTEXT("PairingDiagnosticsRow", "错误"),
         SNew(STextBlock)
             .AutoWrapText(true)
             .WrappingPolicy(ETextWrappingPolicy::AllowPerCharacterWrapping)
             .ColorAndOpacity(FSlateColor(FLinearColor(1.0f, 0.35f, 0.25f)))
-            .Text_Lambda(LinkageError)
-            .ToolTipText_Lambda(LinkageError)
-            .Visibility_Lambda([LinkageError]()
+            .Text_Lambda(PairingError)
+            .ToolTipText_Lambda(PairingError)
+            .Visibility_Lambda([PairingError]()
             {
-                return LinkageError().IsEmpty() ? EVisibility::Collapsed : EVisibility::Visible;
+                return PairingError().IsEmpty() ? EVisibility::Collapsed : EVisibility::Visible;
             })
         );
 

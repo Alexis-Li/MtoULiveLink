@@ -25,6 +25,88 @@ def control(parent, name):
     return widget
 
 
+def exercise_header(panel, capture=None):
+    """Render the takeover / cache / follow sequence on the visible panel."""
+    from mtou_livelink.qt_compat import QtCore, QtWidgets
+
+    changed = []
+
+    class WatchStyle(QtCore.QObject):
+        def eventFilter(self, widget, event):
+            if event.type() in (QtCore.QEvent.StyleChange, QtCore.QEvent.FontChange):
+                changed.append((widget.objectName(), event.type()))
+            return False
+
+    watcher = WatchStyle()
+    marks = (panel._from, panel._toward)
+    watched = [child for mark in marks for child in (mark, *mark.findChildren(QtWidgets.QLabel))]
+    holder = control(panel, "beamRate").parentWidget()
+    readouts = [w for w in holder.findChildren(QtWidgets.QLabel)
+                if w.objectName() in ("beamRate", "beamMode")]
+    watched.extend(readouts)
+    for widget in watched:
+        widget.installEventFilter(watcher)
+
+    def check_readout(expected, timed):
+        rate, = [w for w in readouts if w.isVisible()]
+        assert rate.font().pixelSize() == (15 if timed else 21)
+        assert panel._beam_unit.isVisible() == (not timed)
+        # Deliver nested layout requests from the readout outwards before grabbing.
+        # A full event loop would let the live refresh timer replace the test state.
+        parent = rate.parentWidget()
+        while parent is not None:
+            QtCore.QCoreApplication.sendPostedEvents(parent, QtCore.QEvent.LayoutRequest)
+            if parent is panel:
+                break
+            parent = parent.parentWidget()
+        assert rate.isVisible() and rate.text() == expected, (rate.text(), expected)
+        needed = rate.fontMetrics().horizontalAdvance(expected)
+        available = rate.contentsRect().width()
+        assert available >= needed, (expected, available, needed)
+
+    def check_mark(mark, letter, tip, colors):
+        assert mark.isVisible() and mark.size() == QtCore.QSize(38, 38)
+        assert mark.toolTip() == tip
+        image = mark.grab().toImage()
+        face, = [w for w in watched if isinstance(w, QtWidgets.QLabel)
+                 and w.isVisible() and (w is mark or mark.isAncestorOf(w))]
+        assert face.text() == letter and face.font().bold() and face.font().pixelSize() == 15
+        foreground = face.palette().color(face.foregroundRole()).name()
+        border = image.pixelColor(image.width() // 2, 0).name()
+        background = image.pixelColor(image.width() // 8, image.height() // 2).name()
+        assert (foreground, border) == colors, (letter, foreground, border, colors)
+        assert background == "#26282b", (letter, background)
+
+    dim = ("#9aa1a9", "#3b3f44")
+    live = ("#3ddc97", "#3b3f44")
+    owner = ("#3ddc97", "#3ddc97")
+    states = {
+        "idle": ("idle", "realtime", "maya", "", "—", dim, dim),
+        "realtime": ("connected", "realtime", "maya", "实时", "—", live, dim),
+        "sequence": ("connected", "sequence", "maya", "Sequence 联动", "Maya 控制时间", owner, dim),
+        "cached": ("connected", "cached", "unreal", "缓存播放", "UE 播放", dim, owner),
+    }
+    baseline = panel.controller.snapshot()
+    saved = set()
+    try:
+        for name in ("idle", "realtime", "sequence", "realtime", "sequence",
+                     "realtime", "cached", "realtime", "sequence"):
+            connection, mode, authority, title, readout, maya, unreal = states[name]
+            panel.render(dict(baseline, connection=connection, mode=mode, authority=authority))
+            assert not changed, ("header style or font reset during " + name, changed)
+            check_readout(readout, mode != "realtime")
+            assert control(panel, "timeAuthority").text() == title
+            check_mark(marks[0], "M", "Maya", maya)
+            check_mark(marks[1], "U", "Unreal", unreal)
+            if capture and name not in saved:
+                capture(name, marks[0].parentWidget())
+                saved.add(name)
+    finally:
+        for widget in watched:
+            widget.removeEventFilter(watcher)
+        panel.render(baseline)
+
+
 def page(panel, index):
     tabs = control(panel, "panelTabs")
     tabs.setCurrentIndex(index)

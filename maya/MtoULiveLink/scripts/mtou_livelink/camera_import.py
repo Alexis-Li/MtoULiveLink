@@ -1,7 +1,7 @@
 # Copyright (C) 2026 Alexis-Li
 # SPDX-License-Identifier: GPL-3.0-only
 # Licensed under the GPL with additional terms; see NOTICE.
-"""Import an offline shot package as persistent Maya cameras and optional geometry."""
+"""Import a shot package as persistent Maya cameras and optional geometry."""
 
 import json
 import math
@@ -452,7 +452,6 @@ def _measure(package, cameras, up_axis):
     aspect = width * pixel_aspect / height
 
     def project_frame(number, shot_id, checkpoints):
-        _set_frame(number)
         points = [
             om.MPoint(
                 *camera.ue_to_maya_point(
@@ -461,8 +460,17 @@ def _measure(package, cameras, up_axis):
             )
             for point in checkpoints
         ]
-        yield "master", _project_points(cameras[""], aspect, points)
-        yield "shot", _project_points(cameras[shot_id], aspect, points)
+        # Keep the context alive until both cameras have been read. Maya
+        # dereferences it during path evaluation. Never yield while it is active.
+        context = om.MDGContext(om.MTime(number, om.MTime.uiUnit()))
+        previous = context.makeCurrent()
+        try:
+            return (
+                ("master", tuple(_project_points(cameras[""], aspect, points))),
+                ("shot", tuple(_project_points(cameras[shot_id], aspect, points))),
+            )
+        finally:
+            previous.makeCurrent()
 
     return compare_checkpoint_projections(package, project_frame)
 
@@ -771,6 +779,30 @@ def _validate_summary(summary):
     return {key: summary[key] for key in fields}
 
 
+def _require_editable_resolution():
+    _editable("defaultResolution")
+    for plug in _RESOLUTION:
+        if not cmds.getAttr(plug, settable=True) or _incoming(plug):
+            raise ShotPackageError(_MODIFIED, f"{plug} is locked or driven by a scene connection")
+
+
+def camera_update_settings():
+    """Read the live settings an incoming camera package would replace."""
+    _require_editable_resolution()
+    return (cmds.currentUnit(query=True, time=True),
+            tuple(cmds.getAttr(plug) for plug in _RESOLUTION),
+            cmds.getAttr("defaultResolution.lockDeviceAspectRatio"))
+
+
+def imported_camera_identity():
+    """Identify the owned nodes during a pending update, including a recreated camera."""
+    if cmds is None or not _owned_group():
+        return ()
+    children = cmds.listRelatives(_GROUP, allDescendents=True, fullPath=True) or []
+    owned = [_GROUP] + [node for node in children if _has_marker(node, _CAMERA_OWNED)]
+    return tuple(sorted(cmds.ls(owned, uuid=True) or []))
+
+
 def read_imported_camera_state():
     """Read the imported camera and geometry summary from the current scene."""
     state = _empty_state()
@@ -853,10 +885,7 @@ def _preflight(package):
             "SHOT_IMPORT_UNSUPPORTED_SCENE_UNIT",
             f"Maya linear unit is {linear!r}; the shot package uses centimetres",
         )
-    _editable("defaultResolution")
-    for plug in _RESOLUTION:
-        if not cmds.getAttr(plug, settable=True) or _incoming(plug):
-            raise ShotPackageError(_MODIFIED, f"{plug} is locked or driven by a scene connection")
+    _require_editable_resolution()
     if package.scene_path is not None:
         try:
             with package.scene_path.open("rb") as source:
@@ -919,7 +948,11 @@ def _restore_interaction(interaction, before, curves=()):
 
 def import_shot_package(package_or_json_path):
     """Apply the cameras and optional FBX, restoring scene contents on failure."""
-    package = load_and_validate_shot_package(package_or_json_path)
+    return apply_shot_package(load_and_validate_shot_package(package_or_json_path))
+
+
+def apply_shot_package(package, *, before_edit=None):
+    """Apply a validated local or in-memory package in one Maya operation."""
     if cmds is None:
         raise ShotPackageError(_APPLY_FAILED, "shot packages must be imported inside Maya")
     up_axis = cmds.upAxis(query=True, axis=True)
@@ -980,6 +1013,10 @@ def import_shot_package(package_or_json_path):
         _delete_nodes(scene_members.values())
         return report
 
+    # Planning and checking the targets can outlive an online request. Reject
+    # it before even opening the undo chunk or entering the rollback path.
+    if before_edit is not None:
+        before_edit()
     try:
         if package.scene_path is not None:
             with _fbx_defaults():

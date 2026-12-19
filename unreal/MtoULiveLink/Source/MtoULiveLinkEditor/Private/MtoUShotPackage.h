@@ -116,7 +116,11 @@ public:
     static bool Parse(const FString& Json, FMtoUShotPackageData& OutData, FMtoUShotPackageError& OutError);
 
     /** Validate the in-memory data and fill the derived fingerprints before serializing. */
-    static bool Serialize(const FMtoUShotPackageData& Data, FString& OutJson, FMtoUShotPackageError& OutError);
+    static bool Serialize(const FMtoUShotPackageData& Data, FString& OutJson, FMtoUShotPackageError& OutError,
+        FString* OutShotsDigest = nullptr);
+
+    /** Same validated content fingerprint as Serialize, without writing a manifest. */
+    static FString ShotsDigest(const FMtoUShotPackageData& Data);
 
     /**
      * Publish a package to a selected directory. ExportScene writes to the supplied staged FBX path

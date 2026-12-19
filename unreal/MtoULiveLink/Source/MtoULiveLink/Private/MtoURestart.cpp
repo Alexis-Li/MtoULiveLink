@@ -29,7 +29,7 @@ bool FMtoULiveLinkSource::CaptureSubjectsOnGameThread(FMtoUDiagnosticRecord& Out
     for (const TCHAR* Id : {FMtoUObjectIds::Character, FMtoUObjectIds::Secondary})
     {
         const bool bPrimary = FCString::Strcmp(Id, FMtoUObjectIds::Character) == 0;
-        const FMtoULinkagePairing* Pairing = LinkageSession.FindPairing(Id);
+        const FMtoUPairing* Pairing = MtoUFindPairing(Id);
         AMtoULiveLinkActor* Actor = Pairing ? Pairing->Actor.Get() : nullptr;
         if (bPrimary && Pairing && !IsPlacedEditorActor(Actor))
         {
@@ -80,7 +80,7 @@ bool FMtoULiveLinkSource::ValidateSubjectsOnGameThread() const
     for (const FProtectedSubject& Subject : ProtectedSubjects)
     {
         const AMtoULiveLinkActor* Actor = Subject.Actor.Get();
-        const FMtoULinkagePairing* Pairing = LinkageSession.FindPairing(Subject.ObjectId);
+        const FMtoUPairing* Pairing = MtoUFindPairing(Subject.ObjectId);
         if (!IsPlacedEditorActor(Actor) || !Subject.World.IsValid() || Actor->GetWorld() != Subject.World.Get()
             || TWeakObjectPtr<UMtoULiveLinkBinding>(Actor->GetBinding()) != Subject.Binding
             || (Pairing ? Pairing->Generation : FString()) != Subject.PairingGeneration
@@ -147,9 +147,6 @@ void FMtoULiveLinkSource::ReflectRestartOnGameThread()
         ? GetSessionEndReason(Copy.ActiveSession) : FMtoUDiagnosticRecord();
     FString Detail = bStopped ? Copy.Code + TEXT(": ") + Copy.Detail
         : TEXT("Reconnecting after inputs changed...");
-    const FString Residual = LinkageSession.GetView().RecoveryResidual;
-    if (!Residual.IsEmpty() && !Detail.Contains(Residual))
-    { Detail += TEXT("\nRecovery residual: ") + Residual; }
     SetStatus(Detail);
     for (const FProtectedSubject& Subject : ProtectedSubjects)
     {
@@ -179,18 +176,10 @@ void FMtoULiveLinkSource::TickRestartOnGameThread()
         // Finish restoring the old stream before granting a new transport.
         // Timeout does not waive this cleanup, even if the worker closed it.
         EndStreamingSessionOnGameThread(Cleanup);
-        const FString Residual = LinkageSession.GetView().RecoveryResidual;
         FScopeLock Lock(&RestartMutex);
         if (Restart.OldSession == Cleanup)
         {
-            if (!Residual.IsEmpty())
-            {
-                Restart.Stop(TEXT("RECOVERY_REFUSED"), Residual);
-                RecordSessionEnd({Restart.ActiveSession, TEXT("RECOVERY_REFUSED"),
-                    TEXT("The original linkage writers could not be restored."), Residual,
-                    EMtoUDiagnosticSeverity::Error, TEXT("Linkage")});
-            }
-            else { Restart.bRecovered = true; }
+            Restart.bRecovered = true;
             bRestartStatusDirty = true;
         }
     }
