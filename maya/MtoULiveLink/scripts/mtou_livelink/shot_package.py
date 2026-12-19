@@ -16,7 +16,6 @@ from fractions import Fraction
 from pathlib import Path
 
 from . import camera
-from .config import LINK_CAMERA_NAME
 
 SCHEMA = "mtou-shot-package/1"
 MANIFEST = "shot_package.json"
@@ -42,7 +41,7 @@ _OFFSET_FIELDS = ("sensor_horizontal_offset_mm", "sensor_vertical_offset_mm")
 _VECTOR_FIELDS = ("location", "right", "up", "forward")
 _AXIS_CONSTRAINTS = ("MaintainXFOV", "MaintainYFOV", "MaintainMajorAxisFOV")
 _RESERVED_NAMES = frozenset({
-    "MtoU_Cameras", MASTER_CAMERA, "MtoULiveLinkCamera", LINK_CAMERA_NAME, "MtoU_Scene_Layer",
+    "MtoU_Cameras", MASTER_CAMERA, "MtoU_Scene_Layer",
     "persp", "top", "front", "side",
 })
 _BASE_APPROXIMATIONS = ("post_process_and_lens_distortion", "depth_of_field_look")
@@ -422,6 +421,21 @@ def _content_digests(source, shots, frames):
 
 def _reject_json_constant(value):
     _invalid(MANIFEST, f"contains an invalid JSON constant ({value})")
+
+
+def validate_camera_manifest(manifest, sequence_path):
+    """Validate a camera-only wire response entirely in memory."""
+    try:
+        package = validate_shot_package(json.loads(manifest, parse_constant=_reject_json_constant))
+    except ShotPackageError:
+        raise
+    except (ValueError, OverflowError, RecursionError) as error:
+        raise ShotPackageError(_INVALID, f"cannot read camera manifest: {error}") from error
+    if package.scene["included"]:
+        _invalid("scene.included", "a camera update cannot include a scene")
+    if package.source["sequence_path"] != sequence_path:
+        _invalid("source.sequence_path", "does not match the requested sequence")
+    return package
 
 
 def load_and_validate_shot_package(package_or_json_path):

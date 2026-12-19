@@ -1,7 +1,7 @@
 # Copyright (C) 2026 Alexis-Li
 # SPDX-License-Identifier: GPL-3.0-only
 # Licensed under the GPL with additional terms; see NOTICE.
-"""Offline camera acceptance cases included by the Maya host suite."""
+"""Camera acceptance cases included by the Maya host suite."""
 
 import json
 import tempfile
@@ -9,9 +9,8 @@ from copy import deepcopy
 from pathlib import Path
 from unittest import mock
 
-from mtou_livelink import camera_import, link_camera, shot_package
+from mtou_livelink import camera_import, controller, scene, shot_package
 from mtou_livelink.mayaapi import cmds, om
-from test_mtou_camera import camera_payload, gate_payload
 from test_mtou_shot_package import corpus_inputs
 
 _GROUP = "|MtoU_Cameras"
@@ -856,21 +855,57 @@ class ShotImportHostTests:
         self.assertFalse(cmds.undoInfo(q=True, state=True))
         self.assertTrue(cmds.undoInfo(q=True, redoQueueEmpty=True))
 
-    def test_shot_import_and_existing_linkage_do_not_change_each_others_cameras(self):
+    def test_connected_update_creates_then_reuses_shots_and_reports_undo_redo(self):
         _new_scene()
-        directory = self._shot_directory()
-        path = _write(directory, _manifest())
-        camera_import.import_shot_package(path)
-        state = camera_import.read_imported_camera_state()
-        master = (_uuid(_MASTER), _uuid(_shape(_MASTER)))
-        keys = _values(_shape(_MASTER) + ".focalLength")
-        link = link_camera.LinkCamera()
-        link_state = link.capture_state()
-        link.apply(camera_payload(), gate_payload())
-        self.assertTrue(cmds.objExists(link.name))
-        self.assertEqual([], link.restore_state(link_state))
-        self.assertFalse(cmds.objExists(link.name))
-        self.assertEqual(master, (_uuid(_MASTER), _uuid(_shape(_MASTER))))
-        self.assertEqual(keys, _values(_shape(_MASTER) + ".focalLength"))
-        self.assertEqual(state, camera_import.read_imported_camera_state())
-        self.assertEqual(1920, cmds.getAttr("defaultResolution.width"))
+        root = cmds.joint(name="root")
+        self._skinned_outfit(root, "body")
+        character = scene.CharacterScene.capture(root)
+        self.addCleanup(character.close)
+        session, worker = self._ready_pose_session(character)
+        panel = controller.Controller()
+        panel._session = session
+        panel._scene = character
+        original = _manifest()
+        source = original["source"]
+        selection = {"type": "sequence_scene", "session_id": 71, "selection_revision": 1,
+                     "level": "Map", "sublevels": [], "sequence_name": source["sequence_name"],
+                     "sequence_path": source["sequence_path"], "target": "Character", "shots_digest": ""}
+        panel._receive_sequence(session, selection)
+        self.assertTrue(panel.actions()["update_camera"][0])
+        panel.update_camera()
+        self.assertTrue(panel.snapshot()["sequence"]["camera_pending"])
+        response = {"type": "camera_package", "session_id": 71, "selection_revision": 1,
+                    "request_id": 1, "sequence_path": source["sequence_path"],
+                    "manifest": json.dumps(original), "code": "", "message": ""}
+        panel._receive_sequence(session, response)
+        self.assertEqual(3, panel.snapshot()["camera_import"]["camera_count"])
+        before = camera_import.imported_camera_identity()
+        self.assertIn(_uuid(_MASTER), before)
+        previous = _values(_shape(_MASTER) + ".focalLength")
+        revised = deepcopy(original)
+        revised["frames"][1]["camera"]["focal_length_mm"] = 70.0
+        body = _write(self._shot_directory(), revised).read_text(encoding="utf-8")
+        changed = revised["source"]["shots_digest"]
+        panel._receive_sequence(session, dict(selection, shots_digest=changed))
+        self.assertTrue(panel.snapshot()["sequence"]["camera_update_available"])
+        panel.update_camera()
+        panel._receive_sequence(session, dict(response, request_id=2, manifest=body))
+        self.assertEqual(70, cmds.getAttr(_shape(_MASTER) + ".focalLength", time=0))
+        self.assertEqual(before, camera_import.imported_camera_identity())
+        self.assertFalse(panel.snapshot()["sequence"]["camera_update_available"])
+        cmds.undo()
+        panel._on_undo_redo()
+        self.assertEqual(previous, _values(_shape(_MASTER) + ".focalLength"))
+        self.assertTrue(panel.snapshot()["sequence"]["camera_update_available"])
+        cmds.redo()
+        panel._on_undo_redo()
+        self.assertEqual(before, camera_import.imported_camera_identity())
+        self.assertFalse(panel.snapshot()["sequence"]["camera_update_available"])
+        panel.update_camera()
+        cmds.undo()
+        panel._receive_sequence(session, dict(response, request_id=3, manifest=body))
+        self.assertEqual("CAMERA_UPDATE_EXPIRED", panel.snapshot()["diagnostic"]["code"])
+        self.assertTrue(panel.actions()["update_camera"][0])
+        self.assertEqual(previous, _values(_shape(_MASTER) + ".focalLength"))
+        self.assertEqual(before, camera_import.imported_camera_identity())
+        self.assertEqual(source["shots_digest"], panel.snapshot()["camera_import"]["shots_digest"])

@@ -5,6 +5,7 @@
 
 import logging
 import threading
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from types import MappingProxyType
@@ -14,11 +15,9 @@ from . import mayaapi
 from .cache import CachedPlayback, CachedPlaybackError
 from .config import (
     CACHED_MODE,
-    CHARACTER_OBJECT_ID,
     CONTROL_MAYA,
     CONTROL_UNREAL,
-    ERROR_KIND_SCHEDULING,
-    LINKAGE_MODE,
+    SEQUENCE_MODE,
     REALTIME_MODE,
     PROTOCOL_VERSION,
     __version__,
@@ -31,23 +30,18 @@ from .diagnostics import (
     DIAGNOSTICS,
     DiagnosticHistory,
     error_reply_diagnostic,
-    linkage_status_labels,
-    linkage_status_line,
     make_diagnostic,
     shot_import_diagnostic,
 )
-from .linkage import LinkageError, LinkageSession
 from .mayaapi import cmds, om
-from .protocol import (
-    exact_int,
-    make_mode_message,
-    validate_reply,
-)
+from .protocol import SEQUENCE_REPLIES, exact_int
 from .scene import CharacterScene, CharacterSceneError, long_transform, require_maya, selected_root
 from .session import StreamingSession, StreamingSessionError, bind_conflict_status
-from .shot_package import ShotPackageError
+from .sequence import SequenceFollow
+from .shot_package import ShotPackageError, validate_camera_manifest
+from .timecontrol import TimeControlRefused
 from .space import centimeters_per_unit, frames_per_second, validate_frame_rate
-from .timeline import MayaTimeline, load_playback_cap, normalize_playback_cap
+from .timeline import MayaTimeline, load_playback_cap, maya_is_playing, normalize_playback_cap
 from .preferences import ScenePreferences, SceneSettings
 from .strings import SCENE_ERROR_DETAILS, text
 
@@ -84,12 +78,7 @@ class Controller:
         self._maya_exit_callback = None
         self._scene_replace_callbacks = []
         self._shown_warning_signatures = set()
-        self._linkage = None
-        self._linkage_pump = None
-        self._linkage_pump_generation = 0
-        self._linkage_last_recovery = []
-        self._linkage_event = None
-        self._reported_linkage_failure = None
+        self._sequence = SequenceFollow()
         # Unreal errors this connection already reported in a dialog; the
         # same error ending the connection does not open a second one.
         self._reported_errors = set()
@@ -171,7 +160,7 @@ class Controller:
             observer(snapshot)
 
     def metrics(self):
-        if self._mode != REALTIME_MODE or self._restart is not None or not self._session_ready():
+        if self._mode == CACHED_MODE or self._restart is not None or not self._session_ready():
             return {}
         get_metrics = getattr(self._session, "realtime_metrics", None)
         return (get_metrics() or {}) if callable(get_metrics) else {}
@@ -195,12 +184,12 @@ class Controller:
                     frame_range = timeline.playback_range()
             except (RuntimeError, ValueError, TypeError):
                 pass
-        linkage = self.linkage_status()
+        mode = self._mode
         diagnostic = self._diagnostics.latest
         return MappingProxyType({
             "connection": "reconnecting" if self._restart is not None else self._connection,
-            "status": self._status, "mode": linkage["mode"],
-            "authority": linkage["control"],
+            "status": self._status, "mode": mode,
+            "authority": CONTROL_UNREAL if mode == CACHED_MODE else CONTROL_MAYA,
             "fps": self._fps, "frame": scene_frame, "frame_range": frame_range,
             "root": character.root if character else self._pending_root,
             "outfit": character.outfit if character else None,
@@ -210,7 +199,7 @@ class Controller:
             "duplicates": tuple(getattr(character, "duplicate_paths", ())),
             "secondary": objects["secondary"], "objects": objects,
             "settings": self.settings, "cache": self._cached_view,
-            "cache_status": self._cache_status, "linkage": linkage,
+            "cache_status": self._cache_status, "sequence": self._sequence.snapshot(),
             "camera_import": deepcopy(self._camera_import),
             "camera_diagnostic": diagnostic if self._show_camera_result else {},
             "diagnostic": diagnostic,
@@ -228,12 +217,20 @@ class Controller:
 
     def actions(self):
         ready = self._session_ready()
-        active = self._linkage_active()
+        active = self._sequence.reserved
         cached_owner = self._cached_owns_session()
         two_objects = self._session_has_secondary()
-        held = bool(ready and self._linkage is not None and self._linkage.takeover_held())
+        sequence = self._sequence
+        connection_reason = (text("role_and_connection_required") if not ready else
+                             text("capability_unavailable") if not self._supports_sequence() else
+                             text("sequence_requires_scene") if not sequence.scene["sequence_path"] else "")
+        start_reason = (connection_reason or
+                        (text("sequence_cache_busy") if cached_owner else
+                         text("sequence_wait") if sequence.pending else
+                         text("sequence_already_active") if active else ""))
+        update_reason = connection_reason or self._camera_update_block_reason()
         busy = self._session is not None or self._restart is not None
-        realtime = self._mode == REALTIME_MODE
+        realtime = self._mode != CACHED_MODE
         view = self._cached_view
         clearing_cache = bool(view and view.state == CachedPlayback.CLEARING)
         can_capture = bool(view and view.can_capture)
@@ -244,7 +241,7 @@ class Controller:
         cached_reason = (text("model_realtime_only") if not animation else
                          text("role_and_connection_required") if not ready else
                          text("cache_no_secondary") if two_objects else
-                         text("cache_leave_linkage") if active else
+                         text("cache_leave_sequence") if active else
                          text("cache_wait_capture"))
         state = {
             "connect": (True, ""),
@@ -259,19 +256,17 @@ class Controller:
             "capture": (not realtime and can_capture, text("capture_requires_cached")),
             "upload": (not realtime and can_upload, text("upload_requires_retention")),
             "cancel": (not realtime and can_cancel, text("cancel_requires_capture")),
-            "enter_linkage": (ready and not cached_owner and not active,
-                              _enter_linkage_reason(ready, cached_owner, active,
-                                                    REALTIME_MODE if clearing_cache else self._mode)),
-            "leave_linkage": (active, text("leave_requires_linkage")),
-            "end_linkage": (active or held, text("end_requires_linkage")),
+            "start_sequence": (not start_reason, start_reason),
+            "stop_sequence": (ready and sequence.enabled and not sequence.pending,
+                              text("sequence_wait" if sequence.pending else "sequence_inactive")),
+            "update_camera": (not update_reason, update_reason),
             "disconnecting": (busy, ""),
         }
         objects = self.object_actions()
-        import_blocked = self._camera_import_block_reason()
         scene_imported = bool(self._camera_import.get("has_imported_scene"))
         state.update(
             set_secondary=objects["set"], remove_secondary=objects["remove"],
-            import_camera=(not import_blocked, import_blocked),
+            import_camera=(not can_cancel, text("cache_wait_capture")),
             imported_scene=(scene_imported, ""),
         )
         return state
@@ -298,7 +293,7 @@ class Controller:
         if value == self.settings.playback_cap:
             return
         self._save_settings(playback_cap=value)
-        if self._session is not None and self._mode == REALTIME_MODE:
+        if self._session is not None and self._mode != CACHED_MODE:
             self._session.change_cap(value)
         self._publish()
 
@@ -430,8 +425,7 @@ class Controller:
         self._connection = "idle"
         self._difference = None
         self._hello = {}
-        self._linkage_last_recovery = []
-        self._linkage_event = None
+        self._sequence = SequenceFollow()
         self._status = ""
         try:
             self._settings = self._preferences.load(self._scene_path, defaults)
@@ -444,12 +438,27 @@ class Controller:
         self._refresh_fps()
         self._publish()
 
+    def _supports_sequence(self):
+        hello = getattr(self._session, "hello_reply", None) or {}
+        return bool(hello.get("capabilities", {}).get("sequence_follow"))
+
+    def _send_camera_reference(self):
+        if not self._session_ready() or not self._supports_sequence():
+            return
+        try:
+            self._sequence.send_reference(self._session, self._camera_import)
+        except StreamingSessionError as error:
+            self._show_error(make_diagnostic(error.code, error.message, details=error.details),
+                             session=True, operation="camera_import")
+
     def _refresh_camera_import(self):
         from .camera_import import read_imported_camera_state
 
         state = read_imported_camera_state()
         changed = state != self._camera_import
         self._camera_import = state
+        if changed:
+            self._send_camera_reference()
         return changed
 
     def _on_undo_redo(self, *unused):
@@ -458,31 +467,111 @@ class Controller:
             self._show_camera_result = False
             self._publish()
 
-    def _camera_import_block_reason(self):
-        return text("camera_import_linkage_busy") if self._linkage_active() else ""
+    def _camera_update_busy(self):
+        return maya_is_playing() or bool(self._cached_view and self._cached_view.can_cancel)
+
+    def _camera_update_block_reason(self):
+        if self._sequence.camera_request is not None:
+            return text("camera_waiting")
+        if self._camera_update_busy():
+            return DIAGNOSTICS["CAMERA_UPDATE_BUSY"][0]
+        source = self._camera_import.get("sequence_path")
+        if source and source != self._sequence.scene["sequence_path"]:
+            return text("sequence_other_source")
+        return ""
+
+    def _camera_identity(self):
+        from .camera_import import imported_camera_identity
+
+        self._refresh_camera_import()
+        camera = self._camera_import
+        return (imported_camera_identity(), camera.get("sequence_path"),
+                camera.get("shots_digest"), camera.get("last_imported_at"),
+                camera.get("output_resolution"))
+
+    def update_camera(self):
+        """Request the current sequence's cameras only on the animator's explicit action."""
+        if (self.closed or not self._session_ready() or not self._supports_sequence()
+                or not self._sequence.scene["sequence_path"] or self._sequence.camera_request):
+            return
+        self._show_camera_result = True
+        identity = self._camera_identity()
+        reason = self._camera_update_block_reason()
+        if reason:
+            code = "CAMERA_UPDATE_BUSY" if self._camera_update_busy() else "SHOT_IMPORT_SCENE_CONFLICT"
+            self._show_error(make_diagnostic(code, details=reason), operation="camera_import")
+            return
+        try:
+            self._sequence.request_camera(self._session, identity)
+        except StreamingSessionError as error:
+            self._show_error(make_diagnostic(error.code, error.message, details=error.details),
+                             operation="camera_import")
+        self._publish()
+
+    def _invalidate_camera_request(self):
+        if self._sequence.camera_request is not None:
+            self._sequence.camera_request = None
+            self._show_camera_result = True
+            self._diagnostics.record(make_diagnostic("CAMERA_UPDATE_EXPIRED"), "camera_import")
+
+    def _receive_camera(self, session, reply):
+        request = self._sequence.camera_request
+        if request is None or reply["request_id"] != request.request_id:
+            return
+        self._sequence.camera_request = None
+        self._show_camera_result = True
+        if reply["code"]:
+            self._diagnostics.record(error_reply_diagnostic(reply), "camera_import")
+            return
+        try:
+            package = validate_camera_manifest(reply["manifest"], request.sequence_path)
+        except ShotPackageError as error:
+            self._diagnostics.record(make_diagnostic(error.code, details=error.detail), "camera_import")
+            return
+        # Validation can take time. Re-read the actual scene immediately before editing.
+        identity = self._camera_identity()
+        if self._camera_update_busy():
+            self._diagnostics.record(make_diagnostic("CAMERA_UPDATE_BUSY"), "camera_import")
+            return
+        if (self._session is not session or not self._session_ready()
+                or not request.matches(reply, identity)
+                or request.selection_revision != self._sequence.scene["selection_revision"]
+                or request.selection_revision < session.latest_selection_revision
+                or request.sequence_path != self._sequence.scene["sequence_path"]):
+            self._diagnostics.record(make_diagnostic("CAMERA_UPDATE_EXPIRED"), "camera_import")
+            return
+        from .camera_import import apply_shot_package
+
+        self._import_cameras(apply_shot_package, package)
 
     def import_shot_package(self, path):
         """Import an offline camera package into the current Maya scene."""
         if self.closed:
             return
-        self._show_camera_result = True
-        if self._camera_import_block_reason():
-            self._show_error(make_diagnostic("SHOT_IMPORT_LINKAGE_ACTIVE"), operation="camera_import")
+        if self._cached_view and self._cached_view.can_cancel:
+            self._show_error(make_diagnostic("CAMERA_UPDATE_BUSY"), operation="camera_import")
             return
-
         from .camera_import import import_shot_package
 
+        self._import_cameras(import_shot_package, path)
+
+    def _import_cameras(self, apply, package):
+        self._show_camera_result = True
+        session = self._session
         try:
-            result = import_shot_package(path)
+            with session.importing_camera() if session is not None else nullcontext():
+                result = apply(package)
         except ShotPackageError as error:
             if error.code == "SHOT_IMPORT_ROLLBACK_FAILED":
                 self._refresh_camera_import()
                 self._refresh_fps()
             self._show_error(make_diagnostic(error.code, details=error.detail), operation="camera_import")
             return
+        self._invalidate_camera_request()
         self._camera_import = result.state
         diagnostic, outcome = shot_import_diagnostic(result)
         self._diagnostics.record(diagnostic, "camera_import", outcome)
+        self._send_camera_reference()
         self._refresh_fps()
 
     def toggle_imported_scene(self):
@@ -659,22 +748,12 @@ class Controller:
     def _mode(self):
         """The state that drives time on the connection, read from its time control."""
         control = self._time_control()
-        return control.state if control is not None else REALTIME_MODE
+        if control is None or (control.state == SEQUENCE_MODE and not self._sequence.enabled):
+            return REALTIME_MODE
+        return control.state
 
     def _time_control(self):
         return getattr(self._session, "time_control", None)
-
-    @property
-    def _linkage_revision(self):
-        """Last mode revision of this connection; Unreal keeps counting across
-        entries, so every new linkage continues from it."""
-        control = self._time_control()
-        return control.revision if control is not None else 0
-
-    def _note_linkage_revision(self, revision):
-        control = self._time_control()
-        if control is not None:
-            control.note_revision(revision)
 
     def _warning_signature(self, warning):
         missing_unreal = tuple(sorted(warning.get("missing_in_unreal") or ()))
@@ -722,10 +801,9 @@ class Controller:
                     text("cache_requires_role")))
                 return
             try:
-                # The connection's time control refuses Cached Playback while
-                # linkage drives time.
                 cached = self._ensure_cached_playback()
                 cached.enter()
+                self._invalidate_camera_request()
                 self._operation_succeeded("cached_mode")
                 self._set_connected(
                     True,
@@ -735,13 +813,9 @@ class Controller:
                 self._show_error(make_diagnostic(
                     error.code if error.code in DIAGNOSTICS else "INTERNAL_ERROR",
                     error.message, details=error.details))
-        elif self._mode == LINKAGE_MODE:
-            # Linkage leaves through its own 返回实时 and 结束预览.
+        elif self._sequence.reserved:
             self._publish()
-            self._show_error(make_diagnostic(
-                "MODE_CONFLICT",
-                text("mode_conflict_linkage"),
-                solution=text("exit_linkage_before_mode")))
+            return
         else:
             if self._cached_playback is not None and self._mode == CACHED_MODE:
                 self._cached_playback.leave()
@@ -810,6 +884,8 @@ class Controller:
             CachedPlayback.STOPPED: text("cache_stopped"),
             CachedPlayback.CLEARING: text("cache_clear_unconfirmed"),
         }.get(state, "")
+        if state == CachedPlayback.CAPTURING:
+            self._invalidate_camera_request()
         if state == CachedPlayback.REPLAYING and not view.current:
             status = text("cache_local_playback")
         elif state == CachedPlayback.REPLAYING and view.loop_round:
@@ -1050,9 +1126,9 @@ class Controller:
                 failures.append(cache_failure)
         except (RuntimeError, ValueError) as error:
             failures.append(str(error))
-        failures.extend(self._shutdown_linkage())
+        self._sequence = SequenceFollow()
         if failures:
-            return make_diagnostic("RECOVERY_REFUSED", details="; ".join(failures))
+            return make_diagnostic("INTERNAL_ERROR", details="; ".join(failures))
         return None
 
     def _advance_restart(self, session):
@@ -1253,7 +1329,7 @@ class Controller:
         if event.kind == "ready":
             self._clear_restart()
             # Cached Playback keeps the single-character contract; a two-object
-            # set streams realtime and linkage only.
+            # set continues streaming realtime poses while following a sequence.
             if self.settings.workflow == WORKFLOW_ANIMATION and not self._session_has_secondary():
                 try:
                     cached_playback = CachedPlayback(
@@ -1278,6 +1354,7 @@ class Controller:
             self._hello = dict(getattr(session, "hello_reply", None) or {})
             self._connection = "connected"
             self._set_connected(True, text("connected_realtime"))
+            self._send_camera_reference()
             if warning.get("has_warning"):
                 diagnostic = self._warning_diagnostic(warning)
                 self._difference = diagnostic
@@ -1301,16 +1378,14 @@ class Controller:
             self._cached_view = cached_playback.view
         self._session = None
         origin, self._runtime_error_origin = self._runtime_error_origin, None
-        # The negotiated session is gone, so linkage can no longer answer
-        # targets: release the pump, the session and every borrowed resource.
-        self._shutdown_linkage()
+        self._sequence = SequenceFollow()
         self._clear_restart()
         self._publish()
         if event.kind == "failed":
             diagnostic = event.diagnostic or make_diagnostic("INTERNAL_ERROR")
-            if automatic and recovery is not None and diagnostic["code"] != "RECOVERY_REFUSED":
+            if automatic and recovery is not None and diagnostic != recovery:
                 previous = diagnostic.get("details") or diagnostic["summary"]
-                diagnostic = make_diagnostic("RECOVERY_REFUSED", details="{0}\n{1}".format(
+                diagnostic = make_diagnostic("INTERNAL_ERROR", details="{0}\n{1}".format(
                     recovery["details"], previous))
             signature = _error_signature(diagnostic)
             shown = signature in self._reported_errors
@@ -1325,7 +1400,7 @@ class Controller:
                 stale = stamp != self._diagnostics.stamp
             if not stale and signature != _error_signature(self._last_diagnostic):
                 failed_mode = runtime_mode or mode
-                operation = {CACHED_MODE: "cache", LINKAGE_MODE: "linkage"}.get(
+                operation = {CACHED_MODE: "cache", SEQUENCE_MODE: "sequence"}.get(
                     failed_mode, "preview" if runtime_mode == REALTIME_MODE else "connect")
                 self._diagnostics.record(diagnostic, operation, "failure", stamp)
             self._connection = "interrupted"
@@ -1374,7 +1449,7 @@ class Controller:
         if session is None:
             self._connection = "idle"
             self._discard_cached_playback()
-            self._shutdown_linkage()
+            self._sequence = SequenceFollow()
             self._set_connected(False, status)
             return
         operation, unused_phase, unused_token = session.restart_status()
@@ -1387,7 +1462,7 @@ class Controller:
         else:
             session.fence_for_disconnect(diagnostic)
             self._discard_cached_playback()
-            self._shutdown_linkage()
+            self._sequence = SequenceFollow()
             recovery = None
         self._clear_restart()
         if recovery:
@@ -1433,390 +1508,81 @@ class Controller:
         self._publish()
         return replaced
 
-    # ------------------------------------------------------------- linkage
-    def enter_linkage(self):
-        """Take exclusive Unreal time and camera control over one character.
+    def start_sequence(self):
+        if self.actions()["start_sequence"][0]:
+            self._request_sequence(True)
 
-        Refuses with an actionable diagnostic whenever the session cannot
-        support linkage: no negotiated session, a Maya scene the host cannot
-        capture, or a time control that refuses it (Cached Playback still
-        holding the connection).
-        """
-        require_maya()
-        if self._linkage_active():
-            self._publish()
-            return
-        self._diagnostics.begin("linkage")
-        self._start_linkage()
+    def stop_sequence(self):
+        if self.actions()["stop_sequence"][0]:
+            self._request_sequence(False)
 
-    def _start_linkage(self, remote_revision=None):
-        """Enter linkage for the panel's action or for Unreal's transition.
-
-        ``remote_revision`` is the revision of a transition Unreal started.
-        Every refusal of such a transition is announced to Unreal as failed,
-        so it hands back the writers it borrowed instead of waiting out its
-        own confirmation timeout.
-        """
-        session = self._session
-        remote = remote_revision is not None
-
-        def refuse(diagnostic):
-            if remote:
-                self._announce_remote_refusal(session, remote_revision, diagnostic)
-            self._show_error(diagnostic, operation="linkage")
-
-        if session is None or not self._session_ready():
-            refuse(make_diagnostic(
-                "STREAM_INTERRUPTED",
-                text("linkage_requires_connection"),
-                solution=text("linkage_setup_connection")))
-            return
-        if self._scene is None:
-            refuse(make_diagnostic(
-                "ROLE_SETUP_FAILED",
-                text("linkage_requires_role"),
-                solution=text("linkage_setup_root")))
-            return
-        session_id = self._session_id_of(session)
-        if session_id is None:
-            refuse(make_diagnostic(
-                "STREAM_INTERRUPTED",
-                text("linkage_session_unknown"),
-                solution=text("linkage_wait_handshake")))
-            return
+    def _request_sequence(self, enabled, prompt=None):
         try:
-            fps = validate_frame_rate(
-                frames_per_second(cmds.currentUnit(query=True, time=True)))
-        except (RuntimeError, ValueError) as exc:
-            refuse(make_diagnostic("INVALID_FRAME_RATE", str(exc),
-                                   details=str(exc)))
-            return
-        object_id = getattr(session, "object_id", None) or CHARACTER_OBJECT_ID
-        object_ids = list(getattr(session, "set_objects", None) or (object_id,))
-        set_revision = getattr(session, "set_revision", None) or 1
-        space_revision = getattr(session, "space_revision", None) or 1
-        if getattr(session, "removal_pending", False):
-            refuse(make_diagnostic(
-                "MODE_CONFLICT",
-                text("removing_secondary"),
-                solution=text("linkage_wait_secondary")))
-            return
-        try:
-            host = self._linkage_host(self._scene, object_ids, fps)
-        except ImportError as exc:
-            refuse(make_diagnostic("INTERNAL_ERROR", str(exc), details=str(exc)))
-            return
-        previous = self._linkage
-        floor = max(self._linkage_revision,
-                    previous.mode_revision() if previous is not None else 0)
-        linkage = LinkageSession(
-            host, session, on_event=self._on_linkage_event,
-            object_id=object_id, set_revision=set_revision,
-            space_revision=space_revision, mode_revision=floor,
-            object_ids=object_ids,
-            on_reply_error=lambda error: self._on_linkage_reply_error(linkage, error))
-        revision = remote_revision if remote else floor + 1
-        try:
-            linkage.set_session_id(session_id)
-            # The linkage session takes the time-control lease, or refuses
-            # with the reason, before Maya changes anything.
-            linkage.enter(revision, remote=remote)
-        except StreamingSessionError as error:
-            linkage.close()
-            refuse(make_diagnostic(
-                error.code if error.code in DIAGNOSTICS else "INTERNAL_ERROR",
-                error.message, details=error.details))
-            return
-        except Exception as error:  # the host refused; the previous mode stands
-            # The refused entry released its lease; report why linkage never
-            # started.
-            self._report_linkage_failure(error)
-            return
-        self._linkage = linkage
-        self._note_linkage_revision(linkage.mode_revision())
-        self._linkage_event = None
-        self._reported_linkage_failure = None
-        self._start_linkage_pump()
-        self._operation_succeeded("linkage")
-        self._set_connected(True, text("linkage_following"))
+            fps = validate_frame_rate(frames_per_second(cmds.currentUnit(query=True, time=True)))
+            self._sequence.request(self._session, enabled, fps, prompt)
+        except (TimeControlRefused, StreamingSessionError) as error:
+            self._show_error(make_diagnostic(error.code, error.message, details=error.details),
+                             session=True, operation="sequence")
+        except (RuntimeError, ValueError) as error:
+            self._show_error(make_diagnostic("INVALID_FRAME_RATE", details=str(error)),
+                             session=True, operation="sequence")
         self._publish()
 
-    def _announce_remote_refusal(self, session, revision, diagnostic):
-        """Tell Unreal that Maya cannot follow the transition it started."""
-        session_id = self._session_id_of(session)
-        if session is None or session_id is None or not revision:
+    def _receive_sequence(self, session, reply):
+        if (session is None or session is not self._session or not self._session_ready()
+                or reply["session_id"] != self._session_id_of(session)
+                or not self._supports_sequence()):
             return
-        try:
-            session.submit_linkage(make_mode_message(
-                session_id, revision, REALTIME_MODE, CONTROL_MAYA, "failed",
-                diagnostic.get("summary") or diagnostic.get("code") or ""))
-        except (StreamingSessionError, RuntimeError, TypeError, ValueError,
-                AttributeError):
-            pass
-
-    def _on_remote_mode_state(self, reply, received_session=None):
-        """Follow one Unreal authority statement on Maya's main thread.
-
-        The statement belongs to the connection that received it: a deferred
-        statement whose connection ended, or that names another session, never
-        acts on the current one.
-        """
-        session = self._session
-        if session is None or getattr(session, "restarting", False):
+        kind = reply["type"]
+        if kind == "sequence_scene":
+            self._sequence.describe(reply)
+            request = self._sequence.camera_request
+            if request and (self._sequence.scene["selection_revision"] != request.selection_revision
+                            or self._sequence.scene["sequence_path"] != request.sequence_path):
+                self._invalidate_camera_request()
+        elif kind == "sequence_prompt":
+            self._request_sequence(True, reply)
             return
-        if received_session is not None and received_session is not session:
-            return
-        if exact_int(reply.get("session_id")) != self._session_id_of(session):
-            return
-        if not self._session_ready():
-            return
-        revision = exact_int(reply.get("mode_revision"))
-        if revision is None:
-            return
-        linkage = self._linkage
-        if linkage is None:
-            if reply.get("mode") == LINKAGE_MODE and revision > self._linkage_revision:
-                self._start_linkage(remote_revision=revision)
+        elif kind == "camera_package":
+            self._receive_camera(session, reply)
+        elif self._sequence.confirm(session, reply):
+            if reply["code"]:
+                diagnostic = error_reply_diagnostic(reply)
+                self._diagnostics.record(diagnostic, "sequence")
+                self._sequence.message = diagnostic["summary"]
             else:
-                self._note_linkage_revision(revision)
-            return
-        try:
-            outcome = linkage.note_mode_state(reply)
-        except LinkageError as error:
-            if error.code != "RECOVERY_REFUSED":
-                self._report_linkage_refusal(error)
-                return
-            diagnostic = make_diagnostic(error.code, details=error.details)
-            refusal = make_mode_message(
-                reply["session_id"], revision, REALTIME_MODE, CONTROL_MAYA, "failed",
-                "{0}: {1}".format(error.code, error.details))
-            self._stop_linkage_pump()
-            session.fail_after_mode_refusal(diagnostic, refusal)
-            self._publish()
-            return
-        if outcome == "superseded":
-            self._finish_linkage_exit(linkage, text("linkage_remote_entry"))
-        if outcome in ("enter", "superseded"):
-            self._start_linkage(remote_revision=revision)
-            return
-        self._note_linkage_revision(linkage.mode_revision())
-        if outcome == "left":
-            self._finish_linkage_exit(
-                linkage, text("linkage_remote_left"))
+                self._operation_succeeded("sequence")
+            if not self._cached_owns_session():
+                self._status = self._sequence.message
         self._publish()
-
-    def _finish_linkage_exit(self, linkage, status):
-        """Common tail of every exit Maya did not start from its own panel."""
-        self._stop_linkage_pump()
-        self._note_linkage_revision(linkage.mode_revision())
-        records = linkage.recovery_records()
-        event = self._linkage_event
-        diagnostic = getattr(event, "diagnostic", None)
-        detail = getattr(event, "detail", "") or ""
-        if detail:
-            status = "{0}（{1}）".format(status, detail)
-        self._set_connected(self._session_ready(), status)
-        if isinstance(diagnostic, dict) and diagnostic.get("code"):
-            if records:
-                self._report_linkage_failure(diagnostic)
-            else:
-                self._diagnostics.record(diagnostic, "linkage", "failure")
-                self._publish()
-
-    def leave_linkage(self, target):
-        """Return to realtime or end the preview; Maya always restores itself.
-
-        ``realtime`` keeps the connection with the Maya timeline paused at the
-        restored frame; ``end`` also tells Unreal to restore its original
-        writer and keeps the connection realtime.
-        """
-        if target not in ("realtime", "end"):
-            raise ValueError("linkage exit target must be 'realtime' or 'end'")
-        linkage = self._linkage
-        if linkage is None or not (linkage.is_active or target == "end"):
-            self._show_error(make_diagnostic(
-                "LINKAGE_NOT_ACTIVE",
-                text("linkage_inactive"),
-                solution=text("linkage_first")))
-            return
-        self._stop_linkage_pump()
-        try:
-            residual = linkage.leave(target, linkage.mode_revision() + 1)
-        except (LinkageError, StreamingSessionError) as error:
-            self._report_linkage_failure(error)
-            self._start_linkage_pump()
-            return
-        # The dispatcher stays installed for the session's lifetime: Unreal
-        # answers a leave with a mode statement. Leaving released the
-        # linkage lease when linkage held one; 结束预览 during Cached Playback
-        # leaves the cache's lease alone.
-        self._note_linkage_revision(linkage.mode_revision())
-        status = (text("linkage_returned")
-                  if target == "realtime"
-                  else text("linkage_ended"))
-        if residual:
-            status += text("restoration_residual").format("；".join(residual))
-        if not residual:
-            self._operation_succeeded("linkage_exit")
-        self._set_connected(self._session_ready(), status)
-        self._publish()
-
-    def _shutdown_linkage(self):
-        """Release every linkage resource."""
-        self._stop_linkage_pump()
-        linkage, self._linkage = self._linkage, None
-        if linkage is None:
-            return ()
-        try:
-            residual = linkage.close()
-        except (RuntimeError, ValueError, TypeError) as error:
-            residual = (str(error),)
-        self._linkage_last_recovery = list(linkage.recovery_records())
-        return residual or ()
-
-    def _linkage_active(self):
-        linkage = self._linkage
-        return bool(linkage is not None and linkage.is_active)
 
     def _cached_owns_session(self):
         """True while Cached Playback holds the connection or its clear is unconfirmed."""
         control = self._time_control()
         return bool(control is not None and control.cache_holds_connection())
 
-    def _linkage_host(self, scene, object_ids, frame_rate):
-        """Build the Maya host adapter that applies linkage targets.
-
-        One seam keeps the panel importable and testable wherever the
-        Maya-only host module is unavailable.
-        """
-        from .link_host import MayaLinkageHost
-
-        scenes = getattr(self._session, "object_scenes", None)
-        return MayaLinkageHost(scene, object_ids,
-                               scenes=scenes() if callable(scenes) else None)
-
-    def _start_linkage_pump(self):
-        """Apply waiting targets on Maya's main thread at a bounded rate."""
-        if self._linkage is None or self._linkage_pump is not None or om is None:
-            return
-        self._linkage_pump_generation += 1
-        generation = self._linkage_pump_generation
-
-        def on_timer(*unused):
-            del unused
-            if generation != self._linkage_pump_generation:
-                return
-            self._pump_linkage()
-
-        try:
-            self._linkage_pump = om.MTimerMessage.addTimerCallback(
-                LINKAGE_PUMP_INTERVAL, on_timer)
-        except (AttributeError, RuntimeError, TypeError):
-            self._linkage_pump = None
-
-    def _stop_linkage_pump(self):
-        self._linkage_pump_generation += 1
-        timer_id, self._linkage_pump = self._linkage_pump, None
-        if timer_id is None or om is None:
-            return
-        try:
-            om.MMessage.removeCallback(timer_id)
-        except (AttributeError, RuntimeError, TypeError):
-            pass
-
-    def _pump_linkage(self):
-        """One pump step: apply the waiting target, then refresh the panel."""
-        linkage = self._linkage
-        if linkage is None:
-            return
-        session = self._session
-        poll = getattr(session, "poll_connection", None)
-        if callable(poll) and not poll():
-            # Linkage paused live sampling, so only this pump notices that
-            # Unreal ended the connection; the session's terminal event then
-            # restores Maya on the main thread.
-            return
-        if getattr(session, "restarting", False):
-            return
-        if linkage.confirmation_overdue():
-            linkage.expire_unconfirmed()
-            self._finish_linkage_exit(
-                linkage, text("linkage_not_confirmed"))
-            self._publish()
-            self._publish()
-            return
-        try:
-            linkage.pump()
-        except (LinkageError, StreamingSessionError) as error:
-            if not getattr(session, "restarting", False):
-                self._report_linkage_failure(error, repeat=True)
-        except Exception as error:  # the timer must outlive one bad tick
-            self._report_linkage_failure(
-                make_diagnostic("INTERNAL_ERROR", str(error), details=str(error)),
-                repeat=True)
-
     def _on_session_statement(self, holder, reply):
-        """One connection-level Unreal statement, in any mode (sender thread).
-
-        Statements that touch Maya are followed on the main thread, in arrival
-        order; the connection they belong to is resolved there. Returns False
-        for an error that is routine scheduling rather than a reason.
-        """
+        """Resolve the receiving session on Maya's thread, even during start()."""
         kind = reply.get("type")
-        if kind == "mode_state":
-            self._defer_ui(lambda reply=dict(reply):
-                           self._on_remote_mode_state(reply, holder.get("session")))
+        if kind in SEQUENCE_REPLIES:
+            self._defer_ui(lambda: self._receive_sequence(holder.get("session"), reply))
         elif kind == "object_removed":
-            self._on_object_removed(reply, holder)
+            self._defer_ui(lambda: self._finish_object_removal(reply, holder.get("session")))
         elif kind == "error":
             return self._report_runtime_error(reply, holder)
         return None
 
-    def _on_linkage_reply_error(self, source, error):
-        """A target or receipt the linkage session refused (sender thread)."""
-        stamp = self._diagnostics.stamp
-
-        def report():
-            if self.closed or source is not self._linkage or stamp != self._diagnostics.stamp:
-                return
-            if isinstance(error, LinkageError):
-                self._report_linkage_refusal(error)
-            else:
-                self._report_linkage_failure(
-                    make_diagnostic("INVALID_MESSAGE", str(error), details=str(error)))
-
-        self._defer_ui(report)
-
     def _report_runtime_error(self, reply, holder=None):
-        """Report one Unreal error that belongs to no cache operation.
-
-        Returns False when Unreal marked it ``kind: "scheduling"``, which is
-        counted instead. The connection stays unless Unreal closes it. An error
-        still in flight when Maya ended the connection is not reported.
-        """
+        """Report an error unless Maya has already retired its connection."""
         holder = holder if holder is not None else {"session": self._session}
         received_session = holder.get("session")
         if (self.closed or _stopped_by_maya(received_session) or
                 (received_session is not None and received_session is not self._session)):
             return False
-        if reply.get("kind") == ERROR_KIND_SCHEDULING:
-            # Unreal refused a group its own scheduling made obsolete: the
-            # target a pause, jump or camera edit cancelled, a group still in
-            # flight when linkage ended, or one a mode or set change overtook.
-            # That is normal scheduling, counted, never a dialog. Only the
-            # field decides: ``code`` and ``details`` do not, so every other
-            # error, whatever its code, is reported.
-            linkage = self._linkage
-            if linkage is not None:
-                linkage.note_refused(
-                    reply.get("details") or reply.get("message") or "",
-                    eval_id=reply.get("eval_id"),
-                    sample_serial=exact_int(reply.get("sample_serial")))
-            return False
         diagnostic = error_reply_diagnostic(reply)
         stamp = self._diagnostics.stamp
         self._runtime_error_origin = (holder, _error_signature(diagnostic), stamp)
-        operation = "linkage" if self._mode == LINKAGE_MODE else "preview"
+        operation = "sequence" if self._mode == SEQUENCE_MODE else "preview"
         self._defer_ui(lambda: self._show_runtime_error(
             diagnostic, holder.get("session"), operation, stamp))
         return True
@@ -1833,48 +1599,6 @@ class Controller:
                 and signature not in self._reported_errors):
             self._reported_errors.add(signature)
             self._notify_diagnostic(diagnostic)
-
-    def _on_linkage_event(self, event):
-        """Keep the state machine's last event; its diagnostic is the reason."""
-        self._linkage_event = event
-
-    def _report_linkage_refusal(self, error):
-        """Report one LinkageError refusal and keep the session alive."""
-        if getattr(error, "code", None) == "EVAL_STALE" \
-                or getattr(error, "stale", False):
-            # A cancelled or superseded target is normal while scrubbing, and
-            # a message of a mode Maya already left is still in flight after
-            # Maya's own transition; both are counted, not reported.
-            linkage = self._linkage
-            if linkage is not None and getattr(error, "stale", False):
-                linkage.note_refused()
-            return
-        self._report_linkage_failure(error)
-
-    def _report_linkage_failure(self, error, repeat=False):
-        """Report one linkage failure through the panel's diagnostic path."""
-        code = getattr(error, "code", None)
-        message = getattr(error, "message", None) or str(error)
-        details = getattr(error, "details", None) or message
-        if not (isinstance(code, str) and code in DIAGNOSTICS):
-            # A host refusal carries no protocol code; the state machine
-            # already described it in its own failed event.
-            event = getattr(self, "_linkage_event", None)
-            event_diagnostic = getattr(event, "diagnostic", None)
-            if isinstance(event_diagnostic, dict) and event_diagnostic.get("code"):
-                code = event_diagnostic.get("code")
-                message = event_diagnostic.get("message") or message
-                details = event_diagnostic.get("details") or details
-        diagnostic = make_diagnostic(
-            code if code in DIAGNOSTICS else "INTERNAL_ERROR", message,
-            details=details)
-        if repeat:
-            # A failing tick repeats every pump; one report per distinct reason.
-            signature = (diagnostic["code"], diagnostic["details"])
-            if signature == self._reported_linkage_failure:
-                return
-            self._reported_linkage_failure = signature
-        self._show_error(diagnostic, operation="linkage")
 
     def _defer_ui(self, action):
         """Run one panel update on Maya's main thread."""
@@ -1909,74 +1633,6 @@ class Controller:
         if not isinstance(reply, dict):
             return None
         return exact_int(reply.get("session_id"))
-
-    # -------------------------------------------------------- linkage views
-    def linkage_active(self):
-        """True while linkage holds the exclusive time-control state."""
-        return self._linkage_active()
-
-    def linkage_status(self):
-        """The authoritative linkage snapshot every window renders."""
-        linkage = self._linkage
-        status = linkage.status() if linkage is not None else None
-        mode = self._mode
-        control = CONTROL_MAYA
-        if mode == CACHED_MODE:
-            control = CONTROL_UNREAL
-        elif mode == LINKAGE_MODE and status is not None:
-            control = status.control
-        recovery = self._linkage_recovery()
-        overdue = bool(linkage.convergence_overdue()) if linkage is not None else False
-        wait = _linkage_wait_seconds(linkage) if overdue else 0.0
-        held = bool(linkage.takeover_held()) if linkage is not None else False
-        active = mode == LINKAGE_MODE
-        line, line_tooltip = linkage_status_line(
-            mode, status, recovery, overdue, wait, held)
-        snapshot = {
-            "active": active,
-            "mode": mode,
-            "control": control,
-            "mode_revision": status.mode_revision if status is not None else 0,
-            "session_id": status.session_id if status is not None else None,
-            "set_revision": status.set_revision if status is not None else None,
-            "space_revision": status.space_revision if status is not None else None,
-            "target": status.target if status is not None else None,
-            "target_display_frame": (
-                status.target_display_frame if status is not None else None),
-            "applied_eval_id": (
-                status.applied_eval_id if status is not None else None),
-            "applied_display_frame": (
-                status.applied_display_frame if status is not None else None),
-            "applied_sample_serial": (
-                status.applied_sample_serial if status is not None else None),
-            "applied_age": status.applied_age if status is not None else None,
-            "lag_seconds": status.lag_seconds if status is not None else None,
-            "pending": status.pending if status is not None else 0,
-            "issued": status.issued if status is not None else 0,
-            "applied_count": status.applied_count if status is not None else 0,
-            "refused_count": status.refused_count if status is not None else 0,
-            "apply_failure": status.apply_failure if status is not None else None,
-            "converged": bool(status.converged) if status is not None else False,
-            "overdue": overdue,
-            "wait_seconds": wait,
-            "takeover_held": held,
-            "recovery": recovery,
-            "recovery_records": recovery,
-            "detail": (status.detail if status is not None else
-                       text("linkage_not_started")),
-            "labels": linkage_status_labels(
-                mode, control, status, recovery, overdue, active),
-            "line": line,
-            "line_tooltip": line_tooltip,
-        }
-        return snapshot
-
-    def _linkage_recovery(self):
-        linkage = self._linkage
-        if linkage is not None:
-            return tuple(linkage.recovery_records())
-        return tuple(self._linkage_last_recovery)
-
 
     # ------------------------------------------------------------ object set
     def _session_has_secondary(self):
@@ -2049,7 +1705,7 @@ class Controller:
             raise
 
     def remove_secondary_object(self):
-        """Remove the second object; inside a connection Unreal restores it first."""
+        """Remove the second object after Unreal confirms the new object set."""
         if self._secondary_scene is None:
             self._publish()
             return
@@ -2081,44 +1737,12 @@ class Controller:
                 error.code if error.code in DIAGNOSTICS else "INTERNAL_ERROR",
                 error.message, details=error.details))
             return
-        if self._linkage is not None:
-            self._linkage.begin_set_removal()
-        self._set_connected(True, text("secondary_wait_restore"))
-        self._publish()
-
-    def _on_object_removed(self, reply, holder):
-        """Unreal confirmed a removal (Maya's or its own user's); sender thread.
-
-        The linkage state adopts the new set at once, so the next target is
-        answered by the new set; the scene and panel follow on Maya's main
-        thread, against the connection ``holder`` names by then. The
-        confirmation can arrive before ``StreamingSession.start`` returned.
-        """
-        try:
-            validate_reply(reply)
-        except ValueError as error:
-            self._defer_ui(lambda error=error: self._report_if_current(
-                holder.get("session"), make_diagnostic("INVALID_MESSAGE", details=str(error))))
-            return
-        session = holder.get("session")
-        linkage = self._linkage if session is self._session else None
-        if (linkage is not None and session is not None
-                and exact_int(reply.get("session_id")) == self._session_id_of(session)
-                and reply.get("object_id") == SECONDARY_OBJECT_ID):
-            try:
-                linkage.adopt_set(reply.get("set_revision"), [CHARACTER_OBJECT_ID])
-            except LinkageError as error:
-                self._defer_ui(lambda error=error: self._report_if_current(session, error))
-        self._defer_ui(lambda reply=dict(reply):
-                       self._finish_object_removal(reply, holder.get("session")))
-
-    def _report_if_current(self, session, error):
-        if not self.closed and session is not None and self._session is session:
-            self._report_linkage_failure(error)
+        self._set_connected(True, text("secondary_removal_pending"))
 
     def _finish_object_removal(self, reply, session):
         if (self.closed or session is None or session is not self._session
-                or getattr(session, "restarting", False)):
+                or getattr(session, "restarting", False)
+                or reply["session_id"] != self._session_id_of(session)):
             return
         try:
             removed = session.adopt_removal(reply)
@@ -2131,16 +1755,9 @@ class Controller:
             self._maya_subject_id = uuid4().hex
             self._clear_secondary()
             self._save_settings(secondary_root="", secondary_display="", secondary_display_attribute="")
-        detail = reply.get("detail") or ""
-        if reply.get("restored"):
-            self._object_set_detail = text("secondary_restored")
-            status = text("primary_continues")
-            self._operation_succeeded("secondary_remove", stamp=self._pending_secondary_removal)
-        else:
-            self._object_set_detail = text("secondary_restore_incomplete").format(detail or "—")
-            status = self._object_set_detail
-            self._diagnostics.record(make_diagnostic("RECOVERY_REFUSED", details=detail),
-                                     "secondary_remove", "failure", self._pending_secondary_removal)
+        self._object_set_detail = reply.get("detail") or text("secondary_removed")
+        status = text("primary_continues")
+        self._operation_succeeded("secondary_remove", stamp=self._pending_secondary_removal)
         if self.settings.workflow == WORKFLOW_ANIMATION and self._cached_playback is None:
             try:
                 cached_playback = CachedPlayback(
@@ -2240,11 +1857,6 @@ class Controller:
         }
 
 
-# The pump applies one waiting target per tick and refreshes the panel; the
-# rate is a ceiling, not a frame-rate target, and the callback always runs on
-# Maya's main thread.
-LINKAGE_PUMP_INTERVAL = 1.0 / 60.0
-
 def selected_secondary_root():
     """Return ``(root, display)`` for the second object from Maya's selection.
 
@@ -2270,20 +1882,6 @@ def roots_overlap(first, second):
             or second.startswith(first + "|"))
 
 
-def _linkage_wait_seconds(linkage):
-    wait = getattr(linkage, "wait_seconds", None)
-    try:
-        return float(wait()) if callable(wait) else 0.0
-    except (RuntimeError, TypeError, ValueError):
-        return 0.0
-
-
-
-
-
-
-
-
 def _error_signature(diagnostic):
     """What makes two reports of an Unreal error the same one."""
     return (diagnostic.get("code"), diagnostic.get("details"))
@@ -2292,16 +1890,3 @@ def _error_signature(diagnostic):
 def _stopped_by_maya(session):
     """True when Maya itself ended ``session``; doubles without it never are."""
     return getattr(session, "stopped", False) is True
-
-
-def _enter_linkage_reason(ready, cached_owner, active, mode=REALTIME_MODE):
-    """Why 进入联动 is disabled, in the tooltip the button carries."""
-    if active:
-        return text("linkage_already_active")
-    if cached_owner and mode == CACHED_MODE:
-        return text("linkage_cache_busy")
-    if cached_owner:
-        return text("linkage_wait_cache_clear")
-    if not ready:
-        return text("linkage_setup_target")
-    return ""

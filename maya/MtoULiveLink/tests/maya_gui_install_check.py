@@ -280,8 +280,8 @@ def _in_maya():
         elif step == "partial_package":
             drop_install_mel()
             copy = Path(cmds.internalVar(userAppDir=True)) / "modules" / "MtoULiveLink"
-            result["copy_linkage_kept"] = (copy / "scripts" / "mtou_livelink"
-                                           / "linkage.py").exists()
+            result["copy_sequence_kept"] = (copy / "scripts" / "mtou_livelink"
+                                           / "sequence.py").exists()
         elif step in ("reinstall", "broken_package", "clean_install"):
             drop_install_mel()
             show_saved_shelves()
@@ -289,8 +289,8 @@ def _in_maya():
             result["current_shelf"] = cmds.tabLayout(shelf_top(), query=True, selectTab=True)
             if step == "broken_package":
                 copy = Path(cmds.internalVar(userAppDir=True)) / "modules" / "MtoULiveLink"
-                result["copy_linkage_kept"] = (copy / "scripts" / "mtou_livelink"
-                                               / "linkage.py").exists()
+                result["copy_sequence_kept"] = (copy / "scripts" / "mtou_livelink"
+                                               / "sequence.py").exists()
             else:
                 press_saved()
                 result["loaded"] = loaded()
@@ -464,10 +464,10 @@ def evaluate(step, result, version, old_version, previous=None):
     elif step in ("broken_package", "partial_package"):
         expect(install.get("installed") is not True, "an incomplete package was installed")
         missing = ("scripts/mtou_livelink/install.py" if step == "broken_package"
-                   else "scripts/mtou_livelink/linkage.py")
+                   else "scripts/mtou_livelink/sequence.py")
         expect(any(missing in str(dialog.get("message")) for dialog in result.get("dialogs") or []),
                "the dialog does not name " + missing)
-        expect(result.get("copy_linkage_kept") is True, "the installed copy was changed")
+        expect(result.get("copy_sequence_kept") is True, "the installed copy was changed")
         mod_text = result.get("mod_text")
         expect(mod_text and mod_text == (previous or {}).get("mod_text"), "the .mod was changed")
         if step == "broken_package":
@@ -477,7 +477,7 @@ def evaluate(step, result, version, old_version, previous=None):
         expect(result.get("opened") is False, "the tool opened with missing parts")
         expect(result.get("error_type") == "ImportError",
                "the report is a {0}, not an ImportError".format(result.get("error_type")))
-        missing = "mtou_livelink.linkage" if step == "missing_module" else "mtou_livelink"
+        missing = "mtou_livelink.sequence" if step == "missing_module" else "mtou_livelink"
         name = r"(?<![\w.])" + re.escape(missing) + r"(?!\w|\.\w)"
         expect(re.search(name, str(result.get("error")), re.ASCII),
                "the report does not name " + missing)
@@ -524,7 +524,7 @@ def main(argv):
     broken = _extract(archive, evidence / "broken" / "MtoULiveLink")
     shutil.rmtree(broken / "scripts" / "mtou_livelink")
     partial = _extract(archive, evidence / "partial" / "MtoULiveLink")
-    (partial / "scripts" / "mtou_livelink" / "linkage.py").unlink()
+    (partial / "scripts" / "mtou_livelink" / "sequence.py").unlink()
     changed = _extract(archive, evidence / "发布 目录2" / "MtoULiveLink")
     config = changed / "scripts" / "mtou_livelink" / "config.py"
     text = config.read_text(encoding="utf-8")
@@ -549,7 +549,7 @@ def main(argv):
         elif step == "partial_package":
             release = partial
         elif step == "missing_module":
-            (copy / "scripts" / "mtou_livelink" / "linkage.py").unlink()
+            (copy / "scripts" / "mtou_livelink" / "sequence.py").unlink()
         elif step == "missing_package":
             shutil.rmtree(copy / "scripts" / "mtou_livelink")
         elif step == "rollback":

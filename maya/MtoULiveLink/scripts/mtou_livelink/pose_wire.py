@@ -1,22 +1,21 @@
 # Copyright (C) 2026 Alexis-Li
 # SPDX-License-Identifier: GPL-3.0-only
 # Licensed under the GPL with additional terms; see NOTICE.
-"""World-matrix packet layout shared by Maya's three pose send paths."""
+"""World-matrix packet layout shared by realtime poses and cached poses."""
 
-import json
 import math
 import struct
 from typing import NamedTuple
 
 from .config import MAX_FRAME_RATE, MAX_MESSAGE_BYTES, MIN_FRAME_RATE, POSE_MAGIC
-from .protocol import decode_json_object, exact_int, finite_float, frame_payload
+from .protocol import exact_int, finite_float, frame_payload
 
 REALTIME = 1
 CACHE = 2
-LINKAGE = 3
 
 _HEADER = struct.Struct("<4sBBHIIIIdd")
 _ROW = struct.Struct("<IIII")
+_SEQUENCE_METADATA = struct.Struct("<I")
 _CACHE_METADATA = struct.Struct("<II")
 MATRIX_BYTES = struct.calcsize("<16d")
 CURVE_BYTES = struct.calcsize("<f")
@@ -72,7 +71,7 @@ def _integer(value, minimum, maximum):
 
 
 def _validate_header(kind, count, session_id, set_revision, space_revision, maya_frame, scene_fps):
-    if exact_int(kind) not in (REALTIME, CACHE, LINKAGE) or count not in (1, 2):
+    if exact_int(kind) not in (REALTIME, CACHE) or count not in (1, 2):
         raise ValueError("pose kind and object count must be supported")
     if any(not _integer(value, 1, _INT32_MAX)
            for value in (session_id, set_revision, space_revision)):
@@ -82,51 +81,38 @@ def _validate_header(kind, count, session_id, set_revision, space_revision, maya
         raise ValueError("pose needs a finite Maya frame and a scene rate between 1 and 60")
 
 
-def _validate_linkage_metadata(metadata, maya_frame):
-    if (not _integer(metadata.get("mode_revision"), 1, _INT32_MAX)
-            or not all(_integer(metadata.get(key), 0, _INT32_MAX)
-                       for key in ("transport_serial", "sample_serial"))
-            or not isinstance(metadata.get("eval_id"), str) or not metadata["eval_id"]
-            or not isinstance(metadata.get("camera"), dict)):
-        raise ValueError("linkage pose metadata has invalid identities or camera")
-    clocks = metadata.get("time")
-    if (not isinstance(clocks, dict)
-            or finite_float(clocks.get("maya_frame")) != maya_frame
-            or finite_float(clocks.get("ue_display_frame")) is None):
-        raise ValueError("linkage pose metadata time must match the header Maya frame")
-
-
-def _encode_metadata(kind, metadata, maya_frame):
-    if kind == REALTIME:
-        if metadata:
-            raise ValueError("realtime pose metadata must be empty")
+def _encode_metadata(kind, metadata):
+    if kind == REALTIME and metadata in (None, {}):
         return b""
     if not isinstance(metadata, dict):
         raise ValueError("pose metadata must be an object")
-    if kind == CACHE:
-        upload_id, index = metadata.get("upload_id"), metadata.get("index")
-        if not _integer(upload_id, 1, _INT32_MAX) or not _integer(index, 0, _UINT32_MAX):
-            raise ValueError("cache pose metadata has an invalid upload identity or index")
-        return _CACHE_METADATA.pack(upload_id, index)
-    _validate_linkage_metadata(metadata, maya_frame)
-    return json.dumps(metadata, separators=(",", ":"), allow_nan=False).encode("utf-8")
-
-
-def _decode_metadata(kind, data, maya_frame):
     if kind == REALTIME:
-        if data:
-            raise ValueError("realtime pose metadata must be empty")
-        return {}
-    if kind == CACHE:
-        if len(data) != _CACHE_METADATA.size:
-            raise ValueError("cache pose metadata must be eight bytes")
-        upload_id, index = _CACHE_METADATA.unpack(data)
-        if not _integer(upload_id, 1, _INT32_MAX):
-            raise ValueError("cache pose upload identity must be a positive int32")
-        return {"upload_id": upload_id, "index": index}
-    metadata = decode_json_object(data.tobytes())
-    _validate_linkage_metadata(metadata, maya_frame)
-    return metadata
+        revision = metadata.get("mode_revision")
+        if set(metadata) != {"mode_revision"} or not _integer(revision, 1, _INT32_MAX):
+            raise ValueError("realtime sequence metadata must be one positive mode revision")
+        return _SEQUENCE_METADATA.pack(revision)
+    upload_id, index = metadata.get("upload_id"), metadata.get("index")
+    if not _integer(upload_id, 1, _INT32_MAX) or not _integer(index, 0, _UINT32_MAX):
+        raise ValueError("cache pose metadata has an invalid upload identity or index")
+    return _CACHE_METADATA.pack(upload_id, index)
+
+
+def _decode_metadata(kind, data):
+    if kind == REALTIME:
+        if not data:
+            return {}
+        if len(data) != _SEQUENCE_METADATA.size:
+            raise ValueError("realtime pose metadata must be empty or four bytes")
+        revision, = _SEQUENCE_METADATA.unpack(data)
+        if not _integer(revision, 1, _INT32_MAX):
+            raise ValueError("sequence mode revision must be a positive int32")
+        return {"mode_revision": revision}
+    if len(data) != _CACHE_METADATA.size:
+        raise ValueError("cache pose metadata must be eight bytes")
+    upload_id, index = _CACHE_METADATA.unpack(data)
+    if not _integer(upload_id, 1, _INT32_MAX):
+        raise ValueError("cache pose upload identity must be a positive int32")
+    return {"upload_id": upload_id, "index": index}
 
 
 def encode_pose_packet(kind, session_id, set_revision, space_revision, maya_frame,
@@ -140,7 +126,7 @@ def encode_pose_packet(kind, session_id, set_revision, space_revision, maya_fram
                      maya_frame, scene_fps)
     if kind == CACHE and len(objects) != 1:
         raise ValueError("cache pose needs exactly one object")
-    metadata_bytes = _encode_metadata(kind, metadata, maya_frame)
+    metadata_bytes = _encode_metadata(kind, metadata)
     records = []
     for slot, row in enumerate(objects):
         if (exact_int(row.slot) != slot or not _integer(row.snapshot_revision, 1, _INT32_MAX)
@@ -173,7 +159,7 @@ def decode_pose_payload(payload):
     offset = _HEADER.size + metadata_size
     if offset > len(data):
         raise ValueError("pose metadata exceeds the payload")
-    metadata = _decode_metadata(kind, data[_HEADER.size:offset], maya_frame)
+    metadata = _decode_metadata(kind, data[_HEADER.size:offset])
     rows = []
     for unused in range(count):
         if offset + _ROW.size > len(data):

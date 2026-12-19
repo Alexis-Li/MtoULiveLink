@@ -19,7 +19,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import MtoULiveLink as MODULE  # noqa: E402
-from character_space_fixture import level_world, linkage_space
+from character_space_fixture import level_world
 from pose_fixture import outgoing_type, read_outgoing, realtime_packet, recv_outgoing, sample as pose_sample, values, world_matrix
 from mtou_livelink import pose_wire
 from mtou_livelink import (  # noqa: E402
@@ -33,9 +33,6 @@ from mtou_livelink import (
 )
 from mtou_livelink import (
     diagnostics as mtou_diagnostics,
-)
-from mtou_livelink import (
-    linkage as mtou_linkage,
 )
 from mtou_livelink import (
     mayaapi as mtou_mayaapi,
@@ -174,10 +171,10 @@ class IncompleteInstallTests(unittest.TestCase):
         self.assertIn("install.mel 拖入 Maya 视口重新安装", stderr)
 
     def test_missing_module_is_named_in_the_report(self):
-        code, stderr = self.import_entry(keep_package=True, drop_module="linkage.py")
+        code, stderr = self.import_entry(keep_package=True, drop_module="sequence.py")
 
         self.assertNotEqual(0, code)
-        self.assertIn("找不到 mtou_livelink.linkage", stderr)
+        self.assertIn("找不到 mtou_livelink.sequence", stderr)
 
 
 class LatestFrameTests(unittest.TestCase):
@@ -1293,9 +1290,7 @@ class StreamingSessionTests(unittest.TestCase):
         self.assertEqual("STREAM_INTERRUPTED", events[0].diagnostic["code"])
         self.assertFalse(events[0].recapture_scene)
 
-    def test_disconnect_while_linkage_paused_sampling_is_noticed_by_polling(self):
-        # Linkage removes the sampling timer, so only the linkage pump's poll
-        # can notice that Unreal ended the connection.
+    def test_disconnect_while_cache_paused_sampling_is_noticed_by_polling(self):
         events = []
         deferred = []
         timers = []
@@ -1325,7 +1320,7 @@ class StreamingSessionTests(unittest.TestCase):
                 del timeout
 
             def supports(self, capability):
-                return capability == "linkage"
+                return capability == "cache"
 
             def begin_ordered(self):
                 pass
@@ -1350,7 +1345,7 @@ class StreamingSessionTests(unittest.TestCase):
              patch_global("SenderWorker", Worker):
             session = mtou_session.StreamingSession.start(scene, 24.0, events.append)
             timers[0](0.0, 0.0, None)
-            session.time_control.acquire(mtou_config.LINKAGE_MODE, object())
+            session.time_control.acquire(mtou_config.CACHED_MODE, object())
             self.assertTrue(session.poll_connection())
             state["value"] = "disconnected"
             self.assertFalse(session.poll_connection())
@@ -1861,26 +1856,14 @@ class SenderLifecycleTests(unittest.TestCase):
 
     def test_replies_naming_an_undefined_value_end_the_connection(self):
         undefined = {
-            "error kind": {"type": "error", "code": "EVAL_STALE", "message": "m",
+            "error kind": {"type": "error", "code": "MODE_CONFLICT", "message": "m",
                            "details": "d", "kind": "fatal"},
-            "error kind type": {"type": "error", "code": "EVAL_STALE",
+            "error kind type": {"type": "error", "code": "MODE_CONFLICT",
                                 "message": "m", "details": "d", "kind": 7},
-            "error eval_id type": {"type": "error", "code": "EVAL_STALE",
-                                   "message": "m", "details": "d",
-                                   "kind": "scheduling", "eval_id": 3},
-            "error sample_serial type": {
-                "type": "error", "code": "EVAL_STALE", "message": "m",
-                "details": "d", "kind": "scheduling", "sample_serial": "1"},
-            "cached mode_state": {
-                "type": "mode_state", "session_id": 1, "mode_revision": 2,
-                "mode": "cached", "control": "maya", "detail": ""},
-            "realtime under unreal": {
-                "type": "mode_state", "session_id": 1, "mode_revision": 2,
-                "mode": "realtime", "control": "unreal", "detail": ""},
-            "linkage under maya": {
-                "type": "mode_state", "session_id": 1, "mode_revision": 2,
-                "mode": "linkage", "control": "maya", "detail": "",
-                **linkage_space()},
+            "invalid selection": {"type": "sequence_prompt", "session_id": 1,
+                                  "selection_revision": 0, "mode_revision": 1},
+            "invalid boolean": {"type": "sequence_state", "session_id": 1,
+                                "enabled": 1, "mode_revision": 2, "code": "", "message": ""},
             "retired reference_query": {
                 "type": "reference_query", "session_id": 1,
                 "transfer_id": "tx-1", "scope": {"level": "L_Main"}},
@@ -1900,11 +1883,9 @@ class SenderLifecycleTests(unittest.TestCase):
 
     def test_errors_with_and_without_a_kind_reach_the_handler(self):
         errors = [
-            {"type": "error", "code": "EVAL_STALE", "message": "m", "details": "d"},
-            {"type": "error", "code": "EVAL_STALE", "message": "m", "details": "d",
+            {"type": "error", "code": "MODE_CONFLICT", "message": "m", "details": "d"},
+            {"type": "error", "code": "MODE_CONFLICT", "message": "m", "details": "d",
              "kind": "failure"},
-            {"type": "error", "code": "EVAL_STALE", "message": "m", "details": "d",
-             "kind": "scheduling", "eval_id": "seq@1", "sample_serial": 2},
         ]
         received = []
         worker = mtou_session.SenderWorker(
@@ -1917,16 +1898,16 @@ class SenderLifecycleTests(unittest.TestCase):
         self.assertEqual(errors, received)
 
     def test_statements_right_after_ready_reach_the_handler_in_order(self):
-        # Unreal may start linkage and confirm a removal the moment the set is
+        # Unreal may request a start and confirm a removal the moment the set is
         # ready; the handler exists before the sender starts.
         statements = [
-            {"type": "mode_state", "session_id": 1, "mode_revision": 1,
-             "mode": "linkage", "control": "unreal", "detail": "", **linkage_space()},
+            {"type": "sequence_prompt", "session_id": 1, "mode_revision": 0,
+             "selection_revision": 1},
             {"type": "object_removed", "session_id": 1, "object_id": "secondary",
-             "set_revision": 2, "restored": True, "detail": ""},
+             "set_revision": 2, "detail": ""},
         ]
         for state in (mtou_config.REALTIME_MODE, mtou_config.CACHED_MODE,
-                      mtou_config.LINKAGE_MODE):
+                      mtou_config.SEQUENCE_MODE):
             with self.subTest(state=state):
                 control = mtou_timecontrol.TimeControl()
                 if state != mtou_config.REALTIME_MODE:
@@ -4656,7 +4637,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(mtou_config.WORKFLOW_MODEL, started[1]["workflow"])
         self.assertTrue(started[1]["blendshapes_enabled"])
 
-    def test_streaming_session_init_carries_protocol_v11_workflow_fields(self):
+    def test_streaming_session_init_carries_workflow_fields(self):
         captured = {}
         worker = mock.Mock(session_id=71, space_revision=1)
         worker.status.return_value = ("connecting", "Connecting", None, None)
@@ -4793,42 +4774,6 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("正在重新连接", status)
 
 
-class _LinkageHost(object):
-    """The host surface the linkage session captures, applies and restores.
-
-    The state machine and its scheduling are the contract under test, so the
-    Maya calls stay fake and the protocol code stays real.
-    """
-
-    def capture_state(self):
-        return {"time": 0.0, "gate": "full"}
-
-    def restore_state(self, state):
-        return []
-
-    def apply_target(self, time, camera, gate):
-        return dict(time, maya_frame=time["display_frame"], ue_display_frame=time["display_frame"]), {
-            "camera": camera, "gate": gate}, 24.0
-
-    def sample_group(self, object_ids):
-        return (pose_wire.PoseObject.from_sample(0, pose_sample(1, (world_matrix(),), (0.0,))),)
-
-
-class _LinkageMessageStream(object):
-    """The streaming session surface linkage queues its ordered messages into."""
-
-    def __init__(self):
-        self.ordered = []
-        self.time_control = mtou_timecontrol.TimeControl()
-
-    def submit_linkage(self, message):
-        self.ordered.append(message)
-        return True
-
-    def submit_linkage_pose(self, packet):
-        self.ordered.append(pose_wire.decode_pose_payload(packet[8:]))
-
-
 class ProtocolTests(unittest.TestCase):
     def test_canonical_conformance_cases_for_maya_adapter(self):
         exercised = []
@@ -4851,11 +4796,6 @@ class ProtocolTests(unittest.TestCase):
         # vice versa) fails Maya here and Unreal in the shared corpus test.
         self.assertEqual(
             CORPUS["limits"]["max_message_bytes"], mtou_config.MAX_MESSAGE_BYTES)
-        # The linkage group is metered as one whole message, so the framing
-        # ceiling and the group ceiling are the same frozen budget.
-        self.assertEqual(
-            CORPUS["limits"]["max_message_bytes"],
-            mtou_config.MAX_LINKAGE_GROUP_BYTES)
 
     def test_maya_cache_limits_match_the_shared_corpus_limits(self):
         self.assertEqual(
@@ -4865,13 +4805,10 @@ class ProtocolTests(unittest.TestCase):
             CORPUS["limits"]["max_cache_frame_count"],
             mtou_config.MAX_CACHE_FRAME_COUNT)
 
-    def test_maya_linkage_limits_match_the_shared_corpus(self):
+    def test_maya_control_limit_matches_the_shared_corpus(self):
         self.assertEqual(
             CORPUS["limits"]["max_control_queue"],
             mtou_config.MAX_CONTROL_QUEUE)
-        # The scheduler budget is not a corpus limit; one target in flight plus
-        # one replaceable target is the frozen scheduling contract.
-        self.assertEqual(2, mtou_config.MAX_PENDING_LINKAGE_TARGETS)
 
     def _assert_maya_conformance_case(self, case):
         operation = case["operation"]
@@ -4989,7 +4926,7 @@ class ProtocolTests(unittest.TestCase):
         if operation == "hello":
             self._assert_hello_case(case)
             return
-        if operation in ("extension", "unknown_type"):
+        if operation in ("extension", "unknown_type", *mtou_protocol.SEQUENCE_REPLIES):
             if expected["accepted"]:
                 self.assertEqual(case["payload"], mtou_protocol.validate_reply(case["payload"]))
             else:
@@ -5011,18 +4948,6 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(expected["error_code"], diagnostic["code"])
             if "peer_versions" in expected:
                 self._assert_refusing_release(case, diagnostic)
-            return
-        if operation == "mode":
-            self._assert_mode_case(case)
-            return
-        if operation == "mode_state":
-            self._assert_mode_state_case(case)
-            return
-        if operation == "leave_linkage":
-            self._assert_leave_linkage_case(case)
-            return
-        if operation in ("camera_time", "applied"):
-            self._assert_linkage_message_case(case)
             return
         if operation == "resource_limit":
             self._assert_resource_limit_case(case)
@@ -5075,13 +5000,12 @@ class ProtocolTests(unittest.TestCase):
 
         if expected["accepted"]:
             self.assertEqual(payload, build())
-            self.assertEqual(case["linkage"]["set_revision"] + 1, payload["set_revision"])
+            self.assertEqual(case["connection"]["set_revision"] + 1, payload["set_revision"])
             self.assertTrue(mtou_protocol.encode_message(build()))
             return
         with self.assertRaisesRegex(ValueError, "|".join(expected["keywords"])):
             build()
 
-    # ------------------------------------------------------------- v10 linkage
     def _assert_hello_case(self, case):
         """The greeting reports the peer's display unit and frame rate."""
         payload = case["payload"]
@@ -5130,131 +5054,17 @@ class ProtocolTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "|".join(expected["keywords"])):
             mtou_space.validate_frame_rate(scene["fps"])
 
-    def _assert_mode_case(self, case):
-        payload = case["payload"]
-        expected = case["expected"]
-        if expected["accepted"]:
-            actual = mtou_protocol.make_mode_message(
-                payload["session_id"], payload["mode_revision"], payload["mode"],
-                payload["control"], payload["transition"], payload["detail"])
-            self.assertEqual(payload, actual)
-            self.assertTrue(mtou_protocol.encode_message(actual))
-            if payload["mode"] == mtou_config.LINKAGE_MODE:
-                # The linkage session announces the control handover itself, so
-                # the accepted statement is what it really puts on the wire.
-                session, stream = self._linkage_session(case["linkage"])
-                self.assertEqual([payload], stream.ordered)
-                self.assertEqual(payload["mode"], session.mode())
-            return
-        with self.assertRaisesRegex(ValueError, "|".join(expected["keywords"])):
-            mtou_protocol.make_mode_message(
-                payload["session_id"], payload["mode_revision"], payload["mode"],
-                payload["control"], payload["transition"], payload["detail"])
-
-    def _assert_mode_state_case(self, case):
-        payload = case["payload"]
-        expected = case["expected"]
-        session, _ = self._linkage_session(case["linkage"])
-        if expected["accepted"]:
-            self.assertEqual(payload, mtou_protocol.validate_reply(payload))
-            self.assertTrue(session.note_mode_state(payload))
-            return
-        with self.assertRaises((ValueError, mtou_linkage.LinkageError)) as caught:
-            session.note_mode_state(payload)
-        self._assert_stable_refusal(case, caught.exception)
-
-    def _assert_leave_linkage_case(self, case):
-        payload = case["payload"]
-        expected = case["expected"]
-        target, revision = payload["target"], payload["mode_revision"]
-        if expected["accepted"]:
-            actual = mtou_protocol.make_leave_linkage_message(
-                payload["session_id"], revision, target, payload["detail"])
-            self.assertEqual(payload, actual)
-            self.assertTrue(mtou_protocol.encode_message(actual))
-            return
-        if target not in ("realtime", "end"):
-            # The exit target is part of the contract: the builder never emits
-            # anything else, so an unknown target never reaches the wire.
-            with self.assertRaisesRegex(ValueError, "|".join(expected["keywords"])):
-                mtou_protocol.make_leave_linkage_message(
-                    payload["session_id"], revision, target, payload["detail"])
-            return
-        session, stream = self._linkage_session(case["linkage"])
-        queued = len(stream.ordered)
-        with self.assertRaises(mtou_linkage.LinkageError) as caught:
-            session.leave(target, revision)
-        self._assert_stable_refusal(case, caught.exception)
-        # A refused transition changes no host state and puts nothing on the
-        # wire beyond the control handover that took linkage mode.
-        self.assertEqual(queued, len(stream.ordered))
-
-    def _assert_linkage_message_case(self, case):
-        """Unreal's answer to one linkage target, applied by the real session.
-
-        Every refusal names its stable code, so the case pins the code the
-        adapter reports instead of the wording of a message text.
-        """
-        payload = self._case_payload(case)
-        expected = case["expected"]
-        answer = {
-            "camera_time": lambda session: session.offer_target(payload),
-            "applied": lambda session: session.note_applied(payload),
-        }[case["operation"]]
-        session, _ = self._linkage_session(case["linkage"])
-        if expected["accepted"]:
-            self.assertEqual(payload, mtou_protocol.validate_reply(payload))
-            self.assertTrue(answer(session))
-            return
-        with self.assertRaises((ValueError, mtou_linkage.LinkageError)) as caught:
-            mtou_protocol.validate_reply(payload)
-            answer(session)
-        self._assert_stable_refusal(case, caught.exception)
-
     def _assert_resource_limit_case(self, case):
         """An oversized case names its budget and its measured size, so the
         frozen budget stays comparable without a multi-megabyte payload."""
         payload = case["payload"]
-        budget = {
-            "max_linkage_group_bytes": mtou_config.MAX_LINKAGE_GROUP_BYTES,
-            "max_control_queue": mtou_config.MAX_CONTROL_QUEUE,
-        }[payload["budget"]]
+        self.assertEqual("max_control_queue", payload["budget"])
+        budget = mtou_config.MAX_CONTROL_QUEUE
         self.assertEqual(budget, payload["limit"])
         self.assertGreater(payload["measured"], budget)
         self.assertEqual("RESOURCE_LIMIT", case["expected"]["error_code"])
 
-    def _case_payload(self, case):
-        if "raw_utf8" in case:
-            # A non-finite number has no JSON literal that survives a strict
-            # encoder, so those cases declare their payload as UTF-8 text.
-            return json.loads(case["raw_utf8"])
-        return case["payload"]
-
-    def _linkage_session(self, state):
-        """Run one linkage case against a real session over fake host surfaces.
-
-        The session is the adapter that applies a linkage message on the Maya
-        side: it answers target offers, records the applied evidence and
-        refuses a message whose identity does not match the negotiated one.
-        """
-        stream = _LinkageMessageStream()
-        session = mtou_linkage.LinkageSession(
-            _LinkageHost(), stream, space_revision=state["space_revision"],
-            set_revision=state["set_revision"])
-        session.set_session_id(state["session_id"])
-        if state["active"]:
-            session.enter(state["mode_revision"])
-        return session, stream
-
-    def _assert_stable_refusal(self, case, error):
-        expected = case["expected"]
-        # A malformed shape has no stable host code of its own: it is refused as
-        # a malformed message before any adapter state is touched.
-        self.assertEqual(
-            expected["error_code"], getattr(error, "code", "INVALID_MESSAGE"))
-        self.assertRegex(str(error), "|".join(expected["keywords"]))
-
-    def test_protocol_v10_init_and_structured_diagnostics(self):
+    def test_protocol_init_and_structured_diagnostics(self):
         identity = [0, 0, 0, 0, 0, 0, 1, 1, 1, 1]
         message = mtou_protocol.make_init_message([["root", -1, identity]], ["Smile"], 7)
         self.assertEqual(mtou_config.PROTOCOL_VERSION, message["version"])
