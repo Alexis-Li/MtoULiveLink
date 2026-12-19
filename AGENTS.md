@@ -30,17 +30,19 @@ module responsibilities or state ownership change.
 
 ## Contracts and layout
 
-- `maya/MtoULiveLink/` is the Maya component (`scripts/`, `install.mel`,
-  `tests/`) and `unreal/MtoULiveLink/` the Unreal plugin (one `.uplugin`,
-  `Source/` with Automation tests). They cooperate only through `protocol/`
-  (`protocol/README.md` and its corpus); neither loads source, config or
-  runtime files from the other. `protocol/`, `docs/`, `tools/` and `tests/` are
-  never installed.
+- `maya/MtoULiveLink/` contains the Maya scripts, installer, [native sampler](maya/MtoULiveLink/native/README.md)
+  and tests. `unreal/MtoULiveLink/` contains the Unreal plugin and Automation
+  tests. The hosts exchange live messages and offline shot packages as defined
+  in [the protocol](protocol/README.md). Neither loads the other's files.
+  Keep the repository's protocol corpus, docs, test suites and development
+  tools out of the runtime. The Maya archive includes sampler rebuild inputs
+  under `source/`.
 - **Maya**: `MtoULiveLink.py` is the user-run entry; internals use snake_case
   modules with one `__version__`. Use Maya's bundled Python/Qt and guard
   version-specific APIs. Repeated launches must not duplicate windows or
-  callbacks; closing removes created nodes, callbacks, scriptJobs and UI, and
-  importing runs no Maya commands. Maya 2024 is the dev/verification baseline.
+  callbacks. Closing removes transient nodes, callbacks, scriptJobs and UI.
+  Preserve imported cameras, geometry and display layers. Importing modules
+  runs no Maya commands. Maya 2024 is the dev/verification baseline.
   `install.mel` handles Maya ignoring a `.mod` path with non-ASCII characters.
 - **Unreal**: runtime behavior lives in the runtime module and editor-only
   behavior in the editor module; public headers expose intentional APIs only.

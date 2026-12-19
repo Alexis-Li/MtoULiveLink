@@ -1,8 +1,6 @@
 # MtoU 架构导航
 
-本文是当前代码的入口与职责地图。术语由 [CONTEXT](../CONTEXT.md) 定义，
-产品范围由 [roadmap](roadmap.md) 维护，任务要求在 Issue 中，完整线上契约在
-[protocol](../protocol/README.md)。本文不重复这些定义，也不替代相关 ADR。
+术语见 [CONTEXT](../CONTEXT.md)，产品范围见[路线图](roadmap.md)，实时消息和离线相机包格式见[协议](../protocol/README.md)。
 
 ## 两端边界
 
@@ -13,9 +11,7 @@ Maya 面板 ⇄ 连接与控制消息 ⇄ UE 监听与会话 ⇄ Editor 面板�
 Maya 相机导入 ← 在线清单或离线相机包 ← UE 编辑器求值
 ```
 
-Maya 与 Unreal 分别安装，通过线上协议和离线相机包协作，各自读取共同契约定义的数据。
-`protocol/`、`docs/`、`tools/`、`tests/` 不随插件安装。协议语料是双端检查输入，
-不是共享运行时。运行时行为与 UE 编辑器专用行为分属两个模块。
+两端分别安装。协议语料供双端测试使用，运行时各自解析消息和相机包。
 
 ## Maya 入口与状态
 
@@ -27,6 +23,7 @@ Maya 与 Unreal 分别安装，通过线上协议和离线相机包协作，各�
 | `mtou_livelink/controller.py` | 连接与工作流入口，协调场景切换、缓存、序列跟随、显式相机导入和资源释放，向面板提供状态快照 |
 | `mtou_livelink/scene.py`、`../native/maya_pose.cpp` | Character scene、角色快照和原生采样。Maya 主线程读取求值后的世界矩阵、曲线及可见性；输入变化时更新对象和属性引用。实时、缓存及联动共用此入口 |
 | `mtou_livelink/session.py` | 实时姿势去重、采样与发送统计。跟随期间还比较帧号与帧率。发送线程只使用已采样数据 |
+| `mtou_livelink/timeline.py` | 实时和缓存采样共用的帧号、场景帧率读取，播放状态与播放范围查询 |
 | `mtou_livelink/protocol.py`、`pose_wire.py` | 控制消息与整组姿势的构造和验证；契约正文在 protocol/ |
 | `mtou_livelink/cache.py` | 本地临时缓存的捕获、完整性、时间恢复和上传 |
 | `mtou_livelink/sequence.py`、`timecontrol.py` | 当前关卡、跟随状态与相机请求，协调缓存和跟随的时间控制权 |
@@ -41,11 +38,12 @@ Maya 与 Unreal 分别安装，通过线上协议和离线相机包协作，各�
 
 ## Unreal 入口与状态
 
-以下路径相对于 `unreal/MtoULiveLink/Source/`，表内实现文件在模块的 `Private/`：
+以下路径相对于 `unreal/MtoULiveLink/Source/`。实现文件在模块的 `Private/`，跨模块接口在 `Public/`。
 
 | 模块 / 文件 | 职责与排查方向 |
 | --- | --- |
-| `MtoULiveLink` / `MtoULiveLinkModule.cpp`、`MtoULiveLinkSource.*` | Runtime 模块持有本机监听。网络线程收发、验包并限制排队的数据量，主线程独立于关卡处理控制消息。会话协调双方身份、对象集合、时间权与一次性重连许可，记录终止原因 |
+| `MtoULiveLink` / `MtoULiveLinkModule.cpp`、`MtoULiveLinkSource.*` | Runtime 模块持有本机监听。网络线程收发、验包并限制排队的数据量，主线程独立于关卡处理控制消息 |
+| `MtoULiveLink` / `MtoUPairing.*`、`MtoURestart.cpp`、`MtoURestartOperation.h` | 记录 Maya 对象与 Actor 的配对，复查连接对象身份，管理一次性重连许可、超时和停止原因 |
 | `MtoULiveLink` / `MtoUPanelState.*` | Runtime 的公开面板快照与会话级缓存、结束预览接口 |
 | `MtoULiveLink` / `MtoULiveLinkProtocol.*`、`MtoUPoseWire.*` | UE 端控制消息和二进制姿势组验证 |
 | `MtoULiveLink` / `MtoUConnectionNegotiator.*`、`MtoUPoseMath.*` | 从角色快照和实际网格建立绑定及骨骼映射，在 UE 换算姿势、校核关卡坐标结构根 |
@@ -69,15 +67,7 @@ Maya 与 Unreal 分别安装，通过线上协议和离线相机包协作，各�
 Binding 组件原有的动画驱动和更新设置。结束跟随时 Editor 释放视口过滤和借用的锁镜，
 保持原轨道和角色资产不变。面板和 Actor Details 共读会话状态，关闭 UE 面板不结束连接。
 
-## 常用决定与验证入口
-
-- 预览网格保持瞬态：[ADR 0001](adr/0001-keep-preview-meshes-transient.md)。
-- 输入变化结束流：[ADR 0002](adr/0002-end-streaming-when-preview-inputs-change.md)。
-- 网格处理仅使用公开 API：[ADR 0006](adr/0006-use-only-public-mesh-processing-apis.md)。
-- Preview Morph transfer：[ADR 0010](adr/0010-project-driver-morphs-during-preview-refresh.md)。
-- 缓存完整上传后播放：[ADR 0013](adr/0013-upload-the-cache-before-local-replay.md)。
-- Maya 时间轴与序列跟随：[ADR 0014](adr/0014-one-time-authority-and-staged-pose-groups.md)。
-- 世界矩阵传输与整组显示：[ADR 0016](adr/0016-apply-complete-world-matrix-pose-groups.md)。
+## 设计与验证入口
 
 默认检查见 [AGENTS](../AGENTS.md)，真实宿主与生产夹具验收见
 [testing](testing.md)，完整文档与 ADR 索引见 [docs/README](README.md)。

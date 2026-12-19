@@ -9,7 +9,8 @@ Level Sequence 就能跟到同一帧，按序列切换镜头。
 还可以缓存播放动画、同时预览一个骨骼副对象，无需创建动画或预览资产。
 在 Maya 中可以一键更新 UE 相机，也可以离线导入相机包和可选的场景模型。
 
-本文包含[未发布变更](CHANGELOG.md#unreleased)。使用已发布版本时，请查看对应版本标签的说明。
+本文介绍[未发布的开发版](CHANGELOG.md#unreleased)。如果你从 [Releases](https://github.com/Alexis-Li/MtoULiveLink/releases/tag/v1.0.0)
+下载了 v1.0.0，请按 [v1.0.0 手册](https://github.com/Alexis-Li/MtoULiveLink/blob/v1.0.0/README_CN.md) 操作。该版由 UE 控制时间，联动方向与下文相反。
 
 ## 兼容性
 
@@ -18,12 +19,13 @@ Level Sequence 就能跟到同一帧，按序列切换镜头。
 - 官方原版 Unreal Editor 5.7.4
 - 仅用于编辑器，不支持 PIE（Play In Editor）。
 
-不保证兼容修改版或第三方 Unreal Engine 5.7。Maya 与 Unreal 组件应使用同一版本。
+不保证兼容修改版或第三方 Unreal Engine 5.7。
 
 ## 安装
 
-从仓库的 Releases 页面下载同一版本的两个压缩包。`MtoULiveLink-<版本>.zip`
-（Maya）和 `MtoULiveLink-<版本>-UE5.7.zip`（Unreal 源码插件）分别安装。
+要使用 Maya 驱动的 [Sequence 联动](#sequence-联动)，请安装同一次开发构建的两端组件。
+从源码安装时，先[构建并打包 Maya 采样组件](maya/MtoULiveLink/native/README.md)，
+再使用同一份源码中的 Unreal 插件。开发版与正式版可能显示相同的版本号，请勿混装。
 
 **Maya**
 
@@ -41,9 +43,6 @@ Level Sequence 就能跟到同一帧，按序列切换镜头。
 按提示重启 Maya。如果提示安装副本正在使用，先关闭所有正在使用它的 Maya，
 再打开 Maya，在启动 MtoU 前拖入新版的 `install.mel`。
 
-从仓库源码开发时，请先[构建并打包 Maya 采样组件](maya/MtoULiveLink/native/README.md)，
-再安装生成的压缩包。
-
 **Unreal**
 
 1. 将 `unreal/MtoULiveLink/`（或 Unreal 压缩包中的 `MtoULiveLink` 文件夹）复制到
@@ -56,7 +55,6 @@ Level Sequence 就能跟到同一帧，按序列切换镜头。
 
 Maya 与 Unreal 组件成对升级和回退，请使用同一发布版本或同一次开发构建的两端。
 未发布的协议 v12 开发版本之间切换时也要成对更换。请先结束当前会话。
-升级后可用 [Maya 时间轴控制序列](#sequence-联动)，在 **相机** 页按需更新镜头。
 
 - **升级。** 关闭 Unreal Editor，替换插件，重新编译项目并打开编辑器。
   把新版 Maya 组件的 `install.mel` 拖入 Maya，按提示完成安装后再连接。
@@ -325,9 +323,9 @@ Maya 相机、修改视图或分辨率门，也不会改变播放状态、播放
 4. 只想继续预览主角色时，在 Maya 的 **连接** 页或副对象 Actor 的细节面板点击
    **移除副对象**。这会停止序列跟随，主角色继续实时预览，无需重新连接。
 
-更换副对象、更换任一 Actor 的 Binding 实例、对已连接集合中的 Actor 重新配对
-或解除配对，或删除已配对的 Actor，都会停止连接，需要明确连接。同一对象上的
-输入变化会结束旧集合，并可自动协商新的实时会话，见[连接期间的修改](#连接期间的修改)。
+更换副对象会断开整个连接。对于当前连接中的主角色和副对象，更换 Binding 实例、
+重新配对、解除配对或删除 Actor 也会断开连接。请在 Maya 点击 **连接**。同一对象的输入变化可自动重连，
+见[连接期间的修改](#连接期间的修改)。
 关卡中的其他 Binding Actor 不跟随 Maya。使用 **以 Binding 为原点** 时，普通实时
 预览中的角色各自跟随对应 Actor。开始 Sequence 联动前和联动期间，请让两个 Actor
 保持相同的位置、旋转和缩放。缓存播放和模型工作流只支持单个角色，请先移除副对象。
@@ -354,7 +352,7 @@ Maya 相机、修改视图或分辨率门，也不会改变播放状态、播放
 | Maya 位于前台时 Unreal 会继续更新吗？ | 连接期间 Unreal 会保持后台编辑器与视口更新，可以保持 **Use Less CPU when in Background** 开启。断开后恢复原有后台行为，偏好和视口 Realtime 设置保持原值。编辑器最小化时不会绘制视口。 |
 | Maya 提示 MtoU_LiveLink 安装不完整 | 提示中写明了缺少的文件。重新完整解压 Maya 组件，把其中的 `install.mel` 拖入 Maya 视口，然后重启 Maya。 |
 | 安装后点击 MtoU 仍打开旧版本 | 安装时当前 Maya 已加载旧版本，重启 Maya 即可。 |
-| Maya 提示“连接失败 · 插件协议版本不匹配” | 打开 **诊断** > **完整诊断**，或在启用弹窗时直接查看提示，可见 Maya 和 UE 实际加载的版本。对端未提供的值，在完整诊断中显示“—”，弹窗中显示“未知（对端未提供）”。请从同一发行包重新安装两端组件，重启 Maya 和 UE 后再连接。若 Maya 只显示旧提示“Maya 与 UE 插件版本不匹配”，说明 Maya 端组件较旧：请在 UE 的 Output Log 中搜索 “another protocol version”，其中一条警告写明了两端的插件版本与协议版本。 |
+| Maya 提示“连接失败 · 插件协议版本不匹配” | 在 **诊断 > 完整诊断** 或弹窗中查看两端实际加载的版本。对端未提供的值显示为“—”或“未知（对端未提供）”。如果旧版 Maya 组件只提示“Maya 与 UE 插件版本不匹配”，请在 UE 的 Output Log 中搜索 `another protocol version`。用同一正式版或同一次开发构建的两个组件重新安装，重启两端再连接。 |
 | 升级后角色显示的位置变了 | 要对齐 Maya 场景，请用 **关卡坐标**。要沿用原点动画的旧摆法，请在主 Actor 改选 **以 Binding 为原点**。如果 Maya 使用米或其他非厘米显示单位，请复查为弥补旧版单位换算而调整过的 Actor 位置和缩放。 |
 | 骨架不匹配 | 先用 **复制完整诊断** 查看根因：首个未映射骨骼的完整路径与父级、受阻的 Maya 后代与未访问的 Unreal 骨骼数量，以及提示的导入改名候选；若详情指出同一必要骨骼由两根 Maya 骨骼竞争，请在 Maya 中重命名其中一根。再检查 Maya 选择的根骨骼、层级，以及 Unreal Driver 网格是否为最新版本。 |
 | 附加部件被拒绝 | **复制完整诊断** 会保留具体部件和原因。请检查是否共用同一个 **Skeleton** 资产、Maya 中提示的必要骨骼及父链是否完整，以及共有参考姿势是否一致。若无法读取蒙皮权重，保留 CPU 蒙皮数据后重新构建或导入网格。 |

@@ -1,8 +1,8 @@
 # Build the Maya sampler
 
-The Maya component is for 64-bit Windows and Maya 2024. The release archive
-contains the prebuilt sampler. Installers drag the extracted `install.mel`
-into Maya.
+The Maya component targets Maya 2024 on 64-bit Windows. The packaging step
+bundles the compiled sampler with the scripts. Extract the resulting Maya
+archive and drag `install.mel` into Maya.
 
 ## Developer build
 
@@ -16,8 +16,9 @@ root:
     python tools/package.py maya --maya-native-stage "<scratch>" --apply
 
 Add `--sdk "<Maya2024 SDK>"` if the SDK is separate from the Maya
-installation. From an extracted release use `source/tools/build_maya_sampler.py`
-in the first command. Keep the working stage outside the component. The build
+installation. To rebuild just the sampler from an extracted archive, run the
+first command from its root using `source/tools/build_maya_sampler.py`.
+Packaging requires the repository checkout. Keep the stage outside the component. The build
 checks the extension in Maya's Python and records its compiler, SDK, and
 source and binary SHA-256 digests. A release requires the sampler source
 and build script to match their exact bytes in the recorded Git commit.

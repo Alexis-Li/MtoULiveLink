@@ -48,10 +48,9 @@ directory named by a Maya GUI fixture.
 
 `MtoUOptIn.*` tests are excluded from the default run because they need a real
 Maya process, a rendering editor, a production fixture, saved production assets
-or a long measurement. (Before 2026-10-19 they used the `MtoULiveLink.` prefix, and
-`MtoUOptIn.Actor.*` kept it until 2026-10-28.) Run one with
-`Automation RunTests <name>` in the Unreal command shown in
-[AGENTS.md](../AGENTS.md).
+or a long measurement. Use `Automation RunTests <name>` with the fixture
+arguments and rendering mode specified below. Omit `-NullRHI` for tests
+that inspect rendered views.
 
 | Test | Use |
 | --- | --- |
@@ -553,8 +552,8 @@ replacement/failure (no extra connect attempts until explicit Connect).
   `maya.scripts` in the fixture to the extracted Maya package's `scripts`
   directory, which contains `mtou_livelink/_maya_pose*.pyd`.
 
-```text
-python tools/verify_editor_restart.py --editor <UnrealEditor-Cmd> --project <Project.uproject> --fixture <fixtures>/workflow-reconnect.json --evidence <scratch>/editor-restart --port <dedicated-test-port>
+```powershell
+python tools/verify_editor_restart.py --editor '<UnrealEditor-Cmd>' --project '<Project.uproject>' --fixture '<fixtures>/workflow-reconnect.json' --evidence '<scratch>/editor-restart' --port '<dedicated-test-port>'
 ```
 
 Keep production scenes and assets unsaved; record fixture hash, Maya preference
@@ -562,14 +561,14 @@ hash, automation report, pose comparisons and connection events under evidence.
 
 ### Maya preferences
 
-Give both GUI tests `maya.app_dir_template` (copied per run to
-`<evidence>/mayaapp`). Each run logs `pluginPrefs.mel` source, SHA-256,
-autoload count and loaded plug-ins sampled via `sample_plugins` (`ue-run.json`
-`maya_prefs` in `ProductionSequence`). Build templates once per machine outside
-the repository:
+Set `maya.app_dir_template` for all three GUI tests. Each run copies the
+template to `<evidence>/mayaapp`. For `ProductionSequence` and `GuiRegression`,
+check the preference source, SHA-256, autoload count and loaded plug-ins
+(`maya_prefs` in `ProductionSequence`'s `ue-run.json`). Create `<fixtures>`
+first. The generator requires a new output directory.
 
 ```powershell
-python maya/MtoULiveLink/tests/maya_prefs_template.py --maya <Maya2024>/bin/maya.exe --kind minimal --out <scratch>/maya-prefs-minimal
+python maya/MtoULiveLink/tests/maya_prefs_template.py --maya '<Maya2024>/bin/maya.exe' --kind minimal --out '<fixtures>/maya-prefs-minimal'
 ```
 
 - `minimal` (only `modelingToolkit`) is the comparable throughput baseline.
@@ -605,7 +604,7 @@ with a copy of `--app-dir-template` in the new `--evidence` directory.
 - **Panel visuals and scene settings**:
 
 ```powershell
-python maya/MtoULiveLink/tests/maya_gui_window_check.py --maya <Maya2024>/bin/maya.exe --maya-native-stage <scratch>/maya-native-stage --app-dir-template <fixtures>/maya-prefs-minimal --evidence <scratch>/maya-panel --step panel_visuals --step scene_settings
+python maya/MtoULiveLink/tests/maya_gui_window_check.py --maya '<Maya2024>/bin/maya.exe' --maya-native-stage '<scratch>/maya-native-stage' --app-dir-template '<fixtures>/maya-prefs-minimal' --evidence '<scratch>/maya-panel' --step panel_visuals --step scene_settings
 ```
 
 `panel_visuals` captures all five views at default size against a local peer
@@ -620,8 +619,9 @@ reopen, restart and path-matched rig replacement without modifying scene files.
 
 ## Acceptance fixtures
 
-Shared opt-in test inputs (JSON fixtures, Maya preference templates and their
-README) live in `<fixtures>`, not scratch. Build a fixture on demand when a
+Keep shared JSON inputs and [Maya preference templates](#maya-preferences) in
+`<fixtures>` as defined in [AGENTS.md](../AGENTS.md#documentation-and-delivery).
+See the [template index](acceptance-fixtures/README.md). Build a fixture on demand when a
 change needs host acceptance not covered by existing fixtures, and add or
 update its placeholder template (no machine paths or private assets) under
 `docs/acceptance-fixtures/` in the same change.

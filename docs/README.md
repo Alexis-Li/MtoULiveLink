@@ -13,12 +13,14 @@
 - [roadmap.md](roadmap.md) — Current branch scope, persistent constraints, known limits, and planned milestones.
 - [workflow.md](workflow.md) — Design, experiments, review, Issue/PR lifecycle, [local Topia builds](workflow.md#local-builds-for-topia), versioning, changelog, and release rules.
 - [testing.md](testing.md) — Opt-in host tests, GUI acceptance procedures, performance baselines, and iteration rules.
+- [Maya sampler](../maya/MtoULiveLink/native/README.md) — Build and package the native Maya 2024 component from source.
 - [acceptance-fixtures/README.md](acceptance-fixtures/README.md) — Placeholder templates for opt-in production acceptance fixtures.
 
 ## Protocol contract
 
 - [protocol/README.md](../protocol/README.md) — Authoritative Maya ↔ Unreal wire protocol specification and compatibility rules.
 - [protocol/conformance.json](../protocol/conformance.json) — Shared cross-host conformance corpus.
+- [Pose matrix reference](../protocol/pose_matrix_reference/README.md) — Maya reference samples and comparison tolerances.
 
 ## Architecture Decision Records (ADRs)
 

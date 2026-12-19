@@ -12,8 +12,10 @@ alongside your character without creating animation or preview assets. Update
 cameras in Maya directly from Unreal, or import a camera package and optional
 scene geometry offline.
 
-This guide covers [unreleased changes](CHANGELOG.md#unreleased). For a published
-release, follow the guide for its tag.
+This guide covers the [unreleased development build](CHANGELOG.md#unreleased).
+If you downloaded [v1.0.0](https://github.com/Alexis-Li/MtoULiveLink/releases/tag/v1.0.0),
+use the [v1.0.0 guide](https://github.com/Alexis-Li/MtoULiveLink/blob/v1.0.0/README.md).
+In that release, Unreal drives Maya's timeline.
 
 ## Compatibility
 
@@ -23,13 +25,14 @@ release, follow the guide for its tag.
 - Editor use only; Play In Editor (PIE) is not supported.
 
 Compatibility with modified or third-party Unreal Engine 5.7 builds is not guaranteed.
-Install the Maya and Unreal components from the same release.
 
 ## Installation
 
-Download both archives of one release from the repository's Releases page.
-Install the Maya archive `MtoULiveLink-<version>.zip` and the Unreal source
-plugin archive `MtoULiveLink-<version>-UE5.7.zip` separately.
+To [drive a Level Sequence from Maya](#drive-a-level-sequence-from-maya), install
+both components from the same development build. When working from source,
+[build and package the Maya sampler](maya/MtoULiveLink/native/README.md)
+and use the Unreal plugin from the same checkout. Development builds can
+display the same version number as a release, so avoid mixing components.
 
 **Maya**
 
@@ -52,9 +55,6 @@ different version, restart Maya when prompted. If the installer reports a copy
 in use, close all Maya sessions using it, then reopen Maya and drag in the
 new `install.mel` before opening MtoU.
 
-When working from source, install the Maya archive built with the
-[sampler build and packaging instructions](maya/MtoULiveLink/native/README.md).
-
 **Unreal**
 
 1. Copy `unreal/MtoULiveLink/` (or the `MtoULiveLink` folder of the Unreal
@@ -67,9 +67,7 @@ When working from source, install the Maya archive built with the
 
 Maya and Unreal components upgrade and roll back as a pair. Use both components
 from the same release or development build, including when moving between
-unreleased protocol v12 builds. End the current session first. After upgrading,
-[drive the sequence from Maya](#drive-a-level-sequence-from-maya) and use
-**相机** to update the cameras when needed.
+unreleased protocol v12 builds. End the current session first.
 
 - **Upgrade.** Close Unreal Editor, replace the plugin, rebuild the project and
   reopen the editor. Drag the new Maya component's `install.mel` into Maya and
@@ -432,10 +430,10 @@ Without a second object, every workflow stays as described above.
    **连接** page or in the second Actor's Details. The sequence stops following
    Maya and the main character continues in real-time preview without reconnecting.
 
-Setting a different second object, replacing either Actor's Binding instance,
-pairing or unpairing an Actor of the connected set, or deleting a paired Actor
-stops the connection; connect again. Input changes on the same objects end the
-old set and may automatically negotiate a new realtime session as described
+Changing the second object ends the entire connection. So does replacing the
+Binding instance, changing or clearing the pairing, or deleting either Actor
+in the connected set. Click **连接** in Maya to reconnect. Input changes on
+the same objects can reconnect automatically as described
 under [Changes while connected](#changes-while-connected). Other Binding Actors
 in the level do not follow Maya. With **以 Binding 为原点**, each preview
 follows its own Actor during regular real-time playback. Keep both Actors at the
@@ -467,7 +465,7 @@ second object first.
 | Does Unreal keep updating when Maya is in front? | During a connection, Unreal keeps background editor and viewport updates active. You can leave **Use Less CPU when in Background** enabled. Disconnecting restores your normal background behavior without changing that preference or viewport Realtime. A minimized editor does not draw its viewport. |
 | Maya reports an incomplete MtoU_LiveLink install | The message names the missing file. Extract the whole Maya component again, drag its `install.mel` into a Maya viewport, then restart Maya. |
 | The MtoU button still opens the earlier version after installation | The current Maya session had already loaded the earlier version; restart Maya. |
-| Maya reports 连接失败 · 插件协议版本不匹配 | Open **诊断** > **完整诊断** or read the popup, if enabled, for the loaded Maya and Unreal versions. A missing value appears as a dash in the report and as 未知（对端未提供） in the popup. Install both components again from one release, restart Maya and Unreal, then connect. If Maya only shows the earlier text "Maya 与 UE 插件版本不匹配", its Maya component is older: search Unreal's Output Log for "another protocol version", where one warning names both sides' plugin and protocol versions. |
+| Maya reports 连接失败 · 插件协议版本不匹配 | Check **诊断 > 完整诊断** or the popup for the versions loaded on both hosts. Missing values appear as a dash or 未知（对端未提供）. If an older Maya component only says “Maya 与 UE 插件版本不匹配”, search Unreal's Output Log for `another protocol version`. Reinstall both components from the same release or development build, restart both hosts and reconnect. |
 | A character appears at a different spot after upgrading | Use **关卡坐标** to match the Maya scene, or switch to **以 Binding 为原点** on the primary Actor to preserve origin-based placement. For a Maya scene whose display units are metres or another non-centimetre unit, review any Actor offsets or scale added to compensate for the old unit conversion. |
 | Skeleton mismatch | Use **复制完整诊断** to check the reported root cause: the first unmapped Maya path and parent, the blocked Maya and unreached Unreal counts, and any suggested import rename. When the details report that one required bone is claimed by two Maya bones, rename one of them in Maya. Then check the selected Maya root, the hierarchy, and whether the Unreal Driver mesh is up to date. |
 | An Additional Part is rejected | **复制完整诊断** captures the part and the reason. Check the shared **Skeleton** asset, the reported required bones and their parent chains in Maya, and the shared reference poses. If skin weights cannot be read, rebuild or reimport the mesh with CPU skin data available. |
