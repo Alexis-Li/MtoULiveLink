@@ -72,22 +72,12 @@ void TestDecodedPose(FAutomationTestBase& Test, const FString& Id, const FMtoUPo
         Test.TestEqual(Id + TEXT(" upload"), Packet.UploadId, int32(Metadata->GetNumberField(TEXT("upload_id"))));
         Test.TestEqual(Id + TEXT(" index"), Packet.CacheIndex, uint32(Metadata->GetNumberField(TEXT("index"))));
     }
-    else if (Packet.Kind == EMtoUPoseKind::Linkage)
+    else
     {
-        const TSharedPtr<FJsonObject>& Metadata = Expected.GetObjectField(TEXT("metadata"));
-        const TSharedPtr<FJsonObject>& Time = Metadata->GetObjectField(TEXT("time"));
-        const FMtoULinkagePoseMetadata& Linkage = Packet.Linkage;
-        Test.TestEqual(Id + TEXT(" mode"), Linkage.ModeRevision, int32(Metadata->GetNumberField(TEXT("mode_revision"))));
-        Test.TestEqual(Id + TEXT(" eval"), Linkage.EvalId, Metadata->GetStringField(TEXT("eval_id")));
-        Test.TestEqual(Id + TEXT(" transport serial"), Linkage.TransportSerial,
-            int32(Metadata->GetNumberField(TEXT("transport_serial"))));
-        Test.TestEqual(Id + TEXT(" sample serial"), Linkage.SampleSerial,
-            int32(Metadata->GetNumberField(TEXT("sample_serial"))));
-        Test.TestTrue(Id + TEXT(" display frame is exact"),
-            Linkage.UeDisplayFrame == Time->GetNumberField(TEXT("ue_display_frame")));
-        Test.TestTrue(Id + TEXT(" camera retained"), Linkage.Camera.IsValid());
-        Test.TestTrue(Id + TEXT(" time retained"), Linkage.Time.IsValid()
-            && Linkage.Time->GetNumberField(TEXT("maya_frame")) == Packet.MayaFrame);
+        const TSharedPtr<FJsonObject>* Metadata = nullptr;
+        const int32 ModeRevision = Expected.TryGetObjectField(TEXT("metadata"), Metadata)
+            ? int32((*Metadata)->GetNumberField(TEXT("mode_revision"))) : 0;
+        Test.TestEqual(Id + TEXT(" mode revision"), Packet.ModeRevision, ModeRevision);
     }
 }
 
@@ -162,17 +152,8 @@ bool FMtoUPoseWireCorpusTest::RunTest(const FString& Parameters)
         }
         Intake.Objects = Identities;
 
-        FString EvalId;
-        const TSharedPtr<FJsonObject>* Linkage = nullptr;
-        if (State->TryGetObjectField(TEXT("linkage"), Linkage))
-        {
-            Intake.bLinkageNegotiated = true;
-            Intake.bLinkageActive = (*Linkage)->GetBoolField(TEXT("active"));
-            Intake.bModeTransitioning = (*Linkage)->GetBoolField(TEXT("transitioning"));
-            Intake.ModeRevision = int32((*Linkage)->GetNumberField(TEXT("mode_revision")));
-            EvalId = (*Linkage)->GetStringField(TEXT("eval_id"));
-            Intake.IssuedEvalId = &EvalId;
-        }
+        Intake.bSequenceNegotiated = true;
+        State->TryGetNumberField(TEXT("mode_revision"), Intake.ModeRevision);
         FMtoUPoseCacheIntake Cache;
         const TSharedPtr<FJsonObject>* CacheState = nullptr;
         if (State->TryGetObjectField(TEXT("cache"), CacheState))
@@ -283,22 +264,11 @@ bool FMtoUPoseWireCorpusTest::RunTest(const FString& Parameters)
         FString ExpectedCode;
         Expected->TryGetStringField(TEXT("error_code"), ExpectedCode);
         TestEqual(Id + TEXT(" code"), FString(Rejection.Code ? Rejection.Code : TEXT("")), ExpectedCode);
-        FString ExpectedKind;
-        if (Expected->TryGetStringField(TEXT("kind"), ExpectedKind))
-        {
-            TestEqual(Id + TEXT(" error kind"), Rejection.bScheduling, ExpectedKind == TEXT("scheduling"));
-        }
         double ReplyCount = 0;
         if (Expected->TryGetNumberField(TEXT("replies"), ReplyCount))
         {
             TestEqual(Id + TEXT(" reply count"), Rejection.Code ? 1 : 0, int32(ReplyCount));
         }
-        FString ExpectedEval;
-        Expected->TryGetStringField(TEXT("eval_id"), ExpectedEval);
-        TestEqual(Id + TEXT(" reply eval id"), Rejection.EvalId, ExpectedEval);
-        double ExpectedSample = INDEX_NONE;
-        Expected->TryGetNumberField(TEXT("sample_serial"), ExpectedSample);
-        TestEqual(Id + TEXT(" reply sample id"), Rejection.SampleSerial, int32(ExpectedSample));
         double ExpectedUploadId = 0.0;
         Expected->TryGetNumberField(TEXT("upload_id"), ExpectedUploadId);
         TestEqual(Id + TEXT(" reply upload id"), Rejection.UploadId, int32(ExpectedUploadId));
@@ -323,101 +293,34 @@ bool FMtoUPoseWireCorpusTest::RunTest(const FString& Parameters)
     return !HasAnyErrors();
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoULinkagePoseIdentityTest, "MtoULiveLink.Protocol.LinkagePoseIdentity",
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUSequenceIntTest, "MtoULiveLink.Protocol.SequenceIntegerFields",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
-bool FMtoULinkagePoseIdentityTest::RunTest(const FString& Parameters)
+bool FMtoUSequenceIntTest::RunTest(const FString& Parameters)
 {
-    const auto InspectWire = [this](const TCHAR* Mode, const TCHAR* Transport, const TCHAR* Sample,
-        FMtoUPosePacket& Packet)
+    const auto Accepts = [](const TCHAR* Session, const TCHAR* Selection, const TCHAR* Mode)
     {
-        // Keep the raw JSON spelling and send it through the actual binary framing and metadata reader.
-        const FString Metadata = FString::Printf(TEXT(R"JSON({"mode_revision":%s,"transport_serial":%s,"sample_serial":%s,"eval_id":"evalA","camera":{"fov":45.5},"time":{"maya_frame":1.0,"ue_display_frame":2e0}})JSON"),
-            Mode, Transport, Sample);
-        const FTCHARToUTF8 Json(*Metadata);
-        const uint8 Header[] = {
-            'M', '2', 'U', 'P', 1, 3, 1, 0,
-            1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, uint8(Json.Length()), 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0xF0, 0x3F, 0, 0, 0, 0, 0, 0, 0x3E, 0x40,
-        };
-        const uint8 RowHeader[] = {0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0};
-        uint8 Matrix[128] = {};
-        for (int32 Axis = 0; Axis < 4; ++Axis)
-        {
-            Matrix[Axis * 40 + 6] = 0xF0;
-            Matrix[Axis * 40 + 7] = 0x3F;
-        }
-        const int32 Size = sizeof(Header) + Json.Length() + sizeof(RowHeader) + sizeof(Matrix);
-        const uint8 Prefix[] = {0, 0, 0, 0, 0, 0, uint8(Size >> 8), uint8(Size)};
-        FMtoUFrameDecoder Decoder;
-        Decoder.Append(Prefix, sizeof(Prefix));
-        Decoder.Append(Header, sizeof(Header));
-        Decoder.Append(reinterpret_cast<const uint8*>(Json.Get()), Json.Length());
-        Decoder.Append(RowHeader, sizeof(RowHeader));
-        Decoder.Append(Matrix, sizeof(Matrix));
+        const FString Json = FString::Printf(TEXT(R"JSON({"type":"sequence_control","session_id":%s,"selection_revision":%s,"mode_revision":%s,"enabled":true,"scene_fps":2.4e1})JSON"),
+            Session, Selection, Mode);
+        const FTCHARToUTF8 Bytes(*Json);
         TArray<uint8> Payload;
+        Payload.Append(reinterpret_cast<const uint8*>(Bytes.Get()), Bytes.Length());
+        FMtoUSequenceMessage Message;
         FString Error;
-        return TestTrue(TEXT("Extract complete binary linkage payload"),
-            Decoder.Pop(Payload, Error) == EMtoUDecodeResult::Message)
-            && MtoUPoseWire::Inspect(Payload, Packet, Error);
+        return FMtoUProtocol::ParseSequenceMessage(Payload, TEXT("sequence_control"), Message, Error)
+            && Message.SceneFps == 24.0;
     };
-
-    const TCHAR* Fields[] = {TEXT("mode_revision"), TEXT("transport_serial"), TEXT("sample_serial")};
-    const struct
+    for (const TCHAR* Token : {TEXT("1.0"), TEXT("1e0"), TEXT("1E+0"), TEXT("-1"),
+        TEXT("2147483648"), TEXT("true"), TEXT("\"1\"")})
     {
-        const TCHAR* Token;
-        bool bModeAccepted;
-        bool bSerialAccepted;
-    } Cases[] = {
-        {TEXT("1"), true, true},
-        {TEXT("0"), false, true},
-        {TEXT("-0"), false, true},
-        {TEXT("2147483647"), true, true},
-        {TEXT("1.0"), false, false},
-        {TEXT("1e0"), false, false},
-        {TEXT("1E+0"), false, false},
-        {TEXT("-1"), false, false},
-        {TEXT("2147483648"), false, false},
-        {TEXT("true"), false, false},
-        {TEXT("\"1\""), false, false},
-    };
-    for (int32 Field = 0; Field < UE_ARRAY_COUNT(Fields); ++Field)
-    {
-        for (const auto& Case : Cases)
-        {
-            const TCHAR* Values[] = {TEXT("1"), TEXT("1"), TEXT("1")};
-            Values[Field] = Case.Token;
-            FMtoUPosePacket Packet;
-            TestEqual(FString::Printf(TEXT("%s accepts raw token %s"), Fields[Field], Case.Token),
-                InspectWire(Values[0], Values[1], Values[2], Packet),
-                Field == 0 ? Case.bModeAccepted : Case.bSerialAccepted);
-        }
+        TestFalse(FString::Printf(TEXT("reject session %s"), Token), Accepts(Token, TEXT("1"), TEXT("1")));
+        TestFalse(FString::Printf(TEXT("reject selection %s"), Token), Accepts(TEXT("1"), Token, TEXT("1")));
+        TestFalse(FString::Printf(TEXT("reject mode %s"), Token), Accepts(TEXT("1"), TEXT("1"), Token));
     }
-
-    FMtoUPosePacket Packet;
-    if (TestTrue(TEXT("Inspect the packet whose evaluation differs only by case"),
-        InspectWire(TEXT("1"), TEXT("1"), TEXT("7"), Packet)))
-    {
-        const FMtoUPoseRowIdentity Rows[] = {{0, 1, 1, 0}};
-        const FString EvalId = TEXT("EvalA");
-        FMtoUPoseIntake Intake;
-        Intake.SessionId = Intake.SetRevision = Intake.SpaceRevision = Intake.ModeRevision = 1;
-        Intake.Objects = Rows;
-        Intake.bLinkageNegotiated = Intake.bLinkageActive = true;
-        Intake.IssuedEvalId = &EvalId;
-        FMtoUPoseRejection Rejection;
-        TestFalse(TEXT("A case-only difference refuses the group"),
-            MtoUPoseWire::ValidateIdentity(Packet, Intake, Rejection));
-        TestEqual(TEXT("Reply is EVAL_STALE"), FString(Rejection.Code ? Rejection.Code : TEXT("")), TEXT("EVAL_STALE"));
-        TestTrue(TEXT("Refusal is scheduling and keeps the session open"), Rejection.bScheduling && !Rejection.bClose);
-        TestTrue(TEXT("Reply preserves the exact received identity"),
-            Rejection.EvalId.Equals(TEXT("evalA"), ESearchCase::CaseSensitive) && Rejection.SampleSerial == 7);
-
-        const FString MatchingEvalId = TEXT("evalA");
-        Intake.IssuedEvalId = &MatchingEvalId;
-        TestTrue(TEXT("The identical evaluation id is accepted"),
-            MtoUPoseWire::ValidateIdentity(Packet, Intake, Rejection));
-    }
+    TestTrue(TEXT("positive int32 identities, zero initial revision, exponent FPS"),
+        Accepts(TEXT("2147483647"), TEXT("1"), TEXT("0")));
+    TestFalse(TEXT("a session is never zero"), Accepts(TEXT("0"), TEXT("1"), TEXT("1")));
+    TestFalse(TEXT("a selection is never zero"), Accepts(TEXT("1"), TEXT("0"), TEXT("1")));
     return !HasAnyErrors();
 }
 

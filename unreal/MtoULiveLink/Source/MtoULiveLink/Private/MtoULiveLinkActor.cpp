@@ -60,7 +60,7 @@ bool AMtoULiveLinkActor::ShouldTickIfViewportsOnly() const
 
 FMtoUCachePlaybackView AMtoULiveLinkActor::GetCachePlaybackView() const
 {
-    if (const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveLinkageSource().Pin())
+    if (const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveSource().Pin())
     {
         return Source->GetActorCachePlaybackView(*this);
     }
@@ -69,37 +69,37 @@ FMtoUCachePlaybackView AMtoULiveLinkActor::GetCachePlaybackView() const
 
 bool AMtoULiveLinkActor::StartCachedPlayback()
 {
-    const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveLinkageSource().Pin();
+    const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveSource().Pin();
     return Source.IsValid() && Source->StartActorCachedPlayback(*this);
 }
 
 bool AMtoULiveLinkActor::StopCachedPlayback()
 {
-    const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveLinkageSource().Pin();
+    const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveSource().Pin();
     return Source.IsValid() && Source->StopActorCachedPlayback(*this);
 }
 
 bool AMtoULiveLinkActor::PauseCachedPlayback()
 {
-    const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveLinkageSource().Pin();
+    const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveSource().Pin();
     return Source.IsValid() && Source->PauseActorCachedPlayback(*this);
 }
 
 bool AMtoULiveLinkActor::ResumeCachedPlayback()
 {
-    const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveLinkageSource().Pin();
+    const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveSource().Pin();
     return Source.IsValid() && Source->ResumeActorCachedPlayback(*this);
 }
 
 bool AMtoULiveLinkActor::SeekCachedPlayback(int32 SourceFrame)
 {
-    const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveLinkageSource().Pin();
+    const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveSource().Pin();
     return Source.IsValid() && Source->SeekActorCachedPlayback(*this, SourceFrame);
 }
 
 bool AMtoULiveLinkActor::SetCachedLoopEnabled(bool bEnabled)
 {
-    const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveLinkageSource().Pin();
+    const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveSource().Pin();
     return Source.IsValid() && Source->SetActorCachedLoop(*this, bEnabled);
 }
 
@@ -216,7 +216,7 @@ void AMtoULiveLinkActor::SetDisplayCharacterSpace(EMtoUCharacterSpace Mode)
 
 EMtoUCharacterSpace AMtoULiveLinkActor::GetDisplayedCharacterSpace() const
 {
-    if (const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveLinkageSource().Pin())
+    if (const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveSource().Pin())
     {
         return Source->GetDisplayedCharacterSpace(*this);
     }
@@ -225,7 +225,7 @@ EMtoUCharacterSpace AMtoULiveLinkActor::GetDisplayedCharacterSpace() const
 
 void AMtoULiveLinkActor::NotifyCharacterSpaceChanged()
 {
-    if (const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveLinkageSource().Pin())
+    if (const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveSource().Pin())
     {
         Source->NotifyCharacterSpaceChanged(*this);
     }

@@ -56,18 +56,6 @@ uint64 RowDataBytes(const FMtoUPoseRowIdentity& Row)
     return MatrixBytes * Row.BoneCount + CurveBytes * Row.CurveCount;
 }
 
-FMtoUPoseRejection LinkageRejection(const FMtoUPosePacket& Packet,
-    const TCHAR* Code, FString Detail, bool bScheduling = false)
-{
-    FMtoUPoseRejection Rejection;
-    Rejection.Code = Code;
-    Rejection.Detail = MoveTemp(Detail);
-    Rejection.bScheduling = bScheduling;
-    Rejection.EvalId = Packet.Linkage.EvalId;
-    Rejection.SampleSerial = Packet.Linkage.SampleSerial;
-    return Rejection;
-}
-
 FMtoUPoseRejection CacheRejection(const FMtoUPosePacket& Packet,
     const TCHAR* Code, FString Detail, bool bDiscard = true)
 {
@@ -112,8 +100,7 @@ bool MtoUPoseWire::Inspect(TConstArrayView<uint8> Payload, FMtoUPosePacket& OutP
     const uint16 ObjectCount = Bytes[6] | (static_cast<uint16>(Bytes[7]) << 8);
     Packet.Kind = static_cast<EMtoUPoseKind>(Bytes[5]);
     if (Bytes[4] != 1
-        || (Packet.Kind != EMtoUPoseKind::Realtime && Packet.Kind != EMtoUPoseKind::Cache
-            && Packet.Kind != EMtoUPoseKind::Linkage)
+        || (Packet.Kind != EMtoUPoseKind::Realtime && Packet.Kind != EMtoUPoseKind::Cache)
         || ObjectCount == 0 || ObjectCount > FMtoUProtocol::MaxSetObjects)
     {
         OutError = TEXT("Invalid binary pose layout, kind or object count.");
@@ -138,9 +125,8 @@ bool MtoUPoseWire::Inspect(TConstArrayView<uint8> Payload, FMtoUPosePacket& OutP
     const uint64 MetadataBytes = ReadU32(Bytes + 20);
     const uint64 PayloadBytes = Packet.PayloadBytes;
     if (MetadataBytes > PayloadBytes - HeaderBytes
-        || (Packet.Kind == EMtoUPoseKind::Realtime && MetadataBytes != 0)
-        || (Packet.Kind == EMtoUPoseKind::Cache && MetadataBytes != 8)
-        || (Packet.Kind == EMtoUPoseKind::Linkage && MetadataBytes == 0))
+        || (Packet.Kind == EMtoUPoseKind::Realtime && MetadataBytes != 0 && MetadataBytes != 4)
+        || (Packet.Kind == EMtoUPoseKind::Cache && MetadataBytes != 8))
     {
         OutError = TEXT("Invalid binary pose metadata length.");
         return false;
@@ -185,11 +171,9 @@ bool MtoUPoseWire::Inspect(TConstArrayView<uint8> Payload, FMtoUPosePacket& OutP
         }
         Packet.CacheIndex = ReadU32(Metadata + 4);
     }
-    else if (Packet.Kind == EMtoUPoseKind::Linkage
-        && !ParseMtoULinkagePoseMetadata(
-            MakeArrayView(Metadata, static_cast<int32>(MetadataBytes)),
-            Packet.MayaFrame, Packet.Linkage, OutError))
+    else if (MetadataBytes == 4 && !ReadPositiveIdentity(Metadata, Packet.ModeRevision))
     {
+        OutError = TEXT("Realtime pose mode revision must be a positive int32.");
         return false;
     }
 
@@ -201,44 +185,26 @@ bool MtoUPoseWire::ValidateIdentity(
     const FMtoUPosePacket& Packet, const FMtoUPoseIntake& Intake, FMtoUPoseRejection& OutRejection)
 {
     OutRejection = {};
-    const bool bLinkage = Packet.Kind == EMtoUPoseKind::Linkage;
     const bool bCache = Packet.Kind == EMtoUPoseKind::Cache;
     const FMtoUPoseCacheIntake* Cache = Intake.Cache;
-    if ((bLinkage && !Intake.bLinkageNegotiated) || (bCache && !Intake.bCacheNegotiated))
+    if ((Packet.ModeRevision > 0 && !Intake.bSequenceNegotiated) || (bCache && !Intake.bCacheNegotiated))
     {
         OutRejection.Code = TEXT("CAPABILITY_NOT_NEGOTIATED");
-        OutRejection.Detail = bLinkage ? TEXT("linkage") : TEXT("cache");
+        OutRejection.Detail = bCache ? TEXT("cache") : TEXT("sequence_follow");
         return false;
     }
     if (Packet.SessionId != Intake.SessionId)
     {
         const FString Detail = FString::Printf(
             TEXT("Pose session %d does not match the current session %d."), Packet.SessionId, Intake.SessionId);
-        OutRejection = bLinkage ? LinkageRejection(Packet, TEXT("INVALID_MESSAGE"), Detail)
-            : StructuralRejection(Detail);
+        OutRejection = StructuralRejection(Detail);
         return false;
     }
-    if (bLinkage)
+    // A sample already in transit at a change of clock must not replace
+    // a current sample. It is neither a protocol error nor a cache failure.
+    if (!bCache && Packet.ModeRevision != Intake.ModeRevision)
     {
-        if (Intake.bModeTransitioning)
-        {
-            OutRejection = LinkageRejection(Packet, TEXT("MODE_CONFLICT"),
-                TEXT("A pose arrived during a time-control transition."), true);
-            return false;
-        }
-        if (!Intake.bLinkageActive)
-        {
-            OutRejection = LinkageRejection(Packet, TEXT("LINKAGE_NOT_ACTIVE"),
-                TEXT("A linkage pose arrived while another host owns time."), true);
-            return false;
-        }
-        if (Packet.Linkage.ModeRevision != Intake.ModeRevision)
-        {
-            OutRejection = LinkageRejection(Packet, TEXT("MODE_CONFLICT"), FString::Printf(
-                TEXT("Pose mode revision %d, current revision %d."),
-                Packet.Linkage.ModeRevision, Intake.ModeRevision), Packet.Linkage.ModeRevision < Intake.ModeRevision);
-            return false;
-        }
+        return false;
     }
     if (bCache && Packet.UploadId == Intake.RejectedCacheUploadId)
     {
@@ -255,11 +221,7 @@ bool MtoUPoseWire::ValidateIdentity(
         const bool bOlder = Packet.SetRevision < Intake.SetRevision;
         const FString Detail = FString::Printf(
             TEXT("Pose set revision %d, current set revision %d."), Packet.SetRevision, Intake.SetRevision);
-        if (bLinkage)
-        {
-            OutRejection = LinkageRejection(Packet, TEXT("SET_REVISION_STALE"), Detail, bOlder);
-        }
-        else if (bCache)
+        if (bCache)
         {
             OutRejection = CacheRejection(Packet, TEXT("CACHE_REVISION_MISMATCH"), Detail);
         }
@@ -294,11 +256,7 @@ bool MtoUPoseWire::ValidateIdentity(
     }
     if (!RowMismatch.IsEmpty())
     {
-        if (bLinkage)
-        {
-            OutRejection = LinkageRejection(Packet, TEXT("INVALID_MESSAGE"), MoveTemp(RowMismatch));
-        }
-        else if (bCache)
+        if (bCache)
         {
             OutRejection = CacheRejection(Packet, TEXT("CACHE_FRAME_CONTENTS_INVALID"), MoveTemp(RowMismatch));
         }
@@ -313,16 +271,8 @@ bool MtoUPoseWire::ValidateIdentity(
     {
         const FString Detail = FString::Printf(
             TEXT("Pose space revision %d, current space revision %d."), Packet.SpaceRevision, Intake.SpaceRevision);
-        OutRejection = bLinkage ? LinkageRejection(Packet, TEXT("SPACE_REVISION_STALE"), Detail)
-            : bCache ? CacheRejection(Packet, TEXT("CACHE_REVISION_MISMATCH"), Detail)
+        OutRejection = bCache ? CacheRejection(Packet, TEXT("CACHE_REVISION_MISMATCH"), Detail)
             : StructuralRejection(Detail);
-        return false;
-    }
-    if (bLinkage && (!Intake.IssuedEvalId
-        || !Intake.IssuedEvalId->Equals(Packet.Linkage.EvalId, ESearchCase::CaseSensitive)))
-    {
-        OutRejection = LinkageRejection(Packet, TEXT("EVAL_STALE"),
-            TEXT("A linkage pose answers a cancelled or superseded target."), true);
         return false;
     }
     if (bCache)
@@ -362,10 +312,6 @@ FMtoUPoseRejection RejectPoseValue(
         return CacheRejection(Packet, TEXT("CACHE_FRAME_CONTENTS_INVALID"), MoveTemp(Detail));
     }
     const TCHAR* Code = bSingular ? TEXT("BIND_POSE_INVALID") : TEXT("INVALID_MESSAGE");
-    if (Packet.Kind == EMtoUPoseKind::Linkage)
-    {
-        return LinkageRejection(Packet, Code, MoveTemp(Detail));
-    }
     FMtoUPoseRejection Rejection;
     Rejection.Code = Code;
     Rejection.Detail = MoveTemp(Detail);

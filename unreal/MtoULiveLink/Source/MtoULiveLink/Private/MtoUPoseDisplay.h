@@ -89,11 +89,9 @@ public:
         TConstArrayView<FMtoUDisplayObject> Objects);
     // Fence all outstanding groups. Release removed objects and keep the last whole pose on survivors.
     bool SetEpoch(uint64 Epoch, TConstArrayView<FMtoUDisplayObject> Objects);
-    // Return the components to their native writers while keeping this session's negotiated displays.
-    void ReturnWriters();
     void End();
 
-    // Session work that needs to apply cache or linkage poses runs here, before the realtime attempt.
+    // Session work that needs to advance cache playback runs here, before the realtime attempt.
     void SetWorldTick(TFunction<void()> InTick);
     EMtoUPoseApplyResult TryApply(const FMtoUDisplayGroup& Group, FMtoUPrepareDisplayPoseRef Prepare,
         FString& OutReason);
