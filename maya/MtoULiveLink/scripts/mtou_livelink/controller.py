@@ -226,7 +226,8 @@ class Controller:
                         (text("sequence_cache_busy") if cached_owner else
                          text("sequence_wait") if sequence.pending else
                          text("sequence_already_active") if active else ""))
-        update_reason = connection_reason or self._camera_update_block_reason()
+        update_reason = connection_reason or (text("camera_waiting") if sequence.camera_request
+                                              else self._camera_update_block()[1])
         busy = self._session is not None or self._restart is not None
         realtime = self._mode != CACHED_MODE
         view = self._cached_view
@@ -464,27 +465,31 @@ class Controller:
             self._show_camera_result = False
             self._publish()
 
-    def _camera_update_busy(self):
-        return maya_is_playing() or bool(self._cached_view and self._cached_view.can_cancel)
-
-    def _camera_update_block_reason(self):
-        if self._sequence.camera_request is not None:
-            return text("camera_waiting")
-        if self._camera_update_busy():
-            return DIAGNOSTICS["CAMERA_UPDATE_BUSY"][0]
-        source = self._camera_import.get("sequence_path")
-        if source and source != self._sequence.scene["sequence_path"]:
-            return text("sequence_other_source")
+    def _camera_update_busy_code(self):
+        if self._cached_owns_session():
+            return "CACHE_NOT_CLEARED"
+        if maya_is_playing() or (self._cached_view and self._cached_view.can_cancel):
+            return "CAMERA_UPDATE_BUSY"
         return ""
 
-    def _camera_identity(self):
-        from .camera_import import imported_camera_identity
+    def _camera_update_block(self):
+        busy = self._camera_update_busy_code()
+        if busy == "CACHE_NOT_CLEARED":
+            return busy, DIAGNOSTICS[busy][1]
+        if busy:
+            return busy, DIAGNOSTICS[busy][0]
+        source = self._camera_import.get("sequence_path")
+        if source and source != self._sequence.scene["sequence_path"]:
+            return "SHOT_IMPORT_SCENE_CONFLICT", text("sequence_other_source")
+        return "", ""
 
-        self._refresh_camera_import()
+    def _camera_identity(self):
+        from .camera_import import camera_update_settings, imported_camera_identity
+
         camera = self._camera_import
         return (imported_camera_identity(), camera.get("sequence_path"),
                 camera.get("shots_digest"), camera.get("last_imported_at"),
-                camera.get("output_resolution"))
+                camera.get("output_resolution"), camera_update_settings())
 
     def update_camera(self):
         """Request the current sequence's cameras only on the animator's explicit action."""
@@ -492,14 +497,15 @@ class Controller:
                 or not self._sequence.scene["sequence_path"] or self._sequence.camera_request):
             return
         self._show_camera_result = True
-        identity = self._camera_identity()
-        reason = self._camera_update_block_reason()
-        if reason:
-            code = "CAMERA_UPDATE_BUSY" if self._camera_update_busy() else "SHOT_IMPORT_SCENE_CONFLICT"
+        self._refresh_camera_import()
+        code, reason = self._camera_update_block()
+        if code:
             self._show_error(make_diagnostic(code, details=reason), operation="camera_import")
             return
         try:
-            self._sequence.request_camera(self._session, identity)
+            self._sequence.request_camera(self._session, self._camera_identity())
+        except ShotPackageError as error:
+            self._show_error(make_diagnostic(error.code, details=error.detail), operation="camera_import")
         except StreamingSessionError as error:
             self._show_error(make_diagnostic(error.code, error.message, details=error.details),
                              operation="camera_import")
@@ -526,9 +532,16 @@ class Controller:
             self._diagnostics.record(make_diagnostic(error.code, details=error.detail), "camera_import")
             return
         # Validation can take time. Re-read the actual scene immediately before editing.
-        identity = self._camera_identity()
-        if self._camera_update_busy():
-            self._diagnostics.record(make_diagnostic("CAMERA_UPDATE_BUSY"), "camera_import")
+        busy = self._camera_update_busy_code()
+        if busy:
+            self._diagnostics.record(make_diagnostic(busy), "camera_import")
+            return
+        self._refresh_camera_import()
+        try:
+            identity = self._camera_identity()
+        except ShotPackageError as error:
+            self._diagnostics.record(make_diagnostic("CAMERA_UPDATE_EXPIRED", details=error.detail),
+                                     "camera_import")
             return
         if (self._session is not session or not self._session_ready()
                 or not request.matches(reply, identity)

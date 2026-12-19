@@ -324,7 +324,9 @@ Use a file to include scene geometry or work offline.
 
 1. Open the Level Sequence in Unreal. On Maya's **相机** page, check the level
    (**关卡**), loaded sublevels (**子关卡**) and sequence (**序列**). Pause Maya
-   playback and wait for any cache capture to finish.
+   playback. If using Cached Playback, select **实时** on the **预览** page and
+   wait for Unreal to clear the cache. You can update cameras while a sequence
+   follows Maya.
 2. Click **更新相机** to get the current sequence's cameras. The first import
    creates them at the default resolution shown in Unreal's export window.
    Subsequent updates from the same sequence reuse the imported resolution,
@@ -333,6 +335,9 @@ Use a file to include scene geometry or work offline.
 3. When shots or cuts in the same sequence change, Maya displays
    **UE 相机有更新**. Click **更新相机** when you want to apply the changes.
    Undoing the edits in Unreal to match the last import clears the notice.
+   If you change Maya's frame rate, render resolution or pixel aspect ratio
+   while waiting, the update is canceled and your settings are preserved.
+   Click **更新相机** again when you want to use the camera package settings.
 
 ### Import from a file
 

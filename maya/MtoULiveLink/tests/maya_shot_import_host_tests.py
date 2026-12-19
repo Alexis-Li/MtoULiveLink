@@ -855,7 +855,7 @@ class ShotImportHostTests:
         self.assertFalse(cmds.undoInfo(q=True, state=True))
         self.assertTrue(cmds.undoInfo(q=True, redoQueueEmpty=True))
 
-    def test_connected_update_creates_then_reuses_shots_and_reports_undo_redo(self):
+    def _connected_camera_case(self):
         _new_scene()
         root = cmds.joint(name="root")
         self._skinned_outfit(root, "body")
@@ -871,12 +871,66 @@ class ShotImportHostTests:
                      "level": "Map", "sublevels": [], "sequence_name": source["sequence_name"],
                      "sequence_path": source["sequence_path"], "target": "Character", "shots_digest": ""}
         panel._receive_sequence(session, selection)
-        self.assertTrue(panel.actions()["update_camera"][0])
-        panel.update_camera()
-        self.assertTrue(panel.snapshot()["sequence"]["camera_pending"])
         response = {"type": "camera_package", "session_id": 71, "selection_revision": 1,
                     "request_id": 1, "sequence_path": source["sequence_path"],
                     "manifest": json.dumps(original), "code": "", "message": ""}
+        return panel, session, selection, response
+
+    def test_connected_update_keeps_user_settings_changed_while_waiting(self):
+        panel, session, selection, response = self._connected_camera_case()
+        panel.update_camera()
+        panel._receive_sequence(session, response)
+        previous = camera_import.imported_camera_identity()
+        self.assertIn(_uuid(_MASTER), previous)
+        edited = json.loads(response["manifest"])
+        edited["frames"][1]["camera"]["focal_length_mm"] = 70.0
+        body = _write(self._shot_directory(), edited).read_text(encoding="utf-8")
+        panel._receive_sequence(session, dict(selection, shots_digest=edited["source"]["shots_digest"]))
+
+        def increase(attr, amount):
+            plug = "defaultResolution." + attr
+            cmds.setAttr(plug, cmds.getAttr(plug) + amount)
+
+        changes = (
+            ("fps", lambda: cmds.currentUnit(time="ntsc", updateAnimation=False)),
+            ("width", lambda: increase("width", 8)),
+            ("height", lambda: increase("height", 8)),
+            ("pixelAspect", lambda: increase("pixelAspect", 0.125)),
+            ("lock", lambda: cmds.setAttr("defaultResolution.width", lock=True)),
+        )
+        for index, (field, edit) in enumerate(changes, 2):
+            with self.subTest(field=field):
+                panel.update_camera()
+                self.assertTrue(panel.snapshot()["sequence"]["camera_pending"])
+                edit()
+                before = _snapshot()
+                undo = cmds.undoInfo(query=True, undoName=True)
+                panel._receive_sequence(session, dict(response, request_id=index, manifest=body))
+                self.assertEqual("CAMERA_UPDATE_EXPIRED", panel.snapshot()["diagnostic"]["code"])
+                self.assertEqual(before, _snapshot())
+                self.assertEqual(undo, cmds.undoInfo(query=True, undoName=True))
+                self.assertTrue(panel.snapshot()["sequence"]["camera_update_available"])
+                self.assertFalse(panel.snapshot()["sequence"]["camera_pending"])
+        self.assertTrue(cmds.getAttr("defaultResolution.width", lock=True))
+        cmds.setAttr("defaultResolution.width", lock=False)
+        self.assertTrue(panel.actions()["update_camera"][0])
+        panel.update_camera()
+        panel._receive_sequence(session, dict(response, request_id=len(changes) + 2, manifest=body))
+        self.assertEqual(previous, camera_import.imported_camera_identity())
+        self.assertEqual(70, cmds.getAttr(_shape(_MASTER) + ".focalLength", time=0))
+        self.assertEqual("23.976fps", cmds.currentUnit(query=True, time=True))
+        self.assertEqual(1920, cmds.getAttr("defaultResolution.width"))
+        self.assertEqual(1080, cmds.getAttr("defaultResolution.height"))
+        self.assertAlmostEqual(1.0, cmds.getAttr("defaultResolution.pixelAspect"))
+        self.assertFalse(panel.snapshot()["sequence"]["camera_update_available"])
+
+    def test_connected_update_creates_then_reuses_shots_and_reports_undo_redo(self):
+        panel, session, selection, response = self._connected_camera_case()
+        original = json.loads(response["manifest"])
+        source = original["source"]
+        self.assertTrue(panel.actions()["update_camera"][0])
+        panel.update_camera()
+        self.assertTrue(panel.snapshot()["sequence"]["camera_pending"])
         panel._receive_sequence(session, response)
         self.assertEqual(3, panel.snapshot()["camera_import"]["camera_count"])
         before = camera_import.imported_camera_identity()
