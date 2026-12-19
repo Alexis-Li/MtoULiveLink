@@ -556,7 +556,10 @@ void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBui
             ]
         );
 
-    AddPairingRow(LOCTEXT("ReplacementFilter", "替换角色"), FMtoUSequenceEditor::ReplacementPicker(Actor));
+    if (Objects.Num() == 1 && Actor.IsValid() && !Actor->IsTemplate())
+    {
+        AddPairingRow(LOCTEXT("ReplacementFilter", "替换角色"), FMtoUSequenceEditor::ReplacementPicker(Actor));
+    }
 
     const auto PairingError = []()
     {
