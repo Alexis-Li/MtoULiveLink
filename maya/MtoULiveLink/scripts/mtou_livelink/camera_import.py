@@ -452,7 +452,6 @@ def _measure(package, cameras, up_axis):
     aspect = width * pixel_aspect / height
 
     def project_frame(number, shot_id, checkpoints):
-        _set_frame(number)
         points = [
             om.MPoint(
                 *camera.ue_to_maya_point(
@@ -461,8 +460,17 @@ def _measure(package, cameras, up_axis):
             )
             for point in checkpoints
         ]
-        yield "master", _project_points(cameras[""], aspect, points)
-        yield "shot", _project_points(cameras[shot_id], aspect, points)
+        # Keep the context alive until both cameras have been read. Maya
+        # dereferences it during path evaluation. Never yield while it is active.
+        context = om.MDGContext(om.MTime(number, om.MTime.uiUnit()))
+        previous = context.makeCurrent()
+        try:
+            return (
+                ("master", tuple(_project_points(cameras[""], aspect, points))),
+                ("shot", tuple(_project_points(cameras[shot_id], aspect, points))),
+            )
+        finally:
+            previous.makeCurrent()
 
     return compare_checkpoint_projections(package, project_frame)
 

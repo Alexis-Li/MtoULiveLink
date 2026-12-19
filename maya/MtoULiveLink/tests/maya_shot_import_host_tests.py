@@ -250,6 +250,58 @@ class ShotImportHostTests:
             [-1, 1, 2], [segment["start_frame"] for segment in result.state["segments"]]
         )
 
+    def test_shot_readback_does_not_scrub_the_character(self):
+        _new_scene()
+        _user_scene()
+        path = _write(self._shot_directory(), _manifest())
+        camera_import.import_shot_package(path)
+        cmds.currentTime(11.25)
+        before = om.MDGContext.current()
+        times = []
+
+        def record(time, *_):
+            times.append(time.asUnits(om.MTime.uiUnit()))
+
+        callback = om.MDGMessage.addTimeChangeCallback(record)
+        try:
+            result = camera_import.import_shot_package(path)
+        finally:
+            om.MMessage.removeCallback(callback)
+        self.assertTrue(before.isCurrent())
+        self.assertAlmostEqual(11.25, cmds.currentTime(query=True))
+        self.assertFalse(result.checkpoint_report.warning)
+        # Restoring interaction can notify at the user's own frame.
+        for frame in times:
+            self.assertAlmostEqual(11.25, frame)
+
+    def test_shot_readback_failure_restores_context_and_rolls_back_new_keys(self):
+        _new_scene()
+        _user_scene()
+        directory = self._shot_directory()
+        manifest = _manifest()
+        camera_import.import_shot_package(_write(directory, manifest))
+        manifest["frames"][1]["camera"]["focal_length_mm"] = 70.0
+        changed = _write(directory, manifest)
+        before = om.MDGContext.current()
+        project = camera_import._project_points
+        calls = []
+
+        def fail_on_shot(path, aspect, points):
+            calls.append(path.fullPathName())
+            if len(calls) == 2:
+                raise RuntimeError("Failed to read the shot camera")
+            return project(path, aspect, points)
+
+        with mock.patch.object(camera_import, "_project_points", side_effect=fail_on_shot):
+            self._unchanged_on_refusal(
+                lambda: camera_import.import_shot_package(changed), "SHOT_IMPORT_APPLY_FAILED"
+            )
+        self.assertEqual(2, len(calls))
+        self.assertNotEqual(*calls)
+        self.assertTrue(before.isCurrent())
+        self.assertTrue(cmds.undoInfo(q=True, state=True))
+        self.assertTrue(cmds.undoInfo(q=True, redoQueueEmpty=True))
+
     def test_shot_import_reads_both_cameras_and_reports_mismatch_without_rejecting(self):
         _new_scene()
         directory = self._shot_directory()
