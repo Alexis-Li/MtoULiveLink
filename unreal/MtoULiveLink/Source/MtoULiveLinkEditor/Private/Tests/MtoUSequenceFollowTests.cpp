@@ -15,6 +15,7 @@
 #include "Channels/MovieSceneDoubleChannel.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Editor.h"
+#include "Editor/Transactor.h"
 #include "Engine/World.h"
 #include "Evaluation/MovieSceneEvaluationTemplateInstance.h"
 #include "Evaluation/MovieSceneSequenceHierarchy.h"
@@ -573,9 +574,23 @@ bool FCameraUpdates::RunTest(const FString&)
     auto* Rail = NewObject<USceneComponent>(CameraRig);
     CameraRig->SetRootComponent(Rail);
     Rail->RegisterComponent();
-    auto* RigMotion = F.AddMotion(*Child, F.Bind(*Child, *CameraRig));
+    const FGuid RigBinding = F.Bind(*Child, *CameraRig);
+    auto* RigMotion = F.AddMotion(*Child, RigBinding);
+    const auto AddArm = [&](USceneComponent* Arm)
+    {
+        Arm->SetupAttachment(Rail);
+        Arm->RegisterComponent();
+        UMovieScene* Movie = Child->GetMovieScene();
+        const FGuid Id = Movie->AddPossessable(Arm->GetName(), Arm->GetClass());
+        Child->BindPossessableObject(Id, *Arm, CameraRig);
+        Movie->FindPossessable(Id)->SetParent(RigBinding, Movie);
+        return F.AddMotion(*Child, Id);
+    };
+    auto* CameraArm = NewObject<USceneComponent>(CameraRig);
+    auto* ArmMotion = AddArm(CameraArm);
+    auto* SiblingMotion = AddArm(NewObject<USceneComponent>(CameraRig));
     auto* CloseUp = F.World->SpawnActor<ACameraActor>();
-    CloseUp->AttachToActor(CameraRig, FAttachmentTransformRules::KeepRelativeTransform);
+    CloseUp->AttachToComponent(CameraArm, FAttachmentTransformRules::KeepRelativeTransform);
     auto* Cut = F.AddCut(*Child, *CloseUp, 0, 3000);
     auto* Motion = F.AddMotion(*Child, Cut->GetCameraBindingID().GetGuid());
     auto* Track = F.Root->GetMovieScene()->AddTrack<UMovieSceneSubTrack>();
@@ -608,7 +623,47 @@ bool FCameraUpdates::RunTest(const FString&)
     TestEqual(TEXT("first export uses the shot window default"), First.Source.OutputResolution, FIntPoint(1920, 1080));
     Reference = {Path, 1920, 1080, First.Source.ShotsDigest};
     TestEqual(TEXT("same digest as the validated export"), Digest(), Reference.ShotsDigest);
+    // Change the child shot before it has ever played in the open editor.
+    // A private transaction exercises real undo without disturbing editor history.
+    const auto BeforeArm = Cameras.Samples();
+    FTransaction UndoArm(TEXT("MtoU camera arm"));
+    UndoArm.BeginOperation();
+    UndoArm.SaveObject(ArmMotion);
+    ArmMotion->GetChannelProxy().GetChannel<FMovieSceneDoubleChannel>(0)->GetData().GetValues()[1].Value = 85.0;
+    ArmMotion->MarkAsChanged();
+    UndoArm.Finalize();
+    UndoArm.EndOperation();
+    const FString ArmDigest = Digest();
+    FMtoUShotPackageData MovedArm;
+    if (!TestTrue(TEXT("independent full export with the arm moved"),
+        FCameras().Export(Editor, Reference, Path, Manifest, F.Error, F.Code)
+        && FMtoUShotPackage::Parse(Manifest, MovedArm, Failure)))
+    {
+        AddError(F.Error + TEXT(" ") + Failure.Detail);
+        return false;
+    }
+    const int32 Middle = 3 - First.Source.PlaybackRange.StartFrame;
+    if (!TestTrue(TEXT("both exports cover the middle key"),
+        First.Frames.IsValidIndex(Middle) && MovedArm.Frames.IsValidIndex(Middle)))
+    {
+        return false;
+    }
+    TestEqual(TEXT("the arm moves the exported camera at the middle key"),
+        MovedArm.Frames[Middle].Camera.LocationCm.X - First.Frames[Middle].Camera.LocationCm.X, 40.0);
+    TestTrue(TEXT("the exported content changed"), MovedArm.Source.ShotsDigest != Reference.ShotsDigest);
+    TestEqual(TEXT("the update notification matches the actual arm edit"), ArmDigest, MovedArm.Source.ShotsDigest);
+    TestEqual(TEXT("one sample for the arm edit"), Cameras.Samples(), BeforeArm + 1);
+    UndoArm.BeginOperation();
+    UndoArm.Apply();
+    UndoArm.EndOperation();
+    TestEqual(TEXT("undoing the arm edit clears the notification"), Digest(), Reference.ShotsDigest);
+    TestEqual(TEXT("undo resamples the restored camera once"), Cameras.Samples(), BeforeArm + 2);
+
     const auto InitialSamples = Cameras.Samples();
+    SiblingMotion->GetChannelProxy().GetChannel<FMovieSceneDoubleChannel>(0)->GetData().GetValues()[1].Value = 165.0;
+    SiblingMotion->MarkAsChanged();
+    TestEqual(TEXT("a sibling arm does not drive this camera"), Digest(), Reference.ShotsDigest);
+    TestEqual(TEXT("no resampling for a sibling on the same rig"), Cameras.Samples(), InitialSamples);
     for (const int32 Tick : {-1000, 0, 2000, 4000, 1000})
     {
         Editor.SetGlobalTime(FFrameTime(Tick));
