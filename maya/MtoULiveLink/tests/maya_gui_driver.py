@@ -617,69 +617,11 @@ def key_test_morphs():
     RESULT["keyed_morphs"] = keyed
 
 
-def camera_record():
-    """The camera Maya's model panels look through, with the values that frame it."""
-    panel = None
-    for candidate in cmds.getPanel(type="modelPanel") or []:
-        if cmds.modelPanel(candidate, query=True, exists=True):
-            panel = candidate
-            break
-    camera = cmds.modelPanel(panel, query=True, camera=True) if panel else None
-    if not camera:
-        return None
-    shapes = cmds.listRelatives(camera, shapes=True, type="camera", fullPath=True)
-    shape = shapes[0] if shapes else camera
-    matrix = cmds.xform(camera, query=True, worldSpace=True, matrix=True)
-    return {
-        "camera": camera, "panel": panel, "matrix": matrix,
-        "focal_mm": cmds.getAttr(shape + ".focalLength"),
-        "hfa_mm": cmds.getAttr(shape + ".horizontalFilmAperture") * 25.4,
-        "vfa_mm": cmds.getAttr(shape + ".verticalFilmAperture") * 25.4,
-        "hfo_mm": cmds.getAttr(shape + ".horizontalFilmOffset") * 25.4,
-        "vfo_mm": cmds.getAttr(shape + ".verticalFilmOffset") * 25.4,
-        "film_fit": cmds.getAttr(shape + ".filmFit"),
-        "squeeze": cmds.getAttr(shape + ".lensSqueezeRatio"),
-        "resolution": [cmds.getAttr("defaultResolution.width"),
-                       cmds.getAttr("defaultResolution.height"),
-                       cmds.getAttr("defaultResolution.pixelAspect")],
-    }
-
-
-def screen_point(record, world):
-    """Normalized resolution-gate coordinates of one Maya world point (cm).
-
-    Maya cameras look down -Z with +Y up. The film-fit rules follow the Maya
-    documentation for the resolution gate against the film gate.
-    """
-    m = record["matrix"]
-    origin = (m[12], m[13], m[14])
-    axes = [(m[0], m[1], m[2]), (m[4], m[5], m[6]), (m[8], m[9], m[10])]
-    rel = [world[i] - origin[i] for i in range(3)]
-
-    def dot(a, b):
-        return sum(a[i] * b[i] for i in range(3))
-
-    def unit(v):
-        length = math.sqrt(dot(v, v))
-        return [c / length for c in v]
-
-    x = dot(rel, unit(axes[0]))
-    y = dot(rel, unit(axes[1]))
-    depth = -dot(rel, unit(axes[2]))
-    if depth <= 1e-6:
-        return None
-    film_x = record["focal_mm"] * x / depth + record["hfo_mm"]
-    film_y = record["focal_mm"] * y / depth + record["vfo_mm"]
-    width, height, pixel_aspect = record["resolution"]
-    aspect = float(width) * float(pixel_aspect) / float(height)
-    hfa, vfa = record["hfa_mm"] * record["squeeze"], record["vfa_mm"]
-    film_aspect = hfa / vfa
-    fit = record["film_fit"]
-    if fit == 1 or (fit == 0 and aspect > film_aspect) or (fit == 3 and aspect <= film_aspect):
-        gate_w, gate_h = hfa, hfa / aspect
-    else:
-        gate_w, gate_h = vfa * aspect, vfa
-    return [film_x / (gate_w / 2.0), film_y / (gate_h / 2.0)]
+def panel_camera():
+    for panel in cmds.getPanel(type="modelPanel") or []:
+        if cmds.modelPanel(panel, query=True, exists=True):
+            return cmds.modelPanel(panel, query=True, camera=True)
+    return None
 
 
 def world_axes(matrix):
@@ -693,7 +635,6 @@ def world_axes(matrix):
 
 
 def snapshot():
-    record = camera_record()
     # The joints and weights are evaluated at the current time itself, so the
     # oracle does not depend on whether Maya re-evaluated the scene after the
     # time change: xform and a plain getAttr return the last evaluated values.
@@ -707,9 +648,7 @@ def snapshot():
                 continue
             matrix = cmds.getAttr(path + ".worldMatrix[0]", time=now)
             world = list(matrix[12:15])
-            joints[short] = {"world": world,
-                             "screen": screen_point(record, world) if record else None,
-                             "axes": world_axes(matrix)}
+            joints[short] = {"world": world, "axes": world_axes(matrix)}
         morphs = {}
         if object_id == "character":
             for name in RESULT.get("keyed_morphs", []):
@@ -723,7 +662,7 @@ def snapshot():
             scene = CONTROLLER._scene if object_id == "character" else CONTROLLER._secondary_scene
             objects[object_id]["morph_agreement"] = negotiated_morph_snapshot(object_id, scene, now)
     status = CONTROLLER.snapshot()["sequence"]
-    return {"time": now, "camera": record, "joints": objects["character"]["joints"],
+    return {"time": now, "joints": objects["character"]["joints"],
             "morphs": objects["character"]["morphs"], "objects": objects, "status": status}
 
 
@@ -880,6 +819,12 @@ def imported_view(command):
                                    for field in ("width", "height", "pixelAspect"))
     points = [om.MPoint(*camera.ue_to_maya_point(*p, up_axis=cmds.upAxis(query=True, axis=True)))
               for p in command["world_cm"]]
+    for short in command["joints"]:
+        joint = joint_path(short)
+        if not joint:
+            raise RuntimeError(f"Cannot compare the projected Maya joint {short}")
+        matrix = cmds.getAttr(joint + ".worldMatrix[0]", time=cmds.currentTime(query=True))
+        points.append(om.MPoint(*matrix[12:15]))
     screen = list(camera_import._project_points(
         camera_import._dag_path(shape), width * pixel_aspect / height, points))
     if not screen or any(p is None or not all(math.isfinite(v) for v in p) for p in screen):
@@ -887,6 +832,7 @@ def imported_view(command):
     RESULT["imported_view"] = {
         "camera_id": cmds.ls(master, uuid=True)[0], "shape_id": cmds.ls(shape, uuid=True)[0],
         "frame": cmds.currentTime(query=True), "projection": screen, "size": [width, height],
+        "joints": command["joints"],
         "max_error_px": state["max_error_px"], "digest": state["shots_digest"],
         "sequence_path": state["sequence_path"], "camera_count": state["camera_count"],
     }
@@ -1269,7 +1215,7 @@ def tick():
         RESULT["maya_time"] = cmds.currentTime(query=True)
         if FIXTURE.get("pose_evidence") is True:
             RESULT["pose_delivery"] = POSE_DELIVERY
-        RESULT["panel_camera"] = (camera_record() or {}).get("camera")
+        RESULT["panel_camera"] = panel_camera()
         view = CONTROLLER._cached_view
         RESULT["panel"] = {
             "workflow": CONTROLLER.settings.workflow, "mode": ui_state["mode"],

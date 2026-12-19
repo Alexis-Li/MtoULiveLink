@@ -24,6 +24,7 @@
 #include "Dom/JsonValue.h"
 #include "DynamicMesh/DynamicBoneAttribute.h"
 #include "Editor.h"
+#include "Editor/EditorPerformanceSettings.h"
 #include "FileHelpers.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/World.h"
@@ -46,6 +47,7 @@
 #include "Channels/MovieSceneChannelProxy.h"
 #include "Channels/MovieSceneDoubleChannel.h"
 #include "MovieSceneTrack.h"
+#include "TrackInstances/MovieSceneCameraCutTrackInstance.h"
 #include "Tracks/MovieSceneCameraCutTrack.h"
 #include "HAL/IConsoleManager.h"
 #include "Engine/Engine.h"
@@ -65,6 +67,9 @@
 #include "UObject/Package.h"
 #include "UObject/StrongObjectPtr.h"
 #include "UObject/UnrealType.h"
+#if PLATFORM_WINDOWS
+#include "Windows/WindowsHWrapper.h"
+#endif
 
 /**
  * Drives the packaged Maya component and an open production sequence in a
@@ -887,14 +892,15 @@ private:
         const auto Spec = bSecondary ? SecondarySpec() : Fixture;
         const FString Name = Spec->GetStringField(TEXT("target_binding"));
         UMovieScene* Movie = Shot->GetMovieScene();
-        FGuid Found;
+        FGuid Found, Requested;
+        const bool bGuid = FGuid::Parse(Name, Requested);
         for (const FMovieSceneBinding& BindingRow : AsConst(*Movie).GetBindings())
         {
             const FGuid Id = BindingRow.GetObjectGuid();
             const auto* Poss = Movie->FindPossessable(Id);
             const auto* Spawn = Movie->FindSpawnable(Id);
-            if ((Poss && !Poss->GetParent().IsValid() && Poss->GetName() == Name)
-                || (Spawn && Spawn->GetName() == Name))
+            if (((Poss && !Poss->GetParent().IsValid()) || Spawn)
+                && (bGuid ? Id == Requested : (Poss ? Poss->GetName() : Spawn->GetName()) == Name))
             {
                 if (Found.IsValid())
                 {
@@ -1116,6 +1122,14 @@ private:
         const double Frame = Seq->GetGlobalTime().ConvertTo(Seq->GetRootDisplayRate()).AsDecimal();
         const bool bSameTime = FMath::IsNearlyEqual(Display->Group.SampleTime, Frame, 0.0001);
         const bool bLocked = View.bCameraLocked && View.Camera.Get() == Cut && LockedViewport(Cut);
+        bool bMayaForeground = false;
+#if PLATFORM_WINDOWS
+        ::DWORD Foreground = 0;
+        uint32 MayaPid = 0;
+        ::GetWindowThreadProcessId(::GetForegroundWindow(), &Foreground);
+        bMayaForeground = MayaResult && MayaResult->TryGetNumberField(TEXT("pid"), MayaPid)
+            && MayaPid != 0 && Foreground == MayaPid;
+#endif
         const bool bBackground = !FApp::HasFocus() && !FPlatformApplicationMisc::IsThisApplicationForeground();
         const bool bOriginals = HasOriginals(*Seq, View);
         auto Row = MakeShared<FJsonObject>();
@@ -1129,6 +1143,7 @@ private:
         Row->SetStringField(TEXT("camera"), GetNameSafe(Cut ? Cut->GetOwner() : nullptr));
         Row->SetBoolField(TEXT("locked"), bLocked);
         Row->SetBoolField(TEXT("background"), bBackground);
+        Row->SetBoolField(TEXT("maya_foreground"), bMayaForeground);
         Row->SetBoolField(TEXT("originals"), bOriginals);
         Row->SetBoolField(TEXT("playback"), bMeasuringPlay);
         Samples.Add(MakeShared<FJsonValueObject>(Row));
@@ -1140,7 +1155,7 @@ private:
         if (bMeasuringPlay)
         {
             PlayFrames.Add(Frame);
-            if (bBackground)
+            if (bBackground && bMayaForeground)
             {
                 BackgroundFrames.Add(Frame);
             }
@@ -1330,10 +1345,21 @@ private:
             return Status && Status->GetStringField(TEXT("sequence_path")) == Root->GetPathName()
                 && !Status->GetBoolField(TEXT("camera_pending")) && MayaControlEnabled(TEXT("camera_update"));
         });
-        AddButton(TEXT("camera_update"));
+        Add(TEXT("request a camera update from the Maya panel"), 120.0, [this]()
+        {
+            if (OnceId < 0)
+            {
+                CameraDialogs = MayaDialogCount();
+            }
+            return SendOnce(TEXT("camera_update"));
+        });
         Add(TEXT("Maya imported this sequence and both digests agree"), 600.0, [this]()
         {
             const auto Status = MayaStatus();
+            if (MayaDialogCount() > CameraDialogs)
+            {
+                return Fail(TEXT("Maya reported a dialog during the camera update. Inspect the recorded diagnostic."));
+            }
             const TSharedPtr<FJsonObject>* Summary = nullptr;
             FString Digest, Path;
             if (!Status || !MayaResult->TryGetObjectField(TEXT("camera"), Summary)
@@ -1353,6 +1379,10 @@ private:
             }
             Test->TestTrue(TEXT("A real camera edit changed the imported digest"),
                 LastDigest.IsEmpty() || LastDigest != Digest);
+            if (LastDigest.IsEmpty())
+            {
+                OriginalDigest = Digest;
+            }
             LastDigest = Digest;
             const auto Size = (*Summary)->GetObjectField(TEXT("output_resolution"));
             Resolution = FIntPoint(Size->GetIntegerField(TEXT("width")), Size->GetIntegerField(TEXT("height")));
@@ -1458,6 +1488,96 @@ private:
         AddCameraUpdate();
     }
 
+    void SaveViewport(FLevelEditorViewportClient& Client, const FString& Name)
+    {
+        auto* VP = Client.Viewport;
+        TArray<FColor> Pixels;
+        const FIntPoint Size = VP ? VP->GetSizeXY() : FIntPoint::ZeroValue;
+        if (Size.X <= 0 || Size.Y <= 0 || !VP->ReadPixels(Pixels) || Pixels.Num() != Size.X * Size.Y)
+        {
+            Fail(TEXT("Could not read the visible level viewport."));
+            return;
+        }
+        for (FColor& Pixel : Pixels)
+        {
+            Pixel.A = 255;
+        }
+        const FString Path = FPaths::Combine(EvidenceDir, Name + TEXT(".png"));
+        Test->TestTrue(TEXT("save the live level view"),
+            FImageUtils::SaveImageByExtension(*Path, FImageView(Pixels.GetData(), Size.X, Size.Y)));
+    }
+
+    // Explicit visual comparison only. The observer borrows a native lock
+    // outside follow and returns it before checking the plugin's own lock.
+    void AddNativePictures(const TArray<TSharedPtr<FJsonValue>>& Frames, const FString& Prefix)
+    {
+        if (!FParse::Param(FCommandLine::Get(), TEXT("MtoUSequencePictures")))
+        {
+            return;
+        }
+        for (int32 Index = 0; Index < Frames.Num(); ++Index)
+        {
+            const double Frame = Frames[Index]->AsNumber();
+            const FString Label = FString::Printf(TEXT("%s_%02d"), *Prefix, Index);
+            Add(Label + TEXT(" original in the native camera cut"), 45.0,
+                [this, Frame, Label, Ready = uint64(0)]() mutable
+            {
+                const auto Seq = SequencerWeak.Pin();
+                if (!Seq || (!Ready && !Released()))
+                {
+                    return Fail(TEXT("Cannot inspect the native view before the preview is released."));
+                }
+                if (!Ready)
+                {
+                    Seq->SetPerspectiveViewportCameraCutEnabled(true);
+                    if (auto* Linker = Seq->GetEvaluationTemplate().GetEntitySystemLinker())
+                    {
+                        UMovieSceneCameraCutTrackInstance::ToggleCameraCutLock(Linker, true, true);
+                    }
+                    Seq->SetGlobalTime(FFrameRate::TransformTime(FFrameTime::FromDecimal(Frame),
+                        Seq->GetRootDisplayRate(), Seq->GetRootTickResolution()), false);
+                    Seq->ForceEvaluate();
+                    Ready = GFrameCounter + 5;
+                    return false;
+                }
+                UCameraComponent* Cut = Seq->GetLastEvaluatedCameraCut().Get();
+                auto* Viewport = LockedViewport(Cut);
+                if (GFrameCounter < Ready || !Viewport)
+                {
+                    return false;
+                }
+                int32 Meshes = 0;
+                for (const auto& Object : Seq->FindBoundObjects(TargetGuid, ShotId))
+                {
+                    if (AActor* Original = Cast<AActor>(Object.Get()))
+                    {
+                        for (auto* Mesh : TInlineComponentArray<USkeletalMeshComponent*>(Original))
+                        {
+                            Meshes += Mesh->IsRegistered() && Mesh->GetSkeletalMeshAsset() ? 1 : 0;
+                        }
+                    }
+                }
+                auto Record = MakeShared<FJsonObject>();
+                Record->SetStringField(TEXT("cut"), Cut->GetOwner()->GetName());
+                Record->SetNumberField(TEXT("frame"), Seq->GetGlobalTime().ConvertTo(Seq->GetRootDisplayRate()).AsDecimal());
+                Record->SetNumberField(TEXT("original_meshes"), Meshes);
+                Evidence->SetObjectField(Label, Record);
+                Test->TestTrue(TEXT("native cut at the same display frame"),
+                    FMath::IsNearlyEqual(Frame, Record->GetNumberField(TEXT("frame")), 0.0001));
+                SaveViewport(*Viewport, Label);
+                if (!bInitiallyLocked)
+                {
+                    Seq->SetPerspectiveViewportCameraCutEnabled(false);
+                    if (auto* Linker = Seq->GetEvaluationTemplate().GetEntitySystemLinker())
+                    {
+                        UMovieSceneCameraCutTrackInstance::ToggleCameraCutLock(Linker, false, true);
+                    }
+                }
+                return true;
+            });
+        }
+    }
+
     bool RequestProjection(const FString& Name, int32& Id)
     {
         const auto Seq = SequencerWeak.Pin();
@@ -1484,34 +1604,49 @@ private:
         // The Maya side uses the keyed master camera's actual rendering frustum.
         ExpectedPixels.Reset();
         TArray<TSharedPtr<FJsonValue>> Points;
+        const auto Project = [&](const FVector& Position)
+        {
+            const FVector4 Clip = Projection.ProjectionMatrix.TransformFVector4(FVector4(Position, 1.0));
+            return FVector2D(Gate.Min.X + 0.5 * (1.0 + Clip.X / Clip.W) * Gate.Width(),
+                Gate.Min.Y + 0.5 * (1.0 - Clip.Y / Clip.W) * Gate.Height());
+        };
         for (FVector Position : {FVector(0, 0, 400), FVector(-80, 50, 510), FVector(80, 50, 510),
             FVector(-80, -50, 510), FVector(80, -50, 510)})
         {
             const FVector World = Sample.LocationCm + Sample.Right * Position.X
                 + Sample.Up * Position.Y + Sample.Forward * Position.Z;
-            const FVector4 Clip = Projection.ProjectionMatrix.TransformFVector4(FVector4(Position, 1.0));
-            ExpectedPixels.Add(FVector2D(Gate.Min.X + 0.5 * (1.0 + Clip.X / Clip.W) * Gate.Width(),
-                Gate.Min.Y + 0.5 * (1.0 - Clip.Y / Clip.W) * Gate.Height()));
+            ExpectedPixels.Add(Project(Position));
             Points.Add(MakeShared<FJsonValueArray>(NumberArray({World.X, World.Y, World.Z})));
+        }
+        // Compare in-frame character landmarks to independently sampled Maya
+        // joints as well. The sequence can cut away from the entire character.
+        TArray<TSharedPtr<FJsonValue>> Joints;
+        USkeletalMeshComponent* Primary = Actor->GetSkeletalMeshComponent();
+        for (const auto& Joint : OracleJointsOf(false))
+        {
+            const FName Bone(*Joint->AsString());
+            if (Primary->GetBoneIndex(Bone) == INDEX_NONE || !RequiredOf(false).Contains(Bone))
+            {
+                continue;
+            }
+            const FVector Delta = Primary->GetSocketLocation(Bone) - Sample.LocationCm;
+            const FVector Position(Delta | Sample.Right, Delta | Sample.Up, Delta | Sample.Forward);
+            if (Position.Z > 0.0)
+            {
+                const FVector2D Pixel = Project(Position);
+                if (Pixel.X >= Gate.Min.X && Pixel.X < Gate.Max.X && Pixel.Y >= Gate.Min.Y && Pixel.Y < Gate.Max.Y)
+                {
+                    Joints.Add(Joint);
+                    ExpectedPixels.Add(Pixel);
+                }
+            }
         }
         if (FParse::Param(FCommandLine::Get(), TEXT("MtoUSequencePictures")))
         {
-            auto* VP = Viewport->Viewport;
-            TArray<FColor> Pixels;
-            const FIntPoint Size = VP->GetSizeXY();
-            if (Size.X <= 0 || Size.Y <= 0 || !VP->ReadPixels(Pixels) || Pixels.Num() != Size.X * Size.Y)
-            {
-                return Fail(TEXT("Could not read the visible level viewport."));
-            }
-            for (FColor& Pixel : Pixels)
-            {
-                Pixel.A = 255;
-            }
-            const FString Path = FPaths::Combine(EvidenceDir, Name + TEXT(".png"));
-            Test->TestTrue(TEXT("save the live level view"),
-                FImageUtils::SaveImageByExtension(*Path, FImageView(Pixels.GetData(), Size.X, Size.Y)));
+            SaveViewport(*Viewport, Name);
         }
         auto Fields = MakeShared<FJsonObject>();
+        Fields->SetArrayField(TEXT("joints"), Joints);
         Fields->SetArrayField(TEXT("world_cm"), Points);
         Id = Driver.Send(TEXT("imported_view"), Fields);
         return false;
@@ -1555,16 +1690,21 @@ private:
             Test->TestTrue(TEXT("a camera update keeps both the transform and shape"),
                 MasterIdentity.IsEmpty() || MasterIdentity == Ids);
             MasterIdentity = Ids;
-            double Max = 0.0;
+            double Max = 0.0, MaxNdc = 0.0;
             for (int32 Index = 0; Index < Points.Num(); ++Index)
             {
                 const auto& Point = Points[Index]->AsArray();
                 const FVector2D Pixel((Point[0]->AsNumber() + 1.0) * 0.5 * Resolution.X,
                     (1.0 - Point[1]->AsNumber()) * 0.5 * Resolution.Y);
-                Max = FMath::Max(Max, FVector2D::Distance(ExpectedPixels[Index], Pixel));
+                const FVector2D Delta = ExpectedPixels[Index] - Pixel;
+                Max = FMath::Max(Max, Delta.Size());
+                MaxNdc = FMath::Max(MaxNdc, FVector2D(2.0 * Delta.X / Resolution.X, 2.0 * Delta.Y / Resolution.Y).Size());
             }
             const auto View = FMtoUSequenceEditor::GetView();
             Imported->SetNumberField(TEXT("live_max_error_px"), Max);
+            Imported->SetNumberField(TEXT("live_max_error_ndc"), MaxNdc);
+            Test->TestTrue(TEXT("live projection within the production screen tolerance"),
+                FMath::IsFinite(MaxNdc) && MaxNdc < Fixture->GetNumberField(TEXT("screen_tolerance_ndc")));
             Imported->SetNumberField(TEXT("hidden_primitives"), View.HiddenPrimitives);
             const AActor* Owner = View.Camera.IsValid() ? View.Camera->GetOwner() : nullptr;
             if (!Owner || !LockedViewport(View.Camera.Get()))
@@ -2917,7 +3057,10 @@ private:
             if (bOrdinary)
             {
                 Test->TestFalse(TEXT("no automation or unattended bypass"), FApp::IsUnattended() || GIsAutomationTesting);
-                Test->TestTrue(TEXT("Maya advances multiple visible samples while UE lacks focus"),
+                const bool bThrottle = GetDefault<UEditorPerformanceSettings>()->bThrottleCPUWhenNotForeground;
+                Evidence->SetBoolField(TEXT("background_throttling"), bThrottle);
+                Test->TestTrue(TEXT("editor background throttling is enabled"), bThrottle);
+                Test->TestTrue(TEXT("Maya is in front for multiple visible samples while UE lacks focus"),
                     BackgroundFrames.Num() > 1);
             }
             return true;
@@ -3092,18 +3235,29 @@ private:
         AddStart(false);
         Add(TEXT("close or switch the current Sequencer"), 60.0, [this, bSwitch]()
         {
-            CloseSequence();
-            if (bSwitch)
+            if (!bSwitch)
+            {
+                CloseSequence();
+                return true;
+            }
+            if (!Other.IsValid())
             {
                 Other.Reset(LoadObject<ULevelSequence>(nullptr, *Fixture->GetStringField(TEXT("switch_sequence"))));
-                if (!Other.IsValid())
+                if (!Other.IsValid() || Other.Get() == Root.Get())
                 {
-                    return Fail(TEXT("The other sequence did not load."));
+                    return Fail(TEXT("Supply a different sequence from the same act."));
                 }
                 Watch(Other.Get());
-                GEditor->GetEditorSubsystem<UAssetEditorSubsystem>()->OpenEditorForAsset(Other.Get());
+                if (!GEditor->GetEditorSubsystem<UAssetEditorSubsystem>()->OpenEditorForAsset(Other.Get()))
+                {
+                    return Fail(TEXT("The other sequence did not open."));
+                }
             }
-            return true;
+            const auto Open = OpenSequencerOf(Other.Get());
+            const auto Status = MayaStatus();
+            return Open && Open->GetRootMovieSceneSequence() == Other.Get()
+                && Open == FMtoUSequenceEditor::CurrentSequencer() && Status
+                && Status->GetStringField(TEXT("sequence_path")) == Other->GetPathName();
         });
         AddReturnedToRealtime();
         AddSceneCheck(false);
@@ -3116,6 +3270,8 @@ private:
             }
             return OpenSequence();
         });
+        AddStart(true);
+        AddStop(false);
     }
 
     void AddExit(bool bWorld, bool bSecondary)
@@ -3245,6 +3401,7 @@ private:
                 return false;
             }
             AddCameraUpdate();
+            AddNativePictures(Frames, TEXT("native"));
             AddStart(true);
             Add(TEXT("record comparison count"), 10.0, [this]()
             {
@@ -3268,6 +3425,7 @@ private:
                 return true;
             });
             AddStop(true);
+            AddNativePictures(Frames, TEXT("restored"));
             if (Name == TEXT("camera_edit"))
             {
                 AddEditAndRefresh(false);
@@ -3275,6 +3433,11 @@ private:
                 AddProjection(Frames[0]->AsNumber(), TEXT("after_edit"));
                 AddStop(true);
                 AddEditAndRefresh(true);
+                Add(TEXT("restored key gives the original camera digest"), 10.0, [this]()
+                {
+                    Test->TestEqual(TEXT("restored camera contents"), LastDigest, OriginalDigest);
+                    return true;
+                });
                 AddStart(true);
                 AddProjection(Frames[0]->AsNumber(), TEXT("after_restore"));
                 AddStop(false);
@@ -3524,10 +3687,10 @@ private:
     TSet<double> PlayFrames, BackgroundFrames;
     FDelegateHandle FrameHandle;
     FIntPoint Resolution = FIntPoint::ZeroValue;
-    FString LastDigest, MasterIdentity;
+    FString LastDigest, OriginalDigest, MasterIdentity;
     TSet<FName> ComparedCameras;
     uint64 CameraSamples = 0;
-    int32 ImportCount = 0;
+    int32 ImportCount = 0, CameraDialogs = 0;
     TWeakObjectPtr<UMovieScene3DTransformSection> EditSection;
     double OriginalX = 0.0;
     TArray<FVector2D> ExpectedPixels;
