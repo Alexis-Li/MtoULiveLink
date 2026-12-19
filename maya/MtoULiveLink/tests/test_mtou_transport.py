@@ -50,6 +50,56 @@ class EndpointTests(unittest.TestCase):
         self.assertEqual(("127.0.0.1", port), sock.getpeername())
 
 
+class StreamingReadTests(unittest.TestCase):
+    """A Maya scene edit can deschedule the reader between header and body."""
+
+    REPLY = {"type": "sequence_state", "session_id": 17, "mode_revision": 1,
+             "enabled": True, "code": "", "message": ""}
+
+    def receive(self, *, partial=False, handshake=False):
+        local, peer = socket.socketpair()
+        self.addCleanup(peer.close)
+        self.addCleanup(local.close)
+        local.setblocking(False)
+        packet = mtou_protocol.encode_message(self.REPLY)
+        peer.sendall(packet[:-1] if partial else packet)
+        clock = mock.Mock(return_value=1.0)
+        replies = []
+
+        def receive_then_yield(size):
+            chunk = local.recv(size)
+            # The whole packet (or all but its last byte) is queued already.
+            # Only advance the worker clock, without making the test sleep.
+            clock.return_value = 1.5
+            return chunk
+
+        def accept(reply):
+            replies.append(reply)
+            worker.stop()
+            return True
+
+        sock = mock.Mock(wraps=local)
+        sock.recv.side_effect = receive_then_yield
+        worker = mtou_session.SenderWorker({}, on_reply=accept)
+        with mock.patch.object(mtou_session.time, "monotonic", clock):
+            if handshake:
+                worker._receive(sock, 1.25, "waiting for ready")
+            else:
+                worker._run_connected(sock)
+        return replies
+
+    def test_buffered_reply_survives_a_local_scheduling_pause(self):
+        self.assertEqual([self.REPLY], self.receive())
+
+    def test_missing_tail_still_times_out_without_a_new_wait(self):
+        with self.assertRaisesRegex(socket.timeout, "receiving streaming data"):
+            self.receive(partial=True)
+
+    def test_handshake_deadline_remains_absolute(self):
+        with self.assertRaisesRegex(socket.timeout, "waiting for ready"):
+            self.receive(handshake=True)
+
+
 class RealtimeMetricsTests(unittest.TestCase):
     SESSION_ID = 17
     SNAPSHOT = {"type": "realtime_metrics", "session_id": SESSION_ID,
