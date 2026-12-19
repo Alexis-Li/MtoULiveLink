@@ -13605,7 +13605,14 @@ bool FMtoUSequenceObjectSetTest::RunTest(const FString& Parameters)
     // ---- a changed pairing ends the connected set -------------------------
     // A replacement must not inherit the original negotiated display.
     TestTrue(TEXT("the listener is ready for another set"),
-        PollUntil([&]() { Source->Update(); return Source->GetSourceStatus().ToString().StartsWith(TEXT("Listening on")); }, 5.0));
+        PollUntil([&]()
+        {
+            Pump();
+            // A user stop keeps its reason in the status text.
+            const FMtoUPanelSessionView Panel = MtoUGetPanelSessionView();
+            return Panel.ListenerState == EMtoUListenerState::Listening && !Panel.bConnected
+                && FMtoUSessionIsolationTestAccess::Session(*Source) == 0;
+        }, 5.0));
     FMtoUReplyReader SecondReader;
     FSocket* Second = Connect(SecondReader, Pump);
     TestNotNull(TEXT("the set connects again"), Second);

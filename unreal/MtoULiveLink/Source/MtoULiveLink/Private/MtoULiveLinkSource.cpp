@@ -796,8 +796,10 @@ bool FMtoULiveLinkSource::RequestSessionEndOnGameThread(
         }
         ApplySessionEndLocked(SessionId, Reason);
     }
-    if (SessionId == GameThreadSession)
+    if (SessionId == GameThreadSession && (Sequence.bFollowing || Sequence.bPromptPending))
     {
+        // Release live editor resources synchronously. Ordinary realtime and
+        // cache work stays behind the publication gate until the next drain.
         ResetSequence();
     }
     return true;
