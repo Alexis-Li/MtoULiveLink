@@ -37,6 +37,6 @@ class FixtureTests(unittest.TestCase):
             prepared = restart.read_json(args.evidence / "workflow-reconnect.json")
             self.assertEqual(maya["scripts"], prepared["maya"]["scripts"])
             self.assertEqual(maya["root"], prepared["maya"]["root"])
-            self.assertEqual((restart.REPO / "maya/MtoULiveLink/tests/maya_gui_linkage_driver.py").as_posix(),
+            self.assertEqual((restart.REPO / "maya/MtoULiveLink/tests/maya_gui_driver.py").as_posix(),
                              prepared["maya"]["driver"])
             self.assertEqual(maya, restart.read_json(fixture)["maya"])

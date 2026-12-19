@@ -4,7 +4,7 @@
 #include "MtoUSetupCheck.h"
 
 #include "MtoUDiagnostics.h"
-#include "MtoULinkage.h"
+#include "MtoUSequenceFollow.h"
 #include "MtoULiveLinkBinding.h"
 
 #include "Editor.h"
@@ -66,7 +66,7 @@ FText PairedBindingNextStep(const FMtoUSetupCheckInput& Input, const FString& Id
             return !Path.IsEmpty() ? Candidate.ActorPath == Path : Candidate.PairedRole == Id;
         });
     const FText Step = Entry ? BindingNextStep(Entry)
-        : LOCTEXT("FindPairedActor", "确认可用的 Binding Actor 在当前关卡中，并在细节面板的“镜头联动”中配对。");
+        : LOCTEXT("FindPairedActor", "确认可用的 Binding Actor 在当前关卡中，并在细节面板的“Maya 对象配对”中配对。");
     return Step.IsEmpty() ? Step : FText::Format(LOCTEXT("RoleStep", "{0}：{1}"),
         MtoUDiagnostics::ObjectRole(Id), Step);
 }
@@ -101,7 +101,7 @@ TArray<FMtoULevelBindingEntry> CollectBindings(UWorld* World, const FMtoUPanelSe
                 Entry.bHasIncompatibleParts = !Actor->GetCharacterPartDiagnostics().IsEmpty();
             }
         }
-        Entry.PairedRole = MtoUGetLinkagePairedObject(*Actor);
+        Entry.PairedRole = MtoUGetPairedObject(*Actor);
         Entry.bInActiveSession = Session.Objects.ContainsByPredicate([Actor](const FMtoUSessionObjectSummary& Object)
         {
             return Object.Actor.Get() == Actor;
@@ -181,7 +181,7 @@ FMtoUSetupCheckResult MtoUEvaluateSetupChecks(const FMtoUSetupCheckInput& Input)
     else if (Input.BindingActors.Num() > 1)
     {
         Add(BindingId, BindingTitle, EStatus::Warning, LOCTEXT("Multiple", "关卡中有多个 Binding Actor，尚未配对主角色"),
-            LOCTEXT("ChooseOne", "单角色自动发现会被拒绝。请只保留一个 Binding Actor，或在细节面板的“镜头联动”中配对主角色。"));
+            LOCTEXT("ChooseOne", "单角色自动发现会被拒绝。请只保留一个 Binding Actor，或在细节面板的“Maya 对象配对”中配对主角色。"));
     }
     else if (Input.BindingActors.IsEmpty())
     {
@@ -233,25 +233,15 @@ FMtoUSetupCheckInput MtoUCollectSetupCheckInput(UWorld* World)
     Input.Session = MtoUGetPanelSessionView();
     Input.BindingActors = CollectBindings(World, Input.Session);
 
-    const FMtoULinkageView Linkage = MtoUGetLinkageView();
-    Input.bPrimaryPaired = Linkage.bPaired;
-    Input.PairedPrimaryPath = Linkage.TargetPath;
-    for (const FMtoULinkageObjectView& Object : Linkage.Objects)
+    if (const AMtoULiveLinkActor* Primary = MtoUFindPairedActor(PrimaryId))
     {
-        if (!Object.bPaired)
-        {
-            continue;
-        }
-        if (Object.ObjectId == PrimaryId)
-        {
-            Input.bPrimaryPaired = true;
-            Input.PairedPrimaryPath = Object.TargetPath;
-        }
-        else if (Object.ObjectId == SecondaryId)
-        {
-            Input.bSecondaryPaired = true;
-            Input.PairedSecondaryPath = Object.TargetPath;
-        }
+        Input.bPrimaryPaired = true;
+        Input.PairedPrimaryPath = Primary->GetPathName();
+    }
+    if (const AMtoULiveLinkActor* Secondary = MtoUFindPairedActor(SecondaryId))
+    {
+        Input.bSecondaryPaired = true;
+        Input.PairedSecondaryPath = Secondary->GetPathName();
     }
     return Input;
 }

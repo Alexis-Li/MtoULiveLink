@@ -3138,27 +3138,6 @@
       }
     },
     {
-      "id": "error-scheduling-refusal-is-accepted",
-      "operation": "error",
-      "applies_to": [
-        "maya",
-        "unreal"
-      ],
-      "payload": {
-        "type": "error",
-        "code": "EVAL_STALE",
-        "message": "A group answered a cancelled or superseded target.",
-        "details": "group eval eval-1000-0-camera-a, current target eval-1001-0-camera-a",
-        "kind": "scheduling",
-        "eval_id": "eval-1000-0-camera-a",
-        "sample_serial": 1
-      },
-      "expected": {
-        "accepted": true,
-        "close": false
-      }
-    },
-    {
       "id": "error-failure-kind-is-accepted",
       "operation": "error",
       "applies_to": [
@@ -3168,11 +3147,9 @@
       "payload": {
         "type": "error",
         "code": "SET_REVISION_STALE",
-        "message": "A group named an older object set.",
-        "details": "group set revision 3, current 2",
-        "kind": "failure",
-        "eval_id": "eval-1000-0-camera-a",
-        "sample_serial": 2
+        "message": "Invalid object set.",
+        "details": "Unexpected set revision.",
+        "kind": "failure"
       },
       "expected": {
         "accepted": true,
@@ -3228,7 +3205,7 @@
       ],
       "payload": {
         "type": "error",
-        "code": "EVAL_STALE",
+        "code": "MODE_CONFLICT",
         "message": "Bad kind",
         "details": "kind fatal is not defined",
         "kind": "fatal"
@@ -3250,7 +3227,7 @@
       ],
       "payload": {
         "type": "error",
-        "code": "EVAL_STALE",
+        "code": "MODE_CONFLICT",
         "message": "Bad kind",
         "details": "kind is a number",
         "kind": 7
@@ -3374,7 +3351,7 @@
           "fps": 30.0
         },
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         }
@@ -3573,7 +3550,7 @@
         "version": 9,
         "session_id": 4242,
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -3629,7 +3606,7 @@
         "version": 10,
         "session_id": 4242,
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -3685,7 +3662,7 @@
         "version": 11,
         "session_id": 4242,
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -3749,7 +3726,7 @@
           "fps": 30.0
         },
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true,
           "realtime_metrics": true
@@ -3781,7 +3758,7 @@
           "fps": 30.0
         },
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true,
           "realtime_metrics": true
@@ -3812,7 +3789,7 @@
           "fps": 30.0
         },
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true,
           "realtime_metrics": true
@@ -3846,7 +3823,7 @@
           "fps": 30.0
         },
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true,
           "realtime_metrics": true
@@ -3881,7 +3858,7 @@
           "fps": 30.0
         },
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true,
           "realtime_metrics": true
@@ -3917,7 +3894,7 @@
           "fps": 30.0
         },
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -3951,7 +3928,7 @@
           "fps": 120.0
         },
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -3986,7 +3963,7 @@
           "fps": 0.25
         },
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -4022,7 +3999,7 @@
           "fps": 30.0
         },
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true,
           "realtime_metrics": true
@@ -4054,7 +4031,7 @@
           "fps": 30.0
         },
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -4084,7 +4061,7 @@
         "version": 12,
         "session_id": 4242,
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -4137,7 +4114,7 @@
         "version": 12,
         "session_id": 4242,
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -4183,7 +4160,7 @@
         "version": 12,
         "session_id": 4242,
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -4228,7 +4205,7 @@
         "version": 12,
         "session_id": 4242,
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -4256,7 +4233,7 @@
         "version": 12,
         "session_id": 4242,
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -4288,7 +4265,7 @@
         "version": 12,
         "session_id": 4242,
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -4337,7 +4314,7 @@
         "version": 12,
         "session_id": 4242,
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -4386,7 +4363,7 @@
         "version": 12,
         "session_id": 4242,
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -4435,7 +4412,7 @@
         "version": 12,
         "session_id": 4242,
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -4484,7 +4461,7 @@
         "version": 12,
         "session_id": 4242,
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -4532,7 +4509,7 @@
         "version": 12,
         "session_id": 4242,
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -4581,7 +4558,7 @@
         "version": 12,
         "session_id": 4242,
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -4625,7 +4602,7 @@
         "version": 12,
         "session_id": 4242,
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -4675,7 +4652,7 @@
         "version": 12,
         "session_id": 4242,
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -4723,48 +4700,18 @@
       }
     },
     {
-      "id": "mode-linkage-control-handover-is-accepted",
-      "operation": "mode",
+      "id": "sequence-control-valid",
+      "operation": "sequence_control",
       "applies_to": [
-        "maya",
         "unreal"
       ],
       "payload": {
-        "type": "mode",
+        "type": "sequence_control",
         "session_id": 4242,
-        "mode_revision": 4,
-        "mode": "linkage",
-        "control": "unreal",
-        "transition": "ready",
-        "detail": "Maya follows the Unreal sequence time"
-      },
-      "expected": {
-        "accepted": true,
-        "close": false
-      },
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
-      }
-    },
-    {
-      "id": "mode-realtime-is-accepted",
-      "operation": "mode",
-      "applies_to": [
-        "maya",
-        "unreal"
-      ],
-      "payload": {
-        "type": "mode",
-        "session_id": 4242,
-        "mode_revision": 5,
-        "mode": "realtime",
-        "control": "maya",
-        "transition": "ready",
-        "detail": "Maya owns its own timeline again"
+        "selection_revision": 7,
+        "mode_revision": 0,
+        "enabled": true,
+        "scene_fps": 23.976
       },
       "expected": {
         "accepted": true,
@@ -4772,1382 +4719,699 @@
       }
     },
     {
-      "id": "mode-cached-refused",
-      "operation": "mode",
+      "id": "sequence-control-stop",
+      "operation": "sequence_control",
       "applies_to": [
-        "maya",
         "unreal"
       ],
       "payload": {
-        "type": "mode",
+        "type": "sequence_control",
         "session_id": 4242,
-        "mode_revision": 6,
-        "mode": "cached",
-        "control": "maya",
-        "transition": "ready",
-        "detail": "Cached is not a wire mode"
-      },
-      "expected": {
-        "accepted": false,
-        "error_code": "INVALID_MESSAGE",
-        "close": false,
-        "keywords": [
-          "mode"
-        ]
-      }
-    },
-    {
-      "id": "mode-unknown-value-refused",
-      "operation": "mode",
-      "applies_to": [
-        "maya",
-        "unreal"
-      ],
-      "payload": {
-        "type": "mode",
-        "session_id": 4242,
+        "selection_revision": 7,
         "mode_revision": 4,
-        "mode": "warp",
-        "control": "unreal",
-        "transition": "ready",
-        "detail": ""
+        "enabled": false,
+        "scene_fps": 30
       },
       "expected": {
-        "accepted": false,
-        "error_code": "INVALID_MESSAGE",
-        "close": false,
-        "keywords": [
-          "mode"
-        ]
+        "accepted": true,
+        "close": false
       }
     },
     {
-      "id": "mode-unknown-control-owner-refused",
-      "operation": "mode",
-      "applies_to": [
-        "maya",
-        "unreal"
-      ],
-      "payload": {
-        "type": "mode",
-        "session_id": 4242,
-        "mode_revision": 4,
-        "mode": "linkage",
-        "control": "spectator",
-        "transition": "ready",
-        "detail": ""
-      },
-      "expected": {
-        "accepted": false,
-        "error_code": "INVALID_MESSAGE",
-        "close": false,
-        "keywords": [
-          "control"
-        ]
-      }
-    },
-    {
-      "id": "mode-realtime-with-unreal-control-refused",
-      "operation": "mode",
-      "applies_to": [
-        "maya",
-        "unreal"
-      ],
-      "payload": {
-        "type": "mode",
-        "session_id": 4242,
-        "mode_revision": 4,
-        "mode": "realtime",
-        "control": "unreal",
-        "transition": "ready",
-        "detail": ""
-      },
-      "expected": {
-        "accepted": false,
-        "error_code": "INVALID_MESSAGE",
-        "close": false,
-        "keywords": [
-          "control"
-        ]
-      }
-    },
-    {
-      "id": "mode-linkage-with-maya-control-refused",
-      "operation": "mode",
-      "applies_to": [
-        "maya",
-        "unreal"
-      ],
-      "payload": {
-        "type": "mode",
-        "session_id": 4242,
-        "mode_revision": 4,
-        "mode": "linkage",
-        "control": "maya",
-        "transition": "ready",
-        "detail": ""
-      },
-      "expected": {
-        "accepted": false,
-        "error_code": "INVALID_MESSAGE",
-        "close": false,
-        "keywords": [
-          "control"
-        ]
-      }
-    },
-    {
-      "id": "mode-linkage-failed-refused",
-      "operation": "mode",
-      "applies_to": [
-        "maya",
-        "unreal"
-      ],
-      "payload": {
-        "type": "mode",
-        "session_id": 4242,
-        "mode_revision": 4,
-        "mode": "linkage",
-        "control": "unreal",
-        "transition": "failed",
-        "detail": "Maya cannot follow"
-      },
-      "expected": {
-        "accepted": false,
-        "error_code": "INVALID_MESSAGE",
-        "close": false,
-        "keywords": [
-          "transition"
-        ]
-      }
-    },
-    {
-      "id": "mode-failed-transition-without-detail-refused",
-      "operation": "mode",
+      "id": "sequence-control-missing-selection",
+      "operation": "sequence_control",
       "applies_to": [
         "unreal"
       ],
       "payload": {
-        "type": "mode",
+        "type": "sequence_control",
         "session_id": 4242,
-        "mode_revision": 4,
-        "mode": "realtime",
-        "control": "maya",
-        "transition": "failed",
-        "detail": ""
+        "mode_revision": 0,
+        "enabled": true,
+        "scene_fps": 23.976
       },
       "expected": {
         "accepted": false,
-        "error_code": "INVALID_MESSAGE",
-        "close": false,
-        "keywords": [
-          "detail"
-        ]
+        "close": true,
+        "error_code": "INVALID_MESSAGE"
       }
     },
     {
-      "id": "mode-revision-conflict-refused",
-      "operation": "applied",
+      "id": "sequence-control-invalid-revision",
+      "operation": "sequence_control",
+      "applies_to": [
+        "unreal"
+      ],
+      "payload": {
+        "type": "sequence_control",
+        "session_id": 4242,
+        "selection_revision": 7,
+        "mode_revision": -1,
+        "enabled": true,
+        "scene_fps": 23.976
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "error_code": "INVALID_MESSAGE"
+      }
+    },
+    {
+      "id": "sequence-control-nonboolean",
+      "operation": "sequence_control",
+      "applies_to": [
+        "unreal"
+      ],
+      "payload": {
+        "type": "sequence_control",
+        "session_id": 4242,
+        "selection_revision": 7,
+        "mode_revision": 0,
+        "enabled": 1,
+        "scene_fps": 23.976
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "error_code": "INVALID_MESSAGE"
+      }
+    },
+    {
+      "id": "sequence-control-invalid-rate",
+      "operation": "sequence_control",
+      "applies_to": [
+        "unreal"
+      ],
+      "payload": {
+        "type": "sequence_control",
+        "session_id": 4242,
+        "selection_revision": 7,
+        "mode_revision": 0,
+        "enabled": true,
+        "scene_fps": 60.01
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "error_code": "INVALID_MESSAGE"
+      }
+    },
+    {
+      "id": "camera-reference-valid",
+      "operation": "camera_reference",
+      "applies_to": [
+        "unreal"
+      ],
+      "payload": {
+        "type": "camera_reference",
+        "session_id": 4242,
+        "sequence_path": "/Game/Scenes/LS_One.LS_One",
+        "width": 1920,
+        "height": 1080,
+        "shots_digest": "ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01"
+      },
+      "expected": {
+        "accepted": true,
+        "close": false
+      }
+    },
+    {
+      "id": "camera-reference-cleared",
+      "operation": "camera_reference",
+      "applies_to": [
+        "unreal"
+      ],
+      "payload": {
+        "type": "camera_reference",
+        "session_id": 4242,
+        "sequence_path": "",
+        "width": 0,
+        "height": 0,
+        "shots_digest": ""
+      },
+      "expected": {
+        "accepted": true,
+        "close": false
+      }
+    },
+    {
+      "id": "camera-reference-mixed",
+      "operation": "camera_reference",
+      "applies_to": [
+        "unreal"
+      ],
+      "payload": {
+        "type": "camera_reference",
+        "session_id": 4242,
+        "sequence_path": "/Game/Scenes/LS_One.LS_One",
+        "width": 1920,
+        "height": 1080,
+        "shots_digest": ""
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "error_code": "INVALID_MESSAGE"
+      }
+    },
+    {
+      "id": "camera-reference-invalid-width",
+      "operation": "camera_reference",
+      "applies_to": [
+        "unreal"
+      ],
+      "payload": {
+        "type": "camera_reference",
+        "session_id": 4242,
+        "sequence_path": "/Game/Scenes/LS_One.LS_One",
+        "width": -1,
+        "height": 1080,
+        "shots_digest": "ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01"
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "error_code": "INVALID_MESSAGE"
+      }
+    },
+    {
+      "id": "camera-reference-invalid-digest",
+      "operation": "camera_reference",
+      "applies_to": [
+        "unreal"
+      ],
+      "payload": {
+        "type": "camera_reference",
+        "session_id": 4242,
+        "sequence_path": "/Game/Scenes/LS_One.LS_One",
+        "width": 1920,
+        "height": 1080,
+        "shots_digest": "AB01AB01AB01AB01AB01AB01AB01AB01AB01AB01AB01AB01AB01AB01AB01AB01"
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "error_code": "INVALID_MESSAGE"
+      }
+    },
+    {
+      "id": "camera-request-valid",
+      "operation": "camera_request",
+      "applies_to": [
+        "unreal"
+      ],
+      "payload": {
+        "type": "camera_request",
+        "session_id": 4242,
+        "selection_revision": 7,
+        "request_id": 1,
+        "sequence_path": "/Game/Scenes/LS_One.LS_One"
+      },
+      "expected": {
+        "accepted": true,
+        "close": false
+      }
+    },
+    {
+      "id": "camera-request-fractional-request",
+      "operation": "camera_request",
+      "applies_to": [
+        "unreal"
+      ],
+      "payload": {
+        "type": "camera_request",
+        "session_id": 4242,
+        "selection_revision": 7,
+        "request_id": 1.5,
+        "sequence_path": "/Game/Scenes/LS_One.LS_One"
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "error_code": "INVALID_MESSAGE"
+      }
+    },
+    {
+      "id": "camera-request-no-source",
+      "operation": "camera_request",
+      "applies_to": [
+        "unreal"
+      ],
+      "payload": {
+        "type": "camera_request",
+        "session_id": 4242,
+        "selection_revision": 7,
+        "request_id": 1,
+        "sequence_path": ""
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "error_code": "INVALID_MESSAGE"
+      }
+    },
+    {
+      "id": "camera-request-no-session",
+      "operation": "camera_request",
+      "applies_to": [
+        "unreal"
+      ],
+      "payload": {
+        "type": "camera_request",
+        "session_id": 0,
+        "selection_revision": 7,
+        "request_id": 1,
+        "sequence_path": "/Game/Scenes/LS_One.LS_One"
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "error_code": "INVALID_MESSAGE"
+      }
+    },
+    {
+      "id": "sequence-prompt-valid",
+      "operation": "sequence_prompt",
       "applies_to": [
         "maya"
       ],
       "payload": {
-        "type": "applied",
+        "type": "sequence_prompt",
         "session_id": 4242,
-        "mode_revision": 3,
-        "eval_id": "eval-1000-0-camera-a",
-        "sample_serial": 1,
-        "applied": true,
-        "applied_display_frame": 1000.0,
-        "lag_seconds": 0.033,
-        "components": [
-          {
-            "object_id": "character",
-            "bones": 2,
-            "morphs": 1,
-            "parts": 1
-          }
+        "selection_revision": 7,
+        "mode_revision": 0
+      },
+      "expected": {
+        "accepted": true,
+        "close": false
+      }
+    },
+    {
+      "id": "sequence-prompt-zero-selection",
+      "operation": "sequence_prompt",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "sequence_prompt",
+        "session_id": 4242,
+        "selection_revision": 0,
+        "mode_revision": 0
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "error_code": "INVALID_MESSAGE"
+      }
+    },
+    {
+      "id": "sequence-prompt-invalid-revision",
+      "operation": "sequence_prompt",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "sequence_prompt",
+        "session_id": 4242,
+        "selection_revision": 7,
+        "mode_revision": true
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "error_code": "INVALID_MESSAGE"
+      }
+    },
+    {
+      "id": "sequence-state-valid",
+      "operation": "sequence_state",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "sequence_state",
+        "session_id": 4242,
+        "mode_revision": 4,
+        "enabled": true,
+        "code": "",
+        "message": ""
+      },
+      "expected": {
+        "accepted": true,
+        "close": false
+      }
+    },
+    {
+      "id": "sequence-state-refusal",
+      "operation": "sequence_state",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "sequence_state",
+        "session_id": 4242,
+        "mode_revision": 4,
+        "enabled": false,
+        "code": "SEQUENCE_RATE_MISMATCH",
+        "message": "Frame rates differ."
+      },
+      "expected": {
+        "accepted": true,
+        "close": false
+      }
+    },
+    {
+      "id": "sequence-state-idle",
+      "operation": "sequence_state",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "sequence_state",
+        "session_id": 4242,
+        "mode_revision": 0,
+        "enabled": false,
+        "code": "",
+        "message": ""
+      },
+      "expected": {
+        "accepted": true,
+        "close": false
+      }
+    },
+    {
+      "id": "sequence-state-initial-active",
+      "operation": "sequence_state",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "sequence_state",
+        "session_id": 4242,
+        "mode_revision": 0,
+        "enabled": true,
+        "code": "",
+        "message": ""
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "error_code": "INVALID_MESSAGE"
+      }
+    },
+    {
+      "id": "sequence-state-missing-enabled",
+      "operation": "sequence_state",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "sequence_state",
+        "session_id": 4242,
+        "mode_revision": 4,
+        "code": "",
+        "message": ""
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "error_code": "INVALID_MESSAGE"
+      }
+    },
+    {
+      "id": "sequence-state-wrong-session",
+      "operation": "sequence_state",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "sequence_state",
+        "session_id": 0,
+        "mode_revision": 4,
+        "enabled": true,
+        "code": "",
+        "message": ""
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "error_code": "INVALID_MESSAGE"
+      }
+    },
+    {
+      "id": "sequence-scene-valid",
+      "operation": "sequence_scene",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "sequence_scene",
+        "session_id": 4242,
+        "selection_revision": 7,
+        "level": "Main",
+        "sublevels": [
+          "Town",
+          "Lighting"
         ],
-        "reason": ""
-      },
-      "expected": {
-        "accepted": false,
-        "error_code": "MODE_CONFLICT",
-        "close": false,
-        "keywords": [
-          "mode revision"
-        ]
-      },
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
-      }
-    },
-    {
-      "id": "mode-state-unknown-mode-refused",
-      "operation": "mode_state",
-      "applies_to": [
-        "maya"
-      ],
-      "payload": {
-        "type": "mode_state",
-        "session_id": 4242,
-        "mode_revision": 4,
-        "mode": "warp",
-        "control": "unreal",
-        "detail": "linkage is active"
-      },
-      "expected": {
-        "accepted": false,
-        "error_code": "INVALID_MESSAGE",
-        "close": true,
-        "keywords": [
-          "mode"
-        ]
-      },
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
-      }
-    },
-    {
-      "id": "mode-state-cached-refused",
-      "operation": "mode_state",
-      "applies_to": [
-        "maya"
-      ],
-      "payload": {
-        "type": "mode_state",
-        "session_id": 4242,
-        "mode_revision": 4,
-        "mode": "cached",
-        "control": "maya",
-        "detail": "illegal pairing"
-      },
-      "expected": {
-        "accepted": false,
-        "error_code": "INVALID_MESSAGE",
-        "close": true,
-        "keywords": [
-          "mode"
-        ]
-      },
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
-      }
-    },
-    {
-      "id": "mode-state-realtime-with-unreal-control-refused",
-      "operation": "mode_state",
-      "applies_to": [
-        "maya"
-      ],
-      "payload": {
-        "type": "mode_state",
-        "session_id": 4242,
-        "mode_revision": 4,
-        "mode": "realtime",
-        "control": "unreal",
-        "detail": "illegal pairing"
-      },
-      "expected": {
-        "accepted": false,
-        "error_code": "INVALID_MESSAGE",
-        "close": true,
-        "keywords": [
-          "control"
-        ]
-      },
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
-      }
-    },
-    {
-      "id": "mode-state-linkage-with-maya-control-refused",
-      "operation": "mode_state",
-      "applies_to": [
-        "maya"
-      ],
-      "payload": {
-        "type": "mode_state",
-        "session_id": 4242,
-        "mode_revision": 4,
-        "mode": "linkage",
-        "control": "maya",
-        "detail": "illegal pairing",
-        "anchor": {
-          "location_cm": [
-            60.0,
-            40.0,
-            0.0
-          ],
-          "rotation_deg": {
-            "roll": 3.0,
-            "pitch": -4.0,
-            "yaw": 37.0
-          },
-          "scale": [
-            1.5,
-            2,
-            3
-          ]
-        },
-        "space_mode": "binding_origin",
-        "space_revision": 1
-      },
-      "expected": {
-        "accepted": false,
-        "error_code": "INVALID_MESSAGE",
-        "close": true,
-        "keywords": [
-          "control"
-        ]
-      },
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
-      }
-    },
-    {
-      "id": "mode-state-linkage-names-the-anchor",
-      "operation": "mode_state",
-      "applies_to": [
-        "maya",
-        "unreal"
-      ],
-      "payload": {
-        "type": "mode_state",
-        "session_id": 4242,
-        "mode_revision": 5,
-        "mode": "linkage",
-        "control": "unreal",
-        "detail": "Unreal owns the sequence time; Maya follows.",
-        "anchor": {
-          "location_cm": [
-            60.0,
-            40.0,
-            0.0
-          ],
-          "rotation_deg": {
-            "roll": 3.0,
-            "pitch": -4.0,
-            "yaw": 37.0
-          },
-          "scale": [
-            1.5,
-            2,
-            3
-          ]
-        },
-        "space_mode": "binding_origin",
-        "space_revision": 1
+        "sequence_name": "过场",
+        "sequence_path": "/Game/Scenes/LS_One.LS_One",
+        "target": "Hero",
+        "shots_digest": "ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01"
       },
       "expected": {
         "accepted": true,
         "close": false
-      },
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": false
       }
     },
     {
-      "id": "mode-state-linkage-without-space-revision-refused",
-      "operation": "mode_state",
+      "id": "sequence-scene-cleared",
+      "operation": "sequence_scene",
       "applies_to": [
         "maya"
       ],
       "payload": {
-        "type": "mode_state",
+        "type": "sequence_scene",
         "session_id": 4242,
-        "mode_revision": 5,
-        "mode": "linkage",
-        "control": "unreal",
-        "detail": "Unreal owns the sequence time; Maya follows.",
-        "anchor": {
-          "location_cm": [
-            60.0,
-            40.0,
-            0.0
-          ],
-          "rotation_deg": {
-            "roll": 3.0,
-            "pitch": -4.0,
-            "yaw": 37.0
-          },
-          "scale": [
-            1.5,
-            2,
-            3
-          ]
-        },
-        "space_mode": "binding_origin"
-      },
-      "expected": {
-        "accepted": false,
-        "error_code": "INVALID_MESSAGE",
-        "close": true,
-        "keywords": [
-          "space_revision"
-        ]
-      },
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": false
-      }
-    },
-    {
-      "id": "mode-state-linkage-without-anchor-refused",
-      "operation": "mode_state",
-      "applies_to": [
-        "maya"
-      ],
-      "payload": {
-        "type": "mode_state",
-        "session_id": 4242,
-        "mode_revision": 5,
-        "mode": "linkage",
-        "control": "unreal",
-        "detail": "Unreal owns the sequence time; Maya follows.",
-        "space_mode": "binding_origin",
-        "space_revision": 1
-      },
-      "expected": {
-        "accepted": false,
-        "error_code": "INVALID_MESSAGE",
-        "close": true,
-        "keywords": [
-          "anchor"
-        ]
-      },
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": false
-      }
-    },
-    {
-      "id": "leave-linkage-realtime-is-accepted",
-      "operation": "leave_linkage",
-      "applies_to": [
-        "maya"
-      ],
-      "payload": {
-        "type": "leave_linkage",
-        "session_id": 4242,
-        "mode_revision": 5,
-        "target": "realtime",
-        "detail": "time/view/gate restored"
+        "selection_revision": 7,
+        "level": "",
+        "sublevels": [],
+        "sequence_name": "",
+        "sequence_path": "",
+        "target": "",
+        "shots_digest": ""
       },
       "expected": {
         "accepted": true,
         "close": false
-      },
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
       }
     },
     {
-      "id": "leave-linkage-end-is-accepted",
-      "operation": "leave_linkage",
+      "id": "sequence-scene-invalid-digest",
+      "operation": "sequence_scene",
       "applies_to": [
         "maya"
       ],
       "payload": {
-        "type": "leave_linkage",
+        "type": "sequence_scene",
         "session_id": 4242,
-        "mode_revision": 5,
-        "target": "end",
-        "detail": ""
-      },
-      "expected": {
-        "accepted": true,
-        "close": false
-      },
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
-      }
-    },
-    {
-      "id": "leave-linkage-unknown-target-refused",
-      "operation": "leave_linkage",
-      "applies_to": [
-        "maya"
-      ],
-      "payload": {
-        "type": "leave_linkage",
-        "session_id": 4242,
-        "mode_revision": 5,
-        "target": "pause",
-        "detail": ""
-      },
-      "expected": {
-        "accepted": false,
-        "error_code": "INVALID_MESSAGE",
-        "close": false,
-        "keywords": [
-          "target"
-        ]
-      },
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
-      }
-    },
-    {
-      "id": "leave-linkage-stale-revision-refused",
-      "operation": "leave_linkage",
-      "applies_to": [
-        "maya"
-      ],
-      "payload": {
-        "type": "leave_linkage",
-        "session_id": 4242,
-        "mode_revision": 4,
-        "target": "realtime",
-        "detail": ""
-      },
-      "expected": {
-        "accepted": false,
-        "error_code": "MODE_CONFLICT",
-        "close": false,
-        "keywords": [
-          "mode revision"
-        ]
-      },
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
-      }
-    },
-    {
-      "id": "camera-time-target-is-accepted",
-      "operation": "camera_time",
-      "applies_to": [
-        "maya"
-      ],
-      "payload": {
-        "type": "camera_time",
-        "session_id": 4242,
-        "set_revision": 1,
-        "mode_revision": 4,
-        "space_revision": 1,
-        "eval_id": "eval-1000-0-camera-a",
-        "eval_serial": 7,
-        "transport_serial": 12,
-        "frame_serial": 3,
-        "time": {
-          "display_frame": 1000.0,
-          "source_frame": 1001,
-          "seconds": 33.3667,
-          "tick": {
-            "numerator": 1000,
-            "denominator": 30000
-          },
-          "display_rate": {
-            "numerator": 30000,
-            "denominator": 1001
-          },
-          "tick_resolution": {
-            "numerator": 60000,
-            "denominator": 1001
-          },
-          "playback_range": {
-            "start": 1000,
-            "end": 1100
-          }
-        },
-        "camera": {
-          "basis": "transferred",
-          "focal_length": 35.0
-        },
-        "gate": {
-          "aspect": 1.778,
-          "resolution": [
-            1920,
-            1080
-          ]
-        }
-      },
-      "expected": {
-        "accepted": true,
-        "close": false
-      },
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
-      }
-    },
-    {
-      "id": "camera-time-cut-object-is-accepted",
-      "operation": "camera_time",
-      "applies_to": [
-        "maya"
-      ],
-      "payload": {
-        "type": "camera_time",
-        "session_id": 4242,
-        "set_revision": 1,
-        "mode_revision": 4,
-        "space_revision": 1,
-        "eval_id": "eval-1000-0-camera-a-cut",
-        "eval_serial": 7,
-        "transport_serial": 12,
-        "frame_serial": 3,
-        "time": {
-          "display_frame": 1000.0,
-          "source_frame": 1001,
-          "seconds": 33.3667,
-          "tick": {
-            "numerator": 1000,
-            "denominator": 30000
-          },
-          "display_rate": {
-            "numerator": 30000,
-            "denominator": 1001
-          },
-          "tick_resolution": {
-            "numerator": 60000,
-            "denominator": 1001
-          },
-          "playback_range": {
-            "start": 1000,
-            "end": 1100
-          }
-        },
-        "camera": {
-          "basis": "transferred",
-          "focal_length": 35.0
-        },
-        "gate": {
-          "aspect": 1.778,
-          "resolution": [
-            1920,
-            1080
-          ]
-        },
-        "cut": {
-          "stage": "root",
-          "name": "shotA"
-        }
-      },
-      "expected": {
-        "accepted": true,
-        "close": false
-      },
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
-      }
-    },
-    {
-      "id": "camera-time-missing-time-refused",
-      "operation": "camera_time",
-      "applies_to": [
-        "maya"
-      ],
-      "payload": {
-        "type": "camera_time",
-        "session_id": 4242,
-        "set_revision": 1,
-        "mode_revision": 4,
-        "space_revision": 1,
-        "eval_id": "eval-1000-0-camera-a",
-        "eval_serial": 7,
-        "transport_serial": 12,
-        "frame_serial": 3,
-        "camera": {
-          "basis": "transferred",
-          "focal_length": 35.0
-        },
-        "gate": {
-          "aspect": 1.778,
-          "resolution": [
-            1920,
-            1080
-          ]
-        }
-      },
-      "expected": {
-        "accepted": false,
-        "error_code": "INVALID_MESSAGE",
-        "close": true,
-        "keywords": [
-          "time"
-        ]
-      },
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
-      }
-    },
-    {
-      "id": "camera-time-missing-camera-refused",
-      "operation": "camera_time",
-      "applies_to": [
-        "maya"
-      ],
-      "payload": {
-        "type": "camera_time",
-        "session_id": 4242,
-        "set_revision": 1,
-        "mode_revision": 4,
-        "space_revision": 1,
-        "eval_id": "eval-1000-0-camera-a",
-        "eval_serial": 7,
-        "transport_serial": 12,
-        "frame_serial": 3,
-        "time": {
-          "display_frame": 1000.0,
-          "source_frame": 1001,
-          "seconds": 33.3667,
-          "tick": {
-            "numerator": 1000,
-            "denominator": 30000
-          },
-          "display_rate": {
-            "numerator": 30000,
-            "denominator": 1001
-          },
-          "tick_resolution": {
-            "numerator": 60000,
-            "denominator": 1001
-          },
-          "playback_range": {
-            "start": 1000,
-            "end": 1100
-          }
-        },
-        "gate": {
-          "aspect": 1.778,
-          "resolution": [
-            1920,
-            1080
-          ]
-        }
-      },
-      "expected": {
-        "accepted": false,
-        "error_code": "INVALID_MESSAGE",
-        "close": true,
-        "keywords": [
-          "camera"
-        ]
-      },
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
-      }
-    },
-    {
-      "id": "camera-time-missing-gate-refused",
-      "operation": "camera_time",
-      "applies_to": [
-        "maya"
-      ],
-      "payload": {
-        "type": "camera_time",
-        "session_id": 4242,
-        "set_revision": 1,
-        "mode_revision": 4,
-        "space_revision": 1,
-        "eval_id": "eval-1000-0-camera-a",
-        "eval_serial": 7,
-        "transport_serial": 12,
-        "frame_serial": 3,
-        "time": {
-          "display_frame": 1000.0,
-          "source_frame": 1001,
-          "seconds": 33.3667,
-          "tick": {
-            "numerator": 1000,
-            "denominator": 30000
-          },
-          "display_rate": {
-            "numerator": 30000,
-            "denominator": 1001
-          },
-          "tick_resolution": {
-            "numerator": 60000,
-            "denominator": 1001
-          },
-          "playback_range": {
-            "start": 1000,
-            "end": 1100
-          }
-        },
-        "camera": {
-          "basis": "transferred",
-          "focal_length": 35.0
-        }
-      },
-      "expected": {
-        "accepted": false,
-        "error_code": "INVALID_MESSAGE",
-        "close": true,
-        "keywords": [
-          "gate"
-        ]
-      },
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
-      }
-    },
-    {
-      "id": "camera-time-empty-eval-id-refused",
-      "operation": "camera_time",
-      "applies_to": [
-        "maya"
-      ],
-      "payload": {
-        "type": "camera_time",
-        "session_id": 4242,
-        "set_revision": 1,
-        "mode_revision": 4,
-        "space_revision": 1,
-        "eval_id": "",
-        "eval_serial": 7,
-        "transport_serial": 12,
-        "frame_serial": 3,
-        "time": {
-          "display_frame": 1000.0,
-          "source_frame": 1001,
-          "seconds": 33.3667,
-          "tick": {
-            "numerator": 1000,
-            "denominator": 30000
-          },
-          "display_rate": {
-            "numerator": 30000,
-            "denominator": 1001
-          },
-          "tick_resolution": {
-            "numerator": 60000,
-            "denominator": 1001
-          },
-          "playback_range": {
-            "start": 1000,
-            "end": 1100
-          }
-        },
-        "camera": {
-          "basis": "transferred",
-          "focal_length": 35.0
-        },
-        "gate": {
-          "aspect": 1.778,
-          "resolution": [
-            1920,
-            1080
-          ]
-        }
-      },
-      "expected": {
-        "accepted": false,
-        "error_code": "INVALID_MESSAGE",
-        "close": true,
-        "keywords": [
-          "eval_id"
-        ]
-      },
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
-      }
-    },
-    {
-      "id": "camera-time-non-integer-serial-refused",
-      "operation": "camera_time",
-      "applies_to": [
-        "maya"
-      ],
-      "payload": {
-        "type": "camera_time",
-        "session_id": 4242,
-        "set_revision": 1,
-        "mode_revision": 4,
-        "space_revision": 1,
-        "eval_id": "eval-1000-0-camera-a",
-        "eval_serial": 7,
-        "transport_serial": "12",
-        "frame_serial": 3,
-        "time": {
-          "display_frame": 1000.0,
-          "source_frame": 1001,
-          "seconds": 33.3667,
-          "tick": {
-            "numerator": 1000,
-            "denominator": 30000
-          },
-          "display_rate": {
-            "numerator": 30000,
-            "denominator": 1001
-          },
-          "tick_resolution": {
-            "numerator": 60000,
-            "denominator": 1001
-          },
-          "playback_range": {
-            "start": 1000,
-            "end": 1100
-          }
-        },
-        "camera": {
-          "basis": "transferred",
-          "focal_length": 35.0
-        },
-        "gate": {
-          "aspect": 1.778,
-          "resolution": [
-            1920,
-            1080
-          ]
-        }
-      },
-      "expected": {
-        "accepted": false,
-        "error_code": "INVALID_MESSAGE",
-        "close": true,
-        "keywords": [
-          "transport_serial"
-        ]
-      },
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
-      }
-    },
-    {
-      "id": "camera-time-negative-tick-resolution-refused",
-      "operation": "camera_time",
-      "applies_to": [
-        "maya"
-      ],
-      "payload": {
-        "type": "camera_time",
-        "session_id": 4242,
-        "set_revision": 1,
-        "mode_revision": 4,
-        "space_revision": 1,
-        "eval_id": "eval-1000-0-camera-a",
-        "eval_serial": 7,
-        "transport_serial": 12,
-        "frame_serial": 3,
-        "time": {
-          "display_frame": 1000.0,
-          "source_frame": 1001,
-          "seconds": 33.3667,
-          "tick": {
-            "numerator": 1000,
-            "denominator": 30000
-          },
-          "display_rate": {
-            "numerator": 30000,
-            "denominator": 1001
-          },
-          "tick_resolution": {
-            "numerator": -1,
-            "denominator": 1001
-          },
-          "playback_range": {
-            "start": 1000,
-            "end": 1100
-          }
-        },
-        "camera": {
-          "basis": "transferred",
-          "focal_length": 35.0
-        },
-        "gate": {
-          "aspect": 1.778,
-          "resolution": [
-            1920,
-            1080
-          ]
-        }
-      },
-      "expected": {
-        "accepted": false,
-        "error_code": "INVALID_MESSAGE",
-        "close": true,
-        "keywords": [
-          "tick_resolution"
-        ]
-      },
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
-      }
-    },
-    {
-      "id": "camera-time-non-finite-display-frame-refused",
-      "operation": "camera_time",
-      "applies_to": [
-        "maya"
-      ],
-      "raw_utf8": "{\"type\": \"camera_time\", \"session_id\": 4242, \"set_revision\": 1, \"mode_revision\": 4, \"space_revision\": 1, \"eval_id\": \"eval-1000-0-camera-a\", \"eval_serial\": 7, \"transport_serial\": 12, \"frame_serial\": 3, \"time\": {\"display_frame\": NaN, \"source_frame\": 1001, \"seconds\": 33.3667, \"tick\": {\"numerator\": 1000, \"denominator\": 30000}, \"display_rate\": {\"numerator\": 30000, \"denominator\": 1001}, \"tick_resolution\": {\"numerator\": 60000, \"denominator\": 1001}, \"playback_range\": {\"start\": 1000, \"end\": 1100}}, \"camera\": {\"basis\": \"transferred\", \"focal_length\": 35.0}, \"gate\": {\"aspect\": 1.778, \"resolution\": [1920, 1080]}}",
-      "expected": {
-        "accepted": false,
-        "error_code": "INVALID_MESSAGE",
-        "close": true,
-        "keywords": [
-          "finite"
-        ]
-      },
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
-      }
-    },
-    {
-      "id": "identity-stale-set-revision-refused",
-      "operation": "camera_time",
-      "applies_to": [
-        "maya"
-      ],
-      "payload": {
-        "type": "camera_time",
-        "session_id": 4242,
-        "set_revision": 0,
-        "mode_revision": 4,
-        "space_revision": 1,
-        "eval_id": "eval-1000-0-camera-a",
-        "eval_serial": 7,
-        "transport_serial": 12,
-        "frame_serial": 3,
-        "time": {
-          "display_frame": 1000.0,
-          "source_frame": 1001,
-          "seconds": 33.3667,
-          "tick": {
-            "numerator": 1000,
-            "denominator": 30000
-          },
-          "display_rate": {
-            "numerator": 30000,
-            "denominator": 1001
-          },
-          "tick_resolution": {
-            "numerator": 60000,
-            "denominator": 1001
-          },
-          "playback_range": {
-            "start": 1000,
-            "end": 1100
-          }
-        },
-        "camera": {
-          "basis": "transferred",
-          "focal_length": 35.0
-        },
-        "gate": {
-          "aspect": 1.778,
-          "resolution": [
-            1920,
-            1080
-          ]
-        }
-      },
-      "expected": {
-        "accepted": false,
-        "error_code": "SET_REVISION_STALE",
-        "close": false,
-        "keywords": [
-          "set revision"
-        ]
-      },
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
-      }
-    },
-    {
-      "id": "identity-stale-space-revision-refused",
-      "operation": "camera_time",
-      "applies_to": [
-        "maya"
-      ],
-      "payload": {
-        "type": "camera_time",
-        "session_id": 4242,
-        "set_revision": 1,
-        "mode_revision": 4,
-        "space_revision": 0,
-        "eval_id": "eval-1000-0-camera-a",
-        "eval_serial": 7,
-        "transport_serial": 12,
-        "frame_serial": 3,
-        "time": {
-          "display_frame": 1000.0,
-          "source_frame": 1001,
-          "seconds": 33.3667,
-          "tick": {
-            "numerator": 1000,
-            "denominator": 30000
-          },
-          "display_rate": {
-            "numerator": 30000,
-            "denominator": 1001
-          },
-          "tick_resolution": {
-            "numerator": 60000,
-            "denominator": 1001
-          },
-          "playback_range": {
-            "start": 1000,
-            "end": 1100
-          }
-        },
-        "camera": {
-          "basis": "transferred",
-          "focal_length": 35.0
-        },
-        "gate": {
-          "aspect": 1.778,
-          "resolution": [
-            1920,
-            1080
-          ]
-        }
-      },
-      "expected": {
-        "accepted": false,
-        "error_code": "SPACE_REVISION_STALE",
-        "close": false,
-        "keywords": [
-          "space revision"
-        ]
-      },
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
-      }
-    },
-    {
-      "id": "applied-completed-evidence-is-accepted",
-      "operation": "applied",
-      "applies_to": [
-        "maya"
-      ],
-      "payload": {
-        "type": "applied",
-        "session_id": 4242,
-        "mode_revision": 4,
-        "eval_id": "eval-1000-0-camera-a",
-        "sample_serial": 1,
-        "applied": true,
-        "applied_display_frame": 1000.0,
-        "lag_seconds": 0.033,
-        "components": [
-          {
-            "object_id": "character",
-            "bones": 2,
-            "morphs": 1,
-            "parts": 1
-          }
+        "selection_revision": 7,
+        "level": "Main",
+        "sublevels": [
+          "Town",
+          "Lighting"
         ],
-        "reason": ""
+        "sequence_name": "过场",
+        "sequence_path": "/Game/Scenes/LS_One.LS_One",
+        "target": "Hero",
+        "shots_digest": "wrong"
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "error_code": "INVALID_MESSAGE"
+      }
+    },
+    {
+      "id": "sequence-scene-invalid-level",
+      "operation": "sequence_scene",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "sequence_scene",
+        "session_id": 4242,
+        "selection_revision": 7,
+        "level": "Main",
+        "sublevels": [
+          "Town",
+          4
+        ],
+        "sequence_name": "过场",
+        "sequence_path": "/Game/Scenes/LS_One.LS_One",
+        "target": "Hero",
+        "shots_digest": "ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01"
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "error_code": "INVALID_MESSAGE"
+      }
+    },
+    {
+      "id": "sequence-scene-missing-selection",
+      "operation": "sequence_scene",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "sequence_scene",
+        "session_id": 4242,
+        "level": "Main",
+        "sublevels": [
+          "Town",
+          "Lighting"
+        ],
+        "sequence_name": "过场",
+        "sequence_path": "/Game/Scenes/LS_One.LS_One",
+        "target": "Hero",
+        "shots_digest": "ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01"
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "error_code": "INVALID_MESSAGE"
+      }
+    },
+    {
+      "id": "camera-package-valid",
+      "operation": "camera_package",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "camera_package",
+        "session_id": 4242,
+        "selection_revision": 7,
+        "request_id": 2,
+        "sequence_path": "/Game/Scenes/LS_One.LS_One",
+        "manifest": "{\"scene\":{\"included\":false}}",
+        "code": "",
+        "message": ""
       },
       "expected": {
         "accepted": true,
         "close": false
-      },
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
       }
     },
     {
-      "id": "applied-two-object-evidence-is-accepted",
-      "operation": "applied",
+      "id": "camera-package-unavailable",
+      "operation": "camera_package",
       "applies_to": [
         "maya"
       ],
       "payload": {
-        "type": "applied",
+        "type": "camera_package",
         "session_id": 4242,
-        "mode_revision": 4,
-        "eval_id": "eval-1000-0-camera-a",
-        "sample_serial": 1,
-        "applied": true,
-        "applied_display_frame": 1000.0,
-        "lag_seconds": 0.033,
-        "components": [
-          {
-            "object_id": "character",
-            "bones": 2,
-            "morphs": 1,
-            "parts": 1
-          },
-          {
-            "object_id": "secondary",
-            "bones": 2,
-            "morphs": 1,
-            "parts": 0
-          }
-        ],
-        "reason": ""
+        "selection_revision": 7,
+        "request_id": 2,
+        "sequence_path": "/Game/Scenes/LS_One.LS_One",
+        "manifest": "",
+        "code": "SEQUENCE_UNAVAILABLE",
+        "message": "Sequence closed."
       },
       "expected": {
         "accepted": true,
         "close": false
-      },
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
       }
     },
     {
-      "id": "applied-failed-without-reason-refused",
-      "operation": "applied",
+      "id": "camera-package-no-payload",
+      "operation": "camera_package",
       "applies_to": [
         "maya"
       ],
       "payload": {
-        "type": "applied",
+        "type": "camera_package",
         "session_id": 4242,
-        "mode_revision": 4,
-        "eval_id": "eval-1000-0-camera-a",
-        "sample_serial": 1,
-        "applied": false,
-        "applied_display_frame": 1000.0,
-        "lag_seconds": 0.033,
-        "components": [
-          {
-            "object_id": "character",
-            "bones": 2,
-            "morphs": 1,
-            "parts": 1
-          }
-        ],
-        "reason": ""
+        "selection_revision": 7,
+        "request_id": 2,
+        "sequence_path": "/Game/Scenes/LS_One.LS_One",
+        "manifest": "",
+        "code": "",
+        "message": ""
       },
       "expected": {
         "accepted": false,
-        "error_code": "INVALID_MESSAGE",
         "close": true,
-        "keywords": [
-          "reason"
-        ]
-      },
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
+        "error_code": "INVALID_MESSAGE"
       }
     },
     {
-      "id": "applied-without-components-refused",
-      "operation": "applied",
+      "id": "camera-package-ambiguous",
+      "operation": "camera_package",
       "applies_to": [
         "maya"
       ],
       "payload": {
-        "type": "applied",
+        "type": "camera_package",
         "session_id": 4242,
-        "mode_revision": 4,
-        "eval_id": "eval-1000-0-camera-a",
-        "sample_serial": 1,
-        "applied": true,
-        "applied_display_frame": 1000.0,
-        "lag_seconds": 0.033,
-        "reason": ""
+        "selection_revision": 7,
+        "request_id": 2,
+        "sequence_path": "/Game/Scenes/LS_One.LS_One",
+        "manifest": "{\"scene\":{\"included\":false}}",
+        "code": "SEQUENCE_UNAVAILABLE",
+        "message": "Sequence closed."
       },
       "expected": {
         "accepted": false,
-        "error_code": "INVALID_MESSAGE",
         "close": true,
-        "keywords": [
-          "components"
-        ]
-      },
-      "linkage": {
+        "error_code": "INVALID_MESSAGE"
+      }
+    },
+    {
+      "id": "camera-package-invalid-request",
+      "operation": "camera_package",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "camera_package",
         "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
+        "selection_revision": 7,
+        "request_id": 0,
+        "sequence_path": "/Game/Scenes/LS_One.LS_One",
+        "manifest": "{\"scene\":{\"included\":false}}",
+        "code": "",
+        "message": ""
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "error_code": "INVALID_MESSAGE"
+      }
+    },
+    {
+      "id": "camera-package-path-instead-of-text",
+      "operation": "camera_package",
+      "applies_to": [
+        "maya"
+      ],
+      "payload": {
+        "type": "camera_package",
+        "session_id": 4242,
+        "selection_revision": 7,
+        "request_id": 2,
+        "sequence_path": "/Game/Scenes/LS_One.LS_One",
+        "manifest": {
+          "file": "camera.json"
+        },
+        "code": "",
+        "message": ""
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "error_code": "INVALID_MESSAGE"
       }
     },
     {
@@ -6275,13 +5539,6 @@
         "character",
         "secondary"
       ],
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
-      },
       "payload": {
         "type": "remove_object",
         "session_id": 4242,
@@ -6292,6 +5549,11 @@
       "expected": {
         "accepted": true,
         "close": false
+      },
+      "connection": {
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 1
       }
     },
     {
@@ -6305,13 +5567,6 @@
         "character",
         "secondary"
       ],
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
-      },
       "payload": {
         "type": "remove_object",
         "session_id": 4242,
@@ -6326,6 +5581,11 @@
         "keywords": [
           "character"
         ]
+      },
+      "connection": {
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 1
       }
     },
     {
@@ -6338,13 +5598,6 @@
         "character",
         "secondary"
       ],
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
-      },
       "payload": {
         "type": "remove_object",
         "session_id": 4242,
@@ -6359,6 +5612,11 @@
         "keywords": [
           "set revision"
         ]
+      },
+      "connection": {
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 1
       }
     },
     {
@@ -6370,13 +5628,6 @@
       "negotiated_set": [
         "character"
       ],
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
-      },
       "payload": {
         "type": "remove_object",
         "session_id": 4242,
@@ -6391,6 +5642,11 @@
         "keywords": [
           "secondary"
         ]
+      },
+      "connection": {
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 1
       }
     },
     {
@@ -6405,28 +5661,7 @@
         "session_id": 4242,
         "object_id": "secondary",
         "set_revision": 2,
-        "restored": true,
-        "detail": "the secondary target was restored"
-      },
-      "expected": {
-        "accepted": true,
-        "close": false
-      }
-    },
-    {
-      "id": "object-removed-with-residual-is-accepted",
-      "operation": "object_removed",
-      "applies_to": [
-        "maya",
-        "unreal"
-      ],
-      "payload": {
-        "type": "object_removed",
-        "session_id": 4242,
-        "object_id": "secondary",
-        "set_revision": 2,
-        "restored": false,
-        "detail": "the muted writer 'transform:Sword' no longer exists"
+        "detail": "secondary removed"
       },
       "expected": {
         "accepted": true,
@@ -6443,8 +5678,7 @@
         "type": "object_removed",
         "session_id": 4242,
         "object_id": "secondary",
-        "restored": true,
-        "detail": "the secondary target was restored"
+        "detail": "secondary removed"
       },
       "expected": {
         "accepted": false,
@@ -6473,7 +5707,7 @@
           "fps": 30.0
         },
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -6508,7 +5742,7 @@
           "fps": 30.0
         },
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -6544,7 +5778,7 @@
           "fps": 30.0
         },
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -6573,7 +5807,7 @@
         "version": 12,
         "session_id": 4242,
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -6621,7 +5855,7 @@
         "version": 12,
         "session_id": 4242,
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -6670,7 +5904,7 @@
         "version": 12,
         "session_id": 4242,
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -6824,7 +6058,7 @@
           "fps": 30.0
         },
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true,
           "realtime_metrics": true
@@ -6858,7 +6092,7 @@
           "fps": 30.0
         },
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -6895,7 +6129,7 @@
           "fps": 30.0
         },
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -6991,7 +6225,7 @@
         "version": 12,
         "session_id": 4242,
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -7053,7 +6287,7 @@
         "version": 12,
         "session_id": 4242,
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -8363,25 +7597,6 @@
       }
     },
     {
-      "id": "restart-state-stopped-recovery_refused",
-      "operation": "restart_state",
-      "applies_to": [
-        "maya",
-        "unreal"
-      ],
-      "payload": {
-        "type": "restart_state",
-        "session_id": 41,
-        "state": "stopped",
-        "code": "RECOVERY_REFUSED",
-        "detail": "Inputs changed."
-      },
-      "expected": {
-        "accepted": true,
-        "close": false
-      }
-    },
-    {
       "id": "restart-state-unknown-state",
       "operation": "restart_state",
       "applies_to": [
@@ -8971,7 +8186,7 @@
           "fps": 30.0
         },
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -9002,7 +8217,7 @@
           "fps": 30.0
         },
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true,
           "realtime_metrics": false
@@ -9033,7 +8248,7 @@
           "fps": 30.0
         },
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true,
           "realtime_metrics": 1
@@ -9063,7 +8278,7 @@
         "version": 12,
         "session_id": 4242,
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true,
           "realtime_metrics": true
@@ -9118,7 +8333,7 @@
         "version": 12,
         "session_id": 4242,
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true,
           "realtime_metrics": true
@@ -9177,7 +8392,7 @@
         "version": 12,
         "session_id": 4242,
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true,
           "realtime_metrics": true
@@ -9238,7 +8453,7 @@
         "version": 12,
         "session_id": 4242,
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true,
           "realtime_metrics": "true"
@@ -9593,7 +8808,7 @@
           "fps": 30.0
         },
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true,
           "realtime_metrics": true
@@ -9625,7 +8840,7 @@
           "fps": 30.0
         },
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true,
           "realtime_metrics": true
@@ -9658,7 +8873,7 @@
           "fps": 30.0
         },
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true,
           "realtime_metrics": true
@@ -9790,7 +9005,7 @@
       }
     },
     {
-      "id": "hello-linkage-capability-is-not-boolean",
+      "id": "hello-sequence_follow-capability-is-not-boolean",
       "operation": "hello",
       "applies_to": [
         "maya",
@@ -9807,7 +9022,7 @@
           "fps": 30.0
         },
         "capabilities": {
-          "linkage": 1
+          "sequence_follow": 1
         },
         "maya_subject_id": "maya-subject",
         "space_contract": "character_space_v1",
@@ -9861,7 +9076,7 @@
         "version": 12,
         "session_id": 4242,
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -9914,7 +9129,7 @@
         "version": 12,
         "session_id": 4242,
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -9968,7 +9183,7 @@
         "version": 12,
         "session_id": 4242,
         "capabilities": {
-          "linkage": true,
+          "sequence_follow": true,
           "cache": true,
           "model": true
         },
@@ -10215,7 +9430,7 @@
       }
     },
     {
-      "id": "hello_ack-linkage-capability-is-not-boolean",
+      "id": "hello_ack-sequence_follow-capability-is-not-boolean",
       "operation": "hello_ack",
       "applies_to": [
         "maya",
@@ -10226,7 +9441,7 @@
         "version": 12,
         "session_id": 4242,
         "capabilities": {
-          "linkage": 1
+          "sequence_follow": 1
         },
         "space": {
           "mode": "level_world",
@@ -10720,168 +9935,6 @@
         "accepted": false,
         "close": true,
         "error_code": "INVALID_MESSAGE"
-      }
-    },
-    {
-      "id": "mode-state-realtime-accepted-end",
-      "operation": "mode_state",
-      "applies_to": [
-        "maya"
-      ],
-      "payload": {
-        "type": "mode_state",
-        "session_id": 4242,
-        "mode_revision": 5,
-        "mode": "realtime",
-        "control": "maya",
-        "detail": "",
-        "leave_target": "end"
-      },
-      "expected": {
-        "accepted": true,
-        "close": false
-      },
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
-      }
-    },
-    {
-      "id": "mode-state-realtime-accepted-return",
-      "operation": "mode_state",
-      "applies_to": [
-        "maya"
-      ],
-      "payload": {
-        "type": "mode_state",
-        "session_id": 4242,
-        "mode_revision": 5,
-        "mode": "realtime",
-        "control": "maya",
-        "detail": "",
-        "leave_target": "realtime"
-      },
-      "expected": {
-        "accepted": true,
-        "close": false
-      },
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
-      }
-    },
-    {
-      "id": "mode-state-unknown-leave-target",
-      "operation": "mode_state",
-      "applies_to": [
-        "maya"
-      ],
-      "payload": {
-        "type": "mode_state",
-        "session_id": 4242,
-        "mode_revision": 5,
-        "mode": "realtime",
-        "control": "maya",
-        "detail": "",
-        "leave_target": "pause"
-      },
-      "expected": {
-        "accepted": false,
-        "close": true,
-        "error_code": "INVALID_MESSAGE",
-        "keywords": [
-          "leave_target"
-        ]
-      },
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
-      }
-    },
-    {
-      "id": "mode-state-linkage-cannot-name-leave-target",
-      "operation": "mode_state",
-      "applies_to": [
-        "maya"
-      ],
-      "payload": {
-        "type": "mode_state",
-        "session_id": 4242,
-        "mode_revision": 5,
-        "mode": "linkage",
-        "control": "unreal",
-        "detail": "",
-        "leave_target": "end"
-      },
-      "expected": {
-        "accepted": false,
-        "close": true,
-        "error_code": "INVALID_MESSAGE",
-        "keywords": [
-          "leave_target"
-        ]
-      },
-      "linkage": {
-        "session_id": 4242,
-        "mode_revision": 4,
-        "set_revision": 1,
-        "space_revision": 1,
-        "active": true
-      }
-    },
-    {
-      "id": "linkage-end-ack-identities",
-      "operation": "extension",
-      "applies_to": [
-        "maya",
-        "unreal"
-      ],
-      "payload": {
-        "type": "extension",
-        "capability": "linkage_end_ack",
-        "name": "end_ack",
-        "payload": {
-          "session_id": 4242,
-          "mode_revision": 5
-        }
-      },
-      "expected": {
-        "accepted": true,
-        "close": false
-      }
-    },
-    {
-      "id": "linkage-end-ack-invalid-revision",
-      "operation": "extension",
-      "applies_to": [
-        "maya",
-        "unreal"
-      ],
-      "payload": {
-        "type": "extension",
-        "capability": "linkage_end_ack",
-        "name": "end_ack",
-        "payload": {
-          "session_id": 4242,
-          "mode_revision": 0
-        }
-      },
-      "expected": {
-        "accepted": false,
-        "close": true,
-        "error_code": "INVALID_MESSAGE",
-        "keywords": [
-          "mode_revision"
-        ]
       }
     }
   ],
@@ -12124,103 +11177,6 @@
       }
     },
     {
-      "id": "linkage-dual",
-      "wire_hex": "00000000000001de 4d325550 01 03 0200 92100000 01000000 01000000 8e000000 00000000000004c0 60e5d022dbf93740 7b226d6f64655f7265766973696f6e223a342c226576616c5f6964223a226576616c2d6f6c64222c 227472616e73706f72745f73657269616c223a31322c2273616d706c655f73657269616c223a392c 2263616d657261223a7b7d2c2274696d65223a7b226d6179615f6672616d65223a2d322e352c 2275655f646973706c61795f6672616d65223a342e357d7d 00000000 07000000 01000000 01000000 11ea2d819997713d 0000000000000000 0000000000000000 0000000000000000 0000000000000000 000000000000f03f 0000000000000000 0000000000000000 0000000000000000 0000000000000000 000000000000f03f 0000000000000000 0000100065cdcd41 0000000000000040 0000000000000840 000000000000f03f 0000803e 01000000 0d000000 01000000 01000000 000000000000f03f 0000000000000000 0000000000000000 0000000000000000 0000000000000000 000000000000f03f 0000000000000000 0000000000000000 0000000000000000 0000000000000000 000000000000f0bf 0000000000000000 00000000000010c0 0000000000000000 0000000000000000 000000000000f03f 0000403f",
-      "state": {
-        "session_id": 4242,
-        "set_revision": 1,
-        "space_revision": 1,
-        "objects": [
-          {"slot": 0, "snapshot_revision": 7, "bone_count": 1, "curve_count": 1},
-          {"slot": 1, "snapshot_revision": 13, "bone_count": 1, "curve_count": 1}
-        ],
-        "linkage": {"active": true, "transitioning": false, "mode_revision": 4, "eval_id": "eval-old"}
-      },
-      "expected": {
-        "accepted": true,
-        "close": false,
-        "display": "applied",
-        "upload": "none",
-        "decoded": {
-          "kind": 3,
-          "session_id": 4242,
-          "set_revision": 1,
-          "space_revision": 1,
-          "maya_frame": -2.5,
-          "scene_fps": 23.976,
-          "objects": [
-            {
-              "slot": 0,
-              "snapshot_revision": 7,
-              "bone_count": 1,
-              "curve_count": 1,
-              "matrices": [[1e-12, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1000000000.125, 2, 3, 1]],
-              "curves": [0.25]
-            },
-            {
-              "slot": 1,
-              "snapshot_revision": 13,
-              "bone_count": 1,
-              "curve_count": 1,
-              "matrices": [[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, 0, -4, 0, 0, 1]],
-              "curves": [0.75]
-            }
-          ],
-          "metadata": {
-            "mode_revision": 4,
-            "eval_id": "eval-old",
-            "transport_serial": 12,
-            "sample_serial": 9,
-            "camera": {},
-            "time": {"maya_frame": -2.5, "ue_display_frame": 4.5}
-          }
-        }
-      }
-    },
-    {
-      "id": "linkage-single-after-removal",
-      "wire_hex": "000000000000014b 4d325550 01 03 0100 92100000 02000000 01000000 8f000000 00000000000004c0 60e5d022dbf93740 7b226d6f64655f7265766973696f6e223a342c226576616c5f6964223a226576616c2d6e6577222c 227472616e73706f72745f73657269616c223a31332c2273616d706c655f73657269616c223a31302c 2263616d657261223a7b7d2c2274696d65223a7b226d6179615f6672616d65223a2d322e352c 2275655f646973706c61795f6672616d65223a342e357d7d 00000000 07000000 01000000 01000000 11ea2d819997713d 0000000000000000 0000000000000000 0000000000000000 0000000000000000 000000000000f03f 0000000000000000 0000000000000000 0000000000000000 0000000000000000 000000000000f03f 0000000000000000 0000100065cdcd41 0000000000000040 0000000000000840 000000000000f03f 0000803e",
-      "state": {
-        "session_id": 4242,
-        "set_revision": 2,
-        "space_revision": 1,
-        "objects": [{"slot": 0, "snapshot_revision": 7, "bone_count": 1, "curve_count": 1}],
-        "linkage": {"active": true, "transitioning": false, "mode_revision": 4, "eval_id": "eval-new"}
-      },
-      "expected": {
-        "accepted": true,
-        "close": false,
-        "display": "applied",
-        "upload": "none",
-        "decoded": {
-          "kind": 3,
-          "session_id": 4242,
-          "set_revision": 2,
-          "space_revision": 1,
-          "maya_frame": -2.5,
-          "scene_fps": 23.976,
-          "objects": [
-            {
-              "slot": 0,
-              "snapshot_revision": 7,
-              "bone_count": 1,
-              "curve_count": 1,
-              "matrices": [[1e-12, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1000000000.125, 2, 3, 1]],
-              "curves": [0.25]
-            }
-          ],
-          "metadata": {
-            "mode_revision": 4,
-            "eval_id": "eval-new",
-            "transport_serial": 13,
-            "sample_serial": 10,
-            "camera": {},
-            "time": {"maya_frame": -2.5, "ue_display_frame": 4.5}
-          }
-        }
-      }
-    },
-    {
       "id": "outer-length-zero",
       "base": "realtime-single-zero-curves",
       "edits": [{"offset": 0, "replace": "0000000000000000"}, {"truncate": 8}],
@@ -12351,12 +11307,24 @@
     {
       "id": "unknown-kind",
       "base": "realtime-single-zero-curves",
-      "edits": [{"offset": 13, "replace": "04"}],
+      "edits": [
+        {
+          "offset": 13,
+          "replace": "03"
+        }
+      ],
       "state": {
         "session_id": 4242,
         "set_revision": 1,
         "space_revision": 1,
-        "objects": [{"slot": 0, "snapshot_revision": 7, "bone_count": 1, "curve_count": 0}]
+        "objects": [
+          {
+            "slot": 0,
+            "snapshot_revision": 7,
+            "bone_count": 1,
+            "curve_count": 0
+          }
+        ]
       },
       "expected": {
         "accepted": false,
@@ -12457,14 +11425,26 @@
       }
     },
     {
-      "id": "nonempty-realtime-metadata",
+      "id": "realtime-unsupported-metadata-width",
       "base": "realtime-single-zero-curves",
-      "edits": [{"offset": 28, "replace": "01000000"}],
+      "edits": [
+        {
+          "offset": 28,
+          "replace": "01000000"
+        }
+      ],
       "state": {
         "session_id": 4242,
         "set_revision": 1,
         "space_revision": 1,
-        "objects": [{"slot": 0, "snapshot_revision": 7, "bone_count": 1, "curve_count": 0}]
+        "objects": [
+          {
+            "slot": 0,
+            "snapshot_revision": 7,
+            "bone_count": 1,
+            "curve_count": 0
+          }
+        ]
       },
       "expected": {
         "accepted": false,
@@ -13262,348 +12242,6 @@
       }
     },
     {
-      "id": "linkage-old-dual-after-removal",
-      "base": "linkage-dual",
-      "edits": [{"offset": 20, "replace": "01000000"}],
-      "state": {
-        "session_id": 4242,
-        "set_revision": 2,
-        "space_revision": 1,
-        "objects": [{"slot": 0, "snapshot_revision": 7, "bone_count": 1, "curve_count": 1}],
-        "linkage": {"active": true, "transitioning": false, "mode_revision": 4, "eval_id": "eval-new"}
-      },
-      "expected": {
-        "accepted": false,
-        "close": false,
-        "display": "held",
-        "upload": "none",
-        "error_code": "SET_REVISION_STALE",
-        "kind": "scheduling",
-        "eval_id": "eval-old",
-        "sample_serial": 9
-      }
-    },
-    {
-      "id": "linkage-old-dual-truncated-after-removal",
-      "base": "linkage-dual",
-      "edits": [{"offset": 0, "replace": "00000000000001dd"}, {"truncate": 485}],
-      "state": {
-        "session_id": 4242,
-        "set_revision": 2,
-        "space_revision": 1,
-        "objects": [{"slot": 0, "snapshot_revision": 7, "bone_count": 1, "curve_count": 1}],
-        "linkage": {"active": true, "transitioning": false, "mode_revision": 4, "eval_id": "eval-new"}
-      },
-      "expected": {
-        "accepted": false,
-        "close": true,
-        "display": "held",
-        "upload": "none",
-        "error_code": "INVALID_MESSAGE"
-      }
-    },
-    {
-      "id": "linkage-current-set-extra-row",
-      "base": "linkage-dual",
-      "edits": [{"offset": 20, "replace": "02000000"}],
-      "state": {
-        "session_id": 4242,
-        "set_revision": 2,
-        "space_revision": 1,
-        "objects": [{"slot": 0, "snapshot_revision": 7, "bone_count": 1, "curve_count": 1}],
-        "linkage": {"active": true, "transitioning": false, "mode_revision": 4, "eval_id": "eval-new"}
-      },
-      "expected": {
-        "accepted": false,
-        "close": false,
-        "display": "held",
-        "upload": "none",
-        "error_code": "INVALID_MESSAGE",
-        "kind": "failure",
-        "eval_id": "eval-old",
-        "sample_serial": 9
-      }
-    },
-    {
-      "id": "linkage-current-set-row-order",
-      "base": "linkage-dual",
-      "edits": [{"offset": 190, "replace": "01000000"}, {"offset": 338, "replace": "00000000"}],
-      "state": {
-        "session_id": 4242,
-        "set_revision": 1,
-        "space_revision": 1,
-        "objects": [
-          {"slot": 0, "snapshot_revision": 7, "bone_count": 1, "curve_count": 1},
-          {"slot": 1, "snapshot_revision": 13, "bone_count": 1, "curve_count": 1}
-        ],
-        "linkage": {"active": true, "transitioning": false, "mode_revision": 4, "eval_id": "eval-old"}
-      },
-      "expected": {
-        "accepted": false,
-        "close": false,
-        "display": "held",
-        "upload": "none",
-        "error_code": "INVALID_MESSAGE",
-        "kind": "failure",
-        "eval_id": "eval-old",
-        "sample_serial": 9
-      }
-    },
-    {
-      "id": "linkage-header-frame-disagrees-with-metadata",
-      "base": "linkage-dual",
-      "edits": [{"offset": 32, "replace": "00000000000008c0"}],
-      "state": {
-        "session_id": 4242,
-        "set_revision": 1,
-        "space_revision": 1,
-        "objects": [
-          {"slot": 0, "snapshot_revision": 7, "bone_count": 1, "curve_count": 1},
-          {"slot": 1, "snapshot_revision": 13, "bone_count": 1, "curve_count": 1}
-        ],
-        "linkage": {"active": true, "transitioning": false, "mode_revision": 4, "eval_id": "eval-old"}
-      },
-      "expected": {
-        "accepted": false,
-        "close": true,
-        "display": "held",
-        "upload": "none",
-        "error_code": "INVALID_MESSAGE"
-      }
-    },
-    {
-      "id": "linkage-missing-maya-frame",
-      "base": "linkage-dual",
-      "edits": [{"offset": 149, "replace": "6d6973735f6672616d65"}],
-      "state": {
-        "session_id": 4242,
-        "set_revision": 1,
-        "space_revision": 1,
-        "objects": [
-          {"slot": 0, "snapshot_revision": 7, "bone_count": 1, "curve_count": 1},
-          {"slot": 1, "snapshot_revision": 13, "bone_count": 1, "curve_count": 1}
-        ],
-        "linkage": {"active": true, "transitioning": false, "mode_revision": 4, "eval_id": "eval-old"}
-      },
-      "expected": {
-        "accepted": false,
-        "close": true,
-        "display": "held",
-        "upload": "none",
-        "error_code": "INVALID_MESSAGE"
-      }
-    },
-    {
-      "id": "linkage-metadata-not-utf8",
-      "base": "linkage-dual",
-      "edits": [{"offset": 49, "replace": "ff"}],
-      "state": {
-        "session_id": 4242,
-        "set_revision": 1,
-        "space_revision": 1,
-        "objects": [
-          {"slot": 0, "snapshot_revision": 7, "bone_count": 1, "curve_count": 1},
-          {"slot": 1, "snapshot_revision": 13, "bone_count": 1, "curve_count": 1}
-        ],
-        "linkage": {"active": true, "transitioning": false, "mode_revision": 4, "eval_id": "eval-old"}
-      },
-      "expected": {
-        "accepted": false,
-        "close": true,
-        "display": "held",
-        "upload": "none",
-        "error_code": "INVALID_MESSAGE"
-      }
-    },
-    {
-      "id": "linkage-another-session",
-      "base": "linkage-dual",
-      "edits": [{"offset": 16, "replace": "93100000"}],
-      "state": {
-        "session_id": 4242,
-        "set_revision": 2,
-        "space_revision": 1,
-        "objects": [{"slot": 0, "snapshot_revision": 7, "bone_count": 1, "curve_count": 1}],
-        "linkage": {"active": true, "transitioning": true, "mode_revision": 4, "eval_id": "eval-new"}
-      },
-      "expected": {
-        "accepted": false,
-        "close": false,
-        "display": "held",
-        "upload": "none",
-        "error_code": "INVALID_MESSAGE",
-        "kind": "failure",
-        "eval_id": "eval-old",
-        "sample_serial": 9
-      }
-    },
-    {
-      "id": "linkage-transition-precedes-stale-set",
-      "base": "linkage-dual",
-      "edits": [{"offset": 20, "replace": "01000000"}],
-      "state": {
-        "session_id": 4242,
-        "set_revision": 2,
-        "space_revision": 1,
-        "objects": [{"slot": 0, "snapshot_revision": 7, "bone_count": 1, "curve_count": 1}],
-        "linkage": {"active": true, "transitioning": true, "mode_revision": 4, "eval_id": "eval-new"}
-      },
-      "expected": {
-        "accepted": false,
-        "close": false,
-        "display": "held",
-        "upload": "none",
-        "error_code": "MODE_CONFLICT",
-        "kind": "scheduling",
-        "eval_id": "eval-old",
-        "sample_serial": 9
-      }
-    },
-    {
-      "id": "linkage-time-ownership-precedes-stale-set",
-      "base": "linkage-dual",
-      "edits": [{"offset": 20, "replace": "01000000"}],
-      "state": {
-        "session_id": 4242,
-        "set_revision": 2,
-        "space_revision": 1,
-        "objects": [{"slot": 0, "snapshot_revision": 7, "bone_count": 1, "curve_count": 1}],
-        "linkage": {"active": false, "transitioning": false, "mode_revision": 4, "eval_id": "eval-new"}
-      },
-      "expected": {
-        "accepted": false,
-        "close": false,
-        "display": "held",
-        "upload": "none",
-        "error_code": "LINKAGE_NOT_ACTIVE",
-        "kind": "scheduling",
-        "eval_id": "eval-old",
-        "sample_serial": 9
-      }
-    },
-    {
-      "id": "linkage-old-mode-precedes-stale-set",
-      "base": "linkage-dual",
-      "edits": [{"offset": 65, "replace": "33"}],
-      "state": {
-        "session_id": 4242,
-        "set_revision": 2,
-        "space_revision": 1,
-        "objects": [{"slot": 0, "snapshot_revision": 7, "bone_count": 1, "curve_count": 1}],
-        "linkage": {"active": true, "transitioning": false, "mode_revision": 4, "eval_id": "eval-new"}
-      },
-      "expected": {
-        "accepted": false,
-        "close": false,
-        "display": "held",
-        "upload": "none",
-        "error_code": "MODE_CONFLICT",
-        "kind": "scheduling",
-        "eval_id": "eval-old",
-        "sample_serial": 9
-      }
-    },
-    {
-      "id": "linkage-newer-mode-revision",
-      "base": "linkage-dual",
-      "edits": [{"offset": 65, "replace": "35"}],
-      "state": {
-        "session_id": 4242,
-        "set_revision": 1,
-        "space_revision": 1,
-        "objects": [
-          {"slot": 0, "snapshot_revision": 7, "bone_count": 1, "curve_count": 1},
-          {"slot": 1, "snapshot_revision": 13, "bone_count": 1, "curve_count": 1}
-        ],
-        "linkage": {"active": true, "transitioning": false, "mode_revision": 4, "eval_id": "eval-old"}
-      },
-      "expected": {
-        "accepted": false,
-        "close": false,
-        "display": "held",
-        "upload": "none",
-        "error_code": "MODE_CONFLICT",
-        "kind": "failure",
-        "eval_id": "eval-old",
-        "sample_serial": 9
-      }
-    },
-    {
-      "id": "linkage-newer-set-revision",
-      "base": "linkage-dual",
-      "edits": [{"offset": 20, "replace": "02000000"}],
-      "state": {
-        "session_id": 4242,
-        "set_revision": 1,
-        "space_revision": 1,
-        "objects": [
-          {"slot": 0, "snapshot_revision": 7, "bone_count": 1, "curve_count": 1},
-          {"slot": 1, "snapshot_revision": 13, "bone_count": 1, "curve_count": 1}
-        ],
-        "linkage": {"active": true, "transitioning": false, "mode_revision": 4, "eval_id": "eval-old"}
-      },
-      "expected": {
-        "accepted": false,
-        "close": false,
-        "display": "held",
-        "upload": "none",
-        "error_code": "SET_REVISION_STALE",
-        "kind": "failure",
-        "eval_id": "eval-old",
-        "sample_serial": 9
-      }
-    },
-    {
-      "id": "linkage-space-precedes-stale-evaluation",
-      "base": "linkage-dual",
-      "edits": [{"offset": 24, "replace": "02000000"}],
-      "state": {
-        "session_id": 4242,
-        "set_revision": 1,
-        "space_revision": 1,
-        "objects": [
-          {"slot": 0, "snapshot_revision": 7, "bone_count": 1, "curve_count": 1},
-          {"slot": 1, "snapshot_revision": 13, "bone_count": 1, "curve_count": 1}
-        ],
-        "linkage": {"active": true, "transitioning": false, "mode_revision": 4, "eval_id": "eval-new"}
-      },
-      "expected": {
-        "accepted": false,
-        "close": false,
-        "display": "held",
-        "upload": "none",
-        "error_code": "SPACE_REVISION_STALE",
-        "kind": "failure",
-        "eval_id": "eval-old",
-        "sample_serial": 9
-      }
-    },
-    {
-      "id": "linkage-stale-evaluation",
-      "base": "linkage-dual",
-      "edits": [{"offset": 20, "replace": "01000000"}],
-      "state": {
-        "session_id": 4242,
-        "set_revision": 1,
-        "space_revision": 1,
-        "objects": [
-          {"slot": 0, "snapshot_revision": 7, "bone_count": 1, "curve_count": 1},
-          {"slot": 1, "snapshot_revision": 13, "bone_count": 1, "curve_count": 1}
-        ],
-        "linkage": {"active": true, "transitioning": false, "mode_revision": 4, "eval_id": "eval-new"}
-      },
-      "expected": {
-        "accepted": false,
-        "close": false,
-        "display": "held",
-        "upload": "none",
-        "error_code": "EVAL_STALE",
-        "kind": "scheduling",
-        "eval_id": "eval-old",
-        "sample_serial": 9
-      }
-    },
-    {
       "id": "realtime-single-changed-same-frame",
       "base": "realtime-single-zero-curves",
       "edits": [{"offset": 160, "replace": "0000200065cdcd41"}],
@@ -13649,28 +12287,6 @@
         "objects": [{"slot": 0, "snapshot_revision": 7, "bone_count": 1, "curve_count": 1}]
       },
       "expected": {"accepted": false, "close": false, "display": "held", "upload": "none", "replies": 0}
-    },
-    {
-      "id": "linkage-stale-set-skips-nonfinite-data",
-      "base": "linkage-old-dual-after-removal",
-      "edits": [{"offset": 482, "replace": "0000c07f"}],
-      "state": {
-        "session_id": 4242,
-        "set_revision": 2,
-        "space_revision": 1,
-        "objects": [{"slot": 0, "snapshot_revision": 7, "bone_count": 1, "curve_count": 1}],
-        "linkage": {"active": true, "transitioning": false, "mode_revision": 4, "eval_id": "eval-new"}
-      },
-      "expected": {
-        "accepted": false,
-        "close": false,
-        "display": "held",
-        "upload": "none",
-        "error_code": "SET_REVISION_STALE",
-        "kind": "scheduling",
-        "eval_id": "eval-old",
-        "sample_serial": 9
-      }
     },
     {
       "id": "realtime-finite-input-output-overflow",
@@ -13899,6 +12515,543 @@
           ]
         }
       }
+    },
+    {
+      "id": "sequence-dual",
+      "wire_hex": "00000000 000001544d325550 0101020092100000 0100000001000000 0400000000000000 000004c060e5d022 dbf9374004000000 0000000007000000 0100000001000000 11ea2d819997713d 0000000000000000 0000000000000000 0000000000000000 0000000000000000 000000000000f03f 0000000000000000 0000000000000000 0000000000000000 0000000000000000 000000000000f03f 0000000000000000 0000100065cdcd41 0000000000000040 0000000000000840 000000000000f03f 0000803e01000000 0d00000001000000 0100000000000000 0000f03f00000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000f03f00000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000f0bf00000000 0000000000000000 000010c000000000 0000000000000000 0000000000000000 0000f03f0000403f",
+      "state": {
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 1,
+        "objects": [
+          {
+            "slot": 0,
+            "snapshot_revision": 7,
+            "bone_count": 1,
+            "curve_count": 1
+          },
+          {
+            "slot": 1,
+            "snapshot_revision": 13,
+            "bone_count": 1,
+            "curve_count": 1
+          }
+        ],
+        "mode_revision": 4
+      },
+      "chunk_sizes": [
+        5,
+        3,
+        3,
+        39,
+        1,
+        1
+      ],
+      "expected": {
+        "accepted": true,
+        "close": false,
+        "display": "applied",
+        "upload": "none",
+        "decoded": {
+          "kind": 1,
+          "session_id": 4242,
+          "set_revision": 1,
+          "space_revision": 1,
+          "maya_frame": -2.5,
+          "scene_fps": 23.976,
+          "objects": [
+            {
+              "slot": 0,
+              "snapshot_revision": 7,
+              "bone_count": 1,
+              "curve_count": 1,
+              "matrices": [
+                [
+                  1e-12,
+                  0,
+                  0,
+                  0,
+                  0,
+                  1,
+                  0,
+                  0,
+                  0,
+                  0,
+                  1,
+                  0,
+                  1000000000.125,
+                  2,
+                  3,
+                  1
+                ]
+              ],
+              "curves": [
+                0.25
+              ]
+            },
+            {
+              "slot": 1,
+              "snapshot_revision": 13,
+              "bone_count": 1,
+              "curve_count": 1,
+              "matrices": [
+                [
+                  1,
+                  0,
+                  0,
+                  0,
+                  0,
+                  1,
+                  0,
+                  0,
+                  0,
+                  0,
+                  -1,
+                  0,
+                  -4,
+                  0,
+                  0,
+                  1
+                ]
+              ],
+              "curves": [
+                0.75
+              ]
+            }
+          ],
+          "metadata": {
+            "mode_revision": 4
+          }
+        }
+      }
+    },
+    {
+      "id": "sequence-single-after-removal",
+      "wire_hex": "00000000000000c0 4d32555001010100 9210000002000000 0100000004000000 00000000000004c0 60e5d022dbf93740 0400000000000000 0700000001000000 0100000011ea2d81 9997713d00000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000f03f00000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000f03f00000000 0000000000001000 65cdcd4100000000 0000004000000000 0000084000000000 0000f03f0000803e",
+      "state": {
+        "session_id": 4242,
+        "set_revision": 2,
+        "space_revision": 1,
+        "objects": [
+          {
+            "slot": 0,
+            "snapshot_revision": 7,
+            "bone_count": 1,
+            "curve_count": 1
+          }
+        ],
+        "mode_revision": 4
+      },
+      "chunk_sizes": [
+        5,
+        3,
+        3,
+        39,
+        1,
+        1
+      ],
+      "expected": {
+        "accepted": true,
+        "close": false,
+        "display": "applied",
+        "upload": "none",
+        "decoded": {
+          "kind": 1,
+          "session_id": 4242,
+          "set_revision": 2,
+          "space_revision": 1,
+          "maya_frame": -2.5,
+          "scene_fps": 23.976,
+          "objects": [
+            {
+              "slot": 0,
+              "snapshot_revision": 7,
+              "bone_count": 1,
+              "curve_count": 1,
+              "matrices": [
+                [
+                  1e-12,
+                  0,
+                  0,
+                  0,
+                  0,
+                  1,
+                  0,
+                  0,
+                  0,
+                  0,
+                  1,
+                  0,
+                  1000000000.125,
+                  2,
+                  3,
+                  1
+                ]
+              ],
+              "curves": [
+                0.25
+              ]
+            }
+          ],
+          "metadata": {
+            "mode_revision": 4
+          }
+        }
+      }
+    },
+    {
+      "id": "sequence-zero-revision",
+      "base": "sequence-dual",
+      "edits": [
+        {
+          "offset": 48,
+          "replace": "00000000"
+        }
+      ],
+      "state": {
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 1,
+        "objects": [
+          {
+            "slot": 0,
+            "snapshot_revision": 7,
+            "bone_count": 1,
+            "curve_count": 1
+          },
+          {
+            "slot": 1,
+            "snapshot_revision": 13,
+            "bone_count": 1,
+            "curve_count": 1
+          }
+        ],
+        "mode_revision": 4
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "display": "held",
+        "upload": "none",
+        "error_code": "INVALID_MESSAGE"
+      }
+    },
+    {
+      "id": "sequence-revision-overflow",
+      "base": "sequence-dual",
+      "edits": [
+        {
+          "offset": 48,
+          "replace": "00000080"
+        }
+      ],
+      "state": {
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 1,
+        "objects": [
+          {
+            "slot": 0,
+            "snapshot_revision": 7,
+            "bone_count": 1,
+            "curve_count": 1
+          },
+          {
+            "slot": 1,
+            "snapshot_revision": 13,
+            "bone_count": 1,
+            "curve_count": 1
+          }
+        ],
+        "mode_revision": 4
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "display": "held",
+        "upload": "none",
+        "error_code": "INVALID_MESSAGE"
+      }
+    },
+    {
+      "id": "sequence-invalid-width",
+      "base": "sequence-dual",
+      "edits": [
+        {
+          "offset": 28,
+          "replace": "03000000"
+        }
+      ],
+      "state": {
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 1,
+        "objects": [
+          {
+            "slot": 0,
+            "snapshot_revision": 7,
+            "bone_count": 1,
+            "curve_count": 1
+          },
+          {
+            "slot": 1,
+            "snapshot_revision": 13,
+            "bone_count": 1,
+            "curve_count": 1
+          }
+        ],
+        "mode_revision": 4
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "display": "held",
+        "upload": "none",
+        "error_code": "INVALID_MESSAGE"
+      }
+    },
+    {
+      "id": "sequence-old-mode",
+      "base": "sequence-dual",
+      "edits": [
+        {
+          "offset": 48,
+          "replace": "03000000"
+        }
+      ],
+      "state": {
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 1,
+        "objects": [
+          {
+            "slot": 0,
+            "snapshot_revision": 7,
+            "bone_count": 1,
+            "curve_count": 1
+          },
+          {
+            "slot": 1,
+            "snapshot_revision": 13,
+            "bone_count": 1,
+            "curve_count": 1
+          }
+        ],
+        "mode_revision": 4
+      },
+      "expected": {
+        "accepted": false,
+        "close": false,
+        "display": "held",
+        "upload": "none",
+        "replies": 0
+      }
+    },
+    {
+      "id": "sequence-newer-mode",
+      "base": "sequence-dual",
+      "edits": [
+        {
+          "offset": 48,
+          "replace": "05000000"
+        }
+      ],
+      "state": {
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 1,
+        "objects": [
+          {
+            "slot": 0,
+            "snapshot_revision": 7,
+            "bone_count": 1,
+            "curve_count": 1
+          },
+          {
+            "slot": 1,
+            "snapshot_revision": 13,
+            "bone_count": 1,
+            "curve_count": 1
+          }
+        ],
+        "mode_revision": 4
+      },
+      "expected": {
+        "accepted": false,
+        "close": false,
+        "display": "held",
+        "upload": "none",
+        "replies": 0
+      }
+    },
+    {
+      "id": "sequence-after-stop",
+      "base": "sequence-dual",
+      "edits": [
+        {
+          "offset": 48,
+          "replace": "04000000"
+        }
+      ],
+      "state": {
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 1,
+        "objects": [
+          {
+            "slot": 0,
+            "snapshot_revision": 7,
+            "bone_count": 1,
+            "curve_count": 1
+          },
+          {
+            "slot": 1,
+            "snapshot_revision": 13,
+            "bone_count": 1,
+            "curve_count": 1
+          }
+        ]
+      },
+      "expected": {
+        "accepted": false,
+        "close": false,
+        "display": "held",
+        "upload": "none",
+        "replies": 0
+      }
+    },
+    {
+      "id": "sequence-ordinary-during-follow",
+      "base": "realtime-dual",
+      "edits": [
+        {
+          "offset": 13,
+          "replace": "01"
+        }
+      ],
+      "state": {
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 1,
+        "objects": [
+          {
+            "slot": 0,
+            "snapshot_revision": 7,
+            "bone_count": 1,
+            "curve_count": 1
+          },
+          {
+            "slot": 1,
+            "snapshot_revision": 13,
+            "bone_count": 1,
+            "curve_count": 1
+          }
+        ],
+        "mode_revision": 4
+      },
+      "expected": {
+        "accepted": false,
+        "close": false,
+        "display": "held",
+        "upload": "none",
+        "replies": 0
+      }
+    },
+    {
+      "id": "sequence-old-dual-after-removal",
+      "base": "sequence-dual",
+      "edits": [
+        {
+          "offset": 20,
+          "replace": "01000000"
+        }
+      ],
+      "state": {
+        "session_id": 4242,
+        "set_revision": 2,
+        "space_revision": 1,
+        "objects": [
+          {
+            "slot": 0,
+            "snapshot_revision": 7,
+            "bone_count": 1,
+            "curve_count": 1
+          }
+        ],
+        "mode_revision": 4
+      },
+      "expected": {
+        "accepted": false,
+        "close": false,
+        "display": "held",
+        "upload": "none",
+        "replies": 0
+      }
+    },
+    {
+      "id": "sequence-old-dual-truncated-after-removal",
+      "base": "sequence-dual",
+      "edits": [
+        {
+          "offset": 0,
+          "replace": "0000000000000153"
+        },
+        {
+          "truncate": 347
+        }
+      ],
+      "state": {
+        "session_id": 4242,
+        "set_revision": 2,
+        "space_revision": 1,
+        "objects": [
+          {
+            "slot": 0,
+            "snapshot_revision": 7,
+            "bone_count": 1,
+            "curve_count": 1
+          }
+        ],
+        "mode_revision": 4
+      },
+      "expected": {
+        "accepted": false,
+        "close": true,
+        "display": "held",
+        "upload": "none",
+        "error_code": "INVALID_MESSAGE"
+      }
+    },
+    {
+      "id": "sequence-stale-set-skips-nonfinite-data",
+      "base": "sequence-dual",
+      "edits": [
+        {
+          "offset": 344,
+          "replace": "0000c07f"
+        }
+      ],
+      "state": {
+        "session_id": 4242,
+        "set_revision": 2,
+        "space_revision": 1,
+        "objects": [
+          {
+            "slot": 0,
+            "snapshot_revision": 7,
+            "bone_count": 1,
+            "curve_count": 1
+          }
+        ],
+        "mode_revision": 4
+      },
+      "expected": {
+        "accepted": false,
+        "close": false,
+        "display": "held",
+        "upload": "none",
+        "replies": 0
+      }
     }
   ],
   "wire_scenarios": [
@@ -13909,12 +13062,25 @@
         "set_revision": 1,
         "space_revision": 1,
         "objects": [
-          {"slot": 0, "snapshot_revision": 7, "bone_count": 1, "curve_count": 1},
-          {"slot": 1, "snapshot_revision": 13, "bone_count": 1, "curve_count": 1}
+          {
+            "slot": 0,
+            "snapshot_revision": 7,
+            "bone_count": 1,
+            "curve_count": 1
+          },
+          {
+            "slot": 1,
+            "snapshot_revision": 13,
+            "bone_count": 1,
+            "curve_count": 1
+          }
         ]
       },
       "steps": [
-        {"action": "send_pose", "pose_case": "realtime-dual"},
+        {
+          "action": "send_pose",
+          "pose_case": "realtime-dual"
+        },
         {
           "action": "remove_secondary",
           "message": {
@@ -13922,63 +13088,17 @@
             "session_id": 4242,
             "object_id": "secondary",
             "set_revision": 2,
-            "restored": true,
-            "detail": "secondary restored"
-          }
-        },
-        {"action": "send_pose", "pose_case": "realtime-old-dual-after-removal"},
-        {"action": "send_pose", "pose_case": "realtime-single-after-removal"}
-      ]
-    },
-    {
-      "id": "linkage-removal-reply-routes-by-both-identities",
-      "setup": {
-        "session_id": 4242,
-        "set_revision": 1,
-        "space_revision": 1,
-        "objects": [
-          {"slot": 0, "snapshot_revision": 7, "bone_count": 1, "curve_count": 1},
-          {"slot": 1, "snapshot_revision": 13, "bone_count": 1, "curve_count": 1}
-        ],
-        "linkage": {"active": true, "transitioning": false, "mode_revision": 4, "eval_id": "eval-old"}
-      },
-      "steps": [
-        {"action": "send_pose", "pose_case": "linkage-dual"},
-        {
-          "action": "remove_secondary",
-          "message": {
-            "type": "object_removed",
-            "session_id": 4242,
-            "object_id": "secondary",
-            "set_revision": 2,
-            "restored": true,
-            "detail": "secondary restored"
+            "detail": "secondary removed"
           }
         },
         {
-          "action": "issue_linkage_target",
-          "eval_id": "eval-new",
-          "mode_revision": 4,
-          "transport_serial": 13,
-          "ue_display_frame": 4.5
-        },
-        {"action": "send_pose", "pose_case": "linkage-old-dual-after-removal"},
-        {
-          "action": "route_linkage_refusal",
-          "issued": {"eval_id": "eval-new", "sample_serial": 9},
-          "expected": {"released": false}
+          "action": "send_pose",
+          "pose_case": "realtime-old-dual-after-removal"
         },
         {
-          "action": "route_linkage_refusal",
-          "issued": {"eval_id": "eval-old", "sample_serial": 10},
-          "expected": {"released": false}
-        },
-        {
-          "action": "route_linkage_refusal",
-          "issued": {"eval_id": "eval-old", "sample_serial": 9},
-          "expected": {"released": true}
-        },
-        {"action": "send_pose", "pose_case": "linkage-single-after-removal"}
+          "action": "send_pose",
+          "pose_case": "realtime-single-after-removal"
+        }
       ]
     },
     {
@@ -13988,12 +13108,25 @@
         "set_revision": 1,
         "space_revision": 1,
         "objects": [
-          {"slot": 0, "snapshot_revision": 7, "bone_count": 1, "curve_count": 1},
-          {"slot": 1, "snapshot_revision": 13, "bone_count": 1, "curve_count": 1}
+          {
+            "slot": 0,
+            "snapshot_revision": 7,
+            "bone_count": 1,
+            "curve_count": 1
+          },
+          {
+            "slot": 1,
+            "snapshot_revision": 13,
+            "bone_count": 1,
+            "curve_count": 1
+          }
         ]
       },
       "steps": [
-        {"action": "send_pose", "pose_case": "realtime-dual"},
+        {
+          "action": "send_pose",
+          "pose_case": "realtime-dual"
+        },
         {
           "action": "remove_secondary",
           "message": {
@@ -14001,39 +13134,13 @@
             "session_id": 4242,
             "object_id": "secondary",
             "set_revision": 2,
-            "restored": true,
-            "detail": "secondary restored"
+            "detail": "secondary removed"
           }
         },
-        {"action": "send_pose", "pose_case": "realtime-old-dual-truncated-after-removal"}
-      ]
-    },
-    {
-      "id": "linkage-removal-still-checks-structure",
-      "setup": {
-        "session_id": 4242,
-        "set_revision": 1,
-        "space_revision": 1,
-        "objects": [
-          {"slot": 0, "snapshot_revision": 7, "bone_count": 1, "curve_count": 1},
-          {"slot": 1, "snapshot_revision": 13, "bone_count": 1, "curve_count": 1}
-        ],
-        "linkage": {"active": true, "transitioning": false, "mode_revision": 4, "eval_id": "eval-old"}
-      },
-      "steps": [
-        {"action": "send_pose", "pose_case": "linkage-dual"},
         {
-          "action": "remove_secondary",
-          "message": {
-            "type": "object_removed",
-            "session_id": 4242,
-            "object_id": "secondary",
-            "set_revision": 2,
-            "restored": true,
-            "detail": "secondary restored"
-          }
-        },
-        {"action": "send_pose", "pose_case": "linkage-old-dual-truncated-after-removal"}
+          "action": "send_pose",
+          "pose_case": "realtime-old-dual-truncated-after-removal"
+        }
       ]
     },
     {
@@ -14102,34 +13209,74 @@
         "set_revision": 1,
         "space_revision": 1,
         "objects": [
-          {"slot": 0, "snapshot_revision": 7, "bone_count": 1, "curve_count": 1},
-          {"slot": 1, "snapshot_revision": 13, "bone_count": 1, "curve_count": 1}
+          {
+            "slot": 0,
+            "snapshot_revision": 7,
+            "bone_count": 1,
+            "curve_count": 1
+          },
+          {
+            "slot": 1,
+            "snapshot_revision": 13,
+            "bone_count": 1,
+            "curve_count": 1
+          }
         ]
       },
       "steps": [
-        {"action": "send_pose", "pose_case": "realtime-dual"},
-        {"action": "set_component_ready", "slot": 1, "ready": false},
+        {
+          "action": "send_pose",
+          "pose_case": "realtime-dual"
+        },
+        {
+          "action": "set_component_ready",
+          "slot": 1,
+          "ready": false
+        },
         {
           "action": "send_pose",
           "pose_case": "realtime-dual-changed-same-frame",
-          "expected": {"dequeued": true, "display": "held", "applied_delta": 0}
+          "expected": {
+            "dequeued": true,
+            "display": "held",
+            "applied_delta": 0
+          }
         },
         {
-          "action": "enter_linkage",
+          "action": "enter_sequence",
           "message": {
-            "type": "mode",
+            "type": "sequence_control",
             "session_id": 4242,
-            "mode_revision": 4,
-            "mode": "linkage",
-            "control": "unreal",
-            "transition": "ready",
-            "detail": "begin linkage"
+            "mode_revision": 0,
+            "selection_revision": 1,
+            "enabled": true,
+            "scene_fps": 23.976
           },
-          "expected": {"mode": "linkage", "time_owner": "unreal"}
+          "expected": {
+            "mode": "sequence",
+            "time_owner": "maya"
+          }
         },
-        {"action": "set_component_ready", "slot": 1, "ready": true},
-        {"action": "tick", "expected": {"display_pose": null, "applied_delta": 0, "maya_sent": 0}},
-        {"action": "tick", "expected": {"applied_delta": 0, "maya_sent": 0}}
+        {
+          "action": "set_component_ready",
+          "slot": 1,
+          "ready": true
+        },
+        {
+          "action": "tick",
+          "expected": {
+            "display_pose": null,
+            "applied_delta": 0,
+            "maya_sent": 0
+          }
+        },
+        {
+          "action": "tick",
+          "expected": {
+            "applied_delta": 0,
+            "maya_sent": 0
+          }
+        }
       ]
     },
     {
@@ -14139,17 +13286,38 @@
         "set_revision": 1,
         "space_revision": 1,
         "objects": [
-          {"slot": 0, "snapshot_revision": 7, "bone_count": 1, "curve_count": 1},
-          {"slot": 1, "snapshot_revision": 13, "bone_count": 1, "curve_count": 1}
+          {
+            "slot": 0,
+            "snapshot_revision": 7,
+            "bone_count": 1,
+            "curve_count": 1
+          },
+          {
+            "slot": 1,
+            "snapshot_revision": 13,
+            "bone_count": 1,
+            "curve_count": 1
+          }
         ]
       },
       "steps": [
-        {"action": "send_pose", "pose_case": "realtime-dual"},
-        {"action": "set_component_ready", "slot": 1, "ready": false},
+        {
+          "action": "send_pose",
+          "pose_case": "realtime-dual"
+        },
+        {
+          "action": "set_component_ready",
+          "slot": 1,
+          "ready": false
+        },
         {
           "action": "send_pose",
           "pose_case": "realtime-dual-changed-same-frame",
-          "expected": {"dequeued": true, "display": "held", "applied_delta": 0}
+          "expected": {
+            "dequeued": true,
+            "display": "held",
+            "applied_delta": 0
+          }
         },
         {
           "action": "remove_secondary",
@@ -14158,13 +13326,29 @@
             "session_id": 4242,
             "object_id": "secondary",
             "set_revision": 2,
-            "restored": true,
-            "detail": "secondary restored"
+            "detail": "secondary removed"
           }
         },
-        {"action": "set_component_ready", "slot": 1, "ready": true},
-        {"action": "tick", "expected": {"display_pose": null, "applied_delta": 0, "maya_sent": 0}},
-        {"action": "tick", "expected": {"applied_delta": 0, "maya_sent": 0}}
+        {
+          "action": "set_component_ready",
+          "slot": 1,
+          "ready": true
+        },
+        {
+          "action": "tick",
+          "expected": {
+            "display_pose": null,
+            "applied_delta": 0,
+            "maya_sent": 0
+          }
+        },
+        {
+          "action": "tick",
+          "expected": {
+            "applied_delta": 0,
+            "maya_sent": 0
+          }
+        }
       ]
     },
     {
@@ -14327,8 +13511,14 @@
       ]
     },
     {
-      "id": "capabilities-linkage-maya-only",
-      "setup": {"maya_capabilities": {"linkage": true}, "unreal_capabilities": {}, "expected_capabilities": {}},
+      "id": "capabilities-sequence_follow-maya-only",
+      "setup": {
+        "maya_capabilities": {
+          "sequence_follow": true
+        },
+        "unreal_capabilities": {},
+        "expected_capabilities": {}
+      },
       "steps": [
         {
           "action": "greet",
@@ -14337,8 +13527,14 @@
             "version": 12,
             "host": "maya",
             "maya_version": "2024",
-            "scene": {"linear_unit": "cm", "unit_scale_cm": 1.0, "fps": 30.0},
-            "capabilities": {"linkage": true},
+            "scene": {
+              "linear_unit": "cm",
+              "unit_scale_cm": 1.0,
+              "fps": 30.0
+            },
+            "capabilities": {
+              "sequence_follow": true
+            },
             "maya_subject_id": "maya-subject",
             "space_contract": "character_space_v1",
             "pose_contract": "world_matrix_v1"
@@ -14353,9 +13549,21 @@
                 "mode": "level_world",
                 "space_revision": 1,
                 "anchor": {
-                  "location_cm": [0, 0, 0],
-                  "rotation_deg": {"roll": 0, "pitch": 0, "yaw": 0},
-                  "scale": [1, 1, 1]
+                  "location_cm": [
+                    0,
+                    0,
+                    0
+                  ],
+                  "rotation_deg": {
+                    "roll": 0,
+                    "pitch": 0,
+                    "yaw": 0
+                  },
+                  "scale": [
+                    1,
+                    1,
+                    1
+                  ]
                 }
               },
               "targets": [
@@ -14371,19 +13579,33 @@
             }
           }
         },
-        {"action": "ready"},
+        {
+          "action": "ready"
+        },
         {
           "action": "request_optional_locally",
           "direction": "maya",
-          "capability": "linkage",
-          "expected": {"sent": 0, "time_owner": "maya"}
+          "capability": "sequence_follow",
+          "expected": {
+            "sent": 0,
+            "time_owner": "maya"
+          }
         },
-        {"action": "send_pose", "pose_case": "realtime-single-zero-curves"}
+        {
+          "action": "send_pose",
+          "pose_case": "realtime-single-zero-curves"
+        }
       ]
     },
     {
-      "id": "capabilities-linkage-unreal-only",
-      "setup": {"maya_capabilities": {}, "unreal_capabilities": {"linkage": true}, "expected_capabilities": {}},
+      "id": "capabilities-sequence_follow-unreal-only",
+      "setup": {
+        "maya_capabilities": {},
+        "unreal_capabilities": {
+          "sequence_follow": true
+        },
+        "expected_capabilities": {}
+      },
       "steps": [
         {
           "action": "greet",
@@ -14392,7 +13614,11 @@
             "version": 12,
             "host": "maya",
             "maya_version": "2024",
-            "scene": {"linear_unit": "cm", "unit_scale_cm": 1.0, "fps": 30.0},
+            "scene": {
+              "linear_unit": "cm",
+              "unit_scale_cm": 1.0,
+              "fps": 30.0
+            },
             "capabilities": {},
             "maya_subject_id": "maya-subject",
             "space_contract": "character_space_v1",
@@ -14408,9 +13634,21 @@
                 "mode": "level_world",
                 "space_revision": 1,
                 "anchor": {
-                  "location_cm": [0, 0, 0],
-                  "rotation_deg": {"roll": 0, "pitch": 0, "yaw": 0},
-                  "scale": [1, 1, 1]
+                  "location_cm": [
+                    0,
+                    0,
+                    0
+                  ],
+                  "rotation_deg": {
+                    "roll": 0,
+                    "pitch": 0,
+                    "yaw": 0
+                  },
+                  "scale": [
+                    1,
+                    1,
+                    1
+                  ]
                 }
               },
               "targets": [
@@ -14426,14 +13664,22 @@
             }
           }
         },
-        {"action": "ready"},
+        {
+          "action": "ready"
+        },
         {
           "action": "request_optional_locally",
           "direction": "unreal",
-          "capability": "linkage",
-          "expected": {"sent": 0, "time_owner": "maya"}
+          "capability": "sequence_follow",
+          "expected": {
+            "sent": 0,
+            "time_owner": "maya"
+          }
         },
-        {"action": "send_pose", "pose_case": "realtime-single-zero-curves"}
+        {
+          "action": "send_pose",
+          "pose_case": "realtime-single-zero-curves"
+        }
       ]
     },
     {
@@ -15073,7 +14319,7 @@
             "host": "maya",
             "maya_version": "2024",
             "scene": {"linear_unit": "cm", "unit_scale_cm": 1.0, "fps": 30.0},
-            "capabilities": {"linkage": true, "cache": true, "model": true, "realtime_metrics": true},
+            "capabilities": {"sequence_follow": true, "cache": true, "model": true, "realtime_metrics": true},
             "maya_subject_id": "maya-subject",
             "space_contract": "character_space_v1"
           },
@@ -15092,7 +14338,7 @@
             "type": "hello_ack",
             "version": 12,
             "session_id": 4242,
-            "capabilities": {"linkage": true, "cache": true, "model": true},
+            "capabilities": {"sequence_follow": true, "cache": true, "model": true},
             "space": {
               "mode": "level_world",
               "space_revision": 1,
@@ -15332,7 +14578,7 @@
       "id": "capabilities-intersection-keeps-only-mutual-support",
       "setup": {
         "maya_capabilities": {"cache": true, "realtime_metrics": true},
-        "unreal_capabilities": {"cache": true, "linkage": true},
+        "unreal_capabilities": {"cache": true, "sequence_follow": true},
         "expected_capabilities": {"cache": true}
       },
       "steps": [
@@ -15521,8 +14767,12 @@
       ]
     },
     {
-      "id": "capability-diagnostic-binary-linkage",
-      "setup": {"maya_capabilities": {}, "unreal_capabilities": {}, "expected_capabilities": {}},
+      "id": "capability-diagnostic-binary-sequence_follow",
+      "setup": {
+        "maya_capabilities": {},
+        "unreal_capabilities": {},
+        "expected_capabilities": {}
+      },
       "steps": [
         {
           "action": "greet",
@@ -15531,7 +14781,11 @@
             "version": 12,
             "host": "maya",
             "maya_version": "2024",
-            "scene": {"linear_unit": "cm", "unit_scale_cm": 1.0, "fps": 30.0},
+            "scene": {
+              "linear_unit": "cm",
+              "unit_scale_cm": 1.0,
+              "fps": 30.0
+            },
             "capabilities": {},
             "maya_subject_id": "maya-subject",
             "space_contract": "character_space_v1",
@@ -15547,9 +14801,21 @@
                 "mode": "level_world",
                 "space_revision": 1,
                 "anchor": {
-                  "location_cm": [0, 0, 0],
-                  "rotation_deg": {"roll": 0, "pitch": 0, "yaw": 0},
-                  "scale": [1, 1, 1]
+                  "location_cm": [
+                    0,
+                    0,
+                    0
+                  ],
+                  "rotation_deg": {
+                    "roll": 0,
+                    "pitch": 0,
+                    "yaw": 0
+                  },
+                  "scale": [
+                    1,
+                    1,
+                    1
+                  ]
                 }
               },
               "targets": [
@@ -15565,8 +14831,13 @@
             }
           }
         },
-        {"action": "ready"},
-        {"action": "send_pose", "pose_case": "realtime-single-zero-curves"},
+        {
+          "action": "ready"
+        },
+        {
+          "action": "send_pose",
+          "pose_case": "realtime-single-zero-curves"
+        },
         {
           "action": "inject_optional",
           "direction": "maya_to_unreal",
@@ -15577,14 +14848,14 @@
               "code": "CAPABILITY_NOT_NEGOTIATED",
               "kind": "failure",
               "message": "Capability not negotiated",
-              "details": "linkage"
+              "details": "sequence_follow"
             },
             "close": false,
             "display": "held",
             "time_owner": "maya",
             "feature_changed": false
           },
-          "pose_case": "linkage-dual"
+          "pose_case": "sequence-dual"
         },
         {
           "action": "receive_diagnostic",
@@ -15593,11 +14864,19 @@
             "code": "CAPABILITY_NOT_NEGOTIATED",
             "kind": "failure",
             "message": "Capability not negotiated",
-            "details": "linkage"
+            "details": "sequence_follow"
           },
-          "expected": {"replies": 0, "close": false, "feature_changed": false, "disconnect_reason_changed": false}
+          "expected": {
+            "replies": 0,
+            "close": false,
+            "feature_changed": false,
+            "disconnect_reason_changed": false
+          }
         },
-        {"action": "send_pose", "pose_case": "realtime-single-changed-same-frame"}
+        {
+          "action": "send_pose",
+          "pose_case": "realtime-single-changed-same-frame"
+        }
       ]
     }
   ]

@@ -8,7 +8,7 @@
 #include "MtoULiveLinkActor.h"
 #include "MtoULiveLinkBinding.h"
 #include "MtoULiveLinkPreview.h"
-#include "MtoULinkage.h"
+#include "MtoUPanelState.h"
 
 #include "Components/SkeletalMeshComponent.h"
 #include "Editor.h"
@@ -24,13 +24,13 @@
 #include "UObject/StrongObjectPtr.h"
 
 /**
- * Opt-in regression of the workflows that existed before camera linkage,
+ * Opt-in regression of live, cached and Model workflows,
  * driven through a real Maya GUI and the panel's own controls.
  *
  * The test exchanges the explicitly launched /Engine/Maps/Entry map for an
  * unsaved /Temp world, places a transient Binding Actor at the origin with a
  * transient duplicate of the fixture's Binding, and starts Maya through
- * `maya_gui_linkage_driver.py`. It then checks, against Maya's own world
+ * `maya_gui_driver.py`. It then checks, against Maya's own world
  * pose and Morph weights: real-time preview; 缓存播放 capture, upload, UE
  * playback, seek and the return to real time; Model with Refresh and the
  * original/generated garment comparison; and Animation again after Model.
@@ -597,9 +597,9 @@ private:
             [this, Stage, Space, StaleCacheFrame]()
         {
             const int32 NewSession = MayaSessionId();
-            const FMtoULinkageView View = MtoUGetLinkageView();
+            const FMtoUPanelSessionView View = MtoUGetPanelSessionView();
             if (!Connected() || NewSession == 0 || NewSession == SpaceSession
-                || View.Identity.SessionId != NewSession || PanelField(TEXT("mode")) != TEXT("realtime"))
+                || int32(View.PrimarySessionId) != NewSession || PanelField(TEXT("mode")) != TEXT("realtime"))
             {
                 return false;
             }
@@ -690,7 +690,7 @@ private:
 
     FString SourceStatus() const
     {
-        const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveLinkageSource().Pin();
+        const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveSource().Pin();
         return Source ? Source->GetSourceStatus().ToString() : TEXT("Listener unavailable");
     }
 
@@ -700,7 +700,7 @@ private:
         {
             return;
         }
-        const FMtoULinkageView Linkage = MtoUGetLinkageView();
+        const FMtoUPanelSessionView View = MtoUGetPanelSessionView();
         const FString State = Actor.IsValid() ? UEnum::GetValueAsString(Actor->GetConnectionState()) : TEXT("no actor");
         const FString Detail = Actor.IsValid() ? Actor->GetConnectionDetail() : FString();
         const bool bReconnecting = Actor.IsValid()
@@ -708,7 +708,7 @@ private:
         bUnrealReconnecting |= bReconnecting;
         const FString Source = SourceStatus();
         const FString Observation = FString::Printf(TEXT("%s | %d | %s | %s | %s"), *State,
-            Linkage.Identity.SessionId, *Detail, *Linkage.ErrorCode, *Source);
+            int32(View.PrimarySessionId), *Detail, *View.LastDiagnostic.Code, *Source);
         if (Observation == LastUnrealState)
         {
             return;
@@ -717,11 +717,11 @@ private:
         TSharedRef<FJsonObject> Row = MakeShared<FJsonObject>();
         Row->SetStringField(TEXT("stage"), MonitoredStage);
         Row->SetNumberField(TEXT("seconds"), FPlatformTime::Seconds());
-        Row->SetNumberField(TEXT("session_id"), Linkage.Identity.SessionId);
+        Row->SetNumberField(TEXT("session_id"), int32(View.PrimarySessionId));
         Row->SetStringField(TEXT("state"), State);
         Row->SetStringField(TEXT("source_status"), Source);
         Row->SetStringField(TEXT("detail"), Detail);
-        Row->SetStringField(TEXT("linkage_code"), Linkage.ErrorCode);
+        Row->SetStringField(TEXT("diagnostic_code"), View.LastDiagnostic.Code);
         UnrealHistory.Add(MakeShared<FJsonValueObject>(Row));
     }
 
@@ -731,7 +731,7 @@ private:
         Add(Stage + TEXT(": record both connected hosts"), 30.0, [this, Stage]()
         {
             OldSession = MayaSessionId();
-            if (!Connected() || OldSession == 0 || MtoUGetLinkageView().Identity.SessionId != OldSession)
+            if (!Connected() || OldSession == 0 || MtoUGetPanelSessionView().PrimarySessionId != uint64(OldSession))
             {
                 return false;
             }
@@ -774,7 +774,7 @@ private:
         {
             const int32 NewSession = MayaSessionId();
             if (!Connected() || NewSession == 0 || NewSession == OldSession
-                || MtoUGetLinkageView().Identity.SessionId != NewSession)
+                || MtoUGetPanelSessionView().PrimarySessionId != uint64(NewSession))
             {
                 return false;
             }
@@ -991,11 +991,11 @@ private:
             {
                 return Abort(Stage + TEXT(": Maya attempted an unauthorized reconnect"));
             }
-            const FMtoULinkageView View = MtoUGetLinkageView();
+            const FMtoUPanelSessionView View = MtoUGetPanelSessionView();
             const TSharedPtr<FJsonObject> Connection = LatestMayaConnection();
             const bool bMayaStopped = Connection && !Connection->GetBoolField(TEXT("open"))
                 && !Connection->GetBoolField(TEXT("reconnecting")) && !MayaConnected();
-            if (!bMayaStopped || View.Identity.SessionId != 0 || AttemptCount() != OldAttempts + NewAttempts
+            if (!bMayaStopped || View.bConnected || View.Phase == EMtoUSessionPhase::Reconnecting || AttemptCount() != OldAttempts + NewAttempts
                 || (Actor.IsValid() && MtoUActorIsConnected(*Actor)))
             {
                 return false;

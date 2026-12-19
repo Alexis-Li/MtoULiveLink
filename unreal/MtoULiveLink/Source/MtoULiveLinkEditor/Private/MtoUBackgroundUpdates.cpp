@@ -3,7 +3,7 @@
 // Licensed under the GPL with additional terms; see NOTICE.
 #include "MtoUBackgroundUpdates.h"
 
-#include "MtoULinkage.h"
+#include "MtoUSequenceFollow.h"
 #include "Editor.h"
 #include "LevelEditorViewport.h"
 #include "Misc/CoreDelegates.h"

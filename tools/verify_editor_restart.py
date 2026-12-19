@@ -88,7 +88,7 @@ def verify(args):
             or not any(binary.is_file() for binary in (scripts / "mtou_livelink").glob("_maya_pose*.pyd"))):
         raise ValueError("maya.scripts must point to the packaged Maya scripts directory with _maya_pose")
     fixture["evidence"] = evidence.as_posix()
-    fixture["maya"]["driver"] = (REPO / "maya/MtoULiveLink/tests/maya_gui_linkage_driver.py").as_posix()
+    fixture["maya"]["driver"] = (REPO / "maya/MtoULiveLink/tests/maya_gui_driver.py").as_posix()
     fixture_path.write_text(json.dumps(fixture, indent=2), encoding="utf-8")
 
     processes = []

@@ -5,7 +5,7 @@
 #include "MtoUGuiAcceptance.h"
 #include "MtoUPoseEvidence.h"
 #include "MtoUEditorPoseTest.h"
-#include "MtoULinkage.h"
+#include "MtoUPanelState.h"
 #include "MtoULiveLinkBinding.h"
 #include "MtoURealtimeMetrics.h"
 
@@ -521,7 +521,7 @@ private:
         Test.TestTrue(TEXT("The new Binding defaults to level world"),
             LiveActor->GetCharacterSpace() == EMtoUCharacterSpace::LevelWorld);
         FString Error;
-        if (!MtoUPairLinkageTarget(*LiveActor, TEXT("character"), Error))
+        if (!MtoUPairTarget(*LiveActor, TEXT("character"), Error))
         {
             return Abort(TEXT("The transient Binding Actor did not pair: ") + Error);
         }
@@ -530,7 +530,7 @@ private:
 
     const FMtoUAppliedDisplayGroup* DisplayedGroup() const
     {
-        const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveLinkageSource().Pin();
+        const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveSource().Pin();
         return Source && LiveActor.IsValid() && MtoUEditorPoseTest::UsesMayaPose(*LiveActor->GetSkeletalMeshComponent())
             ? Source->GetLastDisplayedSampleForTest(TEXT("character")) : nullptr;
     }
@@ -666,7 +666,7 @@ private:
     void RecordActor(FJsonObject& Record) const
     {
         Record.SetObjectField(TEXT("binding_actor_world"), TransformRecord(LiveActor->GetActorTransform()));
-        Record.SetNumberField(TEXT("session_id"), MtoUGetLinkageView().Identity.SessionId);
+        Record.SetNumberField(TEXT("session_id"), int32(MtoUGetPanelSessionView().PrimarySessionId));
         Record.SetNumberField(TEXT("apply_count"), Applied());
         Record.SetStringField(TEXT("mode"), UEnum::GetValueAsString(LiveActor->GetDisplayedCharacterSpace()));
     }
@@ -937,7 +937,7 @@ bool FMtoUWorldAlignmentFixtureTest::RunTest(const FString& Parameters)
     return true;
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUWorldAlignmentTest, "MtoUOptIn.Editor.Linkage.WorldAlignment",
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUWorldAlignmentTest, "MtoUOptIn.Editor.Sequence.WorldAlignment",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
 bool FMtoUWorldAlignmentTest::RunTest(const FString& Parameters)

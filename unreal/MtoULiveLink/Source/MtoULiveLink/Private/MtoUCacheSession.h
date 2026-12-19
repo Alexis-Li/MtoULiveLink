@@ -41,7 +41,7 @@ struct FMtoUCacheCommand
 
     // Transport identity: commands from older streaming sessions are ignored.
     uint64 SessionId = 0;
-    // Source-local receive order shared with linkage controls; never on wire.
+    // Source-local receive order shared with sequence and object controls; never on wire.
     uint64 IntakeOrder = 0;
     EKind Kind = EKind::Enter;
     int32 Index = 0;

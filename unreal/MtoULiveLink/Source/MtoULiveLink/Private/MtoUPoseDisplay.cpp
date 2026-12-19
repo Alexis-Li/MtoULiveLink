@@ -400,7 +400,6 @@ struct FMtoUPoseDisplay::FState
     uint64 RealtimeFence = 0;
     bool bInWorldTick = false;
     bool bApplying = false;
-    bool bReturnWritersRequested = false;
     bool bEndRequested = false;
 
 };
@@ -498,33 +497,6 @@ bool FMtoUPoseDisplay::SetEpoch(uint64 Epoch, TConstArrayView<FMtoUDisplayObject
     return true;
 }
 
-void FMtoUPoseDisplay::ReturnWriters()
-{
-    check(IsInGameThread());
-    ClearRealtime();
-    if (State->bApplying)
-    {
-        State->bReturnWritersRequested = true;
-        return;
-    }
-    State->bReturnWritersRequested = false;
-    State->LastApplied.Reset();
-    if (State->Leases.IsEmpty())
-    {
-        return;
-    }
-    TGuardValue<bool> Returning(State->bApplying, true);
-    ON_SCOPE_EXIT { FinishDeferredRelease(); };
-    for (const FState::FObject& Object : State->Objects)
-    {
-        if (AMtoULiveLinkActor* Actor = Object.Actor.Get())
-        {
-            ReleaseActor(*Actor);
-        }
-    }
-    State->Leases.Reset();
-}
-
 void FMtoUPoseDisplay::End()
 {
     check(IsInGameThread());
@@ -556,7 +528,6 @@ void FMtoUPoseDisplay::End()
     }
     State->Objects.Reset();
     State->Leases.Reset();
-    State->bReturnWritersRequested = false;
     State->bEndRequested = false;
 }
 
@@ -566,11 +537,6 @@ void FMtoUPoseDisplay::FinishDeferredRelease()
     {
         State->bApplying = false;
         End();
-    }
-    else if (State->bReturnWritersRequested)
-    {
-        State->bApplying = false;
-        ReturnWriters();
     }
 }
 
@@ -590,7 +556,7 @@ void FMtoUPoseDisplay::ReleaseActor(AMtoULiveLinkActor& Actor)
         Actor.SetDisplayCharacterSpace(Object->PreviousSpace);
     }
     // Restore independent displays before the Model follower, whose Morphs
-    // must be the ones it held before takeover, after leader propagation.
+    // must be the ones it held before live display, after leader propagation.
     TArray<TWeakObjectPtr<USkeletalMeshComponent>> Removed;
     TArray<TWeakObjectPtr<USkeletalMeshComponent>> Followers;
     for (TPair<TWeakObjectPtr<USkeletalMeshComponent>, FDisplayLease>& Entry : State->Leases)
@@ -1108,7 +1074,7 @@ void FMtoUPoseDisplay::RepairHeldDisplays()
     TGuardValue<bool> Repairing(State->bApplying, true);
     ON_SCOPE_EXIT { FinishDeferredRelease(); };
 
-    // Sequencer may restore its previous graph when a muted track is flushed.
+    // A component rebuild can replace its animation graph while holding a pose.
     // Reinstall the held pose without consuming a sample or advancing its count.
     TSet<int32> Repaired;
     for (int32 Index = 0; Index < Layout.Num(); ++Index)
@@ -1126,7 +1092,7 @@ void FMtoUPoseDisplay::RepairHeldDisplays()
             continue;
         }
         Component.HandleExistingParallelEvaluationTask(true, true);
-        if (State->bEndRequested || State->bReturnWritersRequested)
+        if (State->bEndRequested)
         {
             return;
         }

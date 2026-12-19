@@ -36,9 +36,8 @@ OPERATIONS = {
     "cache_stopped", "cache_cleared",
     "hello", "hello_ack", "realtime_metrics",
     "restart_request", "restart_prepared", "restart_cancel", "restart_state",
-    "mode", "mode_state", "leave_linkage",
-    "camera_time",
-    "applied",
+    "sequence_control", "sequence_prompt", "sequence_state", "sequence_scene",
+    "camera_reference", "camera_request", "camera_package",
     "remove_object", "object_removed",
     "resource_limit",
     "unknown_type", "extension",
@@ -62,28 +61,20 @@ LIMIT_KEYS = (
 ERROR_CODES = {
     "CAPABILITY_NOT_NEGOTIATED", "PROTOCOL_VERSION_MISMATCH", "INVALID_MESSAGE", "INVALID_BINDING",
     "BIND_POSE_INVALID", "PAIRING_REQUIRED", "TARGET_UNKNOWN", "TARGET_ALREADY_PAIRED",
-    "WRITER_NOT_ISOLATABLE", "SHARED_WRITER", "MOVING_SOCKET",
     "ANCHOR_MISMATCH", "OBJECT_SET_UNSUPPORTED",
     "MODE_CONFLICT", "CACHE_NOT_CLEARED",
-    "SET_REVISION_STALE", "SPACE_REVISION_STALE", "EVAL_STALE",
+    "SET_REVISION_STALE",
     "RESOURCE_LIMIT",
-    "RECOVERY_REFUSED", "SUBJECT_CHANGED", "RESTART_TIMEOUT", "RESTART_CANCELLED",
-    "LINKAGE_NOT_ACTIVE",
+    "SUBJECT_CHANGED", "RESTART_TIMEOUT", "RESTART_CANCELLED",
     "CACHE_METADATA_INVALID", "CACHE_PAYLOAD_TOO_LARGE",
     "CACHE_FRAME_INDEX_INVALID", "CACHE_FRAME_CONTENTS_INVALID",
     "CACHE_NOT_READY", "CACHE_REVISION_MISMATCH", "CACHE_INVALID_STATE",
-}
-# Message types a linkage case may declare the pre-state of. Each one carries
-# the identity an adapter must match before it answers.
-LINKAGE_OPERATIONS = {
-    "camera_time", "applied", "mode_state", "leave_linkage",
-    "remove_object",
 }
 # Stable object ids of a set: the primary character and the second object.
 OBJECT_IDS = {"character", "secondary"}
 # ``expected.kind`` of a rejected case Unreal answers with an ``error``: the
 # ``error.kind`` that reply carries.
-ERROR_KINDS = {"scheduling", "failure"}
+ERROR_KINDS = {"failure"}
 PROTOCOL_VERSION = 12
 SHOT_ERRORS = {
     "SHOT_PACKAGE_SCHEMA_UNSUPPORTED", "SHOT_PACKAGE_MISSING_FIELD",
@@ -165,7 +156,7 @@ def validate_corpus(corpus: object) -> list[str]:
         if not expected.get("accepted") and expected.get("error_code") not in ERROR_CODES:
             errors.append(prefix + " rejected case needs a stable error_code")
         if "kind" in expected and expected["kind"] not in ERROR_KINDS:
-            errors.append(prefix + " expected.kind must be 'scheduling' or 'failure'")
+            errors.append(prefix + " expected.kind must be 'failure'")
         keywords = expected.get("keywords", [])
         if not isinstance(keywords, list) or any(not isinstance(value, str) for value in keywords):
             errors.append(prefix + " expected.keywords must be a string array")
@@ -180,8 +171,8 @@ def validate_corpus(corpus: object) -> list[str]:
             errors.append(prefix + " session must be 'fresh' or 'uploaded'")
         if "negotiated_set" in case:
             errors.extend(validate_negotiated_set(prefix, case["negotiated_set"]))
-        if operation in LINKAGE_OPERATIONS:
-            errors.extend(validate_linkage_state(prefix, case))
+        if operation == "remove_object":
+            errors.extend(validate_removal_state(prefix, case))
         if operation == "resource_limit":
             errors.extend(validate_resource_case(prefix, case, limits))
     try:
@@ -286,8 +277,6 @@ def pose_wire_case_inputs(corpus: dict) -> list[dict]:
             raise ValueError(f"pose wire case {case_id} has an unknown error code")
         if "kind" in expected and expected["kind"] not in ERROR_KINDS:
             raise ValueError(f"pose wire case {case_id} has an unknown error kind")
-        if ("eval_id" in expected) != ("sample_serial" in expected):
-            raise ValueError(f"pose wire case {case_id} needs both linkage reply identities")
         if "state" in case and not isinstance(case["state"], dict):
             raise ValueError(f"pose wire case {case_id} state must be an object")
         if "eof" in case and type(case["eof"]) is not bool:
@@ -401,21 +390,16 @@ def validate_peer_versions(prefix: str, case: dict) -> list[str]:
     return errors
 
 
-def validate_linkage_state(prefix: str, case: dict) -> list[str]:
-    """A linkage case runs against a declared adapter state, so the identity it
-    must match is part of the case instead of hidden in a test fixture."""
-    errors = []
-    state = case.get("linkage")
+def validate_removal_state(prefix: str, case: dict) -> list[str]:
+    """Removal is validated against the connection's current object set."""
+    state = case.get("connection")
     if not isinstance(state, dict):
-        return [prefix + " linkage case must declare the linkage state it runs against"]
-    for name in ("session_id", "mode_revision", "set_revision", "space_revision"):
-        value = state.get(name)
-        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-            errors.append(
-                prefix + " linkage." + name + " must be a positive integer")
-    if not isinstance(state.get("active"), bool):
-        errors.append(prefix + " linkage.active must be boolean")
-    return errors
+        return [prefix + " removal needs the current connection"]
+    return [
+        prefix + " connection." + name + " must be a positive int32"
+        for name in ("session_id", "set_revision", "space_revision")
+        if type(state.get(name)) is not int or not 1 <= state[name] <= 2**31 - 1
+    ]
 
 
 def validate_negotiated_set(prefix: str, value: object) -> list[str]:

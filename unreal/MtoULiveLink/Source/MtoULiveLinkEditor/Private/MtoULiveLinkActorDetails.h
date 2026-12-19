@@ -23,29 +23,6 @@ public:
     static FText FormatCacheState(const FMtoUCachePlaybackView& View);
 
     /**
-     * Linkage row text with every run longer than 52 characters between spaces
-     * or '/' elided in the middle; the row's tooltip keeps the full text.
-     */
-    static FText CompactLinkageText(const FText& Text);
-
-    /** The 镜头联动 group's one status line: who controls time and whether Maya keeps up. */
-    static FText FormatLinkageStatus(
-        const struct FMtoULinkageView& View, const struct FMtoUTimeControlView& Time);
-
-    /** 进入联动 is available: the target is paired and Maya drives time, no transition waits. */
-    static bool CanEnterLinkage(
-        const struct FMtoULinkageView& View, const struct FMtoUTimeControlView& Time);
-
-    /** The lag row; empty while Maya keeps up, so the row is hidden. */
-    static FText FormatLinkageLag(const struct FMtoULinkageView& View);
-
-    /** The restore row; empty unless a restore left something behind. */
-    static FText FormatLinkageRecovery(const struct FMtoULinkageView& View);
-
-    /** Every linkage read-back the group leaves out, for the clipboard report. */
-    static FText FormatLinkageDiagnostics(const struct FMtoULinkageView& View);
-
-    /**
      * Acceptance renders open every MtoU group, so the check sees rows that
      * start collapsed. Panels built while this is set start expanded.
      */

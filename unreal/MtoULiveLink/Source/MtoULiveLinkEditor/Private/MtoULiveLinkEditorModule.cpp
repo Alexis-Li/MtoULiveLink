@@ -5,7 +5,7 @@
 #include "MtoULiveLinkFactories.h"
 #include "MtoULiveLinkPreview.h"
 #include "MtoULiveLinkActorDetails.h"
-#include "MtoULinkageEditor.h"
+#include "MtoUSequenceEditor.h"
 #include "MtoUBackgroundUpdates.h"
 #include "MtoUPanel.h"
 #include "MtoUShotExportWindow.h"
@@ -57,11 +57,10 @@ public:
         MtoUSection->AddCategory("MtoU Runtime");
         MtoUSection->AddCategory("MtoU Character");
         MtoUSection->AddCategory("MtoU Preview Controls");
-        MtoUSection->AddCategory("MtoU Linkage");
+        MtoUSection->AddCategory("MtoU Pairing");
         MtoUSection->AddCategory("MtoU Advanced");
 
-        // The editor half of the v10 linkage boundary, once per editor session.
-        FMtoULinkageEditor::InstallHooks();
+        FMtoUSequenceEditor::InstallHooks();
         MtoUStructuralRootImport::InstallReader();
         FMtoUBackgroundUpdates::Get().Start();
         FMtoUPanel::Register();
@@ -109,8 +108,7 @@ public:
             PropertyEditor.RemoveSection(
                 AMtoULiveLinkActor::StaticClass()->GetFName(), "MtoU");
         }
-        // Detach the linkage hooks; an active takeover restores its writers first.
-        FMtoULinkageEditor::UninstallHooks();
+        FMtoUSequenceEditor::UninstallHooks();
         for (TObjectIterator<AMtoULiveLinkActor> It; It; ++It)
         {
             if (!It->HasAnyFlags(RF_ClassDefaultObject))

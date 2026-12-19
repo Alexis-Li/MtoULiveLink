@@ -1,0 +1,352 @@
+// Copyright (C) 2026 Alexis-Li
+// SPDX-License-Identifier: GPL-3.0-only
+// Licensed under the GPL with additional terms; see NOTICE.
+#include "MtoUSequenceFollow.h"
+
+#include "MtoULiveLinkSource.h"
+
+void MtoUSetSequenceHooks(const FMtoUSequenceHooks& Hooks)
+{
+    if (const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveSource().Pin())
+    {
+        Source->SetSequenceHooks(Hooks);
+    }
+}
+
+FMtoUTimeControlView MtoUGetTimeControlView()
+{
+    if (const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveSource().Pin())
+    {
+        return Source->GetTimeControlView();
+    }
+    return {};
+}
+
+bool MtoURequestSequenceFollow(bool bEnabled, FString& OutError, FString& OutCode)
+{
+    if (const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveSource().Pin())
+    {
+        return Source->RequestSequenceFollow(bEnabled, OutError, OutCode);
+    }
+    OutError = TEXT("The MtoU_LiveLink listener is unavailable.");
+    OutCode = TEXT("SOURCE_UNAVAILABLE");
+    return false;
+}
+
+void MtoUStopSequenceFollow(const FString& Error, const FString& Code)
+{
+    if (const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveSource().Pin())
+    {
+        Source->StopSequenceFollow(Error, Code);
+    }
+}
+
+void FMtoULiveLinkSource::SetSequenceHooks(const FMtoUSequenceHooks& Hooks)
+{
+    check(IsInGameThread());
+    StopSequenceFollow(TEXT("The sequence editor closed."), TEXT("SEQUENCE_UNAVAILABLE"));
+    SequenceHooks = Hooks;
+}
+
+FMtoUTimeControlView FMtoULiveLinkSource::GetTimeControlView() const
+{
+    check(IsInGameThread());
+    FMtoUTimeControlView View;
+    View.bConnected = bSourceValid.Load()
+        && IsSessionPublishableOnGameThread(GameThreadSession)
+        && !SessionObjects.IsEmpty() && SessionObjects.Num() == SetObjects.Num();
+    View.bSequenceSupported = View.bConnected && NegotiatedHello.bSequenceFollow;
+    View.bTransitioning = Sequence.bPromptPending;
+    View.bFollowing = Sequence.bFollowing;
+    View.ModeRevision = Sequence.ModeRevision;
+    View.Error = Sequence.Error;
+    View.ErrorCode = Sequence.Code;
+    if (CacheSession.GetState() != EMtoUCacheState::Idle)
+    {
+        View.Authority = EMtoUTimeAuthority::Cache;
+    }
+    return View;
+}
+
+bool FMtoULiveLinkSource::ValidateCommonAnchor(FString& OutReason) const
+{
+    if (SessionSpace.Mode == EMtoUCharacterSpace::BindingOrigin && SessionObjects.Num() == 2)
+    {
+        const AMtoULiveLinkActor* Primary = SessionObjects[0].Actor.Get();
+        const AMtoULiveLinkActor* Other = SessionObjects[1].Actor.Get();
+        FString Difference;
+        if (Primary && Other && !MtoUSharesAnchor(Primary->GetActorTransform(), Other->GetActorTransform(), Difference))
+        {
+            OutReason = FString::Printf(TEXT("The second object stands %s. Align the two targets or choose Level World."),
+                *Difference);
+            return false;
+        }
+    }
+    return true;
+}
+
+void FMtoULiveLinkSource::ResetSequence()
+{
+    // Invalidate the state before calling the editor. Its cleanup can
+    // synchronously broadcast viewport and Sequencer notifications.
+    const bool bRelease = Sequence.bFollowing;
+    Sequence = {};
+    ClearRealtimeApplications();
+    if (bRelease)
+    {
+        SequenceHooks.End();
+    }
+}
+
+void FMtoULiveLinkSource::PublishSequenceState()
+{
+    EnqueueControlReplyOnGameThread(GameThreadSession, FMtoUProtocol::EncodeSequenceState(
+        static_cast<int32>(GameThreadSession), Sequence.ModeRevision,
+        Sequence.bFollowing, Sequence.Code, Sequence.Error));
+}
+
+void FMtoULiveLinkSource::ChangeSequenceState(bool bEnabled, const FString& Error, const FString& Code)
+{
+    const bool bRelease = Sequence.bFollowing && !bEnabled;
+    Sequence.bPromptPending = false;
+    Sequence.bFollowing = bEnabled;
+    Sequence.Error = Error;
+    Sequence.Code = Code;
+    if (Sequence.ModeRevision == MAX_int32)
+    {
+        ResetSequence();
+        if (bRelease)
+        {
+            SequenceHooks.End();
+        }
+        EnqueueErrorOnGameThread(TEXT("MODE_CONFLICT"), TEXT("Sequence revisions exhausted. Reconnect to continue."));
+        return;
+    }
+    ++Sequence.ModeRevision;
+    ClearRealtimeApplications();
+    if (bRelease)
+    {
+        SequenceHooks.End();
+    }
+    if (!Code.IsEmpty())
+    {
+        RecordSequenceRefusal(Code, Error);
+    }
+    PublishSequenceState();
+}
+
+void FMtoULiveLinkSource::StopSequenceFollow(const FString& Error, const FString& Code)
+{
+    check(IsInGameThread());
+    if (Sequence.bFollowing || Sequence.bPromptPending)
+    {
+        ChangeSequenceState(false, Error, Code);
+    }
+}
+
+void FMtoULiveLinkSource::RefreshSequenceScene()
+{
+    if (!NegotiatedHello.bSequenceFollow || !GetTimeControlView().bConnected)
+    {
+        return;
+    }
+    FMtoUSequenceScene Scene = SequenceHooks.Scene
+        ? SequenceHooks.Scene(Sequence.Reference) : FMtoUSequenceScene();
+    if (!IsSessionPublishableOnGameThread(GameThreadSession))
+    {
+        return;
+    }
+    if (Sequence.SelectionRevision == 0 || Scene.SelectionId != Sequence.Scene.SelectionId
+        || !Scene.SequencePath.Equals(Sequence.Scene.SequencePath, ESearchCase::CaseSensitive))
+    {
+        StopSequenceFollow(TEXT("The selected sequence or replacement changed."), TEXT("SEQUENCE_UNAVAILABLE"));
+        if (Sequence.SelectionRevision == MAX_int32)
+        {
+            EnqueueErrorOnGameThread(TEXT("MODE_CONFLICT"), TEXT("Sequence selections exhausted. Reconnect to continue."));
+            return;
+        }
+        ++Sequence.SelectionRevision;
+    }
+    else if (Scene == Sequence.Scene)
+    {
+        return;
+    }
+    Sequence.Scene = MoveTemp(Scene);
+    EnqueueControlReplyOnGameThread(GameThreadSession, FMtoUProtocol::EncodeSequenceScene(
+        static_cast<int32>(GameThreadSession), Sequence.SelectionRevision, Sequence.Scene));
+}
+
+bool FMtoULiveLinkSource::RequestSequenceFollow(bool bEnabled, FString& OutError, FString& OutCode)
+{
+    check(IsInGameThread());
+    OutError.Reset();
+    OutCode.Reset();
+    if (!bEnabled)
+    {
+        // Cancel a pending prompt immediately, including a reply still in transit.
+        StopSequenceFollow({}, {});
+        return true;
+    }
+    DrainTimeControlsOnGameThread();
+    const auto Refuse = [&](const TCHAR* Code, const TCHAR* Error)
+    {
+        OutError = Error;
+        OutCode = Code;
+        RecordSequenceRefusal(OutCode, OutError);
+        return false;
+    };
+    const FMtoUTimeControlView Time = GetTimeControlView();
+    if (!Time.bConnected)
+    {
+        return Refuse(TEXT("NO_ACTIVE_SESSION"), TEXT("Connect Maya before following a sequence."));
+    }
+    if (!Time.bSequenceSupported)
+    {
+        return Refuse(TEXT("CAPABILITY_NOT_NEGOTIATED"), TEXT("This connection cannot follow a sequence."));
+    }
+    if (Time.Authority == EMtoUTimeAuthority::Cache)
+    {
+        return Refuse(TEXT("CACHE_NOT_CLEARED"), TEXT("Return to realtime in Maya and wait for the cache to clear."));
+    }
+    RefreshSequenceScene();
+    if (Sequence.bFollowing || Sequence.bPromptPending)
+    {
+        return true;
+    }
+    if (Sequence.Scene.SequencePath.IsEmpty() || !SequenceHooks.Begin || !SequenceHooks.End
+        || !SequenceHooks.FollowFrame || !IsSessionPublishableOnGameThread(GameThreadSession))
+    {
+        return Refuse(TEXT("SEQUENCE_UNAVAILABLE"), TEXT("Open a Level Sequence before following."));
+    }
+    // Only Maya can reserve time control. No editor resources are acquired here.
+    Sequence.bPromptPending = true;
+    EnqueueControlReplyOnGameThread(GameThreadSession, FMtoUProtocol::EncodeSequencePrompt(
+        static_cast<int32>(GameThreadSession), Sequence.SelectionRevision, Sequence.ModeRevision));
+    return true;
+}
+
+void FMtoULiveLinkSource::HandleSequenceMessage(const FMtoUSequenceMessage& Message)
+{
+    if (!NegotiatedHello.bSequenceFollow || Message.SessionId != static_cast<int32>(GameThreadSession)
+        || !GetTimeControlView().bConnected)
+    {
+        return;
+    }
+    if (Message.Kind == FMtoUSequenceMessage::EKind::CameraReference)
+    {
+        Sequence.Reference = Message.Reference;
+        RefreshSequenceScene();
+        return;
+    }
+    // A client can have observed a different root even at the same path.
+    // Re-read the editor selection before granting access to it.
+    RefreshSequenceScene();
+    if (!IsSessionPublishableOnGameThread(GameThreadSession))
+    {
+        return;
+    }
+    const bool bCurrentSelection = Message.SelectionRevision == Sequence.SelectionRevision
+        && !Sequence.Scene.SequencePath.IsEmpty();
+    FString Error, Code;
+    if (Message.Kind == FMtoUSequenceMessage::EKind::CameraRequest)
+    {
+        FString Manifest;
+        if (!bCurrentSelection || !SequenceHooks.ExportCamera
+            || !Message.SequencePath.Equals(Sequence.Scene.SequencePath, ESearchCase::CaseSensitive)
+            || (!Sequence.Reference.SequencePath.IsEmpty()
+                && !Message.SequencePath.Equals(Sequence.Reference.SequencePath, ESearchCase::CaseSensitive)))
+        {
+            Code = TEXT("SEQUENCE_UNAVAILABLE");
+            Error = TEXT("Select the same open sequence as the camera in Maya.");
+        }
+        else if (CacheSession.GetState() != EMtoUCacheState::Idle)
+        {
+            Code = TEXT("CACHE_NOT_CLEARED");
+            Error = TEXT("Return to realtime before updating the camera.");
+        }
+        else if (!SequenceHooks.ExportCamera(Sequence.Reference, Message.SequencePath, Manifest, Error, Code)
+            || Manifest.IsEmpty())
+        {
+            Manifest.Reset();
+            if (Code.IsEmpty()) { Code = TEXT("SEQUENCE_EVALUATION_FAILED"); }
+            if (Error.IsEmpty()) { Error = TEXT("The camera could not be exported."); }
+        }
+        if (!Manifest.IsEmpty())
+        {
+            // Evaluation can synchronously change the root or replacement.
+            // Publish that change first and never return the old manifest.
+            RefreshSequenceScene();
+            if (Message.SelectionRevision != Sequence.SelectionRevision)
+            {
+                Manifest.Reset();
+                Code = TEXT("SEQUENCE_UNAVAILABLE");
+                Error = TEXT("The selected sequence changed during export.");
+            }
+        }
+        if (!IsSessionPublishableOnGameThread(static_cast<uint64>(Message.SessionId)))
+        {
+            return;
+        }
+        EnqueueControlReplyOnGameThread(GameThreadSession,
+            FMtoUProtocol::EncodeCameraPackage(Message, Manifest, Code, Error));
+        return;
+    }
+    if (Message.ModeRevision != Sequence.ModeRevision)
+    {
+        PublishSequenceState();
+        return;
+    }
+    if (!Message.bEnabled)
+    {
+        if (Sequence.bPromptPending && CacheSession.GetState() != EMtoUCacheState::Idle)
+        {
+            ChangeSequenceState(false, TEXT("Cached Playback already owns time control."), TEXT("CACHE_NOT_CLEARED"));
+        }
+        else
+        {
+            ChangeSequenceState(false);
+        }
+        return;
+    }
+    if (CacheSession.GetState() != EMtoUCacheState::Idle)
+    {
+        ChangeSequenceState(false, TEXT("Return to realtime in Maya and wait for the cache to clear."),
+            TEXT("CACHE_NOT_CLEARED"));
+    }
+    else if (!bCurrentSelection || !SequenceHooks.Begin || !SequenceHooks.End || !SequenceHooks.FollowFrame)
+    {
+        ChangeSequenceState(false, TEXT("Open or reselect the Level Sequence."), TEXT("SEQUENCE_UNAVAILABLE"));
+    }
+    else if (!ValidateCommonAnchor(Error))
+    {
+        ChangeSequenceState(false, Error, TEXT("ANCHOR_MISMATCH"));
+    }
+    else if (!Sequence.bFollowing && !SequenceHooks.Begin(Message.SceneFps, Error, Code))
+    {
+        ChangeSequenceState(false, Error.IsEmpty() ? TEXT("Unable to follow this sequence.") : Error,
+            Code.IsEmpty() ? TEXT("SEQUENCE_UNAVAILABLE") : Code);
+    }
+    else if (!IsSessionPublishableOnGameThread(GameThreadSession))
+    {
+        SequenceHooks.End();
+    }
+    else
+    {
+        ChangeSequenceState(true);
+    }
+}
+
+void FMtoULiveLinkSource::FollowDisplayedFrame(const FMtoUDisplayGroup& Displayed, int32 ModeRevision)
+{
+    if (ModeRevision == 0 || !Sequence.bFollowing || ModeRevision != Sequence.ModeRevision
+        || !IsSessionPublishableOnGameThread(Displayed.Session))
+    {
+        return;
+    }
+    FString Error, Code;
+    if (!SequenceHooks.FollowFrame(Displayed.SampleTime, Displayed.SceneFps, Error, Code))
+    {
+        StopSequenceFollow(Error.IsEmpty() ? TEXT("The sequence could not display this frame.") : Error,
+            Code.IsEmpty() ? TEXT("SEQUENCE_EVALUATION_FAILED") : Code);
+    }
+}

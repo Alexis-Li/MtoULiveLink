@@ -5,7 +5,7 @@ Runs inside an interactive Maya session started by the Unreal test:
 
     maya.exe -command "python(\"import runpy; runpy.run_path(r'<this file>')\")"
 
-with ``MTOU_LINKAGE_DRIVER_FIXTURE`` naming the fixture. The driver opens the
+with ``MTOU_GUI_DRIVER_FIXTURE`` naming the fixture. The driver opens the
 supplied rig without saving it, keys disposable test motion on the controls
 that drive the listed joints, starts the tool through its public ``run()``
 entry, sets the role and connects through the panel's own Qt controls,
@@ -36,9 +36,9 @@ the same selection the Connection page reads: ``root``, optional ``display``,
 above. Snapshots then carry ``objects`` with ``character`` and ``secondary``
 rows of ``joints`` and ``morphs``.
 
-Commands (``{"id": n, "action": ...}``): ``enter``, ``connect``, ``disconnect``,
-``leave`` (with ``target`` ``realtime``/``end``), ``workflow`` (``target``
-``animation``/``model``), ``mode`` (``target`` ``realtime``/``cached``),
+Commands include ``sequence_start``, ``sequence_stop``, ``camera_update``,
+``imported_view`` (project the cut's ``world_cm`` points), ``play``, ``stop``,
+``connect``, ``disconnect``, ``workflow`` and ``mode`` (``realtime`` or ``cached``),
 ``capture`` (``range`` ``[start, end]``), ``time`` (``frame``), ``snapshot``,
 ``motion_start`` (``name``, half-open ``frames`` range and ``timeout_seconds``),
 ``motion_stop`` (returns the complete evaluated frame trace in ``motion``),
@@ -51,22 +51,19 @@ expects), ``sample_plugins`` (with ``name``), ``set_secondary``,
 ``secondary_is_primary`` (tests the Controller's guard against replacing the
 second object with the primary root), ``secondary_page`` (``target``
 ``connection``/``camera``),
-``drop_secondary_once`` (the next linkage group leaves out the second object;
-this disposable process only), ``resources`` (the census in ``resources``:
+``resources`` (the census in ``resources`` includes
 live OpenMaya callbacks counted at their registration, the tool's scriptJobs,
 Python threads, open sockets, ``MtoU_*`` nodes and MtoU windows),
 ``close_panel`` (the panel window closes), ``open_panel`` (``run()`` again,
 then set the role and connect), ``new_scene``, ``reopen_scene`` (the fixture
-scene again, then connect), ``lock_link_camera`` (``target`` ``unlock``
-unlocks and deletes it), ``quit``. Each runs the handler of the panel control
-it names. Reconnect commands include ``blendshapes`` (``enabled``),
+scene again, then connect), and ``quit``. Panel commands exercise the matching
+control. Reconnect commands include ``blendshapes`` (``enabled``),
 ``set_attrs`` (``edits``, each with ``plug`` and ``value``), ``undo``, ``redo``,
 and ``set_role`` (``target`` ``primary``/``alternate``).
 The result file includes the session identity, worker attempts, panel state
-history, captured mesh paths and revision, the latest linkage status, the
-object set and the panel's workflow, mode, cache state, status line and
-``controls`` (whether 进入联动, 返回实时, 结束预览, 实时预览, 缓存播放 and
-捕获并上传 are enabled); ``ack`` names the last finished command.
+history, captured mesh paths and revision, current sequence and camera
+status, object set, workflow, mode and enabled actions. ``ack`` identifies
+the last finished command.
 
 ``prefs`` describes the preferences this Maya started with, read before Maya
 can save them again: the ``pluginPrefs.mel`` in this Maya's own preference
@@ -93,7 +90,7 @@ import maya.api.OpenMaya as om
 import maya.cmds as cmds
 import maya.utils
 
-FIXTURE = json.loads(Path(os.environ["MTOU_LINKAGE_DRIVER_FIXTURE"]).read_text(
+FIXTURE = json.loads(Path(os.environ["MTOU_GUI_DRIVER_FIXTURE"]).read_text(
     encoding="utf-8-sig"))
 SCRIPTS = Path(FIXTURE["scripts"])
 if str(SCRIPTS) not in sys.path:
@@ -172,9 +169,8 @@ def install_pose_wire_recorder():
                 POSE_WIRE["frame"] = payload
                 POSE_DELIVERY = {"sent": POSE_DELIVERY["sent"] + 1, "sha256": digest,
                                  "payload_sha256": hashlib.sha256(payload).hexdigest(),
+                                 "mode_revision": pose.metadata.get("mode_revision", 0),
                                  "frame": pose.maya_frame, "seconds": time.perf_counter()}
-            elif kind == pose_wire.LINKAGE:
-                POSE_WIRE["group"] = payload
             elif kind == pose_wire.CACHE:
                 cache = POSE_WIRE["cache"]
                 index = len(cache["payload_sizes"])
@@ -200,24 +196,6 @@ def install_pose_wire_recorder():
         return sent
 
     SenderWorker._send_packet = record
-
-
-def install_end_reply_delay(seconds):
-    """Delay the UI's real end statement while the sender and timers run."""
-    from mtou_livelink.controller import Controller
-
-    original = Controller._on_remote_mode_state
-
-    def route(controller, reply, received_session=None):
-        if reply.get("leave_target") != "end":
-            return original(controller, reply, received_session)
-        RESULT["end_reply_delay"] = {"revision": reply["mode_revision"], "started": time.perf_counter()}
-        def release():
-            RESULT["end_reply_delay"]["released"] = time.perf_counter()
-            original(controller, reply, received_session)
-        QtCore.QTimer.singleShot(round(seconds * 1000), release)
-
-    Controller._on_remote_mode_state = route
 
 
 def same_frame_morph_edit():
@@ -740,15 +718,15 @@ def snapshot():
         if namespace:
             morphs.update(animated_morphs(namespace, now))
         objects[object_id] = {"joints": joints, "morphs": morphs}
-        if FIXTURE.get("pose_evidence") and RESULT.get("stage") == "pose_reference_linkage":
+        if FIXTURE.get("pose_evidence") and RESULT.get("stage") == "pose_reference_sequence":
             scene = CONTROLLER._scene if object_id == "character" else CONTROLLER._secondary_scene
-            objects[object_id]["morph_agreement"] = linkage_morph_snapshot(object_id, scene, now)
-    status = CONTROLLER.linkage_status()
+            objects[object_id]["morph_agreement"] = negotiated_morph_snapshot(object_id, scene, now)
+    status = CONTROLLER.snapshot()["sequence"]
     return {"time": now, "camera": record, "joints": objects["character"]["joints"],
             "morphs": objects["character"]["morphs"], "objects": objects, "status": status}
 
 
-def linkage_morph_snapshot(object_id, scene, now):
+def negotiated_morph_snapshot(object_id, scene, now):
     """Read raw Maya weights at this exact time for all negotiated curve names."""
     init = POSE_WIRE["init_" + object_id]
     if isinstance(init, bytes):
@@ -865,17 +843,51 @@ def census():
 
 
 def scene_state():
-    """What linkage captures and must put back: time, range, gate, cameras, undo."""
-    from mtou_livelink.link_camera import RESOLUTION_PLUGS, model_panels, panel_camera
+    """Observe the current scene without navigating, selecting or undoing."""
+    panels = [name for name in cmds.getPanel(type="modelPanel") or []
+              if cmds.modelPanel(name, query=True, exists=True)]
+    cameras = {}
+    for shape in sorted(cmds.ls(type="camera", long=True) or []):
+        cameras[shape] = {
+            "id": cmds.ls(shape, uuid=True)[0],
+            "film": bool(cmds.getAttr(shape + ".displayFilmGate")),
+            "resolution": bool(cmds.getAttr(shape + ".displayResolution")),
+        }
     return {
         "time": cmds.currentTime(query=True),
+        "playing": bool(cmds.play(query=True, state=True)),
         "range": [cmds.playbackOptions(query=True, **{flag: True})
                   for flag in ("minTime", "maxTime", "animationStartTime",
-                               "animationEndTime")],
-        "gate": dict((plug, cmds.getAttr(plug)) for plug in RESOLUTION_PLUGS),
-        "panels": dict((panel, panel_camera(panel)) for panel in model_panels()),
-        "undo": bool(cmds.undoInfo(query=True, state=True)),
-        "link_camera": bool(cmds.objExists("MtoU_LinkCamera")),
+                               "animationEndTime", "loop", "by", "playbackSpeed")],
+        "gate": {field: cmds.getAttr("defaultResolution." + field)
+                 for field in ("width", "height", "pixelAspect", "deviceAspectRatio")},
+        "panels": {panel: cmds.modelPanel(panel, query=True, camera=True) for panel in panels},
+        "cameras": cameras,
+        "undo": {key: cmds.undoInfo(query=True, **{key: True})
+                 for key in ("state", "undoName", "redoName", "undoQueueEmpty", "redoQueueEmpty")},
+    }
+
+
+def imported_view(command):
+    """Project the live UE cut's world points through Maya's actual master."""
+    from mtou_livelink import camera, camera_import, shot_package
+
+    state = camera_import.read_imported_camera_state()
+    master = "|MtoU_Cameras|" + shot_package.MASTER_CAMERA
+    shape, = cmds.listRelatives(master, shapes=True, fullPath=True, type="camera")
+    width, height, pixel_aspect = (cmds.getAttr("defaultResolution." + field)
+                                   for field in ("width", "height", "pixelAspect"))
+    points = [om.MPoint(*camera.ue_to_maya_point(*p, up_axis=cmds.upAxis(query=True, axis=True)))
+              for p in command["world_cm"]]
+    screen = list(camera_import._project_points(
+        camera_import._dag_path(shape), width * pixel_aspect / height, points))
+    if not screen or any(p is None or not all(math.isfinite(v) for v in p) for p in screen):
+        raise RuntimeError("UE cut checkpoints are outside the imported master camera")
+    RESULT["imported_view"] = {
+        "camera_id": cmds.ls(master, uuid=True)[0], "shape_id": cmds.ls(shape, uuid=True)[0],
+        "frame": cmds.currentTime(query=True), "projection": screen, "size": [width, height],
+        "max_error_px": state["max_error_px"], "digest": state["shots_digest"],
+        "sequence_path": state["sequence_path"], "camera_count": state["camera_count"],
     }
 
 
@@ -1042,16 +1054,20 @@ def stop_motion():
 
 def run_command(command):
     action = command.get("action")
-    if action == "enter":
+    if action in ("sequence_start", "sequence_stop", "camera_update"):
         gui.page(PANEL, gui.CAMERA)
-        gui.click(PANEL, "enterLinkageButton")
+        gui.click(PANEL, {"sequence_start": "startSequenceButton",
+                          "sequence_stop": "stopSequenceButton",
+                          "camera_update": "updateCameraButton"}[action])
+    elif action == "imported_view":
+        imported_view(command)
+    elif action == "play":
+        cmds.play(forward=True)
+    elif action == "stop":
+        cmds.play(state=False)
     elif action == "connect":
         if CONTROLLER._session is None and CONTROLLER.snapshot()["connection"] != "reconnecting":
             gui.click(PANEL, "connectButton")
-    elif action == "leave":
-        gui.page(PANEL, gui.CAMERA)
-        target = command.get("target", "realtime")
-        gui.click(PANEL, "endLinkageButton" if target == "end" else "leaveLinkageButton")
     elif action == "stage":
         # Names the scenario the following dialogs belong to.
         RESULT["stage"] = command.get("name") or "startup"
@@ -1164,8 +1180,6 @@ def run_command(command):
             "secondary_visible": bool(root and root_label.isVisible() and label_matches
                                       and gui.control(PANEL, "removeSecondaryButton").isVisible()),
         }
-    elif action == "drop_secondary_once":
-        drop_secondary_once()
     elif action == "resources":
         RESULT["resources"] = census()
     elif action == "scene_state":
@@ -1179,13 +1193,6 @@ def run_command(command):
         cmds.file(new=True, force=True)
     elif action == "reopen_scene":
         reopen_scene()
-    elif action == "lock_link_camera":
-        # A restore that cannot delete the tool's camera: its residual must be
-        # reported, and the person removes the node.
-        locking = command.get("target") != "unlock"
-        cmds.lockNode("MtoU_LinkCamera", lock=locking)
-        if not locking:
-            cmds.delete("MtoU_LinkCamera")
     elif action == "quit":
         quit_maya()
         return
@@ -1201,28 +1208,8 @@ def select_secondary():
     cmds.select(selection, replace=True)
 
 
-def drop_secondary_once():
-    """The next linkage group leaves out the second object's row.
-
-    Patches the group builder the linkage session imported, in this disposable
-    process only, so Unreal receives one incomplete group through the real
-    connection; every later group is complete again.
-    """
-    from mtou_livelink import linkage
-    original = linkage.encode_pose_packet
-
-    def incomplete(kind, session_id, set_revision, space_revision, maya_frame, scene_fps,
-                   objects, metadata):
-        linkage.encode_pose_packet = original
-        RESULT["dropped_group"] = {"eval_id": metadata["eval_id"], "objects": ["character"]}
-        return original(kind, session_id, set_revision, space_revision, maya_frame, scene_fps,
-                        objects[:1], metadata)
-
-    linkage.encode_pose_packet = incomplete
-
-
-PANEL_CONTROLS = (("enter", "enterLinkageButton"), ("leave_realtime", "leaveLinkageButton"),
-                  ("leave_end", "endLinkageButton"), ("realtime", "realtimeMode"),
+PANEL_CONTROLS = (("sequence_start", "startSequenceButton"), ("sequence_stop", "stopSequenceButton"),
+                  ("camera_update", "updateCameraButton"), ("realtime", "realtimeMode"),
                   ("cached", "cachedMode"), ("capture", "captureButton"))
 
 
@@ -1253,13 +1240,13 @@ def tick():
             if poll_command():
                 write_result()
             return
-        status = CONTROLLER.linkage_status()
-        RESULT["status"] = status
-        RESULT["objects"] = CONTROLLER.objects_state()
-        # Unreal's last applied evidence, one component row per object.
-        applied = getattr(CONTROLLER._linkage, "_applied", None)
-        RESULT["applied"] = dict(applied) if applied else None
         ui_state = CONTROLLER.snapshot()
+        RESULT["status"] = ui_state["sequence"]
+        RESULT["objects"] = CONTROLLER.objects_state()
+        RESULT["playing"] = bool(cmds.play(query=True, state=True))
+        camera_state = ui_state["camera_import"]
+        RESULT["camera"] = {key: camera_state.get(key) for key in (
+            "sequence_path", "shots_digest", "output_resolution", "max_error_px", "camera_count")}
         RESULT["connected"] = CONTROLLER._session is not None and CONTROLLER._session_ready()
         if FIXTURE.get("pose_evidence") is True:
             # The sender can be ready before the panel reports its negotiation
@@ -1274,7 +1261,6 @@ def tick():
         RESULT["maya_time"] = cmds.currentTime(query=True)
         if FIXTURE.get("pose_evidence") is True:
             RESULT["pose_delivery"] = POSE_DELIVERY
-        RESULT["link_camera_exists"] = bool(cmds.objExists("MtoU_LinkCamera"))
         RESULT["panel_camera"] = (camera_record() or {}).get("camera")
         view = CONTROLLER._cached_view
         RESULT["panel"] = {
@@ -1317,8 +1303,6 @@ def start():
         install_session_census()
         if FIXTURE.get("pose_evidence") is True:
             install_pose_wire_recorder()
-        if FIXTURE.get("pose_end_reply_delay"):
-            install_end_reply_delay(FIXTURE["pose_end_reply_delay"])
         launch_panel()
         if FIXTURE.get("legacy_display"):
             prepare_root_only()
@@ -1327,7 +1311,6 @@ def start():
         RESULT["phase"] = "panel"
         write_result()
         if "start_frame" in FIXTURE:
-            # Where the artist starts: linkage maps every target from here.
             cmds.currentTime(float(FIXTURE["start_frame"]), update=True)
         connect_role(connect=not FIXTURE.get("start_disconnected", False))
         RESULT["phase"] = "running"

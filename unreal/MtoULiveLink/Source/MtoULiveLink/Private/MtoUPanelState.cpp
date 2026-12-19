@@ -18,7 +18,7 @@ bool SameDiagnostic(const FMtoUDiagnosticRecord& A, const FMtoUDiagnosticRecord&
 TSharedPtr<FMtoULiveLinkSource> GetPanelSource()
 {
     check(IsInGameThread());
-    return MtoUGetActiveLinkageSource().Pin();
+    return MtoUGetActiveSource().Pin();
 }
 
 AMtoULiveLinkActor* GetCacheActor(const TSharedPtr<FMtoULiveLinkSource>& Source)
@@ -320,9 +320,8 @@ FMtoUDiagnosticRecord FMtoULiveLinkSource::GetSessionEndReason(uint64 SessionId)
     return LastEndReasonSessionId == SessionId ? LastEndReason : FMtoUDiagnosticRecord();
 }
 
-void FMtoULiveLinkSource::RecordLinkageRefusal(const FString& Code, const FString& Error)
+void FMtoULiveLinkSource::RecordSequenceRefusal(const FString& Code, const FString& Error)
 {
     check(IsInGameThread());
-    const uint64 SessionId = static_cast<uint64>(LinkageSession.GetSessionId());
-    RecordDiagnostic({SessionId, Code, Error, {}, EMtoUDiagnosticSeverity::Warning, TEXT("Linkage")});
+    RecordDiagnostic({GreetedSession, Code, Error, {}, EMtoUDiagnosticSeverity::Warning, TEXT("Sequence")});
 }

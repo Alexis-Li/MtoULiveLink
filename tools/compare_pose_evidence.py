@@ -250,24 +250,22 @@ def compare_runs(reference, candidate):
 
 
 def check_source_wire(directory, source, context):
-    wire = source.get("wire", {})
-    for key, kind in (("frame", pose_wire.REALTIME), ("group", pose_wire.LINKAGE)):
-        record = wire.get(key, {})
-        if "kind" not in record:
-            continue
-        pose = binary_pose(directory, record, kind, context)
-        if kind == pose_wire.REALTIME and "realtime_pose" in source:
-            requested, delivered = source["realtime_pose"], source["realtime_delivery"]
-            require(requested["sha256"] == delivered["sha256"] == record["content_sha256"]
-                    and delivered["payload_sha256"] == record["payload_sha256"]
-                    and source["frame"] == requested["frame"]
-                    and (requested["reuse"] or requested["frame"] == pose.maya_frame)
-                    and delivered["sent"] == requested["sent_before"] + (not requested["reuse"]),
-                    context, "realtime request and delivery disagree")
-            for row, obj in zip(record["objects"], source["objects"].values(), strict=True):
-                require((row["world_matrices"], row["curves"]) == (
-                    obj["world_matrices"], obj["sampled_curves_f32"]),
-                        context, "realtime payload differs from the evaluated Maya source")
+    record = source.get("wire", {}).get("frame", {})
+    if "kind" not in record:
+        return
+    pose = binary_pose(directory, record, pose_wire.REALTIME, context)
+    if "realtime_pose" in source:
+        requested, delivered = source["realtime_pose"], source["realtime_delivery"]
+        require(requested["sha256"] == delivered["sha256"] == record["content_sha256"]
+                and delivered["payload_sha256"] == record["payload_sha256"]
+                and source["frame"] == requested["frame"]
+                and (requested["reuse"] or requested["frame"] == pose.maya_frame)
+                and delivered["sent"] == requested["sent_before"] + (not requested["reuse"]),
+                context, "realtime request and delivery disagree")
+        for row, obj in zip(record["objects"], source["objects"].values(), strict=True):
+            require((row["world_matrices"], row["curves"]) == (
+                obj["world_matrices"], obj["sampled_curves_f32"]),
+                    context, "realtime payload differs from the evaluated Maya source")
 
 
 def compare_sources(old, new, displayed_objects, context):
