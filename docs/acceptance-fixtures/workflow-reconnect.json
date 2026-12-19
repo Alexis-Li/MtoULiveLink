@@ -30,7 +30,7 @@
   "morph_tolerance": 0.01,
   "maya": {
     "exe": "<Maya2024>/bin/maya.exe",
-    "driver": "<repo>/maya/MtoULiveLink/tests/maya_gui_linkage_driver.py",
+    "driver": "<repo>/maya/MtoULiveLink/tests/maya_gui_driver.py",
     "scripts": "<maya-install>/scripts",
     "app_dir_template": "<fixtures>/maya-prefs-minimal",
     "scene": "<MayaScene.ma>",

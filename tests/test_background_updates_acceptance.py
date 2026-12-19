@@ -18,7 +18,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "tools" / "background_updates_acceptance.py"
-DRIVER = ROOT / "maya" / "MtoULiveLink" / "tests" / "maya_gui_linkage_driver.py"
+DRIVER = ROOT / "maya" / "MtoULiveLink" / "tests" / "maya_gui_driver.py"
 SPEC = importlib.util.spec_from_file_location("background_updates_acceptance", TOOL)
 acceptance = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(acceptance)
