@@ -1163,6 +1163,36 @@ private:
         {
             return;
         }
+        ObserveDisplay(View);
+        if (bStallViewport && !bAbort)
+        {
+            bStallViewport = false;
+            auto* Client = LockedViewport(View.Camera.Get());
+            if (!Client)
+            {
+                Fail(TEXT("The native viewport must be visible before the editor stalls."));
+                return;
+            }
+            // Age Slate's last tick past the native 250 ms visibility threshold
+            // without hiding the viewport or touching the Sequencer lock.
+            FPlatformProcess::Sleep(0.35f);
+            const bool bStale = !GEditor->GetLevelViewportClients().ContainsByPredicate([this](auto* Other)
+            {
+                return Other && Other->GetWorld() == WorldPtr.Get() && Other->IsPerspective()
+                    && Other->AllowsCinematicControl() && Other->IsVisible();
+            });
+            const bool bLocked = Client->GetEditorViewportWidget().IsValid()
+                && Client->GetCinematicActorLock().GetLockedActor() == View.Camera->GetOwner();
+            Evidence->SetBoolField(TEXT("stale_viewport_with_lock"), bStale && bLocked);
+            if (!bStale || !bLocked)
+            {
+                Fail(TEXT("The stall must expire visibility with the same viewport and native lock in place."));
+            }
+        }
+    }
+
+    void ObserveDisplay(const FMtoUSequenceEditorView& View)
+    {
         const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveSource().Pin();
         const auto* Display = Source ? Source->GetLastDisplayedSampleForTest(TEXT("character")) : nullptr;
         if (!Display || Display->EngineFrame != GFrameCounter || Display->Group.Rows.IsEmpty())
@@ -3951,7 +3981,31 @@ private:
             });
             for (int32 Index = 0; Index < Frames.Num(); ++Index)
             {
-                AddProjection(Frames[Index]->AsNumber(), FString::Printf(TEXT("framing_%02d"), Index));
+                const double Frame = Frames[Index]->AsNumber();
+                AddProjection(Frame, FString::Printf(TEXT("framing_%02d"), Index));
+                if (Index == 0)
+                {
+                    Add(TEXT("a stalled viewport keeps the original connection and cut"), 10.0,
+                        [this, Frame, bArmed = false]() mutable
+                    {
+                        const auto Mode = MtoUGetTimeControlView();
+                        if (!Mode.bFollowing || !FMtoUSequenceEditor::GetView().bFollowing
+                            || int32(MtoUGetPanelSessionView().PrimarySessionId) != EntrySession)
+                        {
+                            return Fail(TEXT("Lost Sequence follow during a viewport stall: ") + Mode.ErrorCode);
+                        }
+                        if (!AtFrame(Frame) || !MayaFollowing(true))
+                        {
+                            return false;
+                        }
+                        if (!bArmed)
+                        {
+                            bArmed = bStallViewport = true;
+                            return false;
+                        }
+                        return !bStallViewport;
+                    });
+                }
             }
             Add(TEXT("ordinary scrubbing cannot cause an update notice or rescan"), 30.0, [this]()
             {
@@ -4242,6 +4296,7 @@ private:
     bool bInitiallyLocked = false;
     TArray<FLevelEditorViewportClient*> PictureViews;
     bool bMeasuringPlay = false;
+    bool bStallViewport = false;
     bool bDisconnectSent = false;
     FString LastSecondaryStatus;
     int32 OnceId = -1, RefusalPhase = 0, DialogsBefore = 0;

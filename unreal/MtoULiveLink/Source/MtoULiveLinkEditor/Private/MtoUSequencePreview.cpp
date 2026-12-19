@@ -8,14 +8,19 @@
 #include "Editor.h"
 #include "Engine/World.h"
 #include "Evaluation/MovieSceneEvaluationTemplateInstance.h"
+#include "Framework/Application/SlateApplication.h"
+#include "ILevelEditor.h"
 #include "ISequencer.h"
+#include "Layout/WidgetPath.h"
 #include "LevelEditorViewport.h"
 #include "LevelSequence.h"
 #include "MovieScene.h"
 #include "SceneView.h"
 #include "SceneViewExtension.h"
 #include "SequencerSettings.h"
+#include "SLevelViewport.h"
 #include "TrackInstances/MovieSceneCameraCutTrackInstance.h"
+#include "Widgets/SWindow.h"
 
 namespace MtoUSequence
 {
@@ -64,13 +69,41 @@ bool CanEvaluateRoot(const ISequencer& Sequencer, FString& Error, FString& Code)
     return true;
 }
 
+bool IsViewportOpen(const FLevelEditorViewportClient& Client)
+{
+    if (Client.IsVisible())
+    {
+        return true;
+    }
+
+    // OnBeginFrame runs before Slate. A slow frame can age out the viewport's
+    // last tick even though its tab, layout and window are still visible.
+    const auto Editor = Client.ParentLevelEditor.Pin();
+    const auto Widget = Client.GetEditorViewportWidget();
+    if (!Editor || !Widget || Widget->SEditorViewport::IsVisible()
+        || !Client.VisibilityDelegate.IsBoundToObject(Widget.Get()) || !FSlateApplication::IsInitialized())
+    {
+        return false;
+    }
+    for (const auto& Viewport : Editor->GetViewports())
+    {
+        if (Viewport == Widget && &Viewport->GetLevelViewportClient() == &Client && Viewport->IsInForegroundTab())
+        {
+            FWidgetPath Path;
+            return FSlateApplication::Get().GeneratePathToWidgetUnchecked(Viewport.ToSharedRef(), Path)
+                && Path.GetWindow()->IsVisible() && !Path.GetWindow()->IsWindowMinimized();
+        }
+    }
+    return false;
+}
+
 bool HasViewport(UWorld* World, const AActor* Camera = nullptr)
 {
     return GEditor && World && GEditor->GetLevelViewportClients().ContainsByPredicate(
         [&](FLevelEditorViewportClient* Viewport)
         {
             return Viewport && Viewport->GetWorld() == World && Viewport->IsPerspective()
-                && Viewport->IsVisible() && Viewport->AllowsCinematicControl()
+                && Viewport->AllowsCinematicControl() && IsViewportOpen(*Viewport)
                 && (!Camera || Viewport->GetCinematicActorLock().GetLockedActor() == Camera);
         });
 }

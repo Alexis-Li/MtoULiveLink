@@ -193,7 +193,10 @@ camera edits and for the standalone measurements below.
   jump. Set `minimum_cameras` to the distinct cameras expected, at least two
   for the nested multi-camera case. Compare the locked cut to Maya's imported
   master using independent checkpoints and any in-frame oracle joints.
-  Require both the two-pixel limit and `screen_tolerance_ndc`. With
+  Require both the two-pixel limit and `screen_tolerance_ndc`. After the first
+  comparison, a 350 ms editor stall must expire the viewport's native refresh
+  check without releasing the cut. Verify `stale_viewport_with_lock`, the
+  original connection and the remaining cuts in the same run. With
   `-MtoUSequencePictures` inspect `native_`, `framing_` and `restored_`
   images at the same frames. `camera_edit` changes a camera key in memory on the
   disposable copy, requests an in-place update, restores the key and updates
