@@ -351,6 +351,7 @@ private:
     void RecordDiagnostic(const FMtoUDiagnosticRecord& Record, bool bRejectedSecondary = false);
     void RecordCacheSeekDiagnostic(const FMtoUDiagnosticRecord& Record);
     void ClearCacheSeekDiagnostic(uint64 SessionId);
+    void ClearSequenceDiagnostic(uint64 SessionId);
     void RecordSessionEnd(const FMtoUDiagnosticRecord& Record, bool bExplicit = true);
     FMtoUDiagnosticRecord GetSessionEndReason(uint64 SessionId) const;
 
@@ -431,7 +432,7 @@ private:
     // sample must never replace a valid one, even before the next tick.
     int32 RealtimeModeRevision = 0;
     TAtomic<int32> QueuedOutgoingControls{0};
-    // Peaks of both control queues for the scheduling measurement.
+    // Peak occupancy of the inbound and outbound control queues.
     TAtomic<int32> OutgoingControlPeak{0};
     TAtomic<int32> IncomingControlPeak{0};
     FMtoUCacheCommandQueue CacheCommands;

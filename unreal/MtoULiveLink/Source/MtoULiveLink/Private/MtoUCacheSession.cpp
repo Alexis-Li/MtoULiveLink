@@ -871,8 +871,8 @@ FMtoUCacheSession::EStep FMtoUCacheSession::ApplyNextPose()
     }
     if (!bAccepted)
     {
-        // Applied evidence never advances past a refused publication; the
-        // next update either publishes it in window or fails on the window.
+        // Keep the displayed frame count unchanged. The next update
+        // retries the same pose if still within its playback window.
         return EStep::None;
     }
     LastAppliedIndex = NextFrame;

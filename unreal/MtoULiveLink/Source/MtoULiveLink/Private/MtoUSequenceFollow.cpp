@@ -128,7 +128,11 @@ void FMtoULiveLinkSource::ChangeSequenceState(bool bEnabled, const FString& Erro
     {
         SequenceHooks.End();
     }
-    if (!Code.IsEmpty())
+    if (bEnabled)
+    {
+        ClearSequenceDiagnostic(GameThreadSession);
+    }
+    else if (!Code.IsEmpty())
     {
         RecordSequenceRefusal(Code, Error);
     }
