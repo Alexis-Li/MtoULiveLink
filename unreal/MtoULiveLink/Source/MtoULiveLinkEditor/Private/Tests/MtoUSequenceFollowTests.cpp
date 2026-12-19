@@ -33,6 +33,7 @@
 #include "Sections/MovieSceneBoolSection.h"
 #include "Sections/MovieSceneCameraCutSection.h"
 #include "Sections/MovieSceneSubSection.h"
+#include "Slate/SceneViewport.h"
 #include "Tracks/MovieScene3DTransformTrack.h"
 #include "Tracks/MovieSceneCameraCutTrack.h"
 #include "Tracks/MovieSceneSpawnTrack.h"
@@ -196,17 +197,27 @@ struct FFixture
     }
 
     /** Run only the newly registered world extension, with the engine's actual view object. */
-    TSet<FPrimitiveComponentId> Exclusions(const TArray<FSceneViewExtensionRef>& Baseline, bool bCapture = false)
+    enum class EView { Level, Capture, Thumbnail };
+    TSet<FPrimitiveComponentId> Exclusions(const TArray<FSceneViewExtensionRef>& Baseline, EView Kind = EView::Level)
     {
-        const FSceneViewExtensionContext Context(World->Scene);
+        FSceneViewport LevelTarget(Viewport.Get(), nullptr);
+        TGuardValue<FViewport*> ActiveTarget(Viewport->Viewport, &LevelTarget);
+        struct FThumbnailTarget final : FRenderTarget
+        {
+            FIntPoint GetSizeXY() const override { return FIntPoint(128, 128); }
+        } Thumbnail;
+        const bool bThumbnail = Kind == EView::Thumbnail;
+        const FSceneViewExtensionContext Context = bThumbnail
+            ? FSceneViewExtensionContext(World->Scene) : FSceneViewExtensionContext(&LevelTarget);
+        FRenderTarget* Target = bThumbnail ? static_cast<FRenderTarget*>(&Thumbnail) : &LevelTarget;
         FSceneViewFamilyContext Family(FSceneViewFamily::ConstructionValues(
-            nullptr, World->Scene, FEngineShowFlags(ESFIM_Editor)).SetTime(FGameTime()));
+            Target, World->Scene, FEngineShowFlags(bThumbnail ? ESFIM_Game : ESFIM_Editor)).SetTime(FGameTime()));
         FSceneViewInitOptions Options;
         Options.ViewFamily = &Family;
         Options.SetViewRectangle(FIntRect(0, 0, 128, 128));
         Options.ViewRotationMatrix = FMatrix::Identity;
         Options.ProjectionMatrix = FReversedZPerspectiveMatrix(0.6f, 1.0f, 1.0f, 1.0f);
-        Options.bIsSceneCapture = bCapture;
+        Options.bIsSceneCapture = Kind == EView::Capture;
         FSceneView View(Options);
         for (const auto& Extension : GEngine->ViewExtensions->GatherActiveExtensions(Context))
         {
@@ -269,7 +280,13 @@ bool FPreviewOwnership::RunTest(const FString&)
     const auto Hidden = F.Exclusions(OriginalExtensions);
     TestTrue(TEXT("all parts of the chosen original are excluded from the level view"),
         Hidden.Contains(CharacterId) && Hidden.Contains(ExtraId) && !Hidden.Contains(OtherId));
-    TestTrue(TEXT("scene captures do not participate"), F.Exclusions(OriginalExtensions, true).IsEmpty());
+    TestTrue(TEXT("scene captures do not participate"),
+        F.Exclusions(OriginalExtensions, FFixture::EView::Capture).IsEmpty());
+    const uint64 BeforeThumbnail = F.Preview.GetView().FilteredViews;
+    TestTrue(TEXT("a normal view for a Sequencer thumbnail in the same world retains the actor"),
+        F.Exclusions(OriginalExtensions, FFixture::EView::Thumbnail).IsEmpty());
+    TestEqual(TEXT("thumbnail drawing does not count as a filtered level view"),
+        F.Preview.GetView().FilteredViews, BeforeThumbnail);
     TestFalse(TEXT("editor visibility is untouched"), Character->IsTemporarilyHiddenInEditor() || Character->IsHidden());
     Editor.ForceEvaluate();
     TestTrue(TEXT("same-time notifications are not scrubbing"), F.Preview.Active());
