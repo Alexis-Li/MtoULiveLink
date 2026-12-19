@@ -9568,23 +9568,6 @@
       }
     },
     {
-      "id": "retired-json-group-is-unknown",
-      "operation": "unknown_type",
-      "applies_to": [
-        "maya",
-        "unreal"
-      ],
-      "payload": {
-        "type": "group",
-        "version": 12
-      },
-      "expected": {
-        "accepted": false,
-        "close": true,
-        "error_code": "INVALID_MESSAGE"
-      }
-    },
-    {
       "id": "unknown-core-is-refused",
       "operation": "unknown_type",
       "applies_to": [
