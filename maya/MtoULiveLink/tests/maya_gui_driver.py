@@ -87,6 +87,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import maya.api.OpenMaya as om
+import maya.api.OpenMayaAnim as oma
 import maya.cmds as cmds
 import maya.utils
 
@@ -1062,9 +1063,11 @@ def run_command(command):
     elif action == "imported_view":
         imported_view(command)
     elif action == "play":
-        cmds.play(forward=True)
+        # cmds.play(state=False) adds an undo entry even in a clean Maya
+        # session. Drive native playback without inserting a test command.
+        oma.MAnimControl.playForward()
     elif action == "stop":
-        cmds.play(state=False)
+        oma.MAnimControl.stop()
     elif action == "connect":
         if CONTROLLER._session is None and CONTROLLER.snapshot()["connection"] != "reconnecting":
             gui.click(PANEL, "connectButton")
@@ -1228,7 +1231,12 @@ def poll_command():
         return False
     LAST_ID[0] = command["id"]
     run_command(command)
-    RESULT["ack"] = command["id"]
+    if command["action"] == "reopen_scene":
+        # Keep the immediate reconnect. Observe undo history only after
+        # Maya's own SceneOpened selection-mask job has reached idle.
+        cmds.evalDeferred(lambda: RESULT.update(ack=command["id"]), lowestPriority=True)
+    else:
+        RESULT["ack"] = command["id"]
     return True
 
 

@@ -9,6 +9,7 @@
 #include "MtoURealtimeMetrics.h"
 #include "MtoUEditorPoseTest.h"
 #include "MtoUGuiAcceptance.h"
+#include "MtoUCharacterSpaceMenu.h"
 #include "MtoUPoseEvidence.h"
 #include "MtoUCachePlayback.h"
 #include "MtoULiveLinkActorDetails.h"
@@ -392,6 +393,7 @@ private:
         const auto& Requested = Fixture->GetArrayField(TEXT("scenarios"));
         bRealtimeReference = bPoseEvidence && Requested.Num() == 1
             && Requested[0]->AsString() == TEXT("pose_reference_realtime");
+        bSpaceSwitch = Requested.Num() == 1 && Requested[0]->AsString() == TEXT("character_space_switch");
         for (const auto& Frame : Fixture->GetArrayField(TEXT("oracle_frames")))
         {
             OracleFrames.Add(Frame->AsNumber());
@@ -655,7 +657,22 @@ private:
             return Sample->GetObjectField(TEXT("maya"))->GetObjectField(TEXT("metrics"))
                 ->GetNumberField(TEXT("sent_frames"));
         };
-        Test->TestTrue(TEXT("Maya sends changing poses during native playback"), Sent(End) > Sent(Start));
+        const double MayaSeconds = End->GetObjectField(TEXT("maya"))->GetNumberField(TEXT("seconds"))
+            - Start->GetObjectField(TEXT("maya"))->GetNumberField(TEXT("seconds"));
+        const double UnrealSeconds = End->GetNumberField(TEXT("ue_seconds")) - Start->GetNumberField(TEXT("ue_seconds"));
+        const double Applications = End->GetObjectField(TEXT("apply"))->GetNumberField(TEXT("count"))
+            - Start->GetObjectField(TEXT("apply"))->GetNumberField(TEXT("count"));
+        if (MayaSeconds <= 0.0 || UnrealSeconds <= 0.0)
+        {
+            Test->AddError(TEXT("Both clocks must advance during the reference measurement."));
+            return;
+        }
+        const double SendHz = (Sent(End) - Sent(Start)) / MayaSeconds;
+        const double ApplyHz = Applications / UnrealSeconds;
+        Performance->SetNumberField(TEXT("send_hz"), SendHz);
+        Performance->SetNumberField(TEXT("apply_hz"), ApplyHz);
+        Test->TestTrue(TEXT("the reference character sends at least 2.9 Hz"), SendHz >= 2.9);
+        Test->TestTrue(TEXT("the reference character displays at least 2.9 Hz"), ApplyHz >= 2.9);
         Test->TestTrue(TEXT("the editor advances during the measurement"),
             End->GetNumberField(TEXT("editor_frames")) > Start->GetNumberField(TEXT("editor_frames")));
         for (const TCHAR* Stage : {TEXT("parse"), TEXT("retarget"), TEXT("apply")})
@@ -669,8 +686,13 @@ private:
         }
         Test->TestEqual(TEXT("stationary Maya sends no poses"), Sent(IdleEnd), Sent(IdleStart));
         Test->TestEqual(TEXT("stationary Unreal applies no new poses"), IdleEnd->GetNumberField(TEXT("applied_hz")), 0.0);
-        Test->TestEqual(TEXT("motion and quiet hold use the same live session"),
-            IdleEnd->GetNumberField(TEXT("session_id")), Start->GetNumberField(TEXT("session_id")));
+        Test->TestTrue(TEXT("stationary preview was measured for at least two seconds"),
+            IdleEnd->GetNumberField(TEXT("ue_seconds")) - IdleStart->GetNumberField(TEXT("ue_seconds")) >= 2.0);
+        for (const auto& Snapshot : {End, IdleStart, IdleEnd})
+        {
+            Test->TestEqual(TEXT("motion and quiet hold use the same live session"),
+                Snapshot->GetNumberField(TEXT("session_id")), Start->GetNumberField(TEXT("session_id")));
+        }
     }
 
     // ------------------------------------------------------------------ scene
@@ -768,7 +790,7 @@ private:
             return false;
         }
         Spawned->SetActorLabel(bSecondary ? TEXT("MtoU second") : TEXT("MtoU character"), false);
-        if (bRealtimeReference || bStandalonePoseCache || bRealtimePerformance)
+        if (bRealtimeReference || bStandalonePoseCache || bRealtimePerformance || bSpaceSwitch)
         {
             // Preserve the placement used for the reference measurements.
             FProperty* Space = FindFProperty<FProperty>(AMtoULiveLinkActor::StaticClass(), TEXT("CharacterSpace"));
@@ -1544,7 +1566,16 @@ private:
             const auto View = FMtoUSequenceEditor::GetView();
             Imported->SetNumberField(TEXT("live_max_error_px"), Max);
             Imported->SetNumberField(TEXT("hidden_primitives"), View.HiddenPrimitives);
-            Imported->SetStringField(TEXT("cut"), GetNameSafe(View.Camera->GetOwner()));
+            const AActor* Owner = View.Camera.IsValid() ? View.Camera->GetOwner() : nullptr;
+            if (!Owner || !LockedViewport(View.Camera.Get()))
+            {
+                return Fail(TEXT("The editor released its native camera during the comparison."));
+            }
+            Imported->SetStringField(TEXT("cut"), Owner->GetName());
+            if (Label.StartsWith(TEXT("framing_")))
+            {
+                ComparedCameras.Add(Owner->GetFName());
+            }
             Evidence->SetObjectField(Label, Imported);
             Log(FString::Printf(TEXT("%s frame %.4f cut %s error %.5f px, excluded %d primitives"),
                 *Label, Frame, *Imported->GetStringField(TEXT("cut")), Max, View.HiddenPrimitives));
@@ -3138,6 +3169,55 @@ private:
         AddCensus(true);
     }
 
+    void AddSpaceSwitch()
+    {
+        AddStart(false);
+        Add(TEXT("read the secondary character space and both Details panels"), 60.0, [this]()
+        {
+            bool bReadOnly = false;
+            if (!SpaceMenu.FindReadOnlyFollower(*SecondaryActor, bReadOnly))
+            {
+                return false;
+            }
+            Test->TestTrue(TEXT("only the primary has an editable character space"), bReadOnly);
+            Test->TestTrue(TEXT("both targets start at Binding Origin"),
+                Actor->GetDisplayedCharacterSpace() == EMtoUCharacterSpace::BindingOrigin
+                && SecondaryActor->GetDisplayedCharacterSpace() == EMtoUCharacterSpace::BindingOrigin);
+            SwapAttempts = MayaAttempts();
+            return RenderDetails(TEXT("sequence-character-space-before"));
+        });
+        Add(TEXT("select Level World on the primary during follow"), 60.0, [this]()
+        {
+            return SpaceMenu.Select(*Actor, EMtoUCharacterSpace::LevelWorld);
+        });
+        Add(TEXT("the next session displays both characters in Level World"), 120.0, [this]()
+        {
+            const auto Panel = MtoUGetPanelSessionView();
+            const auto Source = MtoUGetActiveSource().Pin();
+            const auto* Display = Source ? Source->GetLastDisplayedSampleForTest(TEXT("character")) : nullptr;
+            if (!SetConnected() || !Panel.bConnected || !Panel.PrimarySessionId
+                || int32(Panel.PrimarySessionId) == EntrySession || !Released() || !MayaFollowing(false)
+                || !Display || Display->Group.Session != uint64(Panel.PrimarySessionId)
+                || Display != Source->GetLastDisplayedSampleForTest(SecondaryObjectId))
+            {
+                return false;
+            }
+            Test->TestEqual(TEXT("one automatic reconnection after selecting the new space"),
+                MayaAttempts(), SwapAttempts + 1);
+            Test->TestTrue(TEXT("the secondary inherits Level World after reconnection"),
+                Actor->GetDisplayedCharacterSpace() == EMtoUCharacterSpace::LevelWorld
+                && SecondaryActor->GetDisplayedCharacterSpace() == EMtoUCharacterSpace::LevelWorld);
+            auto Record = MakeShared<FJsonObject>();
+            Record->SetNumberField(TEXT("old_session_id"), EntrySession);
+            Record->SetNumberField(TEXT("new_session_id"), int32(Panel.PrimarySessionId));
+            Record->SetStringField(TEXT("mode"), MayaPanelMode());
+            Evidence->SetObjectField(TEXT("character_space_switch"), Record);
+            CheckPackages();
+            return RenderDetails(TEXT("sequence-character-space-after"));
+        });
+        AddSceneCheck(false);
+    }
+
     bool AddScenario(const FString& Name)
     {
         AddButton(TEXT("stage"), {}, Name);
@@ -3168,6 +3248,7 @@ private:
             AddStart(true);
             Add(TEXT("record comparison count"), 10.0, [this]()
             {
+                ComparedCameras.Reset();
                 CameraSamples = FMtoUSequenceEditor::GetView().CameraSamples;
                 return true;
             });
@@ -3177,6 +3258,10 @@ private:
             }
             Add(TEXT("ordinary scrubbing cannot cause an update notice or rescan"), 30.0, [this]()
             {
+                double RequiredCameras = 1.0;
+                Fixture->TryGetNumberField(TEXT("minimum_cameras"), RequiredCameras);
+                Test->TestTrue(TEXT("the expected number of different cut cameras were compared"),
+                    ComparedCameras.Num() >= RequiredCameras);
                 Test->TestEqual(TEXT("no range resampling on time changes"),
                     FMtoUSequenceEditor::GetView().CameraSamples, CameraSamples);
                 Test->TestFalse(TEXT("no spurious update notice"), MayaStatus()->GetBoolField(TEXT("camera_update_available")));
@@ -3230,6 +3315,21 @@ private:
         else if (Name == TEXT("lifecycle"))
         {
             AddLifecycle();
+        }
+        else if (Name == TEXT("lifecycle_check"))
+        {
+            AddCensus(true);
+            AddStart(false);
+            AddButton(TEXT("disconnect"));
+            AddDisconnected();
+            AddSceneCheck(false);
+            AddCensus(false);
+            AddReconnect();
+            AddCensus(true);
+        }
+        else if (bSpaceSwitch && HasSecondary())
+        {
+            AddSpaceSwitch();
         }
         else if (Name == TEXT("set_refusals") && HasSecondary())
         {
@@ -3318,6 +3418,8 @@ private:
                  {TEXT("destroy_target"), TEXT("BLENDSHAPE_MISMATCH")},
                  {TEXT("destroy_target"), TEXT("STREAM_INTERRUPTED")},
                  {TEXT("close_world"), TEXT("STREAM_INTERRUPTED")},
+                 {TEXT("character_space_switch"), TEXT("BLENDSHAPE_MISMATCH")},
+                 {TEXT("lifecycle_check"), TEXT("BLENDSHAPE_MISMATCH")},
                  {TEXT("set_refusals"), TEXT("SECONDARY_ROOT_OVERLAP")},
                  {TEXT("wrong_skeleton"), TEXT("SKELETON_MISMATCH")},
                  {TEXT("wrong_skeleton"), TEXT("BLENDSHAPE_MISMATCH")},
@@ -3404,6 +3506,8 @@ private:
     bool bAbort = false;
     bool bOrdinary = FParse::Param(FCommandLine::Get(), TEXT("MtoUSequenceOrdinary"));
     bool bRealtimeReference = false;
+    bool bSpaceSwitch = false;
+    MtoUGuiAcceptance::FCharacterSpaceMenu SpaceMenu;
     bool bInitiallyLocked = false;
     bool bMeasuringPlay = false;
     bool bDisconnectSent = false;
@@ -3421,6 +3525,7 @@ private:
     FDelegateHandle FrameHandle;
     FIntPoint Resolution = FIntPoint::ZeroValue;
     FString LastDigest, MasterIdentity;
+    TSet<FName> ComparedCameras;
     uint64 CameraSamples = 0;
     int32 ImportCount = 0;
     TWeakObjectPtr<UMovieScene3DTransformSection> EditSection;

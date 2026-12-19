@@ -526,7 +526,8 @@ class CameraUpdateTests(ConnectionHarness):
     def test_malformed_wrong_source_attachment_and_refusal_can_be_retried(self):
         wrong = json.loads(self.manifest)
         wrong["source"]["sequence_path"] = "/Game/Other.Other"
-        for index, manifest in enumerate(("C:/camera/manifest.json", self.attachment,
+        file_path = str(pathlib.Path("camera/manifest.json").resolve())
+        for index, manifest in enumerate((file_path, self.attachment,
                                           json.dumps(wrong), '{"schema": NaN}'), 1):
             self.respond(dict(self.request(index), manifest=manifest), "SHOT_PACKAGE_INVALID_FIELD")
             self.assertTrue(self.controller.actions()["update_camera"][0])
