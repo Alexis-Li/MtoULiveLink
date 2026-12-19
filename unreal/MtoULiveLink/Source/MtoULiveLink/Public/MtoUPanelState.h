@@ -5,7 +5,7 @@
 
 #include "CoreMinimal.h"
 #include "MtoUCachePlayback.h"
-#include "MtoULinkageTypes.h"
+#include "MtoUSequenceFollow.h"
 #include "MtoULiveLinkActor.h"
 #include "MtoURealtimeMetrics.h"
 
