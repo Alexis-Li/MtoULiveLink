@@ -40,7 +40,7 @@ under the animator's control.
 
 ## Consequences
 
-The [production experiment](https://github.com/Alexis-Li/MtoULiveLink/issues/50#issuecomment-7863502231)
+The [production experiment in #50](https://github.com/Alexis-Li/MtoULiveLink/issues/50)
 verified frame positioning through nested sequences and cuts, and temporary
 filtering across respawns. Other tracks keep Sequencer's native seek behavior.
 Effects that advance on elapsed time can continue forward during a backward

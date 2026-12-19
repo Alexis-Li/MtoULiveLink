@@ -152,7 +152,10 @@ object reaches the edge. Use `-RenderOffscreen` in place of `-NullRHI` and open
 `evidence/frames/index.html`. The left thumbnail uses the native Unreal
 sequence camera. The right uses the imported Maya master camera. The
 thumbnails focus on the selected geometry with simplified shading. Inspect
-picture placement and silhouettes within the frame. Keep this evidence local.
+picture placement and silhouettes within the frame. If a backface appears in
+only one view, keep the original pair and compare again with matching sidedness
+on a disposable copy. Keep the camera and geometry fixed. An empty frame
+cannot verify the placement of an off-screen object. Keep this evidence local.
 
 ### ProductionSequence
 

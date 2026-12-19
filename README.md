@@ -391,7 +391,9 @@ state, playback range and undo history unchanged.
 3. On Maya's **相机** page, verify the Unreal level, loaded sublevels,
    sequence and character to replace. To compare framing, use **关卡坐标**,
    [import or update the cameras](#import-cameras-from-unreal) and look
-   through `MtoU_MasterCamera` in Maya.
+   through `MtoU_MasterCamera` in Maya. Compare the area inside the resolution
+   gate. If an extra surface appears on one prop in Maya, check whether both
+   views show backfaces.
 4. Click **开始联动** under **相机 > Sequence 联动** in Maya, or **开始跟随 Maya**
    under **Tools > MtoU Live Link > 序列跟随** in Unreal. When the status reads
    **Maya 控制时间**, scrub or play in Maya. Unreal shows the character pose
