@@ -3,13 +3,14 @@
 # Licensed under the GPL with additional terms; see NOTICE.
 """Qt widget tests under Maya's Python, without the Standalone application."""
 
+import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+sys.path.insert(0, os.environ.get("MTOU_MAYA_SCRIPTS", str(Path(__file__).resolve().parent.parent / "scripts")))
 
 
 class QtWindowTests(unittest.TestCase):

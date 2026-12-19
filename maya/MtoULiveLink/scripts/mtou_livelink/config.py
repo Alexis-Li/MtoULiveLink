@@ -89,57 +89,19 @@ ERROR_CLOSE_WINDOW_SECONDS = 2.0
 
 REALTIME_MODE = "realtime"
 
-# Cached Playback owns time inside the panel and the time-control lease, but it
-# is not a wire mode: the connection never names it in ``mode`` or
-# ``mode_state``.
 CACHED_MODE = "cached"
 
-# The third exclusive time-control state: Unreal drives the Level Sequence
-# time and the evaluated camera while Maya follows and answers with complete
-# pose groups. See protocol/README.md.
-LINKAGE_MODE = "linkage"
+SEQUENCE_MODE = "sequence"
 
 CONTROL_MAYA = "maya"
 
 CONTROL_UNREAL = "unreal"
 
-# The ``mode`` values on the wire and the one controller each has. A mode and
-# a control that do not pair up are not a statement either host can follow.
-MODE_CONTROL = {
-    REALTIME_MODE: CONTROL_MAYA,
-    LINKAGE_MODE: CONTROL_UNREAL,
-}
-
-MODES = tuple(MODE_CONTROL)
-
-# ``error.kind``: a scheduling refusal answers a group that Unreal's own
-# scheduling made obsolete; every other error is a failure.
-ERROR_KIND_SCHEDULING = "scheduling"
-
 ERROR_KIND_FAILURE = "failure"
-
-ERROR_KINDS = (ERROR_KIND_SCHEDULING, ERROR_KIND_FAILURE)
-
-# Frozen budgets. The linkage group is metered as one message, not per
-# object, so the framing ceiling is also the group ceiling.
-MAX_LINKAGE_GROUP_BYTES = MAX_MESSAGE_BYTES
 
 # Undelivered control messages per direction; overflow is an error instead of
 # an unbounded backlog.
 MAX_CONTROL_QUEUE = 16
-
-# At most one linkage target is in flight and one replaceable target waits.
-MAX_PENDING_LINKAGE_TARGETS = 2
-
-# Candidate stop-convergence budget from the parent issue: after the last
-# desired target, the group must be applied within this many seconds.
-LINKAGE_CONVERGENCE_SECONDS = 2.0
-# Unreal confirms a transition Maya started with its own mode_state; Maya waits
-# the same 2.5x convergence window Unreal allows for Maya's confirmation.
-LINKAGE_MODE_CONFIRMATION_SECONDS = LINKAGE_CONVERGENCE_SECONDS * 2.5
-
-# Tool-owned temporary camera that follows the Unreal evaluated camera.
-LINK_CAMERA_NAME = "MtoU_LinkCamera"
 
 # Stable object identifiers of the object set: the primary character and the
 # one independent object beside it. They are not display names, bone short

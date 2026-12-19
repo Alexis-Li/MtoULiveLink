@@ -1,5 +1,5 @@
 # ruff: noqa: E402
-"""Mode transitions through the real panel, session, sender loop, cache and linkage.
+"""Mode transitions through the real panel, session, sender loop, cache and Sequence following.
 
 Only Maya sampling, timers, controls and the socket are replaced: the sender
 thread's loop runs against a fake socket that plays a minimal Unreal, so these
@@ -7,7 +7,6 @@ tests read what actually reaches the wire and in which order.
 """
 
 import collections
-import json
 import pathlib
 import select
 import struct
@@ -22,7 +21,7 @@ SCRIPTS = pathlib.Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-from character_space_fixture import level_world, linkage_space
+from character_space_fixture import level_world
 from mtou_livelink import cache as mtou_cache
 from mtou_livelink import config as mtou_config
 from mtou_livelink import controller as mtou_controller
@@ -52,22 +51,28 @@ class FakeScene(object):
     def sample_world(self, previous=None, timings=None):
         return self.pose
 
+    def refresh_for_restart(self):
+        return self.snapshot()
+
     def close(self):
         pass
 
 
-class FakeHost(object):
-    """The Maya linkage host adapter, without Maya."""
+def sequence_scene(selection=1, path="/Game/Scene.Scene", **fields):
+    return dict({"type": "sequence_scene", "session_id": SESSION_ID, "selection_revision": selection,
+                 "level": "Main", "sublevels": ["Stage", "Props"], "sequence_path": path,
+                 "sequence_name": path.rsplit(".", 1)[-1], "target": "Hero", "shots_digest": ""},
+                **fields)
 
-    def capture_state(self):
-        return {"time": 1.0}
 
-    def restore_state(self, state):
-        del state
-        return []
+def sequence_state(revision, enabled, code=""):
+    return {"type": "sequence_state", "session_id": SESSION_ID, "mode_revision": revision,
+            "enabled": enabled, "code": code, "message": "stopped" if code else ""}
 
-    def sample_group(self, object_ids):
-        return (pose_wire.PoseObject.from_sample(0, sample(REVISION, (BIND,), (0.0,))),)
+
+def sequence_prompt(revision=0, selection=1):
+    return {"type": "sequence_prompt", "session_id": SESSION_ID,
+            "mode_revision": revision, "selection_revision": selection}
 
 
 class UnrealSocket(object):
@@ -77,7 +82,7 @@ class UnrealSocket(object):
     ``cache_clear`` the way Unreal does.
     """
 
-    def __init__(self, end_ack=False):
+    def __init__(self):
         self._lock = threading.Lock()
         self._inbound = bytearray()
         self.sent = []
@@ -87,7 +92,7 @@ class UnrealSocket(object):
         self.hung_up = False
         self.push({"type": "hello_ack", "pose_contract": "world_matrix_v1", "source_instance_id": "ue-source", "version": mtou_config.PROTOCOL_VERSION,
                    "session_id": SESSION_ID,
-                   "capabilities": dict(mtou_protocol.DEFAULT_CAPABILITIES, linkage_end_ack=end_ack),
+                   "capabilities": dict(mtou_protocol.DEFAULT_CAPABILITIES),
                    "targets": [],
                    "space": level_world()})
         self.push({"type": "ready", "target_instance_id": "hero-target", "session_id": SESSION_ID,
@@ -96,6 +101,7 @@ class UnrealSocket(object):
                    "missing_in_unreal": [], "missing_in_maya": [],
                    "bone_name_remaps": [], "workflow": "animation",
                    "target_morph_count": 1, "accepted_morph_count": 1})
+        self.push(sequence_scene())
 
     def push(self, message):
         with self._lock:
@@ -153,13 +159,11 @@ class UnrealSocket(object):
 class ConnectionHarness(unittest.TestCase):
     """A connected panel whose sender thread talks to :class:`UnrealSocket`."""
 
-    END_ACK = False
-
     def setUp(self):
         self.deferred = collections.deque()
         self.timers = {}
         self.timer_ids = iter(range(1, 1000000))
-        self.socket = UnrealSocket(self.END_ACK)
+        self.socket = UnrealSocket()
         self.fake_cmds = self._fake_cmds()
         self.fake_om = self._fake_om()
         for module in list(sys.modules.values()):
@@ -194,8 +198,6 @@ class ConnectionHarness(unittest.TestCase):
                 mock.patch.object(mtou_session.SenderWorker, "_send_initial",
                                   lambda worker, sock: True),
                 mock.patch.object(select, "select", fake_select),
-                mock.patch.object(mtou_controller.Controller, "_linkage_host",
-                                  lambda controller, scene, ids, rate: FakeHost()),
                 mock.patch.object(mtou_controller.Controller, "_notify_diagnostic",
                                   lambda controller, diagnostic, warning=False:
                                   harness.errors.append(diagnostic))):
@@ -222,6 +224,9 @@ class ConnectionHarness(unittest.TestCase):
         self.wait_until(lambda: self.controller._cached_playback is not None,
                         "the panel to attach Cached Playback")
         self.wait_until(lambda: "realtime_pose" in self.socket.types(), "the first live pose")
+        self.wait_until(lambda: self.view()["selection_revision"] == 1, "the UE selection")
+        self.assertEqual(["camera_reference", "realtime_pose"], self.socket.types()[-2:])
+        self.assertEqual(mtou_protocol.make_camera_reference(SESSION_ID), self.socket.sent[-2])
 
     def _stop(self):
         session = self.controller._session
@@ -232,6 +237,7 @@ class ConnectionHarness(unittest.TestCase):
     def _fake_cmds(self):
         fake = mock.MagicMock()
         fake.control.return_value = False
+        fake.play.return_value = False
         fake.currentUnit.side_effect = lambda **kwargs: "cm" if kwargs.get("linear") else "film"
         fake.about.return_value = False
         frame = 1.0
@@ -279,7 +285,7 @@ class ConnectionHarness(unittest.TestCase):
         self.flush()
 
     def fire_timers(self):
-        """Run every Maya timer the tool registered once (session, cache, pump)."""
+        """Run every Maya timer the tool registered once (session, cache)."""
         for callback in list(self.timers.values()):
             callback()
         self.flush()
@@ -303,96 +309,171 @@ class ConnectionHarness(unittest.TestCase):
             lambda: self.sent_after(count)[:len(expected)] == list(expected), what)
         return count + len(expected)
 
+    def view(self):
+        return self.controller.snapshot()["sequence"]
+
     def answer_unreal_entry(self, mark):
-        """Unreal enters linkage; Maya's ``mode`` answer must follow at once."""
         started = time.monotonic()
-        self.socket.push(mode_state(1))
-        self.wait_for_sent(mark, ["mode"], "Maya's answer to the entry")
-        # Unreal waits 5 s for the answer before it falls back (D-2); Maya
-        # answers on its next main-thread pass, far inside that.
+        self.socket.push(sequence_prompt())
+        self.wait_for_sent(mark, ["sequence_control"], "Maya to answer the request")
         self.assertLess(time.monotonic() - started, ANSWER_SECONDS)
+
+    def enter_sequence(self):
+        mark = len(self.socket.types())
+        self.controller.start_sequence()
+        mark = self.wait_for_sent(mark, ["sequence_control"], "the start request")
+        revision = self.view()["mode_revision"] + 1
+        self.socket.push(sequence_state(revision, True))
+        self.wait_for_sent(mark, ["realtime_pose"], "a fresh Sequence pose")
+        self.assertEqual({"mode_revision": revision}, self.socket.sent[mark].metadata)
 
     def mode(self, mode):
         self.controller.set_mode(mode)
         self.flush()
 
-    def enter_linkage_enabled(self):
-        return self.controller.actions()["enter_linkage"]
+    def start_enabled(self):
+        return self.controller.actions()["start_sequence"]
 
 
-class FourClickTests(ConnectionHarness):
-    """D-1: 进入联动 → 返回实时 → 缓存播放 → 结束预览, then 实时."""
-
-    def test_end_preview_during_cached_playback_leaves_the_cache_in_control(self):
-        control = self.session.time_control
-        start = len(self.socket.types())
-
-        self.controller.enter_linkage()
-        mark = self.wait_for_sent(start, ["mode"], "the linkage entry")
-        self.controller.leave_linkage("realtime")
-        mark = self.wait_for_sent(mark, ["leave_linkage", "realtime_pose"], "the return to realtime")
+class SequenceFlowTests(ConnectionHarness):
+    def test_crossed_starts_reserve_time_once_without_stopping_live_sampling(self):
+        mark = len(self.socket.types())
+        self.controller.start_sequence()
+        self.socket.push(sequence_prompt())
+        self.assertTrue(self.view()["pending"])
+        self.assertFalse(self.controller.actions()["cached"][0])
+        self.assertFalse(self.session._sampling_paused)
         self.mode(mtou_config.CACHED_MODE)
-        mark = self.wait_for_sent(mark, ["cache_enter"], "the cached entry")
-        self.controller.leave_linkage("end")
-        mark = self.wait_for_sent(mark, ["leave_linkage"], "the end of the preview")
+        self.assertEqual("MODE_CONFLICT", self.errors[-1]["code"])
+        self.controller._scene.pose = sample(REVISION, (BIND,), (0.25,))
+        mark = self.wait_for_sent(mark, ["sequence_control", "realtime_pose"], "live sampling")
+        self.assertEqual(mtou_protocol.make_sequence_control(SESSION_ID, 1, 0, True, 24),
+                         self.socket.sent[mark - 2])
+        self.assertEqual({}, self.socket.sent[mark - 1].metadata)
+        self.socket.push(sequence_state(1, True))
+        mark = self.wait_for_sent(mark, ["realtime_pose"], "the current frame after start")
+        self.assertEqual(1, self.socket.types().count("sequence_control"))
+        self.assertEqual({"mode_revision": 1}, self.socket.sent[mark - 1].metadata)
+        self.assertEqual("maya", self.controller.snapshot()["authority"])
+        self.assertEqual(mtou_config.SEQUENCE_MODE, self.controller._mode)
+        self.assertFalse(self.controller.actions()["cached"][0])
+        self.controller.stop_sequence()
+        mark = self.wait_for_sent(mark, ["sequence_control"], "the stop request")
+        self.assertEqual(mtou_protocol.make_sequence_control(SESSION_ID, 1, 1, False, 24),
+                         self.socket.sent[mark - 1])
+        self.assertFalse(self.controller.actions()["cached"][0])
+        self.socket.push(sequence_state(2, False))
+        self.wait_for_sent(mark, ["realtime_pose"], "a fresh ordinary pose")
+        self.assertEqual({}, self.socket.sent[mark].metadata)
+        self.assertTrue(self.controller.actions()["cached"][0])
+        self.assertFalse(self.view()["pending"])
+        self.assertFalse(self.view()["enabled"])
 
-        # The cache still drives time: sampling stays paused, delivery ordered.
-        self.tick()
-        self.assertEqual(mtou_config.CACHED_MODE, control.state)
-        self.assertEqual(mtou_config.CACHED_MODE, self.controller._mode)
-        self.assertEqual([], self.sent_after(mark))
+    def test_unreal_interruption_ends_following_and_restart_ignores_late_replies(self):
+        start = len(self.socket.types())
+        self.answer_unreal_entry(start)
+        self.assertTrue(self.socket.sent[start]["enabled"])
+        self.socket.push(sequence_state(1, True))
+        mark = self.wait_for_sent(start + 1, ["realtime_pose"], "the first Sequence frame")
+        self.socket.push(sequence_state(2, False, "SEQUENCE_USER_CONTROL"))
+        self.wait_for_sent(mark, ["realtime_pose"], "resume after UE takes over")
+        self.assertEqual("已停止跟随，UE 正在控制序列", self.view()["message"])
+        self.assertEqual({}, self.socket.sent[mark].metadata)
+        self.enter_sequence()
+        self.socket.push(sequence_state(2, False))
+        self.socket.push(dict(sequence_state(4, False), session_id=SESSION_ID + 1))
+        self.socket.push(sequence_scene(2))
+        self.wait_until(lambda: self.view()["selection_revision"] == 2, "new selection")
+        self.assertTrue(self.view()["enabled"])
+        self.assertEqual(3, self.view()["mode_revision"])
+        self.assertEqual(1, self.socket.types().count("hello"))
+        self.assertFalse(self.fake_cmds.currentTime.called and any(
+            not call.kwargs.get("query") for call in self.fake_cmds.currentTime.call_args_list))
+        self.fake_cmds.undoInfo.assert_not_called()
+        self.fake_cmds.setAttr.assert_not_called()
+        self.fake_cmds.lookThru.assert_not_called()
 
-        self.mode(mtou_config.REALTIME_MODE)
-        # The clear reaches Unreal first, then the first live pose.
-        self.wait_for_sent(mark, ["cache_clear", "realtime_pose"], "the cache clear and live pose")
-        self.assertEqual(mtou_config.REALTIME_MODE, control.state)
-        self.wait_until(lambda: not control.cache_holds_connection(),
-                        "Unreal to confirm the clear")
-        self.assertEqual([], self.errors)
+    def test_start_for_replaced_or_reopened_sequence_cannot_retarget_the_new_selection(self):
+        mark = len(self.socket.types())
+        self.controller.start_sequence()
+        mark = self.wait_for_sent(mark, ["sequence_control"], "start A")
+        self.assertEqual(1, self.socket.sent[mark - 1]["selection_revision"])
+        self.socket.push(sequence_scene(2, "/Game/B.B"))
+        self.socket.push(sequence_state(1, False, "SEQUENCE_UNAVAILABLE"))
+        self.wait_until(lambda: not self.view()["pending"], "reject old selection")
+        self.assertTrue(self.controller.actions()["cached"][0])
+        self.assertEqual("B", self.view()["sequence_name"])
+        self.socket.push(sequence_scene(3, "/Game/B.B"))
+        self.socket.push(sequence_prompt(1, 2))
+        self.wait_for_sent(mark, ["sequence_control"], "decline UE start for old selection")
+        self.assertEqual(mtou_protocol.make_sequence_control(SESSION_ID, 2, 1, False, 24),
+                         self.socket.sent[mark])
+        self.assertFalse(self.view()["enabled"])
+        self.assertTrue(self.controller.actions()["cached"][0])
+        self.socket.push(sequence_state(2, False))
+        self.wait_until(lambda: self.start_enabled()[0], "start available")
+        self.enter_sequence()
+        self.assertEqual(3, self.socket.sent[-2]["selection_revision"])
+
+    def test_start_refusal_preserves_current_scene_and_releases_cache(self):
+        mark = len(self.socket.types())
+        self.controller.start_sequence()
+        self.wait_for_sent(mark, ["sequence_control"], "a start request")
+        self.socket.push(sequence_state(1, False, "SEQUENCE_RATE_MISMATCH"))
+        self.wait_until(lambda: not self.view()["pending"], "rate mismatch")
+        view = self.view()
+        self.assertEqual(("Main", ("Stage", "Props"), "Hero", "Scene"),
+                         (view["level"], view["sublevels"], view["target"], view["sequence_name"]))
+        self.assertEqual("SEQUENCE_RATE_MISMATCH", view["code"])
+        self.assertIn("帧率", view["message"])
+        self.assertTrue(self.controller.actions()["cached"][0])
+        self.assertTrue(self.session.is_ready)
+
+    def test_input_revision_fences_the_old_connection_and_its_pending_notifications(self):
+        self.enter_sequence()
+        old = self.session
+        old._route_reply(sequence_state(2, False, "SEQUENCE_USER_CONTROL"))
+        self.controller._restart_for_input_change()
+        self.assertFalse(old.is_ready)
+        self.assertIsNotNone(self.controller._restart)
+        self.flush()
+        self.assertFalse(self.view()["enabled"])
+        self.assertEqual(0, self.view()["mode_revision"])
+        self.assertFalse(old.time_control.state == mtou_config.SEQUENCE_MODE)
+        self.assertFalse(self.start_enabled()[0])
 
 
-
-class LinkageAfterCachedTests(ConnectionHarness):
-    """进入联动 waits for Unreal to confirm the clear that ended Cached Playback."""
-
+class SequenceAfterCachedTests(ConnectionHarness):
     def test_entry_is_refused_during_cached_playback_and_until_the_clear_is_confirmed(self):
         start = len(self.socket.types())
         self.mode(mtou_config.CACHED_MODE)
         mark = self.wait_for_sent(start, ["cache_enter"], "the cached entry")
-        enabled, tooltip = self.enter_linkage_enabled()
+        enabled, tooltip = self.start_enabled()
         self.assertFalse(enabled)
         self.assertIn("返回实时", tooltip)
-
-        self.controller.enter_linkage()
-        self.assertEqual("CACHE_NOT_CLEARED", self.errors[-1]["code"])
-
+        self.controller.start_sequence()
         self.socket.held_clears = []
         self.mode(mtou_config.REALTIME_MODE)
         mark = self.wait_for_sent(mark, ["cache_clear"], "the cache clear")
         self.tick()
         self.assertEqual(mtou_config.CACHED_MODE, self.session.time_control.state)
+        self.assertFalse(self.start_enabled()[0])
+        self.controller.start_sequence()
+        self.assertNotIn("sequence_control", self.socket.types())
+        self.answer_unreal_entry(mark)
+        self.assertFalse(self.socket.sent[mark]["enabled"])
+        self.socket.push(sequence_state(1, False, "CACHE_NOT_CLEARED"))
+        self.wait_until(lambda: not self.view()["pending"], "end the refused start")
         self.assertEqual(mtou_config.CACHED_MODE, self.controller._mode)
-        self.assertEqual([], self.sent_after(mark))
-        enabled, tooltip = self.enter_linkage_enabled()
-        self.assertFalse(enabled)
-        self.assertIn("确认清除缓存", tooltip)
-
-        self.controller.enter_linkage()
-        self.assertEqual("CACHE_NOT_CLEARED", self.errors[-1]["code"])
-        self.assertIsNone(self.controller._linkage)
-        # No mode statement reached Unreal for either refused entry.
-        self.assertNotIn("mode", self.socket.types())
-
         clear_id = self.socket.held_clears.pop()
         self.socket.confirm_clear(clear_id + 1)
         self.fire_timers()
         self.assertEqual(mtou_config.CACHED_MODE, self.session.time_control.state)
         self.socket.confirm_clear(clear_id)
-        self.wait_until(lambda: self.enter_linkage_enabled()[0],
-                        "进入联动 to become available")
-        self.controller.enter_linkage()
-        self.assertEqual(mtou_config.LINKAGE_MODE, self.controller._mode)
-        self.wait_until(lambda: "mode" in self.sent_after(mark), "the linkage entry")
+        self.wait_until(lambda: self.start_enabled()[0] and self.socket.types()[-1] == "realtime_pose",
+                        "resume ordinary realtime after cache clear")
+        self.enter_sequence()
+        self.assertEqual(mtou_config.SEQUENCE_MODE, self.controller._mode)
 
     def test_full_control_queue_disconnects_instead_of_resuming_realtime(self):
         start = len(self.socket.types())
@@ -457,112 +538,7 @@ class LinkageAfterCachedTests(ConnectionHarness):
         self.wait_for_sent(mark, ["cache_clear"], "the cache clear")
         self.assertIsNone(control.pending_clear())
         self.assertFalse(control.cache_holds_connection())
-        self.assertTrue(self.enter_linkage_enabled()[0])
-
-def mode_state(revision, mode="linkage"):
-    message = {"type": "mode_state", "session_id": SESSION_ID,
-               "mode_revision": revision, "mode": mode,
-               "control": "unreal" if mode == "linkage" else "maya", "detail": ""}
-    if mode == "linkage":
-        message.update(linkage_space())
-    return message
-
-
-class LinkageEndAckTests(ConnectionHarness):
-    END_ACK = True
-
-    def confirm(self, revision, target="end", session_id=SESSION_ID):
-        reply = mode_state(revision, mode="realtime")
-        reply.update(leave_target=target, session_id=session_id)
-        self.socket.push(reply)
-
-    def edit_at_same_frame(self):
-        self.controller._scene.pose = sample(REVISION, (BIND,), (0.75,))
-        self.tick()
-
-    def test_local_end_holds_real_edits_until_the_exact_acknowledged_revision(self):
-        self.answer_unreal_entry(len(self.socket.types()))
-        mark = len(self.socket.types())
-        self.controller.leave_linkage("end")
-        mark = self.wait_for_sent(mark, ["leave_linkage"], "the explicit end")
-        self.edit_at_same_frame()
-        self.confirm(1)
-        self.confirm(2, session_id=SESSION_ID + 1)
-        for _ in range(4):
-            self.tick()
-            time.sleep(0.05)
-        self.assertEqual([], self.sent_after(mark))
-        self.confirm(2)
-        mark = self.wait_for_sent(mark, ["extension", "realtime_pose"], "ack before the changed pose")
-        self.confirm(2)
-        self.tick()
-        self.assertEqual([], self.sent_after(mark))
-
-    def test_confirmed_local_reentry_clears_the_wait_for_the_previous_end(self):
-        self.answer_unreal_entry(len(self.socket.types()))
-        mark = len(self.socket.types())
-        self.controller.leave_linkage("end")
-        mark = self.wait_for_sent(mark, ["leave_linkage"], "the explicit end")
-        self.controller.enter_linkage()
-        mark = self.wait_for_sent(mark, ["mode"], "the new entry on the same connection")
-        self.socket.push(mode_state(3))
-        self.wait_until(lambda: not self.controller._linkage._awaiting_confirmation,
-                        "Unreal to accept the new entry")
-        self.controller.leave_linkage("realtime")
-        mark = self.wait_for_sent(mark, ["leave_linkage", "realtime_pose"],
-                                  "the realtime pose after reentry")
-        self.confirm(2)
-        self.confirm(4, target="realtime")
-        self.edit_at_same_frame()
-        self.wait_for_sent(mark, ["realtime_pose"], "a same-frame edit after reentry")
-        self.assertEqual(["realtime_pose"], self.sent_after(mark))
-        self.assertIs(self.session, self.controller._session)
-
-    def test_crossed_exits_acknowledge_the_newer_end_without_republishing_the_old_pose(self):
-        self.answer_unreal_entry(len(self.socket.types()))
-        mark = len(self.socket.types())
-        self.controller.leave_linkage("end")
-        mark = self.wait_for_sent(mark, ["leave_linkage"], "Maya's end at revision 2")
-        self.confirm(2, target="realtime")
-        self.confirm(3)
-        self.wait_until(lambda: self.controller._linkage.mode_revision() == 3,
-                        "Unreal's newer end at revision 3")
-        mark = self.wait_for_sent(mark, ["extension"], "the acknowledgment for revision 3")
-        ack = self.socket.sent[mark - 1]
-        self.assertEqual("end_ack", ack["name"])
-        self.assertEqual({"session_id": SESSION_ID, "mode_revision": 3}, ack["payload"])
-        self.confirm(2)
-        self.confirm(3)
-        self.edit_at_same_frame()
-        self.wait_for_sent(mark, ["realtime_pose"], "a same-frame edit after the newer end")
-        self.assertEqual(["realtime_pose"], self.sent_after(mark))
-        self.assertIs(self.session, self.controller._session)
-
-    def test_remote_end_keeps_the_restored_pose_silent_until_the_next_edit(self):
-        self.answer_unreal_entry(len(self.socket.types()))
-        mark = len(self.socket.types())
-        self.confirm(2)
-        mark = self.wait_for_sent(mark, ["extension"], "the remote end acknowledgment")
-        self.tick()
-        self.assertEqual([], self.sent_after(mark))
-        self.edit_at_same_frame()
-        self.wait_for_sent(mark, ["realtime_pose"], "one genuinely changed pose")
-
-    def test_return_realtime_immediately_publishes_then_an_end_requests_a_barrier(self):
-        self.answer_unreal_entry(len(self.socket.types()))
-        mark = len(self.socket.types())
-        self.confirm(2, target="realtime")
-        self.confirm(3)
-        self.wait_until(lambda: "extension" in self.sent_after(mark), "end after the rapid return")
-        self.assertIn(self.sent_after(mark), (["extension"], ["realtime_pose", "extension"]))
-        self.tick()
-        self.assertEqual("extension", self.socket.types()[-1])
-
-    def test_return_realtime_alone_publishes_immediately(self):
-        self.answer_unreal_entry(len(self.socket.types()))
-        mark = len(self.socket.types())
-        self.confirm(2, target="realtime")
-        self.wait_for_sent(mark, ["realtime_pose"], "the current realtime pose")
+        self.assertTrue(self.start_enabled()[0])
 
 
 class UnrealDuringCachedTests(ConnectionHarness):
@@ -580,11 +556,8 @@ class UnrealDuringCachedTests(ConnectionHarness):
         self.answer_unreal_entry(mark)
 
         refusal = self.socket.sent[mark]
-        self.assertEqual(("realtime", 1, "failed"),
-                         (refusal["mode"], refusal["mode_revision"],
-                          refusal["transition"]))
-        self.assertEqual("CACHE_NOT_CLEARED", self.errors[-1]["code"])
-        self.assertIsNone(self.controller._linkage)
+        self.assertEqual(mtou_protocol.make_sequence_control(SESSION_ID, 1, 0, False, 24), refusal)
+        self.assertFalse(self.view()["enabled"])
         self.assertEqual(mtou_config.CACHED_MODE, self.session.time_control.state)
         self.assertEqual(view.state, self.controller._cached_playback.view.state)
         self.assertNotIn("cache_clear", self.sent_after(mark))
@@ -615,7 +588,7 @@ class DuringUploadTests(ConnectionHarness):
         self.wait_until(lambda: (self.fire_timers() or cached._phase == "ready_to_play"),
                         "the upload to become Ready")
 
-    # AC-04: an Unreal entry during the upload is refused at once and the
+    # An Unreal entry during the upload is refused at once and the
     # upload completes undisturbed.
     def test_an_unreal_entry_is_refused_at_once_and_the_upload_completes(self):
         mark = self.start_upload()
@@ -623,17 +596,15 @@ class DuringUploadTests(ConnectionHarness):
         self.answer_unreal_entry(mark)
 
         refusal = self.socket.sent[mark]
-        self.assertEqual(("realtime", 1, "failed"),
-                         (refusal["mode"], refusal["mode_revision"], refusal["transition"]))
-        self.assertEqual("CACHE_NOT_CLEARED", self.errors[-1]["code"])
-        self.assertIsNone(self.controller._linkage)
+        self.assertEqual(mtou_protocol.make_sequence_control(SESSION_ID, 1, 0, False, 24), refusal)
+        self.assertFalse(self.view()["enabled"])
         self.assertEqual("uploading", self.controller._cached_playback._phase)
         self.make_ready()
         self.assertEqual(mtou_config.CACHED_MODE, self.session.time_control.state)
         self.assertNotIn("cache_clear", self.sent_after(mark))
-        self.assertEqual(["CACHE_NOT_CLEARED"], [error["code"] for error in self.errors])
+        self.assertEqual([], self.errors)
 
-    # AC-08: a connection lost during the upload ends with its real reason.
+    # A connection lost during the upload ends with its real reason.
     def test_a_connection_lost_during_the_upload_ends_with_its_reason(self):
         self.start_upload()
 
@@ -673,13 +644,11 @@ class UnrealErrorTests(ConnectionHarness):
         mark = self.wait_for_sent(mark, ["cache_clear", "realtime_pose"], "the cache clear")
         self.wait_until(lambda: not self.session.time_control.cache_holds_connection(),
                         "Unreal to confirm the clear")
-        self.controller.enter_linkage()
-        mark = self.wait_for_sent(mark, ["mode"], "the linkage entry")
-        self.controller.leave_linkage("realtime")
-        mark = self.wait_for_sent(mark, ["leave_linkage", "realtime_pose"],
-                                  "the return to realtime")
-        self.controller.leave_linkage("end")
-        self.wait_for_sent(mark, ["leave_linkage"], "the end of the preview")
+        self.enter_sequence()
+        self.controller.stop_sequence()
+        mark = self.wait_for_sent(mark + 2, ["sequence_control"], "the stop request")
+        self.socket.push(sequence_state(2, False))
+        self.wait_for_sent(mark, ["realtime_pose"], "resume realtime")
 
     def report(self):
         self.socket.push(dict(self.ERROR))
@@ -726,8 +695,8 @@ class UnrealErrorTests(ConnectionHarness):
 
     def test_a_close_after_other_messages_is_not_blamed_on_the_error(self):
         self.assert_reported_once_and_kept()
-        self.socket.push(mode_state(50, mode="realtime"))
-        self.wait_until(lambda: self.controller._linkage_revision >= 50,
+        self.socket.push(sequence_state(50, False))
+        self.wait_until(lambda: self.view()["mode_revision"] >= 50,
                         "the message after the error")
         self.assert_a_later_close_has_its_own_reason()
 
@@ -740,8 +709,8 @@ class UnrealErrorTests(ConnectionHarness):
     def test_a_cache_error_without_an_identity_is_ignored(self):
         self.socket.push({"type": "error", "code": "CACHE_METADATA_INVALID",
                           "message": "stale clear", "details": "clear_id 1"})
-        self.socket.push(mode_state(50, mode="realtime"))
-        self.wait_until(lambda: self.controller._linkage_revision >= 50,
+        self.socket.push(sequence_state(50, False))
+        self.wait_until(lambda: self.view()["mode_revision"] >= 50,
                         "the message after the error")
         self.assertEqual([], self.errors)
         self.assertTrue(self.session.is_ready)
@@ -819,10 +788,8 @@ class UploadTimeoutTests(ConnectionHarness):
 class MayaDisconnectTests(ConnectionHarness):
     """Maya ends the connection itself (断开连接, closing the panel, a new scene)."""
 
-    # What Unreal answers a cache command during linkage: no identity.
     REFUSAL = {"type": "error", "code": "MODE_CONFLICT",
-               "message": "Unreal owns the sequence time while linkage is active.",
-               "details": "Unreal owns the sequence time while linkage is active."}
+               "message": "Cannot switch modes now.", "details": "Cache busy."}
 
     def queued_by(self, action):
         """The message types ``action`` hands the sender."""
@@ -840,13 +807,8 @@ class MayaDisconnectTests(ConnectionHarness):
         action()
         return queued
 
-    def enter_linkage(self):
-        start = len(self.socket.types())
-        self.controller.enter_linkage()
-        self.wait_for_sent(start, ["mode"], "the linkage entry")
-
-    def test_during_linkage_no_cache_clear_is_sent(self):
-        self.enter_linkage()
+    def test_during_sequence_no_cache_clear_is_sent(self):
+        self.enter_sequence()
         self.assertNotIn("cache_clear", self.queued_by(self.controller.disconnect))
         self.assertEqual([], self.errors)
 
@@ -859,7 +821,7 @@ class MayaDisconnectTests(ConnectionHarness):
         self.assertNotIn("realtime_pose", self.sent_after(mark))
 
     def test_an_error_arriving_after_the_disconnect_is_not_shown(self):
-        self.enter_linkage()
+        self.enter_sequence()
         route = self.session._route_reply
         self.controller.disconnect()
         route(dict(self.REFUSAL))
@@ -867,7 +829,7 @@ class MayaDisconnectTests(ConnectionHarness):
         self.assertEqual([], self.errors)
 
     def test_an_error_reported_just_before_the_disconnect_is_not_shown(self):
-        self.enter_linkage()
+        self.enter_sequence()
         self.session._route_reply(dict(self.REFUSAL))
         # The dialog waits for Maya's next main-thread pass; the panel closes first.
         self.controller.disconnect()
@@ -876,7 +838,7 @@ class MayaDisconnectTests(ConnectionHarness):
 
 
 class DisconnectReasonTests(ConnectionHarness):
-    """A connection lost while sampling is paused ends with its real reason."""
+    """Transport loss keeps its reason during both Sequence and cache playback."""
 
     def assert_ends_with(self, code, details=None):
         self.socket.hang_up()
@@ -893,10 +855,8 @@ class DisconnectReasonTests(ConnectionHarness):
         self.wait_for_sent(start, ["cache_enter"], "the cached entry")
         self.assert_ends_with("STREAM_INTERRUPTED")
 
-    def test_during_linkage(self):
-        start = len(self.socket.types())
-        self.controller.enter_linkage()
-        self.wait_for_sent(start, ["mode"], "the linkage entry")
+    def test_during_sequence(self):
+        self.enter_sequence()
         self.assert_ends_with("STREAM_INTERRUPTED")
 
     def test_after_an_error_during_cached_playback(self):

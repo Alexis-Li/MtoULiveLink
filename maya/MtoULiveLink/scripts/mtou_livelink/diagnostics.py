@@ -8,7 +8,7 @@ from math import isinf
 from time import localtime, strftime
 
 from . import config
-from .config import CACHED_MODE, CONTROL_MAYA, CONTROL_UNREAL, LINKAGE_MODE, REALTIME_MODE, WORKFLOW_MODEL
+from .config import WORKFLOW_MODEL
 from .shot_package import CHECKPOINT_TOLERANCE_PX
 from .space import frames_per_second
 from .strings import DIAGNOSTICS, REALTIME_STAGE_LABELS, SHOT_APPROXIMATIONS, text
@@ -167,25 +167,12 @@ class DiagnosticHistory:
         self._latest = dict(diagnostic, operation=operation or self.operation, outcome=outcome)
 
 
-LINKAGE_MODE_LABELS = {
-    REALTIME_MODE: text("realtime_preview"),
-    CACHED_MODE: text("cached_playback"),
-    LINKAGE_MODE: text("linkage_label"),
-}
-
-LINKAGE_CONTROL_LABELS = {CONTROL_MAYA: "Maya", CONTROL_UNREAL: "Unreal"}
-
-# The applied lag the status line reports: below it Maya keeps up and the line
-# says 同步正常. Display only; the protocol's convergence window is unchanged.
-LINKAGE_LAG_NOTICE_SECONDS = 0.5
-
-
 OPERATIONS = {
     "role": text("set_role"), "display": text("set_display"),
     "preferences": text("restore_preferences"), "preferences_save": text("save_preferences"),
     "connect": text("connect"), "reconnect": text("reconnect"), "disconnect": text("disconnect"),
     "cached_mode": text("enter_cached"), "realtime_mode": text("return_realtime"),
-    "cache": text("cache_operation"), "linkage": text("sequence_linkage"), "linkage_exit": text("exit_linkage"),
+    "cache": text("cache_operation"), "sequence": text("sequence_follow"),
     "secondary": text("set_secondary_operation"), "secondary_remove": text("remove_secondary"), "preview": text("realtime_preview"),
     "camera_import": text("camera_import_operation"),
     "camera_scene_visibility": text("camera_scene_visibility"),
@@ -279,44 +266,6 @@ def shot_import_diagnostic(result):
             "warning" if camera_checkpoint_warning(camera) else "success")
 
 
-def linkage_diagnostic_text(status):
-    """镜头联动 read-back for 诊断详情: everything the status line leaves out."""
-    labels = status.get("labels") or {}
-
-    def value(key):
-        item = status.get(key)
-        return "—" if item is None else item
-
-    age = status.get("applied_age")
-    records = status.get("recovery_records") or ()
-    lines = [
-        text("linkage_details"),
-        text("diagnostic_state").format(status.get("line") or "—"),
-        labels.get("control") or text("unset_control"),
-        labels.get("mode") or text("unset_mode"),
-        "mode_revision：{0} · session：{1} · set：{2} · space：{3}".format(
-            value("mode_revision"), value("session_id"),
-            value("set_revision"), value("space_revision")),
-        labels.get("target") or text("unset_target"),
-        text("target_eval").format(value("target")),
-        labels.get("applied") or text("no_applied"),
-        text("applied_eval").format(value("applied_eval_id")),
-        text("sample_serial").format(value("applied_sample_serial")),
-        text("application_age").format("—" if age is None else text("seconds_one").format(age)),
-        labels.get("lag") or text("unset_lag"),
-        text("applied_refused").format(
-            status.get("applied_count") or 0, status.get("refused_count") or 0),
-        text("last_application_failure").format(
-            text("none") if status.get("apply_failure") is None
-            else status.get("apply_failure") or text("peer_reason_missing")),
-        text("targets_in_flight").format(
-            (status.get("issued") or 0) + (status.get("pending") or 0)),
-        text("detail_line").format(status.get("detail") or "—"),
-        text("resource_recovery").format(text("none") if not records else text("item_count").format(len(records))),
-    ]
-    lines.extend("  {0}".format(record) for record in records)
-    return "\n".join(lines)
-
 def object_set_diagnostic_text(state):
     """对象集合 for 诊断详情: the negotiated set, its revision and the removal.
 
@@ -334,79 +283,3 @@ def object_set_diagnostic_text(state):
     if state["last_removal"]:
         lines.append(text("last_secondary_removal").format(state["last_removal"]))
     return "\n".join(lines)
-
-def linkage_status_line(mode, status, recovery, overdue, wait, held):
-    """Return ``(line, tooltip)``: the linkage card's one status line.
-
-    Only the state, a lag Maya cannot keep up with, and a failed restore are
-    shown; the evaluation, sample and revision read-back stays in 诊断详情.
-    """
-    hints = []
-    if mode == LINKAGE_MODE:
-        parts = [text("linkage_active_label"), text("unreal_control")]
-        lag = status.lag_seconds if status is not None else None
-        applied = status is not None and status.applied_eval_id
-        # An overdue target is the lag in effect: it has waited longer than
-        # the last complete application took.
-        behind = float(wait) if overdue else (
-            float(lag) if lag is not None else 0.0)
-        failure = status.apply_failure if status is not None else None
-        if failure is not None:
-            # Unreal could not complete the latest group: Maya is not the cause,
-            # and the last complete application stays what Unreal shows.
-            parts.append(text("linkage_retry_for").format(_seconds_label(behind))
-                         if overdue else text("linkage_retry"))
-            hints.append(text("linkage_retry_help").format(
-                             "（{0}）".format(failure) if failure else ""))
-        elif overdue or behind >= LINKAGE_LAG_NOTICE_SECONDS:
-            parts.append(text("maya_lag").format(_seconds_label(behind)))
-            hints.append(text("maya_lag_help"))
-        elif not applied:
-            parts.append(text("linkage_synchronizing"))
-        else:
-            parts.append(text("linkage_in_sync"))
-    else:
-        parts = [text("linkage_not_entered")]
-        if mode == CACHED_MODE:
-            parts.append(text("cache_in_progress"))
-        if held:
-            parts.append(text("unreal_takeover"))
-            hints.append(text("return_unreal_writers"))
-    if recovery:
-        parts.append(text("recovery_failures").format(len(recovery)))
-        hints.append(text("recovery_help"))
-    line = " · ".join(parts)
-    tooltip = "\n".join([line] + hints)
-    return line, tooltip
-
-def _seconds_label(value):
-    return "{0:.1f}".format(value) if value < 10 else "{0:.0f}".format(value)
-
-def _frame_label(value):
-    if value is None:
-        return "—"
-    return "{0:.2f}".format(float(value))
-
-def linkage_status_labels(mode, control, status, recovery, overdue, active):
-    """The status row's labels; one source for the card and the window."""
-    target, applied, lag_label = "—", "—", "—"
-    if active:
-        target = _frame_label(
-            status.target_display_frame if status is not None else None)
-        applied = _frame_label(
-            status.applied_display_frame if status is not None else None)
-        lag = status.lag_seconds if status is not None else None
-        if lag is not None:
-            lag_label = text("seconds_two").format(float(lag))
-            if overdue:
-                lag_label += text("not_converged")
-    return {
-        "control": text("control_label").format(
-            LINKAGE_CONTROL_LABELS.get(control, "—")),
-        "mode": text("mode_label").format(LINKAGE_MODE_LABELS.get(mode, "—")),
-        "target": text("target_time").format(target),
-        "applied": text("latest_applied").format(applied),
-        "lag": text("lag_label").format(lag_label),
-        "recovery": text("recovery_label").format(
-            text("none") if not recovery else "；".join(recovery)),
-    }

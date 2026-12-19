@@ -25,7 +25,7 @@ SCENARIOS = {scenario["id"]: scenario for scenario in CORPUS["wire_scenarios"]}
 SAMPLE_VALUE_REJECTIONS = {
     "realtime-nonfinite-matrix", "realtime-nonaffine-matrix", "realtime-nonfinite-curve",
     "cache-nonfinite-matrix", "realtime-stale-set-skips-nonfinite-data",
-    "linkage-stale-set-skips-nonfinite-data",
+    "sequence-stale-set-skips-nonfinite-data",
 }
 
 
@@ -86,9 +86,6 @@ class BinaryCorpusTests(unittest.TestCase):
         if expected.get("message_count"):
             encoded = [pose_wire.encode_pose_packet(*packet) for packet in packets]
             self.assertEqual(wire, b"".join(encoded))
-        if "eval_id" in expected:
-            self.assertEqual(expected["eval_id"], packets[0].metadata["eval_id"])
-            self.assertEqual(expected["sample_serial"], packets[0].metadata["sample_serial"])
         if "upload_id" in expected:
             self.assertEqual(expected["upload_id"], packets[0].metadata["upload_id"])
 
@@ -164,7 +161,7 @@ class GreetingCorpusTests(unittest.TestCase):
 
     def marker(self, receiver, routed):
         reply = {"type": "object_removed", "object_id": "secondary", "session_id": 4242,
-                 "set_revision": 2, "restored": True, "detail": ""}
+                 "set_revision": 2, "detail": ""}
         self.send(receiver, reply)
         self.assertEqual(reply, routed.get(timeout=5))
 
@@ -216,7 +213,7 @@ class GreetingCorpusTests(unittest.TestCase):
                     receiver.recv(1)
                 self.marker(receiver, routed)
 
-    def test_capability_intersection_and_cache_linkage_entry_preserve_time_control(self):
+    def test_capability_intersection_and_time_control(self):
         scenario_names = [name for name in SCENARIOS
                           if name.startswith("capabilities-")]
         for scenario_name in scenario_names:
@@ -231,14 +228,14 @@ class GreetingCorpusTests(unittest.TestCase):
                     self.assertEqual(expected.get(capability, False), worker.supports(capability))
                 stream = session.StreamingSession(None, 30, None)
                 stream._worker = worker
-                for mode, capability in ((config.CACHED_MODE, "cache"), (config.LINKAGE_MODE, "linkage")):
+                for mode, capability in ((config.CACHED_MODE, "cache"), (config.SEQUENCE_MODE, "sequence_follow")):
                     if worker.supports(capability):
                         continue
                     with self.assertRaises(session.TimeControlRefused) as refusal:
                         stream.time_control.acquire(mode, self)
                     self.assertEqual(protocol.CAPABILITY_NOT_NEGOTIATED, refusal.exception.code)
                     self.assertEqual("realtime", stream.time_control.state)
-                    control = {"type": "cache_enter" if capability == "cache" else "mode"}
+                    control = {"type": "cache_enter" if capability == "cache" else "sequence_control"}
                     with self.assertRaises(session.StreamingSessionError) as blocked:
                         worker.submit_control(control)
                     self.assertEqual(protocol.CAPABILITY_NOT_NEGOTIATED, blocked.exception.code)

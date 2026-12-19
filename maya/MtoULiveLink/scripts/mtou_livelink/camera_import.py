@@ -1,7 +1,7 @@
 # Copyright (C) 2026 Alexis-Li
 # SPDX-License-Identifier: GPL-3.0-only
 # Licensed under the GPL with additional terms; see NOTICE.
-"""Import an offline shot package as persistent Maya cameras and optional geometry."""
+"""Import a shot package as persistent Maya cameras and optional geometry."""
 
 import json
 import math
@@ -771,6 +771,15 @@ def _validate_summary(summary):
     return {key: summary[key] for key in fields}
 
 
+def imported_camera_identity():
+    """Identify the owned nodes during a pending update, including a recreated camera."""
+    if cmds is None or not _owned_group():
+        return ()
+    children = cmds.listRelatives(_GROUP, allDescendents=True, fullPath=True) or []
+    owned = [_GROUP] + [node for node in children if _has_marker(node, _CAMERA_OWNED)]
+    return tuple(sorted(cmds.ls(owned, uuid=True) or []))
+
+
 def read_imported_camera_state():
     """Read the imported camera and geometry summary from the current scene."""
     state = _empty_state()
@@ -919,7 +928,11 @@ def _restore_interaction(interaction, before, curves=()):
 
 def import_shot_package(package_or_json_path):
     """Apply the cameras and optional FBX, restoring scene contents on failure."""
-    package = load_and_validate_shot_package(package_or_json_path)
+    return apply_shot_package(load_and_validate_shot_package(package_or_json_path))
+
+
+def apply_shot_package(package):
+    """Apply a validated local or in-memory package in one Maya operation."""
     if cmds is None:
         raise ShotPackageError(_APPLY_FAILED, "shot packages must be imported inside Maya")
     up_axis = cmds.upAxis(query=True, axis=True)

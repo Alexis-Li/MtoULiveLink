@@ -1,38 +1,18 @@
 # Copyright (C) 2026 Alexis-Li
 # SPDX-License-Identifier: GPL-3.0-only
 # Licensed under the GPL with additional terms; see NOTICE.
-"""Time control: which state drives time on one connection (ADR 0014).
+"""Exclusive time control on one connection.
 
-Realtime preview, Cached Playback and linkage are exclusive. Cached Playback
-and linkage each take a lease; while one is held, live sampling is paused and
-delivery is ordered, and only the holder of the current lease can end it.
-Whether an entry is allowed is decided here and nowhere else:
-
-- linkage is refused with ``CACHE_NOT_CLEARED`` while the cache holds the
-  connection: during Cached Playback, or until Unreal confirmed the clear that
-  released the cache lease;
-- Cached Playback is refused with ``MODE_CONFLICT`` during linkage.
-
-Unreal answers every increasing clear id, and the connection's end resets this
-state with it, so the wait for the confirmation has no timeout. The clear is
-queued before the lease is released, so its confirmation can arrive first; the
-newest confirmed id is kept, and a release whose clear it covers waits for
-nothing.
-
-A lease also names where the results of its state go: the connection routes
-cache outcomes to the Cached Playback lease and linkage targets and receipts
-to the linkage lease, and drops them while nobody holds that state.
-
-The sender thread reports clears and Maya's main thread takes, releases and
-reads leases, so the state is guarded by one lock. The pause and resume hooks
-run on the thread that took or released the lease (Maya's main thread); the
-change listener is called outside the lock and defers its own work.
+Only Cached Playback pauses live sampling. A Sequence request reserves time
+control while Maya continues sending realtime poses. A released cache still
+blocks a Sequence request until Unreal confirms the corresponding clear.
+Replies can precede release, so remember the latest clear on the sender thread.
 """
 
 import threading
 
 from .strings import text
-from .config import CACHED_MODE, LINKAGE_MODE, REALTIME_MODE
+from .config import CACHED_MODE, SEQUENCE_MODE, REALTIME_MODE
 
 
 class TimeControlRefused(Exception):
@@ -101,43 +81,12 @@ class TimeControl(object):
         self._lease = None
         self._pending_clear = None
         self._cleared_through = 0
-        self._revision = 0
-        self._last_linkage_exit = 0
         self._terminated = False
 
     @property
     def state(self):
         with self._lock:
             return self._lease.state if self._lease is not None else REALTIME_MODE
-
-    @property
-    def revision(self):
-        """The newest mode revision of this connection."""
-        with self._lock:
-            return self._revision
-
-    def note_revision(self, revision):
-        """Keep ``revision`` when it is newer; returns the connection's revision."""
-        with self._lock:
-            if isinstance(revision, int) and not isinstance(revision, bool):
-                self._revision = max(self._revision, revision)
-            return self._revision
-
-    def note_linkage_exit(self, revision):
-        """Remember a sent exit across linkage instances on this connection."""
-        with self._lock:
-            self._last_linkage_exit = max(self._last_linkage_exit, revision)
-
-    def linkage_exit_unsettled(self):
-        """An older realtime statement may still answer Maya's last exit."""
-        with self._lock:
-            return self._last_linkage_exit > 0
-
-    def confirm_linkage_entry(self, revision):
-        """A confirmed later entry follows the exit and its replies in order."""
-        with self._lock:
-            if revision > self._last_linkage_exit:
-                self._last_linkage_exit = 0
 
     def cache_holds_connection(self):
         """True during Cached Playback and until Unreal confirmed its clear."""
@@ -164,8 +113,8 @@ class TimeControl(object):
         current, on the sender thread. The same owner asking again for the
         state it holds gets its lease back without pausing twice.
         """
-        if state not in (CACHED_MODE, LINKAGE_MODE):
-            raise ValueError("time control state must be cached or linkage")
+        if state not in (CACHED_MODE, SEQUENCE_MODE):
+            raise ValueError("time control state must be cached or sequence")
         with self._lock:
             current = self._lease
             if self._terminated:
@@ -174,7 +123,7 @@ class TimeControl(object):
             if current is not None and current.owner is owner \
                     and current.state == state:
                 return current
-            if state == LINKAGE_MODE and self._cache_holds_locked():
+            if state == SEQUENCE_MODE and self._cache_holds_locked():
                 raise TimeControlRefused(
                     "CACHE_NOT_CLEARED",
                     text("cache_connection_held") if current is not None
@@ -186,15 +135,15 @@ class TimeControl(object):
             if current is not None:
                 raise TimeControlRefused(
                     "MODE_CONFLICT",
-                    text("cache_linkage_conflict")
-                    if current.state == LINKAGE_MODE
+                    text("cache_sequence_conflict")
+                    if current.state == SEQUENCE_MODE
                     else text("cache_already_entered"),
                     "time control: {0}, requested {1}".format(current.state, state))
             if self._check_entry is not None:
                 self._check_entry(state)
             lease = TimeControlLease(self, state, owner, receive)
             self._lease = lease
-        if self._pause is not None:
+        if state == CACHED_MODE and self._pause is not None:
             self._pause()
         self._notify()
         return lease
@@ -208,7 +157,7 @@ class TimeControl(object):
             if (lease.state == CACHED_MODE and clear_id is not None
                     and clear_id > self._cleared_through):
                 self._pending_clear = clear_id
-        if self._resume is not None:
+        if lease.state == CACHED_MODE and self._resume is not None:
             self._resume()
         self._notify()
         return True
@@ -243,7 +192,6 @@ class TimeControl(object):
             self._terminated = True
             self._lease = None
             self._pending_clear = None
-            self._last_linkage_exit = 0
 
     def _notify(self):
         listener = self._on_change

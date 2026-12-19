@@ -264,51 +264,6 @@ def film_gate_extent_inches(aperture_inches, film_fit_value, resolution,
 
 
 # --------------------------------------------------------------------------
-# Time
-# --------------------------------------------------------------------------
-
-def display_rate_value(display_rate):
-    """Rational ``{numerator, denominator}`` (or a number) -> frames per second."""
-    if isinstance(display_rate, dict):
-        numerator = float(display_rate["numerator"])
-        denominator = float(display_rate["denominator"])
-        if denominator == 0.0:
-            raise PayloadError(ERR_INVALID_FIELD, "display_rate denominator is zero")
-        return numerator / denominator
-    return float(display_rate)
-
-
-def maya_time_for_frame(display_frame, playback_start, display_rate,
-                        maya_fps, maya_origin):
-    """Map one Unreal display frame to Maya time, retaining fractional frames.
-
-    ``maya_time = maya_origin + (display_frame - playback_start) * maya_fps /
-    display_rate`` with ``display_rate`` the exact rational
-    ``{numerator, denominator}`` object from the message: 23.976 is 24000/1001,
-    never a rounded 24. The origin is explicit, so the result never depends on
-    Maya's current frame when linkage started. A non-integral result is a
-    fractional frame Maya 2024 evaluates directly; it is never rounded.
-    """
-    rate = display_rate_value(display_rate)
-    if rate <= 0.0:
-        raise ValueError("display_rate must be positive")
-    if float(maya_fps) <= 0.0:
-        raise ValueError("maya_fps must be positive")
-    return (float(maya_origin)
-            + (float(display_frame) - float(playback_start)) * float(maya_fps) / rate)
-
-
-def applied_maya_time(maya_time, subframe=None):
-    """The frame Maya is actually moved to; subframes are not rounded.
-
-    ``subframe`` is accepted for call-site symmetry with
-    :func:`maya_time_for_frame`'s report and ignored: ``maya_time`` is already
-    the frame Maya evaluates.
-    """
-    return float(maya_time)
-
-
-# --------------------------------------------------------------------------
 # Projection
 # --------------------------------------------------------------------------
 

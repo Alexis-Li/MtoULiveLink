@@ -1,6 +1,6 @@
 """Maya preference templates for the Maya GUI acceptance tests.
 
-Maya's linkage throughput depends on which plug-ins its preferences load
+Maya's realtime throughput depends on which plug-ins its preferences load
 automatically (``prefs/pluginPrefs.mel``). On a first start Maya 2024 loads its
 default set of about 40 plug-ins and then saves the list, so a reused
 ``MAYA_APP_DIR`` changes between runs. Maya also loads that default set on

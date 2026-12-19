@@ -38,8 +38,7 @@ def recv_outgoing(socket):
 
 def outgoing_type(message):
     if isinstance(message, pose_wire.PosePacket):
-        return {pose_wire.REALTIME: "realtime_pose", pose_wire.CACHE: "cache_pose",
-                pose_wire.LINKAGE: "linkage_pose"}[message.kind]
+        return {pose_wire.REALTIME: "realtime_pose", pose_wire.CACHE: "cache_pose"}[message.kind]
     return message["type"]
 
 

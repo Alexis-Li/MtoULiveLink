@@ -4,7 +4,7 @@
 """Four-page Maya window. All operations are supplied by the controller."""
 
 from .. import qt_compat
-from ..config import CACHED_MODE, CONTROL_UNREAL, LINKAGE_MODE, PLAYBACK_CAP_CHOICES
+from ..config import CACHED_MODE, CONTROL_UNREAL, SEQUENCE_MODE, PLAYBACK_CAP_CHOICES
 from ..config import REALTIME_MODE, WORKFLOW_ANIMATION, WORKFLOW_MODEL, __version__
 from ..diagnostics import (
     cache_summary_text, camera_checkpoint_warning, camera_import_time_text, camera_quality_text,
@@ -239,9 +239,10 @@ class PanelWindow(QtWidgets.QDialog):
             action.setObjectName(key)
             action.triggered.connect(lambda checked=False, folder=folder: self._choose_camera_package(folder))
         self._import_camera.setMenu(menu)
-        update = button(text("update_camera"), "updateCameraButton", None, "ghost")
-        self._enable(update, (False, text("update_camera_unavailable")))
-        camera.addLayout(row(self._import_camera, update, None))
+        self._update_camera = button(text("update_camera"), "updateCameraButton", c.update_camera, "ghost")
+        camera.addLayout(row(self._import_camera, self._update_camera, None))
+        self._camera_notice = label(name="cameraUpdateNotice", tone="amber", wrap=True)
+        camera.addWidget(self._camera_notice)
         self._toggle_scene = button(text("hide_imported_scene"), "toggleImportedSceneButton",
                                     c.toggle_imported_scene, "ghost")
         self._remove_scene = button(text("remove_imported_scene"), "removeImportedSceneButton",
@@ -251,28 +252,23 @@ class PanelWindow(QtWidgets.QDialog):
         camera.addWidget(self._camera_result)
         page.addWidget(frame)
 
-        page.addLayout(section(text("sequence_linkage")))
-        frame, linkage = card()
+        page.addLayout(section(text("sequence_follow")))
+        frame, sequence = card()
         self._level = ElidedLabel("unrealLevel", middle=True)
         self._sublevels = ElidedLabel("unrealSublevels")
-        self._time_control = label(tone="dim", wrap=True)
+        self._ue_sequence = ElidedLabel("unrealSequence", middle=True)
         self._stand_in = ElidedLabel("unrealStandIn", middle=True)
-        self._level.set_full_text(text("level_unavailable"))
-        self._sublevels.set_full_text("—")
-        self._stand_in.set_full_text(text("stand_in_unavailable"))
+        self._sequence_status = label(name="sequenceStatus", tone="dim", wrap=True)
         for title, widget in ((text("level"), self._level), (text("sublevels"), self._sublevels),
-                              (text("time"), self._time_control), (text("stand_in"), self._stand_in)):
+                              (text("sequence_name"), self._ue_sequence), (text("stand_in"), self._stand_in),
+                              (text("time"), self._sequence_status)):
             line = row(self._key(title), widget)
             line.setStretch(1, 1)
-            linkage.addLayout(line)
+            sequence.addLayout(line)
         page.addWidget(frame)
-        self._link_status = ElidedLabel("linkageStatus", tone="dim")
-        page.addWidget(self._link_status)
-        self._enter_linkage = button(text("start_linkage"), "enterLinkageButton", c.enter_linkage)
-        self._leave_linkage = button(text("return_realtime"), "leaveLinkageButton",
-                                     lambda: c.leave_linkage("realtime"))
-        self._end_linkage = button(text("end_linkage"), "endLinkageButton", lambda: c.leave_linkage("end"))
-        page.addLayout(row(None, self._enter_linkage, self._leave_linkage, self._end_linkage))
+        self._start_sequence = button(text("start_sequence"), "startSequenceButton", c.start_sequence, "primary")
+        self._stop_sequence = button(text("stop_sequence"), "stopSequenceButton", c.stop_sequence)
+        page.addLayout(row(None, self._start_sequence, self._stop_sequence))
 
     def _build_diagnostics(self, page):
         page.addLayout(section(text("latest_operation")))
@@ -392,11 +388,9 @@ class PanelWindow(QtWidgets.QDialog):
         time_mode = {
             REALTIME_MODE: text("realtime"),
             CACHED_MODE: text("cached_playback"),
-            LINKAGE_MODE: text("sequence_linkage"),
+            SEQUENCE_MODE: text("sequence_follow"),
         }[mode]
-        self._authority.setText((time_mode + " · " + (text("ue_controls_time") if driving == CONTROL_UNREAL
-                                else text("maya_controls_time"))) if connection == "connected"
-                                and mode == LINKAGE_MODE else time_mode if connection == "connected" else "")
+        self._authority.setText(time_mode if connection == "connected" else "")
         self._authority.setToolTip(state["status"])
         self.beam.set_state(connection, driving)
         for mark, controlled in ((self._from, driving != CONTROL_UNREAL),
@@ -408,9 +402,9 @@ class PanelWindow(QtWidgets.QDialog):
                     color, style.BACKGROUND, outline)
             if mark.styleSheet() != mark_style:
                 mark.setStyleSheet(mark_style)
-        if mode == CACHED_MODE or mode == LINKAGE_MODE:
+        if mode == CACHED_MODE or mode == SEQUENCE_MODE:
             self._beam_rate.setText(text("ue_playback") if mode == CACHED_MODE else
-                                    text("ue_controls_time") if driving == CONTROL_UNREAL else text("maya_controls_time"))
+                                    text("maya_controls_time"))
             numeric(self._beam_rate, 15)
             self._beam_unit.hide()
         else:
@@ -423,8 +417,8 @@ class PanelWindow(QtWidgets.QDialog):
         self._character_line.set_full_text(
             "{0} · {1}".format(character, state["outfit"]) if root and state["outfit"]
             else character if root else text("no_character"))
-        value = state["frame"] if mode == LINKAGE_MODE else state["fps"]
-        self._scene_frame.setText((text("current_frame") if mode == LINKAGE_MODE else "{0:g} fps").format(value)
+        value = state["frame"] if mode == SEQUENCE_MODE else state["fps"]
+        self._scene_frame.setText((text("current_frame") if mode == SEQUENCE_MODE else "{0:g} fps").format(value)
                                   if value is not None else "—")
         self._connect.setText(text("disconnect") if state["actions"]["disconnecting"][0] else text("connect"))
 
@@ -471,7 +465,7 @@ class PanelWindow(QtWidgets.QDialog):
 
     def _render_preview(self, state):
         settings, actions = state["settings"], state["actions"]
-        self._mode.select(state["mode"])
+        self._mode.select(CACHED_MODE if state["mode"] == CACHED_MODE else REALTIME_MODE)
         self._cap.select(settings.playback_cap)
         self._range.select(settings.custom_range)
         self._enable(self._mode.buttons[REALTIME_MODE], actions["realtime"])
@@ -528,6 +522,14 @@ class PanelWindow(QtWidgets.QDialog):
             field.setVisible(bool(value))
         actions = state["actions"]
         self._enable(self._import_camera, actions["import_camera"])
+        self._enable(self._update_camera, actions["update_camera"])
+        if self._update_camera.isEnabled():
+            self._update_camera.setToolTip(text("camera_update_help"))
+        sequence = state["sequence"]
+        notice = (text("camera_waiting") if sequence["camera_pending"] else
+                  text("camera_changed") if sequence["camera_update_available"] else "")
+        self._camera_notice.setText(notice)
+        self._camera_notice.setVisible(bool(notice))
         for widget in (self._toggle_scene, self._remove_scene):
             widget.setVisible(actions["imported_scene"][0])
         self._toggle_scene.setText(text("hide_imported_scene" if camera.get("scene_visible")
@@ -545,15 +547,16 @@ class PanelWindow(QtWidgets.QDialog):
             self._camera_result.setPlainText(result)
         self._camera_result.setVisible(bool(result))
         refresh_style(self._camera_result, "tone", tone)
-        active = state["mode"] == LINKAGE_MODE
-        self._time_control.setText(
-            (text("camera_maya_follows") if state["authority"] == CONTROL_UNREAL
-             else text("camera_ue_follows")) if active else text("camera_linkage_idle"))
-        self._link_status.set_full_text(state["linkage"]["line"])
-        self._link_status.setToolTip(state["linkage"]["line_tooltip"])
-        for widget, name in ((self._enter_linkage, "enter_linkage"), (self._leave_linkage, "leave_linkage"),
-                             (self._end_linkage, "end_linkage")):
-            self._enable(widget, state["actions"][name])
+        self._level.set_full_text(sequence["level"] or "—")
+        self._sublevels.set_full_text("、".join(sequence["sublevels"]) or "—")
+        self._ue_sequence.set_full_text(sequence["sequence_name"] or "—")
+        self._ue_sequence.setToolTip(sequence["sequence_path"] or sequence["sequence_name"])
+        self._stand_in.set_full_text(sequence["target"] or "—")
+        self._sequence_status.setText(sequence["message"])
+        refresh_style(self._sequence_status, "tone", "amber" if sequence["code"] else
+                      "mint" if sequence["enabled"] else "dim")
+        self._enable(self._start_sequence, actions["start_sequence"])
+        self._enable(self._stop_sequence, actions["stop_sequence"])
 
     def _render_diagnostics(self, state):
         diagnosis = state["diagnostic"]

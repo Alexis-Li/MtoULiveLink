@@ -10,9 +10,3 @@ def level_world(revision=1):
             "scale": [1, 1, 1],
         },
     }
-
-
-def linkage_space(space=None):
-    space = level_world() if space is None else space
-    return {"space_mode": space["mode"], "space_revision": space["space_revision"],
-            "anchor": space["anchor"]}
