@@ -496,6 +496,37 @@ class StreamingSetTests(unittest.TestCase):
         session._sample_and_submit(immediate=True)
         self.assertEqual(6, len(worker.frames))
 
+    def test_sequence_exit_republishes_once_when_either_object_recovers_its_last_pose(self):
+        for scene in (self.primary, self.secondary):
+            with self.subTest(root=scene.snapshot().root), \
+                    mock.patch.object(mtou_session.time, "time", return_value=1.0) as now:
+                session, worker, events = self.start()
+                session._timeline.sample_time.return_value = (1.0, 24.0)
+                session.set_sequence_revision(3)
+                previous, = worker.frames
+                self.assertEqual({"mode_revision": 3}, previous.metadata)
+                with mock.patch.object(scene, "sample_world", side_effect=FloatingPointError(
+                        "Non-finite world matrix for bone 0")):
+                    session.set_sequence_revision(None)
+                    self.assertEqual("pose_rejected", events[-1].kind)
+                    self.assertTrue(session.is_ready)
+                    self.assertEqual([previous], worker.frames)
+
+                tick = self.fake_om.timers[-1]
+                now.return_value = 1.001
+                tick()
+                self.assertEqual([previous], worker.frames)
+                session._timeline.sample_time.return_value = (8.0, 24.0)
+                now.return_value = 1.05
+                tick()
+                self.assertEqual(2, len(worker.frames))
+                resumed = worker.frames[-1]
+                self.assertEqual(({}, 8.0, previous.objects),
+                                 (resumed.metadata, resumed.maya_frame, resumed.objects))
+                now.return_value = 1.10
+                tick()
+                self.assertEqual(2, len(worker.frames))
+
     def test_camera_import_suppresses_intermediate_frames_and_resumes_even_after_failure(self):
         session, worker, unused = self.start()
         session.set_sequence_revision(6)

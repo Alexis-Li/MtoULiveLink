@@ -260,6 +260,8 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             cached = mtou_cache.CachedPlayback(character, session, temp_dir=directory)
             self.addCleanup(cached.discard)
+            session._sample_and_submit(immediate=True)
+            original, = drain()
             cached.capture(capture_range=(-2, -1))
             self.assertTrue(cached._capture_step())
             self.assertTrue(cached._capture_step())
@@ -291,9 +293,20 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
 
             cached.leave()
             cleared = next(row for row in drain() if isinstance(row, dict) and row["type"] == "cache_clear")
+            events = []
+            session._on_event = events.append
+            cmds.setAttr(root + ".translateX", float("inf"))
             session._route_reply({"type": "cache_cleared", "clear_id": cleared["clear_id"],
                                   "upload_id": 0, "play_id": 0})
             cached._poll()
+            self.assertIn("pose_rejected", [event.kind for event in events])
+            self.assertEqual([], drain())
+            cmds.setAttr(root + ".translateX", 0.0)
+            session._sample_and_submit(immediate=True)
+            self.assertEqual([original], drain())
+            session._sample_and_submit(immediate=True)
+            self.assertEqual([], drain())
+
             cached.capture(capture_range=(-2, -1))
             self.assertTrue(cached._capture_step())
             cmds.currentUnit(time="film")

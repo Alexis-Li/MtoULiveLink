@@ -1845,7 +1845,10 @@ class StreamingSession(object):
 
     def _sample_frame_set(self, republish, record):
         set_revision = self._set_revision
-        previous, previous_secondary = (None, None) if republish else self._last_frames
+        if republish:
+            # If either sample fails, the old pose must not suppress the next valid set.
+            self._last_frames = (None, None)
+        previous, previous_secondary = self._last_frames
         try:
             frame = self._scene.sample_world(previous=previous, timings=record)
         except FloatingPointError as error:
