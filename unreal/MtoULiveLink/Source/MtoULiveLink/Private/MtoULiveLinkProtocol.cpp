@@ -1533,22 +1533,10 @@ TArray<uint8> FMtoUProtocol::EncodeReady(
     Object->SetStringField(TEXT("target_instance_id"), TargetInstanceId);
     Object->SetNumberField(TEXT("revision"), NegotiatedRevision);
     // Echo the identity so Maya can reject a reply for a different session, set or space.
-    if (SessionId != INDEX_NONE)
-    {
-        Object->SetNumberField(TEXT("session_id"), SessionId);
-    }
-    if (!ObjectId.IsEmpty())
-    {
-        Object->SetStringField(TEXT("object_id"), ObjectId);
-    }
-    if (SetRevision != INDEX_NONE)
-    {
-        Object->SetNumberField(TEXT("set_revision"), SetRevision);
-    }
-    if (SpaceRevision != INDEX_NONE)
-    {
-        Object->SetNumberField(TEXT("space_revision"), SpaceRevision);
-    }
+    Object->SetNumberField(TEXT("session_id"), SessionId);
+    Object->SetStringField(TEXT("object_id"), ObjectId);
+    Object->SetNumberField(TEXT("set_revision"), SetRevision);
+    Object->SetNumberField(TEXT("space_revision"), SpaceRevision);
     Object->SetArrayField(TEXT("missing_in_unreal"), EncodeNames(MissingInUnreal));
     Object->SetArrayField(TEXT("missing_in_maya"), EncodeNames(MissingInMaya));
     TArray<TSharedPtr<FJsonValue>> RemapValues;

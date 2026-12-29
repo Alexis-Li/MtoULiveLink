@@ -284,11 +284,11 @@ public:
         int32 TargetMorphCount,
         int32 AcceptedMorphCount,
         int32 NegotiatedRevision,
-        int32 SessionId = INDEX_NONE,
-        const FString& ObjectId = FString(),
-        int32 SetRevision = INDEX_NONE,
-        int32 SpaceRevision = INDEX_NONE,
-        const FString& TargetInstanceId = FString());
+        int32 SessionId,
+        const FString& ObjectId,
+        int32 SetRevision,
+        int32 SpaceRevision,
+        const FString& TargetInstanceId);
     // Answer to the greeting: the session identity, the declared capabilities,
     // the explicitly selected target (empty until the user pairs) and the
     // common space each sample must match.

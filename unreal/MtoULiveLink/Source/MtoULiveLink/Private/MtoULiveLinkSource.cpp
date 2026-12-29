@@ -2548,22 +2548,6 @@ void FMtoULiveLinkSource::DrainHellosOnGameThread()
         }
         bool bAllowed = true;
         const bool bAutomatic = !Hello.Message.RestartToken.IsEmpty();
-        if (GreetedSession == Hello.SessionId)
-        {
-            if (Hello.Message.MayaSubjectId == MayaSubjectId)
-            {
-                // A duplicate greeting cannot change any negotiated capability.
-                EnqueueControlReplyOnGameThread(Hello.SessionId, FMtoUProtocol::EncodeHelloAck(
-                    static_cast<int32>(Hello.SessionId), NegotiatedHello.bSequenceFollow, NegotiatedHello.bCache,
-                    NegotiatedHello.bModel, MtoUPairedTargets(), SessionSpace, SourceInstanceId,
-                    NegotiatedHello.bRealtimeMetrics));
-            }
-            else
-            {
-                RequestSessionEndOnGameThread(Hello.SessionId, EMtoUSessionEndReason::SubjectChanged);
-            }
-            continue;
-        }
         if (bAutomatic)
         {
             const bool bSameSubjects = ValidateSubjectsOnGameThread();
