@@ -47,7 +47,9 @@
       "<MovingJoint1>"
     ],
     "keyed_morphs": [
-      "<HeadMorphAlias>"
+      "<HeadMorphAlias>",
+      "<BodyMorphAlias>",
+      "<GarmentMorphAlias>"
     ],
     "key_range": [
       0,
@@ -131,5 +133,21 @@
         "absent": "<VisibleGarment>"
       }
     ]
+  },
+  "component_morphs": {
+    "garment_mesh": "<InitiallyHiddenGarment>",
+    "probes": {
+      "driver": [
+        "<BodyMorphAlias>",
+        "<GarmentMorphAlias>"
+      ],
+      "generated": [
+        "<GarmentMorphAlias>"
+      ],
+      "Head": [
+        "<HeadMorphAlias>"
+      ],
+      "Hair": []
+    }
   }
 }

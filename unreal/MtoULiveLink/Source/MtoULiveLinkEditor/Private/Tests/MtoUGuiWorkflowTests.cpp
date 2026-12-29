@@ -230,6 +230,11 @@ private:
         }
         EvidenceDir = Fixture->GetStringField(TEXT("evidence"));
         bPoseEvidence = MtoUPoseEvidence::IsEnabled(*Fixture);
+        const TSharedPtr<FJsonObject>* Probes = nullptr;
+        if (Fixture->TryGetObjectField(TEXT("component_morphs"), Probes))
+        {
+            ComponentMorphs = *Probes;
+        }
         IFileManager::Get().MakeDirectory(*EvidenceDir, true);
         Fixture->TryGetArrayField(TEXT("details_widths"), DetailsWidths);
         FString Space;
@@ -279,6 +284,7 @@ private:
         {
             const auto Maya = Fixture->GetObjectField(TEXT("maya"));
             Maya->SetBoolField(TEXT("pose_evidence"), bPoseEvidence);
+            Maya->SetBoolField(TEXT("component_morphs"), ComponentMorphs.IsValid());
             return Driver.Start(*Test, Maya, EvidenceDir)
                 || Abort(TEXT("Maya did not start"));
         });
@@ -314,7 +320,7 @@ private:
         const int32 First = static_cast<int32>(Range[0]->AsNumber());
         const int32 Last = static_cast<int32>(Range[1]->AsNumber());
         const int32 Seek = static_cast<int32>(Fixture->GetNumberField(TEXT("cache_seek")));
-        AddCacheCapture(First, Last);
+        AddCacheCapture(First, Last, Reconnect.IsValid());
         AddShots(TEXT("cache-ready"));
         if (bCheckCharacterSpace)
         {
@@ -440,7 +446,7 @@ private:
             Test->TestTrue(TEXT("the comparison keeps the Model session"), Connected());
             return Settled(0.5);
         });
-        if (bCheckCharacterSpace)
+        if (bCheckCharacterSpace || ComponentMorphs)
         {
             AddPoseCheck(TEXT("Model showing original garment"), Fixture->GetNumberField(TEXT("model_frame")) + 1.0);
             if (bPoseEvidence)
@@ -461,7 +467,7 @@ private:
             return Test->TestTrue(TEXT("the comparison keeps the Model session"), Connected());
         });
 
-        if (bCheckCharacterSpace)
+        if (bCheckCharacterSpace || ComponentMorphs)
         {
             AddPoseCheck(TEXT("Model showing restored generated garment"), Fixture->GetNumberField(TEXT("model_frame")));
         }
@@ -519,13 +525,32 @@ private:
         return true;
     }
 
-    void AddCacheCapture(int32 First, int32 Last)
+    void AddCacheCapture(int32 First, int32 Last, bool bCheckLimit = false)
     {
         Add(TEXT("Maya selects 缓存播放"), 30.0, [this]()
         {
             return SendOnce(TEXT("mode"), Field(TEXT("target"), MakeShared<FJsonValueString>(TEXT("cached"))))
                 && PanelField(TEXT("mode")) == TEXT("cached");
         });
+        if (bCheckLimit)
+        {
+            AddStage(TEXT("cache-limit"));
+            Add(TEXT("reject an over-limit range before sampling"), 30.0, [this]()
+            {
+                return SendOnce(TEXT("capture_over_limit"));
+            });
+            Add(TEXT("dismiss the frame limit error and restore the idle cache UI"), 30.0, [this]()
+            {
+                if (!SendOnce(TEXT("check_capture_recovery")))
+                {
+                    return false;
+                }
+                const auto Cache = Actor->GetCachePlaybackView();
+                return (Connected() && Cache.State == EMtoUCacheState::Entered && Cache.FrameCount == 0)
+                    || Abort(TEXT("Rejected capture changed the connection or cache"));
+            });
+            AddStage(TEXT("cache-retry"));
+        }
         Add(TEXT("捕获并上传 a custom range"), 30.0, [this, First, Last]()
         {
             return SendOnce(TEXT("capture"), Field(TEXT("range"), MakeShared<FJsonValueArray>(
@@ -1137,6 +1162,10 @@ private:
             {TEXT("model"), TEXT("BLENDSHAPE_MISMATCH")},
             // Refresh Preview ends the session Maya was connected through.
             {TEXT("refresh"), TEXT("STREAM_INTERRUPTED")}};
+        if (Reconnect)
+        {
+            Allowed.Add({TEXT("cache-limit"), TEXT("CACHED_PLAYBACK_FRAME_LIMIT")});
+        }
         Allowed.Add({Reconnect ? TEXT("manual-connect") : TEXT("animation-again"),
             TEXT("BLENDSHAPE_MISMATCH")});
         if (bCheckCharacterSpace)
@@ -1353,10 +1382,10 @@ private:
         Record->SetNumberField(TEXT("max_morph"), MaxMorph);
         Record->SetNumberField(TEXT("morphs"), Morphs);
         Record->SetObjectField(TEXT("maya_snapshot"), Snapshot);
-        if (bCheckCharacterSpace && Primary)
+        if ((bCheckCharacterSpace || ComponentMorphs) && Primary)
         {
             Record->SetStringField(TEXT("character_space"), UEnum::GetValueAsString(Actor->GetDisplayedCharacterSpace()));
-            Record->SetArrayField(TEXT("component_oracle"), CompareDisplayComponents(*Snapshot, *Primary, Name, WorldTolerance));
+            Record->SetArrayField(TEXT("component_oracle"), CompareDisplayComponents(*Snapshot, *Primary, Name, WorldTolerance, bMorphs));
         }
         if (DistinctPose == 1)
         {
@@ -1380,23 +1409,147 @@ private:
         return true;
     }
 
-    TArray<TSharedPtr<FJsonValue>> CompareDisplayComponents(const FJsonObject& Snapshot,
-        const USkeletalMeshComponent& Primary, const FString& Stage, double WorldTolerance)
+    static TSet<FName> Names(const FJsonObject& Object, const TCHAR* Key)
     {
-        TArray<const USkeletalMeshComponent*> Displays{&Primary};
-        for (const auto& Part : Actor->GetCharacterPartComponents())
+        TSet<FName> Result;
+        for (const auto& Name : Object.GetArrayField(Key))
         {
-            Displays.Add(Part.Get());
+            Result.Add(FName(*Name->AsString()));
         }
-        const EMtoUDisplayTarget Target = Actor->GetDisplayTarget();
-        if (Target == EMtoUDisplayTarget::GeneratedPreview || Target == EMtoUDisplayTarget::OriginalGarment)
+        return Result;
+    }
+
+    void CheckAgreement(const FJsonObject& Agreement, const TSet<FName>& Library,
+        const FString& Stage, bool bModel, bool bMorphs)
+    {
+        const auto Ready = Agreement.GetObjectField(TEXT("ready"));
+        const auto Manifest = Names(Agreement, TEXT("manifest"));
+        const auto Accepted = bMorphs ? Manifest.Intersect(Library) : TSet<FName>();
+        Test->TestEqual(*(Stage + TEXT(": Ready session")), int32(Agreement.GetNumberField(TEXT("session"))), MayaSessionId());
+        Test->TestEqual(*(Stage + TEXT(": Ready workflow")), Ready->GetStringField(TEXT("workflow")),
+            FString(bModel ? TEXT("model") : TEXT("animation")));
+        Test->TestEqual(*(Stage + TEXT(": BS setting")), Agreement.GetBoolField(TEXT("blendshapes_enabled")), bMorphs);
+        Test->TestEqual(*(Stage + TEXT(": component library union")), int32(Ready->GetNumberField(TEXT("target_morph_count"))), Library.Num());
+        Test->TestEqual(*(Stage + TEXT(": effective intersection")), int32(Ready->GetNumberField(TEXT("accepted_morph_count"))), Accepted.Num());
+        auto CheckNames = [this, &Stage](const FJsonObject& Object, const TCHAR* Key, const TSet<FName>& Expected)
         {
-            Displays.Add(Actor->GetModelFollowerComponent());
+            Test->TestTrue(*(Stage + TEXT(": ") + Key), Object.GetArrayField(Key).Num() == Expected.Num()
+                && Expected.Difference(Names(Object, Key)).IsEmpty());
+        };
+        CheckNames(*Ready, TEXT("missing_in_unreal"), Manifest.Difference(Library));
+        CheckNames(*Ready, TEXT("missing_in_maya"), Library.Difference(Manifest));
+        CheckNames(Agreement, TEXT("accepted"), Accepted);
+    }
+
+    void CheckComponentMorphs(const USkeletalMeshComponent& Display, const FString& Role,
+        const FString& Stage, const FJsonObject& Agreement, bool bMorphs, TSet<FName>& Library, FJsonObject& Row)
+    {
+        const FString Label = Stage + TEXT(" / ") + Role;
+        const USkeletalMesh* Mesh = Display.GetSkeletalMeshAsset();
+        const auto Inputs = Agreement.GetObjectField(TEXT("weights"));
+        const auto Probes = ComponentMorphs->GetObjectField(TEXT("probes"));
+        const auto Required = Names(*Probes, *Role);
+        const auto Garment = Names(*Probes, TEXT("generated"));
+        const bool bGarment = Agreement.GetArrayField(TEXT("mesh_paths")).ContainsByPredicate(
+            [this](const auto& Path) { return Path->AsString() == ComponentMorphs->GetStringField(TEXT("garment_mesh")); });
+        const auto Weights = MakeShared<FJsonObject>();
+        const auto Effective = MakeShared<FJsonObject>();
+        const double Tolerance = Fixture->GetNumberField(TEXT("morph_tolerance"));
+        for (const UMorphTarget* Morph : Mesh->GetMorphTargets())
+        {
+            const FName Name = Morph->GetFName();
+            Library.Add(Name);
+            const int32* Index = Display.ActiveMorphTargets.Find(Morph);
+            const double Actual = Index && Display.MorphTargetWeights.IsValidIndex(*Index)
+                ? Display.MorphTargetWeights[*Index] : 0.0;
+            double Expected = 0.0;
+            if (bMorphs && Inputs->TryGetNumberField(Name.ToString(), Expected))
+            {
+                Effective->SetNumberField(Name.ToString(), Expected);
+            }
+            Weights->SetNumberField(Name.ToString(), Actual);
+            if (!FMath::IsFinite(Actual) || FMath::Abs(Actual - Expected) >= Tolerance)
+            {
+                Test->AddError(FString::Printf(TEXT("%s: %s expected %.5f, shown %.5f"),
+                    *Label, *Name.ToString(), Expected, Actual));
+            }
+        }
+        Row.SetObjectField(TEXT("effective"), Effective);
+        Row.SetObjectField(TEXT("weights"), Weights);
+        if (Required.IsEmpty())
+        {
+            Test->TestTrue(*(Label + TEXT(": no Morph library")), Weights->Values.IsEmpty());
+        }
+        for (const FName Name : Required)
+        {
+            const bool bExpected = !Garment.Contains(Name) || bGarment;
+            double Input = 0.0, Actual = 0.0;
+            const bool bPresent = Inputs->TryGetNumberField(Name.ToString(), Input);
+            Test->TestTrue(*(Label + TEXT(": probe ") + Name.ToString()),
+                Weights->TryGetNumberField(Name.ToString(), Actual) && bPresent == bExpected
+                && (!bExpected || FMath::Abs(Input) > 0.05)
+                && (bMorphs && bExpected ? FMath::Abs(Actual) > 0.05 : FMath::Abs(Actual) < Tolerance));
+        }
+        const bool bGenerated = Role == TEXT("generated");
+        if (bGenerated)
+        {
+            Test->TestTrue(*(Label + TEXT(": selected garment captured")), bGarment);
+        }
+        if (bGenerated || Role == TEXT("driver"))
+        {
+            const bool bShowGenerated = Actor->GetDisplayTarget() == EMtoUDisplayTarget::GeneratedPreview;
+            TArray<TSharedPtr<FJsonValue>> Visibility;
+            for (int32 Slot = 0; Slot < Mesh->GetMaterials().Num(); ++Slot)
+            {
+                const bool bGarmentSlot = Binding->DriverGarmentSlotOverride.Contains(
+                    Mesh->GetMaterials()[Slot].ImportedMaterialSlotName);
+                const bool bShown = Display.IsMaterialSectionShown(Slot, 0);
+                Test->TestEqual(*(Label + TEXT(": garment section visibility")), bShown,
+                    bGenerated ? bShowGenerated : !(bShowGenerated && bGarmentSlot));
+                Visibility.Add(MakeShared<FJsonValueBoolean>(bShown));
+            }
+            Row.SetArrayField(TEXT("slot_visibility"), Visibility);
+        }
+    }
+
+    TArray<TSharedPtr<FJsonValue>> CompareDisplayComponents(const FJsonObject& Snapshot,
+        const USkeletalMeshComponent& Primary, const FString& Stage, double WorldTolerance, bool bMorphs)
+    {
+        const EMtoUDisplayTarget Target = Actor->GetDisplayTarget();
+        const bool bModel = Target == EMtoUDisplayTarget::GeneratedPreview || Target == EMtoUDisplayTarget::OriginalGarment;
+        TMap<FString, const USkeletalMeshComponent*> Displays;
+        Displays.Add(TEXT("driver"), bModel ? Actor->GetModelFollowerComponent() : &Primary);
+        if (bModel)
+        {
+            Displays.Add(TEXT("generated"), &Primary);
+        }
+        for (const FMtoUCharacterPart& Part : Binding->AdditionalParts)
+        {
+            if (Part.bEnabled)
+            {
+                const auto* Found = Actor->GetCharacterPartComponents().FindByPredicate(
+                    [&Part](const UMtoUCharacterPartComponent* Component)
+                    {
+                        return Component && Component->MatchesPart(Part.PartId, Part.SkeletalMesh)
+                            && Component->GetSkeletalMeshAsset() == Part.SkeletalMesh;
+                    });
+                Displays.Add(Part.PartName, Found ? Found->Get() : nullptr);
+            }
+        }
+        Test->TestEqual(*(Stage + TEXT(": all enabled parts displayed")), Actor->GetCharacterPartComponents().Num(),
+            Displays.Num() - (bModel ? 2 : 1));
+        TSharedPtr<FJsonObject> Agreement;
+        TSet<FName> Library;
+        if (ComponentMorphs)
+        {
+            Agreement = Snapshot.GetObjectField(TEXT("objects"))->GetObjectField(TEXT("character"))
+                ->GetObjectField(TEXT("morph_agreement"));
         }
         TArray<TSharedPtr<FJsonValue>> Rows;
         const auto Joints = Snapshot.GetObjectField(TEXT("joints"));
-        for (const USkeletalMeshComponent* Display : Displays)
+        for (const auto& Entry : Displays)
         {
+            const USkeletalMeshComponent* Display = Entry.Value;
             if (!Test->TestTrue(*(Stage + TEXT(": the expected display has its skeletal mesh")),
                 Display && Display->GetSkeletalMeshAsset()))
             {
@@ -1404,6 +1557,14 @@ private:
             }
             auto Row = MakeShared<FJsonObject>();
             Row->SetStringField(TEXT("component"), Display->GetName());
+            Row->SetStringField(TEXT("role"), Entry.Key);
+            const bool bVisible = Display->IsRegistered() && Display->IsVisible();
+            Row->SetBoolField(TEXT("visible"), bVisible);
+            Test->TestTrue(*(Stage + TEXT(": visible component ") + Entry.Key), bVisible);
+            if (Agreement)
+            {
+                CheckComponentMorphs(*Display, Entry.Key, Stage, *Agreement, bMorphs, Library, *Row);
+            }
             Row->SetStringField(TEXT("asset"), Display->GetSkeletalMeshAsset()->GetPathName());
             auto Bones = MakeShared<FJsonObject>();
             double MaxWorld = 0, MaxDegrees = 0;
@@ -1431,6 +1592,10 @@ private:
             Row->SetNumberField(TEXT("max_rotation_deg"), MaxDegrees);
             Row->SetObjectField(TEXT("bones"), Bones);
             Rows.Add(MakeShared<FJsonValueObject>(Row));
+        }
+        if (Agreement)
+        {
+            CheckAgreement(*Agreement, Library, Stage, bModel, bMorphs);
         }
         return Rows;
     }
@@ -1575,6 +1740,7 @@ private:
     bool bAborted = false;
     bool bKeepMaya = false;
     bool bCheckCharacterSpace = false;
+    TSharedPtr<FJsonObject> ComponentMorphs;
     bool bPoseEvidence = false;
     int32 SpaceSession = 0;
     int32 PausedCacheFrame = 0;
