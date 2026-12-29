@@ -116,7 +116,8 @@ class InstallTests(unittest.TestCase):
 
         for target in ("english/new", "中文/new"):
             with self.subTest(target=target):
-                upgrade = self.plan(self.component(target))
+                root = self.component(target)
+                upgrade = self.plan(root)
                 with mock.patch.object(install.os, "replace", side_effect=reject_registration):
                     with self.assertRaisesRegex(PermissionError, "registration blocked"):
                         install.apply_install(upgrade)
@@ -124,6 +125,11 @@ class InstallTests(unittest.TestCase):
                          for path in self.app.rglob("*") if path.is_file()}
                 self.assertEqual(before, after)
                 self.assertEqual([], list(self.app.rglob(".mtou-previous-*")))
+
+        install.apply_install(self.plan(root))
+        self.assertFalse(legacy.exists())
+        self.assertFalse(other_mod.exists())
+        self.assertTrue((self.modules / install.MOD_FILE).is_file())
 
     def test_folder_extracted_into_modules_uses_its_relative_name(self):
         self.modules.mkdir()
@@ -186,10 +192,85 @@ class InstallTests(unittest.TestCase):
         plan = self.plan(self.component("中文/MtoULiveLink"))
         self.assertEqual([str(self.modules / "MtoULiveLink")], plan.conflicts)
 
-    def test_declared_module_skips_conditions(self):
-        self.assertEqual(["MtoULiveLink", "Other"], install.declared_module(
-            "+ MAYAVERSION:2024 MtoULiveLink 1.0 tools/a\nscripts: s\n"
-            "+ Other any tools/b\n- Disabled 1.0 tools/c\n"))
+    def test_shared_or_uncertain_registrations_stop_before_any_changes(self):
+        root = self.component("中文/new")
+        self.modules.mkdir()
+        legacy = self.user_scripts / install.ENTRY_FILE
+        legacy.write_bytes(b"legacy")
+        own = b"+ MtoULiveLink 1.0 old\n"
+        other = b"+ PLATFORM:win64 OtherTool 1.0 keep\n"
+        for name in (install.MOD_FILE, "Shared.mod"):
+            path = self.modules / name
+            for data in (own + other, other + own, own + b"- Disabled 1.0 keep\n",
+                         own + b"unknown setting\n", own + b"# \xff\n",
+                         b"+ MtoULiveLink\n"):
+                with self.subTest(name=name, data=data):
+                    path.write_bytes(data)
+                    with self.assertRaises(install.InstallError) as raised:
+                        self.plan(root)
+                    message = str(raised.exception)
+                    self.assertIn(str(path), message)
+                    self.assertIn("install.mel", message)
+                    if other in data:
+                        self.assertIn("OtherTool", message)
+                    self.assertEqual(data, path.read_bytes())
+                    self.assertEqual(b"legacy", legacy.read_bytes())
+                    self.assertEqual([path], list(self.modules.iterdir()))
+            path.unlink()
+
+        target = self.modules / install.MOD_FILE
+        for data in (b"", b"# unknown\n", other, b"not a registration"):
+            with self.subTest(data=data):
+                target.write_bytes(data)
+                with self.assertRaises(install.InstallError):
+                    self.plan(root)
+                self.assertEqual(data, target.read_bytes())
+
+    def test_only_mtou_registrations_upgrade_and_leave_other_tools_alone(self):
+        root = self.component("plain/new")
+        self.modules.mkdir()
+        target = self.modules / install.MOD_FILE
+        target.write_text("# older versions\n+ MAYAVERSION:2024 MtoULiveLink 1.0 old\n"
+                          "+ PLATFORM:win64 MtoULiveLink 1.1 old path\n", encoding="utf-8-sig")
+        other = self.modules / "Tools.mod"
+        data = b"# MtoULiveLink\n+ Other 1.0 keep\nscripts: s\n+ Another 1.0 MtoULiveLink\n"
+        other.write_bytes(data)
+        for _ in range(2):
+            plan = self.plan(root)
+            self.assertFalse(plan.conflicts)
+            install.apply_install(plan)
+            self.assertEqual(plan.mod_text, target.read_text(encoding="ascii"))
+            self.assertEqual(data, other.read_bytes())
+
+    def test_changes_after_planning_preserve_current_files_until_a_fresh_install(self):
+        root = self.component("更新/new")
+        self.modules.mkdir()
+        legacy = self.user_scripts / install.ENTRY_FILE
+        for name in (install.MOD_FILE, "Old.mod"):
+            path = self.modules / name
+            old = b"+ MtoULiveLink 1.0 old\n"
+            for before, after in ((None, old), (old, None), (old, old.replace(b"old", b"new")),
+                                  (old, old + b"+ Other 1.0 keep\n")):
+                with self.subTest(name=name, before=before, after=after):
+                    legacy.write_bytes(b"legacy")
+                    if before:
+                        path.write_bytes(before)
+                    plan = self.plan(root)
+                    if after:
+                        path.write_bytes(after)
+                    else:
+                        path.unlink()
+                    with self.assertRaises(install.InstallError) as raised:
+                        install.apply_install(plan)
+                    self.assertIn(str(path), str(raised.exception))
+                    self.assertEqual(b"legacy", legacy.read_bytes())
+                    self.assertEqual([path] if after else [], list(self.modules.iterdir()))
+                    if after:
+                        self.assertEqual(after, path.read_bytes())
+                        path.unlink()
+        install.apply_install(self.plan(root))
+        self.assertTrue((self.modules / install.MOD_FILE).is_file())
+        self.assertFalse(legacy.exists())
 
     def test_shelf_commands_that_open_the_tool(self):
         self.assertTrue(install.opens_tool(install.SHELF_COMMAND))
@@ -363,7 +444,7 @@ class InstallTests(unittest.TestCase):
         self.assertEqual([], plan.conflicts)
         self.assertTrue(plan.remove_copy)
 
-    def test_batch_install_refuses_to_delete_without_explicit_consent(self):
+    def test_installer_requires_consent_and_never_deletes_shared_files(self):
         legacy = self.user_scripts / "MtoULiveLink.py"
         legacy.write_text("old", encoding="utf-8")
         root = self.component("batch/MtoULiveLink")
@@ -388,9 +469,33 @@ class InstallTests(unittest.TestCase):
             self.assertEqual("old", legacy.read_text())
             self.assertFalse(self.modules.exists())
 
+            self.modules.mkdir()
+            old = self.modules / "Old.mod"
+            shared = b"+ MtoULiveLink 1.0 old\n+ OtherTool 1.0 keep\n"
+            old.write_bytes(shared)
+            blocked = install.install_from_maya(str(root), delete_conflicts=True)
+            self.assertFalse(blocked["installed"])
+            self.assertIn("OtherTool", blocked["error"])
+            self.assertEqual(shared, old.read_bytes())
+            self.assertEqual([], dialogs)
+
+            own = b"+ MtoULiveLink 1.0 old\n"
+            old.write_bytes(own)
+            cmds.about = lambda batch: False
+            cmds.confirmDialog = lambda **kwargs: dialogs.append(kwargs) or "取消"
+            cancelled = install.install_from_maya(str(root))
+            self.assertTrue(cancelled["cancelled"])
+            self.assertIn(str(old), dialogs[0]["message"])
+            self.assertEqual(own, old.read_bytes())
+            self.assertEqual("old", legacy.read_text())
+            self.assertEqual([old], list(self.modules.iterdir()))
+
+            cmds.about = lambda batch: True
+            dialogs.clear()
             accepted = install.install_from_maya(str(root), delete_conflicts=True)
         self.assertTrue(accepted["installed"])
-        self.assertEqual([str(legacy)], accepted["removed"])
+        self.assertEqual([str(legacy), str(old)], accepted["removed"])
+        self.assertFalse(old.exists())
         self.assertFalse(legacy.exists())
         self.assertEqual([], dialogs)
 
@@ -455,7 +560,8 @@ class InstallCheckEvaluationTests(unittest.TestCase):
                 "install": {"installed": False}, "copy_sequence_kept": True, "mod_text": mod,
                 "dialogs": [{"message": "scripts/mtou_livelink/sequence.py"}]},
             "missing_module": {"opened": False, "error_type": "ImportError",
-                               "error": "MtoU_LiveLink 安装不完整：找不到 mtou_livelink.sequence。"},
+                               "error": "MtoU_LiveLink 安装不完整：找不到 "
+                                        "mtou_livelink.sequence。"},
             "missing_package": {"opened": False, "error_type": "ImportError",
                                 "error": "MtoU_LiveLink 安装不完整：找不到 mtou_livelink。"},
             "rollback": {"loaded": old, "windows": panel},
