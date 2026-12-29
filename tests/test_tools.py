@@ -463,7 +463,7 @@ class UnrealPackageTests(unittest.TestCase):
         prefix = "MtoULiveLink/Binaries/Win64/"
         expected.update({prefix + name: data for name, data in self.files.items()})
         expected[prefix + "UnrealEditor.modules"] = json.dumps(self.manifest).encode()
-        with zipfile.ZipFile(self.output / result["archive"]) as archive:
+        with zipfile.ZipFile(self.output / pathlib.Path(result["archive"]).name) as archive:
             self.assertCountEqual(expected, archive.namelist())
             for name, data in expected.items():
                 self.assertEqual(data, archive.read(name), name)
@@ -497,6 +497,31 @@ class UnrealPackageTests(unittest.TestCase):
             with self.assertRaises((ValueError, OSError)):
                 self.run_package()
         self.assertFalse(list(self.output.glob("*.zip")))
+
+    def test_unreal_command_preserves_previous_zip_on_write_failure(self):
+        preview = package.package_unreal("5.7", self.output)
+        archive = self.output / pathlib.Path(preview["archive"]).name
+        with zipfile.ZipFile(archive, "w") as previous:
+            previous.writestr("old.txt", b"previous")
+        original = archive.read_bytes()
+        before = set(self.output.iterdir())
+        write = zipfile.ZipFile.writestr
+
+        def fail_second_entry(output, name, data):
+            if len(output.filelist) == 1:
+                raise OSError("disk full")
+            write(output, name, data)
+
+        out = io.StringIO()
+        with mock.patch("build_unreal_plugin.compile_editor", self.compile_fixture), \
+                mock.patch.object(zipfile.ZipFile, "writestr", fail_second_entry), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(2, package.main(["unreal", "--apply", "--json",
+                                              "--ue-root", str(self.root),
+                                              "--output-dir", str(self.output)]))
+        self.assertEqual({"ok": False, "error": "disk full"}, json.loads(out.getvalue()))
+        self.assertEqual(original, archive.read_bytes())
+        self.assertEqual(before, set(self.output.iterdir()))
 
     def test_default_command_leaves_existing_pair_intact_on_failure(self):
         stage = self.output / "native"

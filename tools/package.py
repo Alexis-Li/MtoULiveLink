@@ -125,7 +125,14 @@ def package_unreal(engine: str, output_dir: Path, apply: bool = False,
     version = require_semver(str(descriptor.get("VersionName") or ""))
     archive = output_dir / f"{PRODUCT}-{version}-UE{engine}.zip"
     if apply:
-        _write_archive(archive, entries)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=output_dir, delete=False) as temp:
+            staged = Path(temp.name)
+        try:
+            _write_archive(staged, entries)
+            staged.replace(archive)
+        finally:
+            staged.unlink(missing_ok=True)
     result = _result(archive, entries, apply)
     if not apply:
         result["file_count"] += 1 + len(build_unreal_plugin.MODULES)
