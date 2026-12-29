@@ -7,8 +7,8 @@
 
 ## 1.2 当前范围
 
-- **实时预览**：Animation 与 Model 两种工作流，单角色或主角色加一个独立
-  骨骼对象（道具或副角色），Additional Parts 属于同一角色的组成。
+- **实时预览**　Animation 可在主角色之外再预览一个骨骼道具或副角色。
+  Model 仅支持单角色。Additional Parts 属于同一角色的组成。
 - **姿势传输与显示**　实时预览、缓存和 Sequence 联动使用同一套骨骼与表情记录。
   UE 直接更新 Binding Actor 上的完整姿势，连接独立于引擎 Live Link
   （[ADR 0016](adr/0016-apply-complete-world-matrix-pose-groups.md)）。

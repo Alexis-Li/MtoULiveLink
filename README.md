@@ -20,7 +20,7 @@ In that release, Unreal drives Maya's timeline.
 ## Compatibility
 
 - Windows 64-bit
-- Autodesk Maya 2024
+- Autodesk Maya 2024 with a scene rate of 1–60 fps for live connections
 - Stock Unreal Editor 5.7.4
 - Editor use only; Play In Editor (PIE) is not supported.
 
@@ -47,15 +47,15 @@ display the same version number as a release, so avoid mixing components.
 3. Confirm the prompt. An **MtoU** button appears on the shelf (an existing one
    is kept); click it to open the tool.
 
-The installation registers the folder as a Maya module (`MtoULiveLink.mod` in
-the `modules` folder of the user Maya directory, usually `Documents/maya`), so
-do not move or delete the folder afterwards. Maya cannot load a module from a
-path with non-English characters such as Chinese; for such a path the
-installation copies the tool to `modules/MtoULiveLink`, and the original folder
-can then be deleted. When it finds an earlier version that
-`install.mel` did not install, such as `MtoULiveLink.py` in a Maya scripts
-directory, the installation lists it and deletes it after you confirm;
-cancelling changes nothing. If the current Maya session has already opened a
+The installer creates `modules/MtoULiveLink.mod` in your Maya user directory
+(usually `Documents/maya`). **Keep the extracted folder in place.** If Maya
+cannot load the tool directly from that path, the installer copies it to
+`modules/MtoULiveLink`. Delete the original folder only if the installation
+message explicitly says you can (`解压目录可以删除`).
+
+The installer lists conflicting files and folders, such as `MtoULiveLink.py`
+in a Maya scripts directory, and deletes them only after you confirm.
+Cancelling leaves them untouched. If the current Maya session has already opened a
 different version, restart Maya when prompted. If the installer reports a copy
 in use, close all Maya sessions using it, then reopen Maya and drag in the
 new `install.mel` before opening MtoU.
@@ -101,9 +101,10 @@ earlier protocol v12 development build. End the current session first.
   the previous release has no `install.mel`, first delete the files listed
   under removal, then install it as its instructions describe. Restore the
   previous Unreal plugin build and reconnect.
-- **Remove the Maya component.** Close Maya, delete `MtoULiveLink.mod` and any
-  `MtoULiveLink` folder from the `modules` folder of the user Maya directory,
-  then open Maya and delete the MtoU shelf button.
+- **Remove the Maya component.** Close Maya and delete `modules/MtoULiveLink.mod`
+  from your Maya user directory. If `modules/MtoULiveLink` contains the
+  `.mtou_module_copy` marker, you can also delete that installed copy.
+  Reopen Maya and delete the MtoU shelf button.
 
 ## Prepare your character
 

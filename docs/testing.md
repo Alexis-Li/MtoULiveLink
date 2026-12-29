@@ -60,7 +60,7 @@ to load. That failure remains in the test report.
 ## Opt-in tests
 
 `MtoUOptIn.*` tests are excluded from the default run because they need a real
-Maya process, a rendering editor, a production fixture, saved production assets
+Maya process, a rendering editor, a separate fixture, saved production assets
 or a long measurement. Use `Automation RunTests <name>` with the fixture
 arguments and rendering mode specified below. Omit `-NullRHI` for tests
 that inspect rendered views.
@@ -69,6 +69,9 @@ that inspect rendered views.
 | --- | --- |
 | `MtoUOptIn.Actor.CharacterPartsAsset`, `.LoadedCharacterParts`, `.LoadedCharacterPartTransactions` | Split-character composition of a production Binding, and part transactions in a saved, loaded map |
 | `MtoUOptIn.Editor.Actor.LegacyBlueprintPlacement` | [Absolute placement on an upgraded Binding Blueprint](#legacyblueprintplacement) |
+| `MtoUOptIn.Editor.Panel.VisualRender` | Render panel images with `-MtoUPanelVisualOut=<scratch>` and rendering enabled |
+| `MtoUOptIn.Editor.Panel.LayoutPersistSave`, `.LayoutPersistVerify` | [Restore the docked panel after restarting the editor](#panel-layout) |
+| `MtoUOptIn.Runtime.PoseMath.MayaReference` | Compare pose conversion with the [Maya reference cases](../protocol/pose_matrix_reference/README.md) |
 | `MtoUOptIn.Source.MayaCacheReconnect`, `.MayaInteractivePlayback`, `.MayaCharacterPartsHost`, `.MayaSequenceHost` | Cross-host acceptance of cache, playback, character parts and Sequence follow |
 | `MtoUOptIn.Editor.Preview.MayaRefreshPeer`, `.CharacterAcceptance` | Real Maya Preview refresh and complete-character acceptance |
 | `MtoUOptIn.Editor.Sequence.ProductionSequence` | [Maya-driven production sequence](#productionsequence) or [Real-time Preview performance](#real-time-preview-performance) through a real Maya GUI |
@@ -77,6 +80,18 @@ that inspect rendered views.
 | `MtoUOptIn.Editor.Sequence.WorldAlignment` | [Native Sequencer and live Maya world alignment](#worldalignment) with original character tracks |
 | `MtoUOptIn.Editor.Workflow.GuiRegression` | Real-time, cached playback, Model/Refresh/garment comparison and Animation after Model through the same Maya GUI driver; start the editor on `/Engine/Maps/Entry` |
 | `MtoUOptIn.Editor.Preview.RefreshBenchmark` | Preview refresh performance changes; `-MtoUBenchmarkCase=<case>` measures one case in a fresh process |
+
+### Panel layout
+
+Run `LayoutPersistSave` and then `LayoutPersistVerify` in separate editor
+processes. Both launches must use the same fresh directory outside the
+platform user settings folder. Pass `-UserDir=<scratch>`,
+`-MtoUPanelLayoutUserDir=<scratch>`, `-EditorLayoutIni=<scratch>/EditorLayout.ini`
+and `"-InjectionSandbox=<user layout directory>;<scratch>/layout"`. The source
+is the editor's user settings directory containing `EditorLayout.json`.
+Before the first launch, write `{}` to `<scratch>/layout/EditorLayout.json`
+so the editor reads the isolated file at startup. Keep both saved layout
+files intact for the second launch.
 
 ### LegacyBlueprintPlacement
 

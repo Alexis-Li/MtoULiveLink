@@ -30,8 +30,6 @@ session and follows the reconnection rules in
 
 Complete skeletons can include auxiliary joints with tiny non-zero scales
 (such as pupil joints at `1e-12`). These nodes remain in the hierarchy. Pose
-validation uses checked finite matrix inversion, not an absolute determinant
-threshold; output decomposition preserves tiny axes instead of clamping them to
-zero. Truly singular or numerically non-finite transforms still stop streaming.
-TRS-chain validation scope, numerical tolerances, and the original character
-acceptance results are preserved in Git history and the owning issue.
+validation checks the required inverses and preserves tiny axes during
+decomposition. For the distinction between dropping a realtime sample and
+ending a session, see the [pose validation rules](../../protocol/README.md#validation-order).

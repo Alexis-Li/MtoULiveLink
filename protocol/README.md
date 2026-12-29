@@ -339,8 +339,10 @@ Unreal frame counter have no effect on these fields.
    nonaffine or out-of-output-range values drop the whole sample with an
    `INVALID_MESSAGE` diagnostic identifying the object and index, keeping
    the connection. Check each required result in its output type. World
-   matrix elements themselves use the double-precision input range. A finite affine matrix whose required parent inverse is
-   singular ends realtime with `BIND_POSE_INVALID`. Cache content, order
+   matrix elements themselves use the double-precision input range. A singular
+   parent required for inversion or a zero local scale axis on any source
+   bone (including a leaf) ends realtime with `BIND_POSE_INVALID`. A finite
+   nonzero axis such as `1e-12` remains valid. Cache content, order
    and capacity failures discard the upload and cannot produce
    `cache_ready`.
 
@@ -882,7 +884,7 @@ is `INVALID_MESSAGE` and closes the connection.
 | `NO_BINDING_ACTOR`, `MULTIPLE_BINDING_ACTORS` | no placed Binding Actor, or several without an explicit pairing |
 | `INVALID_BINDING` | the selected Actor lacks a usable Binding or character composition, such as an enabled Additional Part with no Skeletal Mesh; the diagnostic identifies the invalid input |
 | `SKELETON_MISMATCH` | the Maya bones cannot drive the required Unreal bones of every enabled display |
-| `BIND_POSE_INVALID` | a bind or a finite affine pose matrix needed for retargeting cannot be inverted; a required singular realtime parent closes the connection |
+| `BIND_POSE_INVALID` | a required bind inverse fails, or a singular source pose ends realtime as described in [validation order](#validation-order) |
 | `PREVIEW_NOT_READY`, `PREVIEW_MORPH_MISMATCH` | Model needs a ready generated preview; a non-empty BlendShape manifest shares no name with the Morphs of the Generated Preview, Primary Driver and enabled Additional Parts together |
 | `PAIRING_REQUIRED` | an object needs an explicit target pairing |
 | `TARGET_UNKNOWN` | paired target no longer resolves (destroyed, level unloaded) |

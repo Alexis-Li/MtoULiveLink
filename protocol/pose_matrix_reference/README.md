@@ -20,9 +20,10 @@
 从当前检出的根目录运行。`<LegacyCheckout>` 指向固定提交的旧版检出，
 其 `maya/MtoULiveLink/scripts` 必须干净。用 `--check` 重新捕获并核对现有 JSON。
 需要重新生成时去掉 `--check`，也可使用 `--output` 指定输出路径。
+在单独的 PowerShell 会话中运行，每次使用新的[临时目录](../../docs/testing.md#acceptance-fixtures)。
 
 ```powershell
-$env:MAYA_APP_DIR = (New-Item -ItemType Directory -Force .tmp/pose-matrix-reference-maya).FullName
+$env:MAYA_APP_DIR = (New-Item -ItemType Directory -ErrorAction Stop ".tmp/mtou/scratch/pose-matrix-$(New-Guid)/maya").FullName
 $env:PYTHONDONTWRITEBYTECODE = '1'
 & '<Maya2024>/bin/mayapy.exe' protocol/pose_matrix_reference/capture.py --legacy-root '<LegacyCheckout>' --check
 python protocol/pose_matrix_reference/check.py

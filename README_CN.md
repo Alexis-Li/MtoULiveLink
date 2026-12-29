@@ -15,7 +15,7 @@ Level Sequence 就能跟到同一帧，按序列切换镜头。
 ## 兼容性
 
 - 64 位 Windows
-- Autodesk Maya 2024
+- Autodesk Maya 2024，连接时场景帧率须为 1–60 帧／秒
 - 官方原版 Unreal Editor 5.7.4
 - 仅用于编辑器，不支持 PIE（Play In Editor）。
 
@@ -38,12 +38,13 @@ Level Sequence 就能跟到同一帧，按序列切换镜头。
 2. 打开 Maya，把文件夹中的 `install.mel` 拖入视口。
 3. 在提示中确认。工具架上会出现 **MtoU** 按钮（已有按钮会沿用），点击即可打开。
 
-安装会把这个文件夹登记为 Maya 模块（用户 Maya 目录 `modules` 文件夹中的
-`MtoULiveLink.mod`，用户 Maya 目录通常是 `文档/maya`），之后不要移动或删除
-该文件夹。文件夹路径包含中文等非英文字符时，Maya 无法从该路径加载，安装会把
-工具复制到 `modules/MtoULiveLink`，原文件夹之后可以删除。发现不是用 `install.mel`
-装上的旧版本（例如 Maya scripts 目录中的 `MtoULiveLink.py`）时，安装会列出
-它们并询问，确认后删除，取消则不做任何修改。当前 Maya 已打开过另一版本时，
+安装器在用户 Maya 目录（通常是 `文档/maya`）中创建 `modules/MtoULiveLink.mod`。
+**请保留解压目录，不要移动或删除。** 如果 Maya 无法直接加载解压路径，安装器会
+把工具复制到 `modules/MtoULiveLink`。只有安装完成时明确提示“解压目录可以删除”，
+才可以删除原目录。
+
+如果发现冲突的旧文件或目录（例如 Maya scripts 目录中的 `MtoULiveLink.py`），
+安装器会列出它们，确认后才删除。取消则不做修改。当前 Maya 已打开过另一版本时，
 按提示重启 Maya。如果提示安装副本正在使用，先关闭所有正在使用它的 Maya，
 再打开 Maya，在启动 MtoU 前拖入新版的 `install.mel`。
 
@@ -80,8 +81,9 @@ Maya 与 Unreal 组件成对升级和回退，请使用同一发布版本或同�
 - **回退。** 拖入上一版本 Maya 组件的 `install.mel`。上一版本没有 `install.mel`
   时，先删除下方卸载列出的文件，再按该版本的说明安装。最后恢复上一版本的
   Unreal 插件构建并重新连接。
-- **卸载 Maya 组件。** 关闭 Maya，删除用户 Maya 目录 `modules` 中的
-  `MtoULiveLink.mod` 和 `MtoULiveLink` 文件夹（如有），再打开 Maya 删除工具架上的 MtoU 按钮。
+- **卸载 Maya 组件。** 关闭 Maya，删除用户 Maya 目录中的 `modules/MtoULiveLink.mod`。
+  如果 `modules/MtoULiveLink` 中有 `.mtou_module_copy` 标记，可一并删除这份安装副本。
+  重新打开 Maya，删除工具架上的 MtoU 按钮。
 
 ## 准备角色
 
