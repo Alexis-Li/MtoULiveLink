@@ -2,6 +2,12 @@
 
 Linked issues belong to the [collection tracker](https://github.com/Alexis-Li/Alexis_Script_Plugin_Package/issues) used until 2026-10-30. Bare numbers refer to this repository.
 
+## Unreleased
+
+### Fixed
+
+- Maya’s **捕获并上传** now explains before sampling whether a single frame, the total cache size or the frame count exceeds its limit and how to fix it. (#78)
+
 ## 1.2.0 - 2026-12-29
 
 ### Upgrade notes

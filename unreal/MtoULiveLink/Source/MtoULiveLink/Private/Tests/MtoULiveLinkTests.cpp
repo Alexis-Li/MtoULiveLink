@@ -4418,9 +4418,8 @@ bool FMtoUSourceSocketFlowTest::RunTest(const FString& Parameters)
     {
         FPlatformProcess::Sleep(0.05f);
         Source->Update();
-        // Wire silence is the wire-level guarantee; Live Link keeps older
-        // frames evaluable, so the actor-visible proof is that the intruding
-        // translation never appears while the cache owns playback.
+        // Check both wire silence and the displayed pose. The intruding
+        // translation must never appear while the cache owns playback.
         uint8 Buffer[4096];
         int32 Read = 0;
         const bool bSilent = !Primary->Recv(Buffer, sizeof(Buffer), Read) || Read <= 0;
@@ -4818,9 +4817,8 @@ bool FMtoUCacheClearRestoresLivePreviewTest::RunTest(const FString& Parameters)
             {
                 return false;
             }
-            // The transient test world tick does not drive skeletal animation;
-            // the explicit component animation tick is the per-frame editor
-            // path that evaluates the Live Link instance into bone transforms.
+            // The transient test world does not tick skeletal animation.
+            // Evaluate the displayed pose before reading the bone transforms.
             Display->TickAnimation(1.0f / 60.0f, false);
             Display->RefreshBoneTransforms();
             // World space is what the viewport shows: it follows the stream
@@ -5071,20 +5069,11 @@ bool FMtoUCacheClearRestoresLivePreviewTest::RunTest(const FString& Parameters)
     }
     return true;
 }
-// Natural-refresh proof for Issue #38. The simple CacheClear test above keeps
-// the connection/preference matrix with manually pumped Live Link and
-// component animation ticks. This latent test keeps the same cached
-// enter/clear and recoverable-error preconditions but proves the actual
-// editor refresh: the binding actor lives in the real viewport-driven editor
-// world, and every displayed-bone observation below reads
-// GetBoneTransform only. The observation lambdas never call
-// Source->Update, LiveLinkClient.ForceTick, TickAnimation, or
-// RefreshBoneTransforms; between the socket send and the bone read only the
-// editor main loop (LiveLinkClient::Tick -> Source::Update plus the natural
-// component tick behind the editor owner's realtime frame request) may advance the
-// pose. Control-plane steps (negotiation, cache_enter/clear, error acks)
-// still pump Source->Update for determinism; the display proof itself does
-// not.
+// Natural-refresh proof for Issue #38. The simple CacheClear test above
+// manually advances the source and components. Here only the editor main
+// loop advances the pose between the socket send and GetBoneTransform in
+// the viewport world. Control steps still pump Source->Update for negotiation,
+// cache entry, clear and error acknowledgements.
 struct FMtoUNaturalRefreshState
 {
     TSharedPtr<FMtoULiveLinkSource> PreviousSource;
@@ -5743,10 +5732,7 @@ bool FMtoUCacheSessionReconnectTest::RunTest(const FString& Parameters)
             return !ObserveDisplayedPose(*Source, TEXT("character"), StaleFrame);
         });
     };
-    // Live Link keeps the first cached pose of a play only once the ready
-    // subject is registered with the client, which its tick does after the
-    // static data arrives; a play that starts before that shows the poll loop
-    // only the second pose. The wait is on that state, not on a duration.
+    // Wait for the negotiated actor to own the pose display before the first play.
     auto WarmSubject = [&]() -> bool
     {
         return PollUntil([&]()
@@ -7997,7 +7983,7 @@ bool FMtoUSessionTerminationBoundaryTest::RunTest(const FString& Parameters)
             || Source->GetSourceStatus().ToString().Contains(TEXT("SUBJECT_CHANGED")))
             && !ObserveDisplayedPose(*Source, TEXT("character"), StaleFrame);
     });
-    TestTrue(TEXT("actor destruction leaves no active subject"), bDestroyedCleanup);
+    TestTrue(TEXT("actor destruction leaves no active pose display"), bDestroyedCleanup);
     DestroySocket(*SocketSubsystem, Second);
 
     // Late duplicate requests stay idempotent and never affect a later host.
@@ -8247,8 +8233,7 @@ bool FMtoUWorldUnloadTerminationTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("connected actor reports the live session"),
         Actor && Actor->GetConnectionState() == EMtoUConnectionState::Connected);
 
-    // One streamed reference-pose frame proves the session owns a live
-    // Live Link subject, not merely a negotiated socket.
+    // Verify that the negotiated session commits a streamed reference pose.
     const int32 BoneCount = TestSkeleton ? TestSkeleton->GetNum() : 0;
     const FRow Row{0, 9, MayaWorlds(TestSkeleton->GetRefBonePose(), ReferenceParents(*TestSkeleton)), {0.0f}};
     const TArray<uint8> RefPoseFrame = LivePacket(*Source, Row);
@@ -8283,7 +8268,7 @@ bool FMtoUWorldUnloadTerminationTest::RunTest(const FString& Parameters)
     UnrelatedWorld->DestroyWorld(false);
     TestTrue(TEXT("an unrelated editor world cleanup keeps the live session"),
         !IsSocketClosed(Primary));
-    TestTrue(TEXT("the unrelated cleanup leaves the subject in place"),
+    TestTrue(TEXT("the unrelated cleanup keeps the pose display active"),
         ObserveDisplayedPose(*Source, TEXT("character"), KeptFrame));
 
     // The real unload boundary: destroying the Editor world that owns the
@@ -8303,7 +8288,7 @@ bool FMtoUWorldUnloadTerminationTest::RunTest(const FString& Parameters)
             || Source->GetSourceStatus().ToString().Contains(TEXT("SUBJECT_CHANGED")))
             && !ObserveDisplayedPose(*Source, TEXT("character"), StaleFrame);
     });
-    TestTrue(TEXT("the world unload leaves no active subject"), bUnloadCleanup);
+    TestTrue(TEXT("the world unload leaves no active pose display"), bUnloadCleanup);
     TestTrue(TEXT("the unloaded actor shows the true disconnected state"),
         Actor && Actor->GetConnectionState() == EMtoUConnectionState::Error
             && Actor->GetConnectionDetail().Contains(TEXT("SUBJECT_CHANGED")));
@@ -8670,13 +8655,13 @@ bool FMtoUCharacterPartsWorkflowTest::RunTest(const FString& Parameters)
             *FString::JoinBy(StaticData->PropertyNames, TEXT(", "),
                 [](const FName& Name) { return Name.ToString(); })));
     }
-    TestTrue(TEXT("one subject carries the composed curve set"),
+    TestTrue(TEXT("the displayed pose carries the composed curve set"),
         bSubjectPublished
         && StaticData
         && StaticData->PropertyNames == TArray<FName>({
             FName(TEXT("HeadOnly")), FName(TEXT("Shared"))}));
 
-    // Cached Playback publishes through the same subject, so a captured frame
+    // Cached Playback uses the same display, so a captured frame
     // and the return to live preview must drive every part as well.
     auto SendText = [&](const TCHAR* Text)
     {
@@ -8751,7 +8736,7 @@ bool FMtoUCharacterPartsWorkflowTest::RunTest(const FString& Parameters)
         PartComponents[0]->GetBoneTransform(FName(TEXT("ClothTip")), RTS_World).GetLocation().Equals(FVector(13, 16, 0), 0.1));
 
     DestroySocket(*SocketSubsystem, Client);
-    TestTrue(TEXT("animation disconnect releases the subject"), WaitForStatus(Source, TEXT("Listening on")));
+    TestTrue(TEXT("animation disconnect returns the source to listening"), WaitForStatus(Source, TEXT("Listening on")));
     USkeletalMesh* Generated = MakeTransientGeneratedPreview(Primary, *Actor);
     TestTrue(TEXT("Model test establishes garment readiness from Primary only"),
         FMtoUPreviewReadinessTestAccess::Begin(*Actor)
@@ -9042,7 +9027,7 @@ bool FMtoUCharacterPartSourceMappingTest::RunTest(const FString& Parameters)
     // parent would make the required target answer to two animations, so the
     // connection must be refused instead of publishing one of them.
     DestroySocket(*SocketSubsystem, Client);
-    TestTrue(TEXT("disconnect releases the subject"), WaitForStatus(Source, TEXT("Listening on")));
+    TestTrue(TEXT("disconnect returns the source to listening"), WaitForStatus(Source, TEXT("Listening on")));
     Client = ConnectGreetedLoopback(*SocketSubsystem, Port);
     const FString AmbiguousInit = FString::Printf(
         TEXT("{\"type\":\"init\",\"revision\":22," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[%s,[\"Cloth\",0,%s],[\"Cloth1\",0,%s],[\"Cloth1\",0,%s]],\"curves\":[]}"),
@@ -9117,7 +9102,7 @@ bool FMtoUCharacterPartSourceMappingTest::RunTest(const FString& Parameters)
         Source->Update();
         TickPoseWorld(World);
         FObservedPose RejectedFrame;
-        TestFalse(TEXT("two-target refusal leaves no published subject"),
+        TestFalse(TEXT("two-target refusal leaves no displayed pose"),
             ObserveDisplayedPose(*Source, TEXT("character"), RejectedFrame));
     }
 
@@ -9409,7 +9394,7 @@ bool FMtoUCharacterPartRenameProjectionTest::RunTest(const FString& Parameters)
     // The same character reconnects with the two body siblings captured in the
     // opposite order: the accepted mapping must not change.
     DestroySocket(*SocketSubsystem, Client);
-    TestTrue(TEXT("disconnect releases the subject"), WaitForStatus(Source, TEXT("Listening on")));
+    TestTrue(TEXT("disconnect returns the source to listening"), WaitForStatus(Source, TEXT("Listening on")));
     Client = ConnectGreetedLoopback(*SocketSubsystem, Port);
     TestNotNull(TEXT("reversed-order client connects"), Client);
     if (!Client)
@@ -11480,11 +11465,9 @@ bool FMtoUMayaCharacterPartsHostTest::RunTest(const FString& Parameters)
                 WorstPrimaryBone = BoneName.ToString();
             }
         }
-        // A part may keep its own reference pose and its own extra bones, so
-        // the displayed part is compared against what the stream dictates for
-        // the part's own hierarchy: the published local transform for a name
-        // the stream carries, and the part's own reference pose for every other
-        // bone, accumulated exactly like the Live Link pose node does.
+        // Accumulate local transforms in the part's own hierarchy. Use
+        // the streamed pose for matching names and the part's reference
+        // pose for extra bones.
         TMap<FName, FTransform> PublishedLocals;
         for (int32 Index = 0; Index < Animation->Transforms.Num(); ++Index)
         {
@@ -11687,7 +11670,7 @@ bool FMtoUMayaCharacterPartsHostTest::RunTest(const FString& Parameters)
     }, 300.0);
     TestTrue(TEXT("Maya applies the composed pose"), bPosed);
     // The driven BlendShapes travel with the next streamed frames; wait until
-    // the subject carries them before judging the composed character.
+    // the display applies them before judging the composed character.
     if (!DrivenMorphs.IsEmpty())
     {
         const bool bDriven = PollUntil([&]()
@@ -11721,9 +11704,8 @@ bool FMtoUMayaCharacterPartsHostTest::RunTest(const FString& Parameters)
     }
     const bool bRealtimeComposed = VerifyComposedPose(TEXT("realtime"));
 
-    // Real-time cost of the composed character on the Game Thread: retarget,
-    // Live Link publication and the animation evaluation of every displayed
-    // mesh, measured over the same scene and frame range for both configurations.
+    // Measure game-thread pose updates for every displayed mesh over the
+    // same scene and frame range for both configurations.
     FMtoUTimingSummary Realtime;
     for (int32 Frame = 0; Frame < RealtimeFrames; ++Frame)
     {
@@ -13397,7 +13379,7 @@ bool FMtoUSequenceObjectSetTest::RunTest(const FString& Parameters)
         return FMath::IsNearlyEqual(SubjectCurve(TEXT("character")), 0.25f, 1.0e-3f)
             && FMath::IsNearlyEqual(SubjectCurve(TEXT("secondary")), 0.75f, 1.0e-3f);
     }, 5.0);
-    TestTrue(TEXT("one frame reaches both subjects with their own Morph values"), bBothStreamed);
+    TestTrue(TEXT("one frame reaches both objects with their own Morph values"), bBothStreamed);
 
     const TArray<uint8> CacheEnter = Packet(TEXT("{\"type\":\"cache_enter\"}"));
     SendBytes(*Client, CacheEnter.GetData(), CacheEnter.Num());
@@ -13472,7 +13454,7 @@ bool FMtoUSequenceObjectSetTest::RunTest(const FString& Parameters)
             Pump();
             return Hooks.Frames == TArray<double>{2.0};
         }, 5.0));
-    TestTrue(TEXT("each subject holds its own group value"),
+    TestTrue(TEXT("each object holds its own group value"),
         FMath::IsNearlyEqual(SubjectCurve(TEXT("character")), 0.1f, 1.0e-3f)
         && FMath::IsNearlyEqual(SubjectCurve(TEXT("secondary")), 0.9f, 1.0e-3f));
 
@@ -13583,12 +13565,12 @@ bool FMtoUSequenceObjectSetTest::RunTest(const FString& Parameters)
         MtoUGetTimeControlView().bConnected && !MtoUGetTimeControlView().bFollowing);
     TestTrue(TEXT("delayed samples for the removed set are sent"), Send(Late) && Send(LateOrdinary));
     Pump();
-    TestTrue(TEXT("the second subject left the stream"), SubjectCurve(TEXT("secondary")) < 0.0f);
+    TestTrue(TEXT("the second object left the stream"), SubjectCurve(TEXT("secondary")) < 0.0f);
     TestTrue(TEXT("the second actor reports its removal"),
         Prop->GetConnectionState() == EMtoUConnectionState::RemovedFromSet);
-    TestFalse(TEXT("the removed actor stops evaluating any subject"),
+    TestFalse(TEXT("the removed actor no longer displays a pose"),
         Prop->IsPoseDisplayActive() || Evaluates(Prop));
-    TestTrue(TEXT("the primary keeps evaluating its subject"), Evaluates(Hero));
+    TestTrue(TEXT("the primary keeps its pose display"), Evaluates(Hero));
     // A duplicate removal cannot advance the set revision.
     const TArray<uint8> RemoveAgain = Packet(FString::Printf(
         TEXT("{\"type\":\"remove_object\",\"session_id\":%d,\"object_id\":\"secondary\","
@@ -16191,7 +16173,7 @@ bool FMtoURestartPermitTest::RunTest(const FString& Parameters)
         return Op.Phase == FMtoURestartOperation::EPhase::Permitted && !Permit.IsEmpty();
     }, 2.0));
     TestTrue(TEXT("old coordination TCP closes after permitting"), Maya.PeerClosed());
-    TestFalse(TEXT("old subject was released before new TCP"), F.Actor->IsPoseDisplayActive());
+    TestFalse(TEXT("old pose display was released before new TCP"), F.Actor->IsPoseDisplayActive());
     Maya.Drop();
     FMtoUSessionEndMaya Next(F);
     Next.Socket = ConnectLoopback(*F.Sockets, F.Port);
@@ -16626,7 +16608,7 @@ bool FMtoURestartRefreshDuringPermitCloseTest::RunTest(const FString& Parameters
     TestFalse(TEXT("a revoked handoff never acknowledges the replacement hello"),
         Automatic.Reader.OtherTypes.Contains(TEXT("hello_ack")));
     if (bRefused) { TestTrue(TEXT("the rejected replacement TCP closes"), Automatic.PeerClosed()); }
-    TestFalse(TEXT("Refresh leaves no Live Link subject"), F.Actor->IsPoseDisplayActive());
+    TestFalse(TEXT("Refresh leaves no active pose display"), F.Actor->IsPoseDisplayActive());
     Automatic.Drop();
     TestTrue(TEXT("the listener has no TCP before manual connection"), PollUntil([&]()
     {
@@ -16770,7 +16752,7 @@ bool FMtoURestartStopBeforeGreetingTest::RunTest(const FString& Parameters)
         const auto Stopped = FMtoURestartTestAccess::Operation(*F.Source);
         TestTrue(TEXT("the subject change consumes no reusable permission"),
             Stopped.Phase == FMtoURestartOperation::EPhase::Stopped && Stopped.Token.IsEmpty());
-        TestFalse(TEXT("the replacement Binding never receives a Live Link subject"),
+        TestFalse(TEXT("the replacement Binding never activates its pose display"),
             F.Actor->IsPoseDisplayActive());
     }
     return true;

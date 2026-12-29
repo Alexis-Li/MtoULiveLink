@@ -52,7 +52,7 @@ For real-time preview, adjust **传输上限** under **预览 > 实时** in Maya
 
 To review a clip repeatedly, use **动画** with just the main character connected.
 
-1. In Maya, open **预览 > 缓存播放**, choose **播放范围** or **自定义** and click **捕获并上传**. Integer endpoints are inclusive. Negative frames and single frames work. Each capture is limited to 20,000 frames and 1 GiB. Recapture if the frame rate changes during sampling.
+1. In Maya, open **预览 > 缓存播放**, choose **播放范围** or **自定义** and click **捕获并上传**. Integer endpoints are inclusive. Negative frames and single frames work. Each frame is limited to 32 MiB. A capture can contain up to 20,000 frames and 1 GiB in total. Recapture if the frame rate changes during sampling.
 2. Once ready, click **播放** under **MtoU Live Link > 常用操作** in Unreal to start playback. For repeats, check **循环播放** first. To jump to a frame without starting playback, enter a sampled integer Maya source frame and click **定位**. Unreal displays that frame and pauses.
 3. Capture again to change clips. Switching to **实时** clears the Unreal cache. After reconnecting, if Maya still has a complete compatible copy, click **上传保留缓存** under **缓存播放**.
 

@@ -355,14 +355,6 @@ def optional_field(mapping, *names):
     return None
 
 
-def get_field(mapping, *names):
-    """First present key of ``names``; raises ``PayloadError`` when none is."""
-    for name in names:
-        if name in mapping:
-            return mapping[name]
-    raise PayloadError(ERR_MISSING_FIELD, "missing field {0!r}".format(names[0]))
-
-
 def camera_field(camera, canonical):
     """Canonical or alias spelling of one camera field, or ``None``."""
     return optional_field(camera, *_CAMERA_ALIASES[canonical])

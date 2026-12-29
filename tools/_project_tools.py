@@ -11,7 +11,7 @@ MAYA_COMPONENT = ROOT / "maya" / "MtoULiveLink"
 UNREAL_COMPONENT = ROOT / "unreal" / "MtoULiveLink"
 UPLUGIN = UNREAL_COMPONENT / "MtoULiveLink.uplugin"
 SEMVER_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:[-+][0-9A-Za-z.-]+)?$")
-MAYA_VERSION_RE = re.compile(r'((?:__version__|PLUGIN_VERSION)\s*=\s*["\'])' r'([^"\']+)(["\'])')
+MAYA_VERSION_RE = re.compile(r'(__version__\s*=\s*["\'])' r'([^"\']+)(["\'])')
 
 
 def emit(payload: dict, as_json: bool) -> None:
@@ -34,11 +34,7 @@ def require_semver(value: str) -> str:
 
 
 def maya_runtime_files(component: Path = MAYA_COMPONENT) -> list[Path]:
-    files = []
-    for directory in (component / "scripts", component / "plug-ins"):
-        if directory.is_dir():
-            files.extend(directory.rglob("*.py"))
-    return sorted(files)
+    return sorted((component / "scripts").rglob("*.py"))
 
 
 def maya_version(component: Path = MAYA_COMPONENT) -> str:

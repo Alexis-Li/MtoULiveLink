@@ -366,11 +366,6 @@ bool FMtoUSequenceEditor::ReplaceSequenceActor(AMtoULiveLinkActor& Binding, FMov
     return MtoUSequence::SelectTarget(Binding, MtoUSequence::FTarget::ForSequence(*Current, SequenceId, Guid), OutError);
 }
 
-bool FMtoUSequenceEditor::ReplaceLevelActor(AMtoULiveLinkActor& Binding, AActor& Target, FString& OutError)
-{
-    return MtoUSequence::SelectTarget(Binding, MtoUSequence::FTarget::ForLevel(Target), OutError);
-}
-
 void FMtoUSequenceEditor::ClearReplacement(AMtoULiveLinkActor& Binding)
 {
     if (MtoUSequence::Session)

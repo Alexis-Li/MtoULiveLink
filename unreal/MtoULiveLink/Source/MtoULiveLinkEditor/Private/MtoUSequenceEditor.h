@@ -33,7 +33,6 @@ public:
 
     static bool ReplaceSequenceActor(AMtoULiveLinkActor& Binding, FMovieSceneSequenceID SequenceId,
         FGuid Guid, FString& OutError);
-    static bool ReplaceLevelActor(AMtoULiveLinkActor& Binding, AActor& Target, FString& OutError);
     static void ClearReplacement(AMtoULiveLinkActor& Binding);
     static FString ReplacementName(const AMtoULiveLinkActor& Binding);
     static TSharedRef<SWidget> ReplacementPicker(TWeakObjectPtr<AMtoULiveLinkActor> Binding);

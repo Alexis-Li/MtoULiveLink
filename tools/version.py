@@ -30,7 +30,7 @@ def _changes(version: str) -> list[tuple[Path, str]]:
         if count:
             changes.append((runtime_file, replaced))
     if not changes:
-        raise ValueError("Maya component must declare __version__ or PLUGIN_VERSION")
+        raise ValueError("Maya component must declare __version__")
     changes.append((UPLUGIN, uplugin_text(UPLUGIN.read_text(encoding="utf-8-sig"), version)))
     return changes
 

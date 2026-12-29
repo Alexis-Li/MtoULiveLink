@@ -8,10 +8,8 @@ HEADER = "#1C1E20"
 CARD = "#2F3236"
 BORDER = "#3B3F44"
 TEXT = "#E6E8EA"
-DIM = "#9AA1A9"
 MINT = "#3DDC97"
 AMBER = "#F2B84B"
-CORAL = "#FF8A7E"
 
 STYLESHEET = """
 QDialog, QTabWidget::pane, QScrollArea, QWidget[page="true"] {

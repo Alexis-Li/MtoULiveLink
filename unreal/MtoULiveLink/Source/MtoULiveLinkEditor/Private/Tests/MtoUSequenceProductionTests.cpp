@@ -20,7 +20,9 @@
 #include "AssetCompilingManager.h"
 #include "Camera/CameraComponent.h"
 #include "Camera/CameraTypes.h"
+#include "Animation/SkeletalMeshActor.h"
 #include "Components/SkeletalMeshComponent.h"
+#include "Misc/PackageName.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "DynamicMesh/DynamicBoneAttribute.h"
@@ -1132,6 +1134,10 @@ private:
 
     bool HasOriginals(ISequencer& Sequencer, const FMtoUSequenceEditorView& View) const
     {
+        if (LevelOriginal.IsValid())
+        {
+            return View.HiddenActors.Num() == 1 && View.HiddenActors.Contains(LevelOriginal.Get());
+        }
         TSet<AActor*> Expected;
         for (const FGuid& Id : {TargetGuid, SecondaryGuid})
         {
@@ -3914,6 +3920,55 @@ private:
         AddRealtimeOracles(TEXT("Level World selected"));
     }
 
+    void AddLevelReplacement()
+    {
+        Add(TEXT("place an unbound level character"), 15.0, [this]()
+        {
+            FActorSpawnParameters Params;
+            Params.ObjectFlags = RF_Transient;
+            Params.bTemporaryEditorActor = true;
+            LevelOriginal = WorldPtr->SpawnActor<ASkeletalMeshActor>(
+                AnchorTransform.GetLocation(), AnchorTransform.Rotator(), Params);
+            if (!LevelOriginal.IsValid())
+            {
+                return Fail(TEXT("Could not place the original character."));
+            }
+            LevelOriginal->SetActorLabel(TEXT("MtoU level character"), false);
+            LevelOriginal->GetSkeletalMeshComponent()->SetSkeletalMeshAsset(Binding->SkeletalMesh);
+            OriginalPlacement = LevelOriginal->GetActorTransform();
+            RootSignature = Root->GetSignature();
+            ShotSignature = Shot->GetSignature();
+            return true;
+        });
+        Add(TEXT("pick the level character in Binding Details"), 30.0, [this]()
+        {
+            const FString Label = LevelOriginal->GetActorLabel();
+            const FString Entry = Label + TEXT(" · ") + FPackageName::GetShortName(LevelOriginal->GetLevel()->GetPackage());
+            const FString Current = TEXT("替换角色：") + FMtoUSequenceEditor::ReplacementName(*Actor);
+            if (!SpaceMenu.SelectEntry(*Actor, Current, Entry))
+            {
+                return false;
+            }
+            return FMtoUSequenceEditor::ReplacementName(*Actor) == Label || Fail(TEXT("Wrong replacement selected."));
+        });
+        AddStart(true);
+        AddStop(false);
+        Add(TEXT("verify the original character and sequence after stopping"), 15.0, [this]()
+        {
+            if (!LevelOriginal.IsValid() || !Released() || LevelOriginal->IsHidden()
+                || LevelOriginal->IsTemporarilyHiddenInEditor()
+                || !LevelOriginal->GetActorTransform().Equals(OriginalPlacement)
+                || LevelOriginal->GetSkeletalMeshComponent()->GetSkeletalMeshAsset() != Binding->SkeletalMesh
+                || !LevelOriginal->GetSkeletalMeshComponent()->IsVisible()
+                || Root->GetSignature() != RootSignature || Shot->GetSignature() != ShotSignature)
+            {
+                return Fail(TEXT("Level character, placement or sequence changed during follow."));
+            }
+            Evidence->SetStringField(TEXT("restored_level_character"), LevelOriginal->GetActorLabel());
+            return ChooseReplacement(false) && WorldPtr->DestroyActor(LevelOriginal.Get());
+        });
+    }
+
     bool AddScenario(const FString& Name)
     {
         if ((Name == TEXT("conflict") || Name == TEXT("time_control") || Name == TEXT("composition_swaps")
@@ -4049,6 +4104,10 @@ private:
             AddInterrupt(true);
             AddStart(false);
             AddStop(true);
+        }
+        else if (Name == TEXT("level_replacement") && !HasSecondary())
+        {
+            AddLevelReplacement();
         }
         else if (Name == TEXT("time_control") && !HasSecondary())
         {
@@ -4187,6 +4246,10 @@ private:
             FString Error, Code;
             MtoURequestSequenceFollow(false, Error, Code);
         }
+        if (LevelOriginal.IsValid())
+        {
+            LevelOriginal->Destroy();
+        }
         CloseSequence();
         CheckPackages();
         WriteEvidence();
@@ -4292,6 +4355,9 @@ private:
     FReferenceSample LastReference;
     TMap<double, FString> ReferenceHashes;
     bool bSpaceSwitch = false;
+    TWeakObjectPtr<ASkeletalMeshActor> LevelOriginal;
+    FTransform OriginalPlacement;
+    FGuid RootSignature, ShotSignature;
     MtoUGuiAcceptance::FCharacterSpaceMenu SpaceMenu;
     bool bInitiallyLocked = false;
     TArray<FLevelEditorViewportClient*> PictureViews;
