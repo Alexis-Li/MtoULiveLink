@@ -351,6 +351,23 @@ class ProjectToolTests(unittest.TestCase):
     def test_both_components_share_the_product_version(self):
         self.assertEqual(_project_tools.maya_version(), _project_tools.unreal_version())
 
+    def test_maya_version_requires_consistent_script_declarations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            component = pathlib.Path(directory)
+            scripts = component / "scripts"
+            scripts.mkdir()
+            plugins = component / "plug-ins"
+            plugins.mkdir()
+            (plugins / "unused.py").write_text('__version__ = "8.0.0"')
+            (scripts / "legacy.py").write_text('PLUGIN_VERSION = "9.0.0"')
+            with self.assertRaises(ValueError):
+                _project_tools.maya_version(component)
+            (scripts / "config.py").write_text('__version__ = "1.2.3"')
+            self.assertEqual("1.2.3", _project_tools.maya_version(component))
+            (scripts / "conflict.py").write_text('__version__ = "1.2.4"')
+            with self.assertRaises(ValueError):
+                _project_tools.maya_version(component)
+
     def test_version_update_defaults_to_preview(self):
         current = _project_tools.maya_version()
         result = version.update("9.9.9", apply=False)
@@ -392,6 +409,17 @@ class ProjectToolTests(unittest.TestCase):
         )
         self.assertGreater(maya_result["file_count"], 0)
         self.assertGreater(unreal_result["file_count"], 0)
+
+    def test_maya_preview_ignores_unshipped_directories(self):
+        with tempfile.TemporaryDirectory() as directory:
+            component = pathlib.Path(directory)
+            with mock.patch.object(package, "MAYA_COMPONENT", component), \
+                    mock.patch.object(package, "load_installer", return_value=package.load_installer()):
+                before = package.package_maya(component)
+                for name in ("plug-ins", "icons", "presets"):
+                    (component / name).mkdir()
+                    (component / name / "unused.txt").touch()
+                self.assertEqual(before, package.package_maya(component))
 
     def test_maya_package_contains_only_component_files(self):
         with tempfile.TemporaryDirectory() as directory:

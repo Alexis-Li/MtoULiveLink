@@ -2497,6 +2497,28 @@ class PlaybackCacheTests(unittest.TestCase):
     def _frame(self, value, revision=7):
         return pose_sample(revision, (world_matrix(value),))
 
+    def test_largest_possible_disk_cache_stays_within_the_wire_budget(self):
+        # Maximal integer field widths except frame_count. Even at 32 MiB
+        # there are at most six digits of bones and seven digits of curves.
+        bones, curves = 100000, 5000000
+        record = mtou_cache.PlaybackCache.record_size(bones, curves)
+        saving = pose_wire.cache_payload_size(bones, curves) - record
+        self.assertEqual(48, saving)
+        with __import__("tempfile").TemporaryDirectory() as directory:
+            cache = mtou_cache.PlaybackCache.begin(
+                2147483647, -2147483648, -2147483648, 1.0000000000000002,
+                bones, curves, temp_dir=directory, capture_time=-1.7976931348623157e308)
+            try:
+                # Both fps values have 17 significant digits. Allow four
+                # extra digits for frame counts up to 20,000.
+                metadata = cache.completed_disk_bytes - record + 4
+            finally:
+                cache.delete()
+        budget = mtou_config.MAX_CACHE_PAYLOAD_BYTES
+        for count in range(1, mtou_config.MAX_CACHE_FRAME_COUNT + 1):
+            wire = min(count * mtou_config.MAX_MESSAGE_BYTES, budget)
+            self.assertLessEqual(wire - saving * count + metadata, budget, count)
+
     def test_begin_metadata_write_failure_removes_partial_files(self):
         with __import__("tempfile").TemporaryDirectory() as directory:
             with mock.patch.object(json, "dump", side_effect=OSError("disk full")):
@@ -2628,6 +2650,25 @@ class PlaybackCacheTests(unittest.TestCase):
             self.assertIn(cache.metadata_path, removed)
             self.assertFalse(os.path.exists(cache.metadata_path))
             self.assertTrue(os.path.exists(unrelated))
+
+    def test_stale_cleanup_after_interrupted_write_preserves_similar_files(self):
+        import os
+        with __import__("tempfile").TemporaryDirectory() as directory:
+            cache = mtou_cache.PlaybackCache.begin(
+                1, -1, 1, 24.0, 1, 0, temp_dir=directory)
+            cache.append(-1, 24.0, self._frame(-1, revision=1))
+            cache._writer.close()  # Simulate exit before finalization.
+            owned = {cache._partial_metadata_path, cache._partial_frames_path}
+            for path in owned:
+                os.utime(path, (1, 1))
+            copy = pathlib.Path(directory, "other-" + pathlib.Path(cache._partial_metadata_path).name)
+            original = pathlib.Path(cache._partial_metadata_path).read_bytes()
+            copy.write_bytes(original)
+            os.utime(copy, (1, 1))
+            removed = mtou_cache.PlaybackCache.cleanup_stale(
+                temp_dir=directory, now=mtou_config.CACHE_STALE_SECONDS + 2)
+            self.assertEqual(owned, set(removed))
+            self.assertEqual(original, copy.read_bytes())
 
     def test_stale_cleanup_requires_owned_metadata_filename(self):
         import os
@@ -3695,6 +3736,36 @@ class CachedPlaybackTests(unittest.TestCase):
         self.assertEqual(mtou_cache.CachedPlayback.CACHED_IDLE, cached.view.state)
         self.assertEqual((True, False, False, True),
                          self._capabilities(cached.view))
+
+    def test_fixed_payload_and_frame_limits_before_sampling(self):
+        # Use sized ranges in the scene snapshot. Only metadata and an empty
+        # frame file are needed to exercise the real capture preflight.
+        for count, size in ((1, 32 << 20), (64, 16 << 20), (20000, 192)):
+            with self.subTest(count=count):
+                scene = self._scene()
+                cached, stream = self._attached(scene=scene)
+                bones, tail = divmod(size - pose_wire.cache_payload_size(0, 0),
+                                     pose_wire.MATRIX_BYTES)
+                curves = tail // pose_wire.CURVE_BYTES
+                self.assertEqual(size, pose_wire.cache_payload_size(bones, curves))
+                snapshot = mock.Mock(revision=stream.revision, bones=range(bones),
+                                     curve_names=range(curves))
+                scene.snapshot.return_value = snapshot
+                if count == 20000:
+                    invalid, code = (-count, 0), "CACHED_PLAYBACK_FRAME_LIMIT"
+                else:
+                    snapshot.curve_names = range(curves + 1)
+                    invalid, code = (-count, -1), "CACHED_PLAYBACK_PAYLOAD_LIMIT"
+                with self.assertRaises(mtou_cache.CachedPlaybackError) as caught:
+                    cached.capture(capture_range=invalid)
+                self.assertEqual(code, caught.exception.code)
+                self.assertFalse(stream.time_control.cache_holds_connection())
+                self.assertEqual([], list(pathlib.Path(self.temp.name).iterdir()))
+                snapshot.curve_names = range(curves)
+                cached.capture(capture_range=(-count, -1))
+                self.assertEqual(cached.CAPTURING, cached.view.state)
+                scene.sample_world.assert_not_called()
+                cached.discard()
 
     def test_capture_rejects_a_range_one_byte_over_the_exact_payload_limit(self):
         cached, stream = self._attached()
