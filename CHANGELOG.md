@@ -32,7 +32,7 @@ Linked issues belong to the [collection tracker](https://github.com/Alexis-Li/Al
 - Maya now groups controls under **连接**, **预览**, **相机** and **诊断**. **预览** offers 15/20/24/30/60 fps limits. **完整诊断** text can be selected and copied. (#47)
 - Live preview skips duplicate poses. Sequence follow still sends frame changes during holds. (#45, #50)
 - Select only the deformation root for **设置角色**. Visible skinned meshes define the outfit, and Display supplies an optional label. For the same character and targets, changes to the outfit, workflow, **传递 BS**, enabled part set or enabled parts' meshes trigger reconnection. After a stop or failure, click **连接**. (#46)
-- Protocol errors show loaded plugin and protocol versions, flag missing values and recommend reinstalling a matched pair. (#34, #39)
+- Protocol version mismatches show loaded plugin and protocol versions, flag missing values and recommend reinstalling a matched pair. (#34, #39)
 
 ### Fixed
 
