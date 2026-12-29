@@ -498,6 +498,24 @@ class UnrealPackageTests(unittest.TestCase):
                 self.run_package()
         self.assertFalse(list(self.output.glob("*.zip")))
 
+    def test_build_rejects_local_paths_in_either_module_before_publishing(self):
+        def contaminated(engine, project, descriptor):
+            leak = leak_path(engine, project).upper().encode(encoding)
+            with mock.patch.dict(self.files, {dll: b"MZ" + leak}):
+                self.compile_fixture(engine, project, descriptor)
+
+        cases = (
+            ("MtoULiveLink", "utf-8", lambda engine, project: str(engine / "Source/Test.h")),
+            ("MtoULiveLinkEditor", "utf-16-le", lambda engine, project: project.as_posix()),
+        )
+        with mock.patch("build_unreal_plugin.compile_editor", contaminated):
+            for module, encoding, leak_path in cases:
+                dll = self.modules[module]
+                with self.subTest(dll=dll), \
+                        self.assertRaisesRegex(ValueError, "local build path.*" + dll):
+                    self.run_package()
+        self.assertFalse(list(self.output.glob("*.zip")))
+
     def test_unreal_command_preserves_previous_zip_on_write_failure(self):
         preview = package.package_unreal("5.7", self.output)
         archive = self.output / pathlib.Path(preview["archive"]).name

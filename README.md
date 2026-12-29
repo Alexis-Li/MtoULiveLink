@@ -12,7 +12,7 @@ alongside your character without creating animation or preview assets. Update
 cameras in Maya directly from Unreal, or import a camera package and optional
 scene geometry offline.
 
-This guide covers the [unreleased development build](CHANGELOG.md#unreleased).
+This guide covers [v1.2.0](CHANGELOG.md#120---2026-12-29).
 If you downloaded [v1.0.0](https://github.com/Alexis-Li/MtoULiveLink/releases/tag/v1.0.0),
 use the [v1.0.0 guide](https://github.com/Alexis-Li/MtoULiveLink/blob/v1.0.0/README.md).
 In that release, Unreal drives Maya's timeline.
@@ -28,8 +28,13 @@ Compatibility with modified or third-party Unreal Engine 5.7 builds is not guara
 
 ## Installation
 
-To [drive a Level Sequence from Maya](#drive-a-level-sequence-from-maya), install
-both components from the same development build. When working from source,
+Download both archives from the [v1.2.0 release](https://github.com/Alexis-Li/MtoULiveLink/releases/tag/v1.2.0)
+and install them together for [Maya-driven Sequence playback](#drive-a-level-sequence-from-maya).
+
+- Maya 2024 — `MtoULiveLink-1.2.0.zip`
+- Unreal Editor 5.7.4 — `MtoULiveLink-1.2.0-UE5.7.zip`
+
+When working from source,
 [build and package the Maya sampler](maya/MtoULiveLink/native/README.md)
 and use the Unreal plugin from the same checkout. Development builds can
 display the same version number as a release, so avoid mixing components.
@@ -77,8 +82,8 @@ Unreal Editor. MtoU runs independently of Unreal's **Live Link** plugin.
 **Upgrade, rollback and removal**
 
 Maya and Unreal components upgrade and roll back as a pair. Use both components
-from the same release or development build, including when moving between
-unreleased protocol v12 builds. End the current session first.
+from the same release or development build, even when upgrading from an
+earlier protocol v12 development build. End the current session first.
 
 - **Upgrade.** Close Unreal Editor and replace the entire `MtoULiveLink` plugin
   folder using one method above. The precompiled archive needs no rebuild.

@@ -16,7 +16,7 @@ Git history.
 
 ## Version pairing
 
-- Both components declare `version: 12`. This unreleased contract requires
+- Both components in MtoU 1.2.0 declare `version: 12`. This contract requires
   character space, world-matrix poses, the greeting identities and coordinated
   restart. Optional capabilities can all be absent. A change to a released
   protocol increments its version.
@@ -1076,10 +1076,8 @@ wire corpus.
 
 ## Changing the protocol
 
-Except for the unreleased v12 development changes described in
-[Version pairing](#version-pairing), a change to any message shape, meaning,
-identity rule, limit or code is a new
-protocol version: update this document, the corpus and `protocol_version`,
+A change to any message shape, meaning, identity rule, limit or code requires
+a new protocol version. Update this document, the corpus and `protocol_version`,
 both hosts' version constants and their tests together, then run
 `python protocol/generate_unreal_corpus.py` and commit the regenerated `.inl`.
 The pull request adds an `Upgrade notes` entry to the changelog telling users

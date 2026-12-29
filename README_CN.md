@@ -9,7 +9,7 @@ Level Sequence 就能跟到同一帧，按序列切换镜头。
 还可以缓存播放动画、同时预览一个骨骼副对象，无需创建动画或预览资产。
 在 Maya 中可以一键更新 UE 相机，也可以离线导入相机包和可选的场景模型。
 
-本文介绍[未发布的开发版](CHANGELOG.md#unreleased)。如果你从 [Releases](https://github.com/Alexis-Li/MtoULiveLink/releases/tag/v1.0.0)
+本文介绍 [v1.2.0](CHANGELOG.md#120---2026-12-29)。如果你从 [Releases](https://github.com/Alexis-Li/MtoULiveLink/releases/tag/v1.0.0)
 下载了 v1.0.0，请按 [v1.0.0 手册](https://github.com/Alexis-Li/MtoULiveLink/blob/v1.0.0/README_CN.md) 操作。该版由 UE 控制时间，联动方向与下文相反。
 
 ## 兼容性
@@ -23,7 +23,11 @@ Level Sequence 就能跟到同一帧，按序列切换镜头。
 
 ## 安装
 
-要使用 Maya 驱动的 [Sequence 联动](#sequence-联动)，请安装同一次开发构建的两端组件。
+请从 [v1.2.0 发布页](https://github.com/Alexis-Li/MtoULiveLink/releases/tag/v1.2.0) 下载并安装以下两个压缩包，即可使用 Maya 驱动的 [Sequence 联动](#sequence-联动)。
+
+- Maya 2024 — `MtoULiveLink-1.2.0.zip`
+- Unreal Editor 5.7.4 — `MtoULiveLink-1.2.0-UE5.7.zip`
+
 从源码安装时，先[构建并打包 Maya 采样组件](maya/MtoULiveLink/native/README.md)，
 再使用同一份源码中的 Unreal 插件。开发版与正式版可能显示相同的版本号，请勿混装。
 
@@ -61,7 +65,7 @@ MtoU 独立于 Unreal 自带的 **Live Link** 插件运行。
 **升级、回退与卸载**
 
 Maya 与 Unreal 组件成对升级和回退，请使用同一发布版本或同一次开发构建的两端。
-未发布的协议 v12 开发版本之间切换时也要成对更换。请先结束当前会话。
+从同为协议 v12 的早期开发版升级时也要成对更换。请先结束当前会话。
 
 - **升级。** 关闭 Unreal Editor，按上面的一种安装方式整体替换 `MtoULiveLink` 插件文件夹。
   预编译包无需重新编译，替换后即可打开编辑器。
