@@ -18161,6 +18161,84 @@ bool FMtoUCacheNegativeFrameSocketTest::RunTest(const FString& Parameters)
     return true;
 }
 
+static bool UploadSwitchCache(FMtoUSessionEndFixture& F, FMtoUSessionEndMaya& Maya)
+{
+    const USkeletalMesh* Mesh = F.Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset();
+    const FRow Row{0, 9, ReferenceWorlds(Mesh->GetRefSkeleton()), {}};
+    const auto Frame = Cache(CurrentSample(*F.Source, 2), Row, 1, 0);
+    auto Upload = Packet(FString::Printf(TEXT("{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":9,\"fps\":24,"
+        "\"start_frame\":2,\"end_frame\":2,\"frame_count\":1,\"payload_size\":%d}"), Frame.Num() - 8));
+    Upload.Append(Frame);
+    Upload.Append(Packet(TEXT("{\"type\":\"cache_end\"}")));
+    TSharedPtr<FJsonObject> Reply;
+    return Maya.Send(Upload) && Maya.ReadReply(TEXT("cache_ready"), Reply);
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUSequenceSwitchPlayTest, "MtoULiveLink.Sequence.SwitchDuringPlay",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUSequenceSwitchPlayTest::RunTest(const FString&)
+{
+    FMtoUSessionEndFixture F;
+    ON_SCOPE_EXIT { F.Close(); };
+    if (!F.Open(*this)) { return false; }
+    FMtoUSequenceHooks Hooks = F.Hooks.Hooks;
+    int32 Checks = 0;
+    Hooks.Preflight = [&](double, FString&, FString&) { ++Checks; return true; };
+    F.Source->SetSequenceHooks(Hooks);
+    FMtoUSessionEndMaya Maya(F);
+    if (!Maya.Connect(*this, true) || !UploadSwitchCache(F, Maya)) { return false; }
+    using Access = FMtoUSessionEndTestAccess;
+    using Kind = FMtoUSequenceMessage::EKind;
+    FMtoUSequenceMessage Support;
+    Support.Kind = Kind::CacheSupport;
+    Support.SessionId = Maya.SessionId;
+    Access::Notice(*F.Source, Support);
+    FString Error, Code;
+    const auto Start = [&]() { return MtoURequestSequenceFollow(true, Error, Code, true); };
+    auto First = Access::SwitchCheck(*F.Source, 1);
+    First.IntentId = 1;
+    if (!TestTrue(TEXT("UE requests exit on Ready before the first play"),
+        First.PlayId == 0 && MtoUGetSessionCachePlaybackView().State == EMtoUCacheState::Ready
+        && Start() && MtoUGetTimeControlView().bWaitingForCheck
+        && MtoUSetSessionCachedLoopEnabled(true) && MtoUStartSessionCachedPlayback())) { return false; }
+    auto Retry = Access::SwitchCheck(*F.Source, 3);
+    TestEqual(TEXT("starting playback changed the attempt"), Retry.PlayId, 1);
+    const auto StillPlaying = [&]()
+    {
+        const auto CacheView = MtoUGetSessionCachePlaybackView();
+        return CacheView.State == EMtoUCacheState::Playing && CacheView.bLoopEnabled
+            && MtoUGetTimeControlView().ModeRevision == 0 && F.Hooks.BeginCalls == 0;
+    };
+    Access::Notice(*F.Source, First);
+    const auto Refused = MtoUGetTimeControlView();
+    TestTrue(TEXT("a matching intent with stale playback fails immediately, without waiting for a timeout"),
+        !Refused.bWaitingForCheck && !Refused.bExitPermitted && !Refused.bSwitchCancelled
+        && Refused.ErrorCode == TEXT("SEQUENCE_UNAVAILABLE") && Refused.Error.Contains(TEXT("已更改"))
+        && Checks == 0 && StillPlaying());
+    auto Stale = First;
+    Stale.IntentId = 0;
+    Stale.RequestId = 2;
+    Access::Notice(*F.Source, Stale);
+    TestTrue(TEXT("an unrelated stale Maya check preserves the failure"),
+        !MtoUGetTimeControlView().bWaitingForCheck && MtoUGetTimeControlView().Error == Refused.Error);
+    TestTrue(TEXT("immediate retry uses the current play"), Start() && MtoUGetTimeControlView().bWaitingForCheck);
+    First.Kind = Kind::CacheCancel;
+    Access::Notice(*F.Source, First);
+    Access::Notice(*F.Source, Stale);
+    TestTrue(TEXT("old cancel and unrelated stale check cannot retire the retry"),
+        MtoUGetTimeControlView().bWaitingForCheck && MtoUGetTimeControlView().Error.IsEmpty());
+    Retry.IntentId = 2;
+    Access::Notice(*F.Source, Retry);
+    TestTrue(TEXT("the current check reaches preflight once"),
+        Checks == 1 && MtoUGetTimeControlView().bWaitingForCheck && StillPlaying());
+    Retry.Kind = Kind::CacheCancel;
+    Access::Notice(*F.Source, Retry);
+    TestTrue(TEXT("only the current cancellation retires this check"),
+        MtoUGetTimeControlView().bSwitchCancelled && !MtoUGetTimeControlView().bWaitingForCheck && StillPlaying());
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUSequenceSwitchResultTest, "MtoULiveLink.Sequence.SwitchResult",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
@@ -18182,15 +18260,7 @@ bool FMtoUSequenceSwitchResultTest::RunTest(const FString&)
     FMtoUSessionEndMaya Maya(F);
     if (!Maya.Connect(*this, true) || !Maya.Control(*this, 0, true)) { return false; }
     MtoUStopSequenceFollow(TEXT("Scrubbed"), TEXT("SEQUENCE_USER_CONTROL"));
-    const USkeletalMesh* Mesh = F.Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset();
-    const FRow Row{0, 9, ReferenceWorlds(Mesh->GetRefSkeleton()), {}};
-    const auto Frame = Cache(CurrentSample(*F.Source, 2), Row, 1, 0);
-    auto Upload = Packet(FString::Printf(TEXT("{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":9,\"fps\":24,"
-        "\"start_frame\":2,\"end_frame\":2,\"frame_count\":1,\"payload_size\":%d}"), Frame.Num() - 8));
-    Upload.Append(Frame);
-    Upload.Append(Packet(TEXT("{\"type\":\"cache_end\"}")));
-    TSharedPtr<FJsonObject> Reply;
-    if (!TestTrue(TEXT("upload and hold frame two"), Maya.Send(Upload) && Maya.ReadReply(TEXT("cache_ready"), Reply)
+    if (!TestTrue(TEXT("upload and hold frame two"), UploadSwitchCache(F, Maya)
         && MtoUSeekSessionCachedPlayback(2) && MtoUSetSessionCachedLoopEnabled(true))) { return false; }
     F.Pump();
     using Access = FMtoUSessionEndTestAccess;

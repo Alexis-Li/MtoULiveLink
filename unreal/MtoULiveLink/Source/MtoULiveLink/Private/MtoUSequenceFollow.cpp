@@ -390,7 +390,9 @@ void FMtoULiveLinkSource::HandleSequenceMessage(const FMtoUSequenceMessage& Mess
             {
                 return;
             }
-            if (!bCurrentContext)
+            // A nonzero intent passed the ownership guard above. Even if playback
+            // changed, its check must finish the pending UE request with a refusal.
+            if (!bCurrentContext && Message.IntentId == 0)
             {
                 // Answer the old peer request without replacing the current result or intent.
                 EnqueueControlReplyOnGameThread(GameThreadSession, FMtoUProtocol::EncodeCacheFollowNotice(
