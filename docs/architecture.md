@@ -22,11 +22,11 @@ Maya 相机导入 ← 在线清单或离线相机包 ← UE 编辑器求值
 | `MtoULiveLink.py` | 用户及工具架启动入口，唤起唯一主窗 |
 | `mtou_livelink/controller.py` | 连接与工作流入口，协调场景切换、缓存、序列跟随、显式相机导入和资源释放，向面板提供状态快照 |
 | `mtou_livelink/scene.py`、`../native/maya_pose.cpp` | Character scene、角色快照和原生采样。Maya 主线程读取求值后的世界矩阵、曲线及可见性；输入变化时更新对象和属性引用。实时、缓存及联动共用此入口 |
-| `mtou_livelink/session.py` | 实时姿势去重、采样与发送统计。跟随期间还比较帧号与帧率。发送线程只使用已采样数据 |
+| `mtou_livelink/session.py` | 实时姿势去重、采样与发送统计。跟随期间还比较帧号与帧率。发送线程按序处理控制消息，待发实时姿势只保留最新一组 |
 | `mtou_livelink/timeline.py` | 实时和缓存采样共用的帧号、场景帧率读取，播放状态与播放范围查询 |
 | `mtou_livelink/protocol.py`、`pose_wire.py` | 控制消息与整组姿势的构造和验证；契约正文在 protocol/ |
 | `mtou_livelink/cache.py` | 本地临时缓存的捕获、完整性、时间恢复和上传 |
-| `mtou_livelink/sequence.py`、`timecontrol.py` | 当前关卡、跟随状态与相机请求，协调缓存和跟随的时间控制权 |
+| `mtou_livelink/sequence.py`、`timecontrol.py` | 当前关卡、跟随状态与相机请求。跟随期间继续实时采样，缓存播放期间暂停采样。UE 确认清除缓存后才能再申请跟随 |
 | `mtou_livelink/camera.py`、`shot_package.py` | 无宿主依赖的相机数学、相机包校验、关键帧计划及画框偏差计算 |
 | `mtou_livelink/camera_import.py` | Maya 相机包事务、相机和附带场景的持久节点、导入摘要读回、场景显隐和移除 |
 | `mtou_livelink/preferences.py` | Maya 用户偏好中的场景设置，按规范化的场景路径分开保存 |
@@ -48,10 +48,11 @@ Maya 相机导入 ← 在线清单或离线相机包 ← UE 编辑器求值
 | `MtoULiveLink` / `MtoULiveLinkProtocol.*`、`MtoUPoseWire.*` | UE 端控制消息和二进制姿势组验证 |
 | `MtoULiveLink` / `MtoUConnectionNegotiator.*`、`MtoUPoseMath.*` | 从角色快照和实际网格建立绑定及骨骼映射，在 UE 换算姿势、校核关卡坐标结构根 |
 | `MtoULiveLink` / `MtoUPoseDisplay.*`、`MtoUPoseAnimInstance.*` | 目标 Editor World 内准备、提交、读回或恢复整组姿势，按实际网格和 LOD 驱动骨骼与 Morph |
+| `MtoULiveLinkEditor` / `MtoULiveLinkEditorModule.cpp`、`MtoUBackgroundUpdates.*` | 注册和卸载编辑器回调。连接期间临时阻止后台降频并请求关卡视口实时刷新，不改用户偏好 |
 | `MtoULiveLinkEditor` / `MtoUStructuralRootImport.*` | 按网格的导入记录只读核对原始 FBX，提供绑定根、默认根和动作起始根姿势 |
 | `MtoULiveLink` / `MtoULiveLinkBinding.cpp`、`MtoULiveLinkActor.cpp` | Binding 资产配置，以及关卡 Actor 的角色坐标选项、摆放根、整组显示节点和恢复生命周期 |
 | `MtoULiveLink` / `MtoUCharacterComposition.cpp` | Primary Driver 与 Additional Parts 的角色组成，提供各实际网格与各 LOD 的根骨骼校核证据 |
-| `MtoULiveLink` / `MtoUCacheSession.*`、`MtoUSequenceFollow.*` | 缓存记录与播放时钟、跟随协商和修订号。每组姿势确认显示后才推进相应的时钟或序列 |
+| `MtoULiveLink` / `MtoUCacheCommandQueue.*`、`MtoUCacheSession.*`、`MtoUSequenceFollow.*` | 缓存命令排队、缓存记录与播放时钟、跟随协商和修订号。每组姿势确认显示后才推进相应的时钟或序列 |
 | `MtoULiveLinkEditor` / `MtoULiveLinkPreview.cpp`、`MtoUDriverGarmentSurface.*` | 编辑器预览生成及 Driver garment surface 解析 |
 | `MtoULiveLinkEditor` / `MtoUSequenceEditor.*`、`MtoUSequenceTargets.*`、`MtoUSequencePreview.*` | 当前序列、临时替换选择、视口中排除原角色、定位与锁镜，用户接管时结束跟随 |
 | `MtoULiveLinkEditor` / `MtoUSequenceCameras.cpp` | 监测镜头编辑，比较同源相机摘要，处理显式更新请求 |

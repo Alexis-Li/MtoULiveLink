@@ -18,6 +18,7 @@ repository's issues.
 
 ### Added
 
+- On stock Unreal Editor 5.7.4 for 64-bit Windows, install or upgrade by placing the complete precompiled `MtoULiveLink` folder in your project's `Plugins` folder. Blueprint-only projects need no C++ compiler. (#52)
 - Both panels can start or stop Sequence follow. Unreal follows the displayed Maya frame through camera cuts and temporarily hides the selected originals. Scrubbing or playing in Unreal returns to Real-time Preview. (#50)
 - Maya’s **相机** page shows the current level, sublevels and sequence. **更新相机** imports or updates cameras in place and **UE 相机有更新** flags changes. (#50)
 - Export the open Level Sequence from **导出相机到 Maya** in Sequencer or the **MtoU Live Link** panel. Set the output resolution and optionally include checked scene geometry as FBX. (#40)

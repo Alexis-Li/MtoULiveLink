@@ -57,11 +57,22 @@ new `install.mel` before opening MtoU.
 
 **Unreal**
 
-1. Copy `unreal/MtoULiveLink/` (or the `MtoULiveLink` folder of the Unreal
-   archive) to `<Project>/Plugins/MtoULiveLink/`.
-2. Compile the Unreal project.
-3. Enable **MtoU_LiveLink**, then restart Unreal Editor. MtoU runs independently
-   of Unreal's **Live Link** plugin.
+Close Unreal Editor and choose one installation method. Create the project's
+`Plugins` folder if needed.
+
+- **Precompiled archive (recommended).** For stock Unreal Editor 5.7.4 on
+  64-bit Windows, extract the entire `MtoULiveLink` folder from the Unreal
+  archive into `<Project>/Plugins/`. Keep both `Binaries` and `Source`.
+  Blueprint-only projects work without a C++ compiler, including in project
+  paths with Chinese characters.
+- **Build from source.** Use a C++ project with the UE 5.7.4 C++ toolchain.
+  Copy `unreal/MtoULiveLink/` from the checkout to
+  `<Project>/Plugins/MtoULiveLink/` and build the project's Development Editor
+  target for Win64. Only source builds require an ASCII-only project path.
+
+Check that the file is at `<Project>/Plugins/MtoULiveLink/MtoULiveLink.uplugin`.
+Open the project, enable **MtoU_LiveLink** under **Edit > Plugins** and restart
+Unreal Editor. MtoU runs independently of Unreal's **Live Link** plugin.
 
 **Upgrade, rollback and removal**
 
@@ -69,8 +80,9 @@ Maya and Unreal components upgrade and roll back as a pair. Use both components
 from the same release or development build, including when moving between
 unreleased protocol v12 builds. End the current session first.
 
-- **Upgrade.** Close Unreal Editor, replace the plugin, rebuild the project and
-  reopen the editor. Drag the new Maya component's `install.mel` into Maya and
+- **Upgrade.** Close Unreal Editor and replace the entire `MtoULiveLink` plugin
+  folder using one method above. The precompiled archive needs no rebuild.
+  Reopen the editor. Drag the new Maya component's `install.mel` into Maya and
   follow the installer prompts before reconnecting. In the new Maya panel, set the character and
   any second object in **连接** the first time you open each scene. An earlier
   **Follow Scene** transmission limit becomes **60** fps.

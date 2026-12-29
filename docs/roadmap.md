@@ -8,7 +8,7 @@
 `dev/maya-led-preview`。当前用法、未发布变更和文档索引分别见
 [手册](../README_CN.md)、[CHANGELOG](../CHANGELOG.md#unreleased)和[文档目录](README.md)。
 
-## 1.2 开发范围
+## 1.2 当前范围（尚未发布）
 
 - **实时预览**：Animation 与 Model 两种工作流，单角色或主角色加一个独立
   骨骼对象（道具或副角色），Additional Parts 属于同一角色的组成。
@@ -32,7 +32,9 @@
   性能和两端版本的诊断信息（[#47](https://github.com/Alexis-Li/MtoULiveLink/issues/47)）。
 
 宿主为 Windows 64 位、Maya 2024 和官方原版 UE 5.7.4，仅编辑器内使用。
-开发使用尚未发布的[协议 v12](../protocol/README.md)，两端须来自同一构建。
+开发版使用[协议 v12](../protocol/README.md)，两端须来自同一构建。
+Unreal 压缩包包含官方原版编辑器的预编译插件和源码，纯蓝图项目无需编译即可安装
+（[#52](https://github.com/Alexis-Li/MtoULiveLink/issues/52)）。
 
 ## 持续约束
 
@@ -47,22 +49,16 @@
 
 ## 已知限制
 
-- 从含中文的路径编译 UE 插件源码会失败（MSVC 无法打开 PCH），属于工具链
-  限制；已编译的插件可在此类工程中加载。
+- 仅从源码编译 UE 插件时，项目路径须全部使用 ASCII 字符。预编译插件可在含中文路径的工程中加载。
 - 按真实时间推进的环境特效在倒拖时会继续前进，部分模拟效果跳帧后需要时间追上。
 - 1.1 预览工作流联合验收未覆盖交互视口逐帧观察和生产规模下生成预览后的失败内存测量。
-
-## 1.2 开发计划
-
-[Sequence 联动 #50](https://github.com/Alexis-Li/MtoULiveLink/issues/50) 已合入开发分支，尚未发布。
-已在官方 UE 5.7.4 验证过场切换和[多部件角色的隐藏与恢复](https://github.com/Alexis-Li/MtoULiveLink/issues/67)。
-[原项目的对话和灯光事件](https://github.com/Alexis-Li/MtoULiveLink/issues/68)未验证，属于[通用版验收范围](testing.md#unreal-acceptance-scope)之外的项目逻辑。
-[交付收尾 #52](https://github.com/Alexis-Li/MtoULiveLink/issues/52) 涵盖官方引擎预编译安装包和配套文档。
-[直接驱动关卡角色 #51](https://github.com/Alexis-Li/MtoULiveLink/issues/51) 属于 1.2 之后的调研。
-各项需求与依赖见[产品方向总工单 #43](https://github.com/Alexis-Li/MtoULiveLink/issues/43)。
+- [Sequence 联动 #50](https://github.com/Alexis-Li/MtoULiveLink/issues/50) 已在官方 UE 5.7.4 验证过场切换和[多部件角色的隐藏与恢复](https://github.com/Alexis-Li/MtoULiveLink/issues/67)。
+  [原项目的对话和灯光事件](https://github.com/Alexis-Li/MtoULiveLink/issues/68)未验证，属于[通用版验收范围](testing.md#unreal-acceptance-scope)之外的项目逻辑。
 
 ## 下一阶段候选
 
+[直接驱动关卡角色 #51](https://github.com/Alexis-Li/MtoULiveLink/issues/51) 属于 1.2 之后的调研。
+各项需求与依赖见[产品方向总工单 #43](https://github.com/Alexis-Li/MtoULiveLink/issues/43)。
 以下方向尚未立项，排序和取舍由下一阶段的需求讨论决定：
 
 - 多对象缓存播放，以及由 Sequencer 时间驱动的缓存；
