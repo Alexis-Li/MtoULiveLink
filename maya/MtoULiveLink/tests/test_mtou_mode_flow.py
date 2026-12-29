@@ -680,12 +680,35 @@ class CameraUpdateTests(ConnectionHarness):
                 self.host.apply_shot_package.assert_not_called()
         # A deliberate retry may replace the settings the animator just chose.
         self.host.apply_shot_package.side_effect = None
-        self.socket.push(self.request(len(fields) + 1))
+        reply = self.request(len(fields) + 1)
+        self.socket.push(reply)
         self.wait_until(lambda: self.view()["camera_preview"], "changed settings shown")
         self.controller.apply_camera_update()
-        self.wait_until(lambda: not self.view()["camera_pending"], "retry completed")
+        self.wait_until(lambda: self.socket.types().count("camera_request") == len(fields) + 2,
+                        "fresh camera request")
+        self.respond(dict(reply, request_id=len(fields) + 2), None)
         self.assertEqual("success", self.controller.snapshot()["diagnostic"]["outcome"])
         self.assertEqual(1, self.host.apply_shot_package.call_count)
+
+    def test_camera_confirmation_rechecks_target_and_fences_late_reply(self):
+        self.unit = "film"
+        reply = self.request()
+        self.socket.push(reply)
+        self.wait_until(lambda: self.view()["camera_preview"], "preview before confirmation")
+        self.controller.apply_camera_update()
+        self.controller.apply_camera_update()
+        self.wait_until(lambda: self.socket.types().count("camera_request") == 2, "one verification")
+        self.output["width"] += 1
+        self.respond(dict(reply, request_id=2), "CAMERA_UPDATE_EXPIRED")
+        self.host.apply_shot_package.assert_not_called()
+        self.socket.push(self.request(3))
+        self.wait_until(lambda: self.view()["camera_preview"], "new preview")
+        self.controller.apply_camera_update()
+        self.wait_until(lambda: self.socket.types().count("camera_request") == 4, "new verification")
+        self.controller.disconnect()
+        self.controller._receive_sequence(self.session, dict(reply, request_id=4))
+        self.host.apply_shot_package.assert_not_called()
+        self.assertFalse(self.view()["camera_pending"])
 
     def test_locked_or_driven_resolution_blocks_the_request_and_any_late_reply(self):
         self.locked.add("width")

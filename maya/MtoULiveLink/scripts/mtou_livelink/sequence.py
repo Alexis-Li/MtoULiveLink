@@ -9,7 +9,6 @@ from .config import SEQUENCE_MODE
 from .protocol import (
     make_camera_reference, make_camera_request, make_sequence_control, valid_shots_digest,
 )
-from .shot_package import ShotPackage
 from .strings import text
 from .timecontrol import TimeControlRefused
 
@@ -20,6 +19,7 @@ class CameraRequest:
     selection_revision: int
     sequence_path: str
     camera_identity: tuple
+    confirmed_digest: str = ""
 
     def matches(self, reply, identity):
         return (reply["selection_revision"] == self.selection_revision
@@ -29,7 +29,7 @@ class CameraRequest:
 
 @dataclass(frozen=True)
 class CameraPreview:
-    package: ShotPackage
+    package_digest: str
     reply: dict
     source_digest: str
     summary: str
@@ -149,11 +149,11 @@ class SequenceFollow:
             session.submit_sequence(reference)
             self.reference = reference
 
-    def request_camera(self, session, identity):
+    def request_camera(self, session, identity, *, confirmed_digest=""):
         if self.camera_request is not None:
             return
         request = CameraRequest(self._next_request, self.scene["selection_revision"],
-                                self.scene["sequence_path"], identity)
+                                self.scene["sequence_path"], identity, confirmed_digest)
         session.submit_sequence(make_camera_request(
             session.hello_reply["session_id"], request.selection_revision,
             request.request_id, request.sequence_path))

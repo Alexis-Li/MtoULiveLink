@@ -499,7 +499,7 @@ class Controller:
         from .camera_import import camera_update_settings, imported_camera_identity
 
         camera = self._camera_import
-        return (imported_camera_identity(), camera.get("sequence_path"),
+        return (self._scene_generation, imported_camera_identity(), camera.get("sequence_path"),
                 camera.get("shots_digest"), camera.get("last_imported_at"),
                 camera.get("output_resolution"), camera_update_settings(),
                 not cmds.undoInfo(query=True, redoQueueEmpty=True), cmds.upAxis(query=True, axis=True))
@@ -550,7 +550,7 @@ class Controller:
             raise ShotPackageError("CAMERA_UPDATE_EXPIRED", "")
 
     def _receive_camera(self, session, reply):
-        from .camera_import import camera_settings_change
+        from .camera_import import apply_shot_package, camera_settings_change
 
         request = self._sequence.camera_request
         if request is None or self._sequence.camera_preview or reply["request_id"] != request.request_id:
@@ -562,16 +562,30 @@ class Controller:
                 return
             package = validate_camera_manifest(reply["manifest"], request.sequence_path)
             self._require_camera_request(session, request, reply)
-            changes = camera_settings_text(camera_settings_change(package))
-            warning = "" if cmds.undoInfo(query=True, redoQueueEmpty=True) else text("camera_redo_warning")
-            summary = "\n".join(filter(None, (changes, warning)))
-            if summary:
-                summary = text("camera_preview").format(package.source["sequence_name"]) + "\n" + summary
-            self._sequence.camera_preview = CameraPreview(
-                package, {key: reply[key] for key in ("session_id", "selection_revision", "sequence_path")},
-                self._sequence.scene["shots_digest"], summary)
-            if not summary:
-                self.apply_camera_update()
+            digest = package.source["shots_digest"]
+            if request.confirmed_digest:
+                # This validated fingerprint covers all camera keys, rate and gate.
+                if digest != request.confirmed_digest:
+                    raise ShotPackageError("CAMERA_UPDATE_EXPIRED", "")
+            else:
+                changes = camera_settings_text(camera_settings_change(package))
+                redo = not cmds.undoInfo(query=True, redoQueueEmpty=True)
+                if changes or redo:
+                    title = text("camera_preview").format(package.source["sequence_name"])
+                    warning = text("camera_redo_warning") if redo else ""
+                    self._sequence.camera_preview = CameraPreview(
+                        digest, {key: reply[key] for key in ("session_id", "selection_revision", "sequence_path")},
+                        self._sequence.scene["shots_digest"], "\n".join(filter(None, (title, changes, warning))))
+                    return
+
+            source_digest = self._sequence.scene["shots_digest"]
+
+            def require_current():
+                self._require_camera_request(session, request, reply)
+                if self._sequence.scene["shots_digest"] != source_digest:
+                    raise ShotPackageError("CAMERA_UPDATE_EXPIRED", "")
+
+            self._import_cameras(lambda: apply_shot_package(package, before_edit=require_current))
         except ShotPackageError as error:
             self._diagnostics.record(make_diagnostic(error.code, details=error.detail), "camera_import")
         finally:
@@ -586,25 +600,25 @@ class Controller:
             self._publish()
 
     def apply_camera_update(self):
-        from .camera_import import apply_shot_package
-
         sequence, session = self._sequence, self._session
         request, preview = sequence.camera_request, sequence.camera_preview
         if self.closed or not request or not preview:
             return
-
-        def require_current():
+        sequence.camera_preview = None
+        try:
             self._require_camera_request(session, request, preview.reply)
             if sequence.scene["shots_digest"] != preview.source_digest:
                 raise ShotPackageError("CAMERA_UPDATE_EXPIRED", "")
-
-        def apply():
-            require_current()
-            return apply_shot_package(preview.package, before_edit=require_current)
-
-        sequence.camera_preview = None
-        try:
-            self._import_cameras(apply)
+            # UE cannot report a comparison digest before the first import.
+            # Ask for a fresh sample on consent, with a distinct request ID.
+            sequence.camera_request = None
+            sequence.request_camera(session, request.camera_identity,
+                                    confirmed_digest=preview.package_digest)
+        except ShotPackageError as error:
+            self._diagnostics.record(make_diagnostic(error.code, details=error.detail), "camera_import")
+        except StreamingSessionError as error:
+            self._diagnostics.record(make_diagnostic(error.code, error.message, details=error.details),
+                                     "camera_import")
         finally:
             if sequence.camera_request is request:
                 sequence.camera_request = None

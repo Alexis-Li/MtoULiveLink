@@ -185,7 +185,7 @@ def panel_visuals(panel, listener, evidence, result, stage, wait):
     cmds.setAttr("defaultResolution.width", 640)
     cmds.setAttr("defaultResolution.height", 480)
     notice = gui.control(panel, "cameraUpdateNotice")
-    for action in ("cancel", "apply"):
+    for action in ("cancel", "edit", "apply"):
         gui.click(panel, "updateCameraButton")
         yield wait("camera setting differences", lambda: gui.control(panel, "applyCameraButton").isVisible())
         assert "24 → 23.976" in notice.toPlainText() and "640 × 480 → 1920 × 1080" in notice.toPlainText()
@@ -200,6 +200,24 @@ def panel_visuals(panel, listener, evidence, result, stage, wait):
             assert right < panel.width(), (right, panel.width())
             gui.click(panel, "cancelCameraButton")
             assert not cmds.objExists("|MtoU_Cameras")
+            assert gui.control(panel, "updateCameraButton").isEnabled()
+        elif action == "edit":
+            from mtou_livelink.shot_package import _content_digests
+
+            assert not controller.snapshot()["sequence"]["shots_digest"]
+            manifest = peer.manifest
+            manifest["frames"][1]["camera"]["focal_length_mm"] = 70.0
+            shots, peer.source["shots_digest"] = _content_digests(
+                peer.source, manifest["shots"], manifest["frames"])
+            for shot_data in manifest["shots"]:
+                shot_data["content_digest"] = shots[shot_data["shot_id"]]
+            gui.click(panel, "applyCameraButton")
+            yield wait("reject changed camera before first import", lambda:
+                       not controller.snapshot()["sequence"]["camera_pending"])
+            assert controller.snapshot()["diagnostic"]["code"] == "CAMERA_UPDATE_EXPIRED"
+            assert not cmds.objExists("|MtoU_Cameras")
+            assert cmds.currentUnit(query=True, time=True) == "film"
+            assert cmds.getAttr("defaultResolution.width") == 640
             assert gui.control(panel, "updateCameraButton").isEnabled()
         else:
             gui.click(panel, "applyCameraButton")
