@@ -165,7 +165,24 @@ def panel_visuals(panel, listener, evidence, result, stage, wait):
     assert gui.control(panel, "unrealSublevels").text() == "Lights、Garden"
     assert gui.control(panel, "unrealSequence").toolTip() == peer.source["sequence_path"]
     assert gui.control(panel, "unrealStandIn").text() == "Hero"
-    gui.click(panel, "updateCameraButton")
+    cmds.currentUnit(time="film", updateAnimation=False)
+    cmds.setAttr("defaultResolution.width", 640)
+    cmds.setAttr("defaultResolution.height", 480)
+    notice = gui.control(panel, "cameraUpdateNotice")
+    for action in ("cancel", "apply"):
+        gui.click(panel, "updateCameraButton")
+        yield wait("camera setting differences", lambda: gui.control(panel, "applyCameraButton").isVisible())
+        assert "24 → 23.976" in notice.text() and "640 × 480 → 1920 × 1080" in notice.text()
+        assert not cmds.objExists("|MtoU_Cameras")
+        assert cmds.currentUnit(query=True, time=True) == "film"
+        assert cmds.getAttr("defaultResolution.width") == 640
+        if action == "cancel":
+            shot("camera-settings")
+            gui.click(panel, "cancelCameraButton")
+            assert not cmds.objExists("|MtoU_Cameras")
+            assert gui.control(panel, "updateCameraButton").isEnabled()
+        else:
+            gui.click(panel, "applyCameraButton")
     digest = peer.source["shots_digest"]
     yield wait("camera-only package imported", lambda:
                controller.snapshot()["camera_import"].get("shots_digest") == digest
@@ -173,7 +190,10 @@ def panel_visuals(panel, listener, evidence, result, stage, wait):
                and peer.references[-1]["shots_digest"] == digest)
     assert cmds.objExists("|MtoU_Cameras|MtoU_MasterCamera")
     result["elision"]["sequence"] = _elision(panel, "cameraSequence", sequence)
-    notice = gui.control(panel, "cameraUpdateNotice")
+    gui.click(panel, "updateCameraButton")
+    yield wait("matching settings update in one step", lambda:
+               not controller.snapshot()["sequence"]["camera_pending"])
+    assert not gui.control(panel, "applyCameraButton").isVisible()
     assert not notice.isVisible()
     peer.describe(clients[0], "b" * 64)
     yield wait("camera edit notice", lambda: notice.isVisible() and notice.text() == "UE 相机有更新")

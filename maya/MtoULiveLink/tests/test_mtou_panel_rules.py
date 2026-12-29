@@ -41,10 +41,14 @@ class CameraPageRulesTests(unittest.TestCase):
         self.result = SimpleNamespace(
             state=self.camera, previous_time_unit="film", time_unit="23.976fps",
             previous_resolution=(640, 480), resolution=(1920, 1080),
-            retained_shots=("OldShot",), scene_replaced=True,
+            retained_shots=("OldShot",), scene_replaced=True, scene_skipped=False,
         )
         self.host = mock.Mock()
-        self.host.import_shot_package.return_value = self.result
+        self.preview = SimpleNamespace(package=SimpleNamespace(scene_path=None), redo=False,
+                                       settings=("film", "film", (640, 480, 1), (640, 480, 1)))
+        self.preview.package.source = {"sequence_name": "Rooftop"}
+        self.host.preview_shot_package.return_value = self.preview
+        self.host.apply_preview.return_value = self.result
         self.host.read_imported_camera_state.return_value = self.camera
         host_patch = mock.patch.dict(sys.modules, {"mtou_livelink.camera_import": self.host})
         host_patch.start()
@@ -80,7 +84,7 @@ class CameraPageRulesTests(unittest.TestCase):
             with self.subTest(error=error):
                 self.camera["max_error_px"] = error
                 self.controller.import_shot_package("Rooftop")
-                self.host.import_shot_package.assert_called_with("Rooftop")
+                self.host.apply_preview.assert_called_with("Rooftop", self.preview, False, mock.ANY)
                 state = self.controller.snapshot()
                 self.assertEqual("idle", state["connection"])
                 self.assertEqual("Rooftop", state["camera_import"]["sequence_name"])
@@ -95,7 +99,7 @@ class CameraPageRulesTests(unittest.TestCase):
 
     def test_import_error_keeps_last_successful_scene_and_reports_cause(self):
         self.controller.import_shot_package("Rooftop")
-        self.host.import_shot_package.side_effect = ShotPackageError(
+        self.host.preview_shot_package.side_effect = ShotPackageError(
             "SHOT_PACKAGE_INVALID_FIELD", "scene.fbx is missing")
         self.controller.import_shot_package("Broken")
         state = self.controller.snapshot()

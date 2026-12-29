@@ -227,7 +227,7 @@ def _in_maya():
             run()
             assert observed == [True], observed
 
-        def pick(path, folder=False):
+        def pick(path, folder=False, choice=None):
             button = gui.control(panel, "importCameraButton")
             assert button.isVisible() and button.isEnabled()
             action_name = "choose_camera_folder" if folder else "choose_camera_manifest"
@@ -239,10 +239,36 @@ def _in_maya():
                 assert dialog.fileMode() == mode
                 dialog.setDirectory(str(path.parent))
                 dialog.selectFile(path.name)
+                preview = gui.control(dialog, "cameraPackagePreview")
+                assert preview.isVisible() and "导入后" in preview.text(), preview.text()
+                if not cmds.objExists("|MtoU_Cameras"):
+                    assert "24 → 23.976" in preview.text()
                 dialog.accept()
                 assert not dialog.isVisible(), path
+                if choice:
+                    QtCore.QTimer.singleShot(0, answer_scene)
 
             observed = []
+
+            def answer_scene():
+                dialog = QtWidgets.QApplication.activeModalWidget()
+                try:
+                    assert dialog.objectName() == "importCameraSceneDialog"
+                    assert "清空撤销和重做" in dialog.text()
+                    assert dialog.buttonRole(dialog.defaultButton()) == QtWidgets.QMessageBox.AcceptRole
+                    if choice == "close":
+                        dialog.close()
+                    elif choice == "default":
+                        from PySide2.QtTest import QTest
+                        QTest.keyClick(dialog, QtCore.Qt.Key_Return)
+                    else:
+                        role = QtWidgets.QMessageBox.DestructiveRole
+                        apply, = [item for item in dialog.buttons() if dialog.buttonRole(item) == role]
+                        apply.click()
+                except Exception as error:
+                    observed.append(error)
+                    if dialog:
+                        dialog.reject()
 
             def select_package_action():
                 try:
@@ -277,7 +303,15 @@ def _in_maya():
         assert not gui.control(panel, "removeImportedSceneButton").isVisible()
 
         stage("import scene package through manifest chooser")
-        pick(manifest)
+        pick(manifest, choice="close")
+        assert not cmds.objExists(group) and not cmds.objExists(layer)
+        pick(manifest, choice="default")
+        assert cmds.objExists(group) and not cmds.objExists(layer)
+        assert "布景未更新" in gui.control(panel, "cameraImportResult").toPlainText()
+        cmds.undo()
+        yield from until_idle("undo default camera-only import")
+        assert not cmds.objExists(group)
+        pick(manifest, choice="scene")
         imported = snapshot("after offline import")
         for field in ("callback_ids", "script_jobs"):
             assert imported[field] == baseline[field], imported
@@ -368,7 +402,7 @@ def _in_maya():
         point = data["frames"][0]["checkpoints"][0]["ndc"]
         point["x"] += 0.1 if point["x"] <= 0 else -0.1
         manifest.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        pick(package, folder=True)
+        pick(package, folder=True, choice="scene")
         assert cmds.objExists(layer) and cmds.objExists("|" + mesh)
         warning = controller.snapshot()["diagnostic"]
         assert warning["operation"] == "camera_import" and warning["outcome"] == "warning", warning

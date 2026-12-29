@@ -1464,6 +1464,33 @@ private:
             }
             return SendOnce(TEXT("camera_update"));
         });
+        Add(TEXT("apply changed camera settings only when Maya shows the differences"), 600.0, [this]()
+        {
+            const auto Status = MayaStatus();
+            FString Preview;
+            if (MayaDialogCount() > CameraDialogs)
+            {
+                return Fail(TEXT("Unexpected dialog while inspecting the camera settings."));
+            }
+            if (!Status || !Status->TryGetStringField(TEXT("camera_preview"), Preview))
+            {
+                return false;
+            }
+            if (OnceId >= 0)
+            {
+                return SendOnce(TEXT("camera_apply"));
+            }
+            if (Preview.IsEmpty())
+            {
+                return !Status->GetBoolField(TEXT("camera_pending"));
+            }
+            if (ImportCount > 0 || !MayaControlEnabled(TEXT("camera_apply")))
+            {
+                return Fail(TEXT("A matching update must write immediately, and a changed one must offer Apply."));
+            }
+            Log(Preview);
+            return SendOnce(TEXT("camera_apply"));
+        });
         Add(TEXT("Maya imported this sequence and both digests agree"), 600.0, [this]()
         {
             const auto Status = MayaStatus();

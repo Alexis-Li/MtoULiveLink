@@ -462,7 +462,7 @@ class CameraUpdateTests(ConnectionHarness):
         self.host = camera_import
         self.apply_package = camera_import.apply_shot_package
         for name in ("read_imported_camera_state", "imported_camera_identity",
-                     "apply_shot_package", "import_shot_package"):
+                     "apply_shot_package", "preview_shot_package", "apply_preview"):
             patcher = mock.patch.object(self.host, name)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -470,11 +470,11 @@ class CameraUpdateTests(ConnectionHarness):
         self.host.imported_camera_identity.return_value = ()
         self.imported = dict(self.source, camera_count=3)
         self.host.apply_shot_package.return_value = types.SimpleNamespace(
-            state=self.imported, previous_time_unit="film", time_unit="23.976fps", scene_replaced=False,
+            state=self.imported, previous_time_unit="film", time_unit="23.976fps", scene_replaced=False, scene_skipped=False,
             retained_shots=(), previous_resolution=(640, 480), resolution=(1920, 1080))
-        self.unit = "film"
-        self.output = {"width": 640, "height": 480, "pixelAspect": 1.0,
-                       "deviceAspectRatio": 4 / 3, "lockDeviceAspectRatio": False}
+        self.unit = "23.976fps"
+        self.output = {"width": 1920, "height": 1080, "pixelAspect": 1.0,
+                       "deviceAspectRatio": 16 / 9, "lockDeviceAspectRatio": False}
         self.locked = set()
         super().setUp()
         self.fake_cmds.currentUnit.side_effect = lambda **kw: "cm" if kw.get("linear") else self.unit
@@ -579,7 +579,10 @@ class CameraUpdateTests(ConnectionHarness):
         self.describe_camera(self.imported)
         self.assertFalse(self.view()["camera_update_available"])
         result = self.host.apply_shot_package.return_value
-        self.host.import_shot_package.return_value = types.SimpleNamespace(
+        self.host.preview_shot_package.return_value = types.SimpleNamespace(
+            package=types.SimpleNamespace(scene_path=None, source=self.source), redo=False,
+            settings=("film", "film", (640, 480, 1), (640, 480, 1)))
+        self.host.apply_preview.return_value = types.SimpleNamespace(
             **dict(vars(result), state=large, resolution=(3840, 2160)))
         self.controller.import_shot_package("large")
         self.assertFalse(self.view()["camera_update_available"])
@@ -678,6 +681,8 @@ class CameraUpdateTests(ConnectionHarness):
         # A deliberate retry may replace the settings the animator just chose.
         self.host.apply_shot_package.side_effect = None
         self.socket.push(self.request(len(fields) + 1))
+        self.wait_until(lambda: self.view()["camera_preview"], "changed settings shown")
+        self.controller.apply_camera_update()
         self.wait_until(lambda: not self.view()["camera_pending"], "retry completed")
         self.assertEqual("success", self.controller.snapshot()["diagnostic"]["outcome"])
         self.assertEqual(1, self.host.apply_shot_package.call_count)
@@ -726,10 +731,10 @@ class CameraUpdateTests(ConnectionHarness):
         self.assertTrue(self.controller.actions()["update_camera"][0])
 
     def test_selection_reopened_while_building_camera_keys_cannot_start_an_edit(self):
+        self.fake_cmds.upAxis.return_value = "y"
+        self.fake_cmds.undoInfo.side_effect = lambda **kw: bool(kw.get("redoQueueEmpty"))
         reply = self.request()
         self.host.apply_shot_package.side_effect = self.apply_package
-        self.fake_cmds.upAxis.return_value = "y"
-        self.fake_cmds.undoInfo.return_value = False
         self.fake_cmds.objExists.return_value = False
         self.fake_cmds.ls.return_value = []
         self.fake_om.MGlobal = mock.Mock()
@@ -795,9 +800,9 @@ class CameraUpdateTests(ConnectionHarness):
         self.mode(mtou_config.CACHED_MODE)
         assert_blocked()
         self.assertTrue(self.controller.actions()["import_camera"][0])
-        self.host.import_shot_package.side_effect = ShotPackageError("SHOT_PACKAGE_INVALID_FIELD", "invalid")
+        self.host.preview_shot_package.side_effect = ShotPackageError("SHOT_PACKAGE_INVALID_FIELD", "invalid")
         self.controller.import_shot_package("offline")
-        self.host.import_shot_package.assert_called_once_with("offline")
+        self.host.preview_shot_package.assert_called_once_with("offline")
         self.socket.held_clears = []
         self.mode(mtou_config.REALTIME_MODE)
         self.wait_until(lambda: self.socket.held_clears, "the pending cache clear")

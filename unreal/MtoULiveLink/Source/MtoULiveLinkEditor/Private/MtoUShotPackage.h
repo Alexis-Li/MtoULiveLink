@@ -109,6 +109,17 @@ struct FMtoUShotPackageError
     FString Detail;
 };
 
+/** Snapshot of the two owned filenames, independent of the camera fingerprint. */
+struct FMtoUShotDestination
+{
+    FString Directory;
+    FString SequencePath;
+    FString ManifestHash;
+    FString SceneHash;
+
+    bool operator==(const FMtoUShotDestination& Other) const = default;
+};
+
 class FMtoUShotPackage
 {
 public:
@@ -122,6 +133,9 @@ public:
     /** Same validated content fingerprint as Serialize, without writing a manifest. */
     static FString ShotsDigest(const FMtoUShotPackageData& Data);
 
+    static bool Inspect(const FString& Directory, const FString& SequencePath,
+        FMtoUShotDestination& OutDestination, FMtoUShotPackageError& OutError);
+
     /**
      * Publish a package to a selected directory. ExportScene writes to the supplied staged FBX path
      * when Scene.bIncluded is true. The final manifest is replaced atomically after staging.
@@ -131,5 +145,7 @@ public:
         const FString& Directory,
         const FMtoUShotPackageData& Data,
         TFunctionRef<bool(const FString& StagedFbx, FString& OutDetail)> ExportScene,
-        FMtoUShotPackageError& OutError);
+        FMtoUShotPackageError& OutError,
+        const FMtoUShotDestination* Expected = nullptr,
+        bool bRemovePreviousScene = false);
 };
