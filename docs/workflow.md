@@ -1,9 +1,9 @@
 # Development workflow
 
-This is the lifecycle of MtoULiveLink work, from requirement to integration and
-release, shared by people and agents. It needs only this repository and `gh`
-run from its clone. Runtime contracts and default check commands live in
-[AGENTS.md](../AGENTS.md).
+People and agents follow the same workflow from requirements through
+integration and release. It needs only this repository and `gh` run from
+its clone. See [AGENTS.md](../AGENTS.md) for runtime contracts and default
+check commands.
 
 Issues and pull requests up to the repository's extraction (2026-10-30) live in
 the collection tracker,
@@ -14,17 +14,27 @@ changelog entries use this repository's tracker.
 
 ## Design before implementation
 
-| Change | State before implementing | Record and decision |
-| --- | --- | --- |
-| Local fix or small feature; interfaces and state ownership unchanged | Real call chain, change location, directly affected behavior and how it will be verified | A short note in the task; no separate document |
-| Cross-module feature, or a change to a public interface or to state/resource ownership | Reused capabilities, module responsibilities, data/state flow, failure recovery, compatibility and preserved behavior; how each AC will be shown at the lowest test level, plus any driver scenario, fixture field or test hook needed for unattended runs | The existing issue or design record; one review of the key design before implementing |
-| Approach depends on an unproven host capability | The open question that decides the approach | Settle it with a minimal prototype or experiment before building further |
+- For a local fix or small feature that leaves interfaces and state ownership
+  unchanged, a short note in the task suffices. Describe the actual call chain,
+  where the change belongs, which behavior it directly affects and how to
+  verify it.
+- For a cross-module feature or a change to a public interface or ownership
+  of state or resources, use the existing issue or design record. Identify
+  what to reuse, which modules own each responsibility, how data and state
+  flow, how to recover from failures and what must stay compatible or behave
+  as before. For each acceptance criterion (AC), identify the lowest test
+  level that can verify it and any driver scenario, fixture field or test
+  hook needed for unattended runs. Review the key design once before
+  implementing.
+- If an approach depends on an unproven host capability, identify the
+  question that decides the approach and settle it with a minimal prototype
+  or experiment before building further.
 
-Rework any design whose behavior can only be checked manually until a test can
-observe it, or explicitly mark that check manual with its reason. Make ordinary
-implementation choices without asking; changing agreed product semantics or an
-important trade-off is the user's decision. Cite an existing design when it
-suffices; write an ADR only for a new long-lived decision.
+If a behavior can only be checked manually, revise the design so a test can
+observe it, or explicitly mark the check as manual and explain why. Make
+ordinary implementation choices without asking. The user decides changes to
+agreed product semantics or important trade-offs. Cite an existing design
+when it suffices. Write an ADR only for a new long-lived decision.
 
 ## Technical decisions and experiments
 
@@ -190,28 +200,42 @@ python tools/issue_report.py template --issue 65 --output "$scratch/issue-65-sta
 python tools/issue_report.py check "$scratch/issue-65-status.md" --json
 ```
 
-- All issue/PR bodies, reviews and comments use repository-relative paths or
-  placeholders (`<Maya2024>`, `<Project.uproject>`, `<scratch>`), never local
-  drive paths, user directories or secrets.
-- **Publishing safely**: paginate all comments before writing; match the status
-  marker and edit by exact numeric comment ID (never `--edit-last` on a shared
-  account). Create with `gh issue comment <n> --body-file <draft.md>`. Before
-  patching via `gh api --method PATCH repos/{owner}/{repo}/issues/comments/<id>
-  --input <payload.json>`, verify `issue_url`, ownership, body, marker and
-  `updated_at`, re-read after writing, and serialize writes per issue.
-- **Closure / tidying**: (1) inventory comments, evidence and scratch; (2) move
-  lasting knowledge to its maintained owner (ADR, README, docs); (3) save and
-  verify the single validated status comment (`已关闭` on closure); (4) publish
-  the maintained evidence within the task's authorization and verify its links
-  before deleting source comments—if publication is unavailable, retain the
-  dependent comments and report what remains; (5) delete superseded comments by
-  exact ID and clean task-owned scratch while preserving `<fixtures>` and
-  keeping `docs/acceptance-fixtures/` templates current; (6) paginate to verify
-  one status comment remains, then close without a separate closing comment.
-- **Tracker navigation**: use `gh issue view <n> --comments`, `gh pr view <n>
-  --comments`, `gh pr diff <n>`, `gh issue list --state open`, `--body-file`
-  for multiline text, and `gh issue edit <n> --add-assignee @me` before tracker
-  writes when authorized.
+**Publishing safely**
+
+Use repository-relative paths or placeholders (`<Maya2024>`, `<Project.uproject>`,
+`<scratch>`) in all issue/PR bodies, reviews and comments. Never include local
+drive paths, user directories or secrets.
+
+Serialize writes per issue. Before writing, paginate through all comments.
+Match the status marker and edit by exact numeric comment ID. Never use
+`--edit-last` on a shared account.
+
+- To create a comment, use `gh issue comment <n> --body-file <draft.md>`.
+- Before editing, verify `issue_url`, ownership, body, marker and `updated_at`.
+  Apply the edit with `gh api --method PATCH repos/{owner}/{repo}/issues/comments/<id>
+  --input <payload.json>` and re-read the comment after writing.
+
+**Closure / tidying**
+
+1. Inventory comments, evidence and scratch files.
+2. Move lasting knowledge to the appropriate ADR, README or other maintained
+   documentation.
+3. Save and verify a single validated status comment. Use `已关闭` on closure.
+4. Publish the maintained evidence within the task's authorization. Verify
+   its links before deleting source comments. If publication is unavailable,
+   retain the comments that depend on it and report what remains.
+5. Delete superseded comments by exact ID and clean up task-owned scratch
+   files. Preserve `<fixtures>` and keep the templates in
+   `docs/acceptance-fixtures/` current.
+6. Paginate through the comments to verify that one status comment remains.
+   For closure, close the issue without posting a separate comment.
+
+**Tracker navigation**
+
+Use `gh issue view <n> --comments`, `gh pr view <n> --comments`,
+`gh pr diff <n>` and `gh issue list --state open` to inspect the tracker.
+Use `--body-file` for multiline text. When authorized, run
+`gh issue edit <n> --add-assignee @me` before tracker writes.
 
 ## Local builds for Topia
 

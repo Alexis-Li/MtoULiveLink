@@ -32,14 +32,19 @@ own required bones.
 The Runtime module owns the local listener and network worker for its lifetime.
 The worker handles framing and bounded delivery without scene access. The
 game-thread control pump handles negotiation, identities and lifecycle
-independently of the target world. Only the target Editor World's game-thread
-update can submit a pose. The plugin prepares and validates all participating
-components, then applies and reads back their bones and Morph weights in the
-same update before rendering. A failed partial submission restores the last
-complete display, or the state before takeover for the first attempt. A
-temporarily unavailable component can defer a complete real-time group;
-newer valid data can replace it while it waits. An invalidated session,
-object set, space or time authority cannot apply its pending group.
+independently of the target world.
+
+Only the target Editor World's game-thread update can submit a pose. The
+plugin prepares and validates all participating components, then applies
+and reads back their bones and Morph weights in the same update before
+rendering. If submission fails partway through, the plugin restores the
+last complete display. If the first attempt fails partway through,
+it restores the state before takeover.
+
+If a component is temporarily unavailable, the entire real-time group can
+wait. Newer valid data can replace it during that time. Invalidation of the
+session, object set, space or time authority prevents the pending group
+from being applied.
 
 Cached Playback keeps bounded, validated binary records and decodes the
 current frame for display. The playback position advances after confirmed display.

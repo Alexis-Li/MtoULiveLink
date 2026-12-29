@@ -12,19 +12,19 @@
 - **姿势传输与显示**　实时预览、缓存和 Sequence 联动使用同一套骨骼与表情记录。
   UE 直接更新 Binding Actor 上的完整姿势，连接独立于引擎 Live Link
   （[ADR 0016](adr/0016-apply-complete-world-matrix-pose-groups.md)）。
-- **角色坐标**：默认让 Maya 的角色世界坐标对齐 UE 关卡。需要沿用旧摆放时，
+- **角色坐标**　默认让 Maya 的角色世界坐标对齐 UE 关卡。需要沿用旧摆放时，
   可在主 Binding Actor 选择 **以 Binding 为原点**（[#41](https://github.com/Alexis-Li/MtoULiveLink/issues/41)）。
-- **缓存播放**：Maya 捕获并完整上传单角色缓存。在 UE 的 MtoU 面板中可以播放、
+- **缓存播放**　Maya 捕获并完整上传单角色缓存。在 UE 的 MtoU 面板中可以播放、
   暂停、定位、循环和停止（[ADR 0013](adr/0013-upload-the-cache-before-local-replay.md)）。
-- **服装比较**：同一 Model 会话中切换原始服装与生成服装。
+- **服装比较**　同一 Model 会话中切换原始服装与生成服装。
 - **Sequence 联动**　在 Maya 拖动或播放，UE 在显示整组姿势时定位当前序列，按原生镜头切换。
   Binding 在关卡中顶替选定角色。停止跟随、手动操作 UE 时间轴或断开连接时恢复原角色。
   Maya 可在连接时查看关卡和序列，收到镜头变更提示后手动更新相机
   （[ADR 0014](adr/0014-one-time-authority-and-staged-pose-groups.md)）。
-- **离线相机导入**：UE 的 Level Sequence 通过相机包单向导入 Maya，独立于角色和连接。
+- **离线相机导入**　通过相机包将 UE Level Sequence 的相机单向导入 Maya，无需角色或连接。
   相机与可选场景模型使用 UE 关卡世界坐标，导入结果报告画框偏差和近似项。
-  场景与 UE「导出选中项」后在 Maya 以「添加」方式手动导入一致，可含材质
-  分配及外部图片路径引用（[#40](https://github.com/Alexis-Li/MtoULiveLink/issues/40)）。
+  场景模型的导入效果与在 UE「导出选中项」后在 Maya 手动选择「添加」导入一致，
+  可包含材质分配和外部图片路径引用（[#40](https://github.com/Alexis-Li/MtoULiveLink/issues/40)）。
 - **Maya 面板**分为连接、预览、相机和诊断四页，按场景记住设置，并提供操作结果、
   性能和两端版本的诊断信息（[#47](https://github.com/Alexis-Li/MtoULiveLink/issues/47)）。
 
@@ -35,13 +35,13 @@ Unreal 压缩包包含官方原版编辑器的预编译插件和源码，纯蓝�
 
 ## 持续约束
 
-- 最终效果以 UE 场景和镜头为准，动画在 Maya 制作；沿用既有导出、导入与
-  Sequencer 组装流程，产品不在 UE 中创建动画或预览资产。
+- 在 Maya 制作动画，以 UE 场景和镜头为准检查最终效果。沿用既有的导出、导入与
+  Sequencer 组装流程。产品不在 UE 中创建动画或预览资产。
 - 独立道具和不同骨架角色不套用 Additional Parts，也不自动重定向。
-- 根骨骼即可捕获角色；衣服由当前可见的蒙皮网格集合确定，Display 枚举仅作可选标签。
-- 同一主体的真实输入变化结束旧流，在恢复资源后自动发起新的完整协商；主体更换、
-  手动停止或失败均需用户明确连接。Model 仍需显式刷新建立 Preview readiness
-  （[ADR 0002](adr/0002-end-streaming-when-preview-inputs-change.md)）。
+- 指定根骨骼即可捕获角色。当前可见的蒙皮网格集合决定服装，Display 枚举仅作可选标签。
+- 同一主体的真实输入变化会结束旧流，资源恢复后自动发起新的完整协商。
+  更换主体、手动停止或失败后，用户都需重新发起连接。Model 仍需显式刷新才能达到
+  Preview readiness（[ADR 0002](adr/0002-end-streaming-when-preview-inputs-change.md)）。
 - 预览网格保持瞬态（[ADR 0001](adr/0001-keep-preview-meshes-transient.md)）。
 
 ## 已知限制
@@ -56,7 +56,7 @@ Unreal 压缩包包含官方原版编辑器的预编译插件和源码，纯蓝�
 
 [直接驱动关卡角色 #51](https://github.com/Alexis-Li/MtoULiveLink/issues/51) 作为独立候选，暂缓调研，不影响
 [1.2 交付 #43](https://github.com/Alexis-Li/MtoULiveLink/issues/43)。
-以下方向尚未立项，排序和取舍由下一阶段的需求讨论决定：
+以下方向尚未立项。下一阶段讨论需求时再决定优先级和取舍。
 
 - 多对象缓存播放，以及由 Sequencer 时间驱动的缓存；
 - 更多对象（超过一个副对象）与更广的内容类型支持；

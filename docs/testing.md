@@ -6,10 +6,15 @@ default run leaves out. [workflow.md](workflow.md) defines how much
 verification a change needs.
 
 Maya 2024 is the supported Maya host and the development/verification baseline.
-Paths use placeholders: `<Maya2024>` is a Maya 2024 install, `<project>` a stock
-UE 5.7.4 project loading `unreal/`, `<scratch>` the task scratch directory,
-`<fixtures>` the shared acceptance fixtures and `<evidence>` the run-record
-directory named by a Maya GUI fixture.
+The commands and fixtures use these paths.
+
+| Placeholder | Location |
+| --- | --- |
+| `<Maya2024>` | Maya 2024 installation |
+| `<project>` | Stock UE 5.7.4 project loading `unreal/` |
+| `<scratch>` | Task scratch directory |
+| `<fixtures>` | Shared acceptance fixtures |
+| `<evidence>` | Run-record directory named by a Maya GUI fixture |
 
 ## Unreal acceptance scope
 
@@ -83,15 +88,19 @@ that inspect rendered views.
 
 ### Panel layout
 
-Run `LayoutPersistSave` and then `LayoutPersistVerify` in separate editor
-processes. Both launches must use the same fresh directory outside the
-platform user settings folder. Pass `-UserDir=<scratch>`,
-`-MtoUPanelLayoutUserDir=<scratch>`, `-EditorLayoutIni=<scratch>/EditorLayout.ini`
-and `"-InjectionSandbox=<user layout directory>;<scratch>/layout"`. The source
-is the editor's user settings directory containing `EditorLayout.json`.
-Before the first launch, write `{}` to `<scratch>/layout/EditorLayout.json`
-so the editor reads the isolated file at startup. Keep both saved layout
-files intact for the second launch.
+Use two separate editor processes with the same fresh directory outside
+the platform user settings folder.
+
+1. Before the first launch, write `{}` to `<scratch>/layout/EditorLayout.json`
+   so the editor reads the isolated file at startup.
+2. Run `LayoutPersistSave`. Keep both saved layout files intact.
+3. Run `LayoutPersistVerify` in the second process.
+
+Pass `-UserDir=<scratch>`, `-MtoUPanelLayoutUserDir=<scratch>`,
+`-EditorLayoutIni=<scratch>/EditorLayout.ini` and
+`"-InjectionSandbox=<user layout directory>;<scratch>/layout"` on both
+launches. The source is the editor's user settings directory containing
+`EditorLayout.json`.
 
 ### LegacyBlueprintPlacement
 
@@ -225,27 +234,31 @@ camera edits and for the standalone measurements below.
   check without releasing the cut. Verify `stale_viewport_with_lock`, the
   original connection and the remaining cuts in the same run. With
   `-MtoUSequencePictures` inspect `native_`, `framing_` and `restored_`
-  images at the same frames. `camera_edit` changes a camera key in memory on the
-  disposable copy, requests an in-place update, restores the key and updates
+  images at the same frames.
+- `camera_edit` changes a camera key in memory on the disposable copy,
+  requests an in-place update, restores the key and updates
   again. Check the same `import_session_*` on both hosts throughout all three
   updates, stable master camera and shape identities, and the return to the
   initial digest. Never save the map or sequence.
-- `playback` runs Maya playback for `play_seconds`. `conflict` exercises both
-  Unreal scrubbing and playback, verifies the reason on both sides and starts
-  again. The single-character `time_control` scenario uploads the inclusive
+- `playback` runs Maya playback for `play_seconds`.
+- `conflict` exercises both Unreal scrubbing and playback, verifies the reason
+  on both sides and starts again.
+- The single-character `time_control` scenario uploads the inclusive
   `time_control.cache_range`, checks the refusal to follow during cache use,
-  clears it and follows again. For these two cases, the arms case, coordinate
-  changes and automatic reconnection, supply distinct moving poses at the
-  first two `oracle_frames`. Confirm that ordinary preview displays new poses
-  without moving a paused Unreal playhead.
+  clears it and follows again.
 - `disconnect`, `close_sequencer`, `switch_sequence`, `destroy_target` and
   `close_world` exercise release. Supply `switch_sequence` with another
   original sequence. Open it directly while following, check the new root on
-  both hosts, then resume on the first root. `lifecycle` checks callbacks, script jobs, threads,
-  sockets, nodes and windows across `lifecycle.cycles` connections plus
-  closing the panel and changing Maya scenes during follow. Add
-  `lifecycle_check` after the Unreal exits to repeat the census. Keep
-  `close_world` last. For composition changes see the reconnection checks below.
+  both hosts, then resume on the first root.
+- `lifecycle` checks callbacks, script jobs, threads, sockets, nodes and
+  windows across `lifecycle.cycles` connections and when closing the panel
+  and changing Maya scenes during follow. Add `lifecycle_check` after the
+  Unreal exit scenarios to repeat the counts. Keep `close_world` last.
+
+For `conflict`, `time_control`, `arms`, coordinate changes and automatic
+reconnection, supply distinct moving poses at the first two `oracle_frames`.
+Confirm that ordinary preview displays new poses without moving a paused
+Unreal playhead. For composition changes see the reconnection checks below.
 
 For the ordinary editor check use a fresh fixture with `playback` and
 `disconnect`. Run in a dedicated process with Maya in front, the visible
@@ -283,12 +296,11 @@ See `sequence-host-report.json` for the samples and revisions.
 
 ### WorldAlignment
 
-This check reads
-the original bound character from a native Level Sequence player before placing
-or connecting a transient MtoU Binding Actor. It loads the project's original
-character tracks and their real objects without editing or rebinding them. Work in
-a local copy of the test project and keep its assets, images and measurements out
-of the repository.
+Before placing or connecting a transient MtoU Binding Actor, this check reads
+the original bound character from a native Level Sequence player. It loads
+the project's original character tracks and their real objects without
+editing or rebinding them. Work in a local copy of the test project and
+keep its assets, images and measurements out of the repository.
 
 Copy [world-alignment.json](acceptance-fixtures/world-alignment.json) locally and
 fill the original level, root Level Sequence, character binding name or GUID,
@@ -303,8 +315,8 @@ component name. For a character bound in a subsequence, set `binding_sequence`
 to that asset and, if used more than once, set `sequence_instance_section_path`
 to the compiled subsection path within the root evaluation hierarchy.
 
-Use a new evidence directory, dedicated port and a rendered editor. Example
-PowerShell from the repository root:
+Use a new evidence directory, a dedicated port and a rendering editor.
+Run this PowerShell example from the repository root.
 
 ```powershell
 & '<UE5.7>/Engine/Binaries/Win64/UnrealEditor-Cmd.exe' '<Project.uproject>' /Engine/Maps/Entry `
@@ -319,14 +331,17 @@ Subsequent frames keep the moved placement. For requested `picture` frames, set
 one fixed camera in the fixture, or remove `camera` to use the original Sequencer
 camera. Compare `view-<frame>-original.png` with `view-<frame>-live.png` and, at
 the movement frame, `view-<frame>-moved.png`. These use the same camera and display
-only the measured character in each picture. The report
-`world-alignment.json` keeps each original, Maya and live sample, raw world
-matrices, Binding placement, and the difference for each landmark. Position is
-compared directly in centimetres. The two Unreal displays use the same imported
-skeleton and are checked for matching absolute bone orientations. The Maya-to-
-Unreal orientation check uses world rotation changes relative to each host's first
-sample to account for fixed bone-axis differences. The raw axes are kept in the
-report.
+only the measured character in each picture.
+
+The report `world-alignment.json` keeps each original, Maya and live sample,
+raw world matrices and axes, Binding placement and the difference for each
+landmark. Compare positions directly in centimetres. Orientation checks
+depend on which samples are being compared.
+
+- Both Unreal displays use the same imported skeleton, so their absolute
+  bone orientations must match.
+- For Maya and Unreal, compare changes in world rotation relative to each
+  host's first sample to account for fixed bone-axis differences.
 
 For the structural root regression, run the same source scene, mapped frames
 and landmarks against two native Unreal imports. In one, import the mesh in
@@ -346,33 +361,40 @@ Set `"pose_evidence": true` in a local ProductionSequence, WorldAlignment or
 GuiRegression fixture. Omit the field or set it to `false` for the normal
 fixture workflow. Use the same Maya scene, preferences, imported assets,
 frame order, placement, part settings and displayed LOD for each build. Use a
-fresh evidence directory for every run. Each paired `maya-*.json` and
-`ue-*.json` records the sampled Maya frame and the displayed components. The
-Maya file keeps the ordered source hierarchy, evaluated world matrices, original
-curve values and the bind input. Current builds save the raw bind matrices and
-the corresponding archived bind-local projection. They save the actual sent
-binary payloads as `.m2up` files alongside the JSON, with separate hashes for
-the full payload and the pose content across repeated frames. The Unreal file
-keeps the full skeleton, both transform spaces, actual Morph weights and the
-bones required at each LOD.
+fresh evidence directory for every run.
+
+Each pair of files records the sampled Maya frame and the displayed components.
+
+- `maya-*.json` keeps the ordered source hierarchy, evaluated world matrices,
+  original curve values and bind input. Current builds save the raw bind
+  matrices and the corresponding archived bind-local projection.
+- Alongside the JSON, current builds save the binary payloads actually sent
+  as `.m2up` files. Separate hashes cover the full payload and the pose
+  content across repeated frames.
+- `ue-*.json` keeps the full skeleton, both transform spaces, actual Morph
+  weights and the bones required at each LOD.
 
 ProductionSequence offers `pose_reference_realtime` and
 `pose_reference_sequence` over `oracle_frames`. Include adjacent repeated
-frames and a return to an earlier frame. The real-time reference invokes the
-ordinary sampler after each time change has finished evaluating. Each sample
-records the completed Maya send, Unreal's matching applied generation across all
-components, and the readback time. A repeated pose identifies the prior sample
+frames and a return to an earlier frame.
+
+The real-time reference invokes the ordinary sampler after each time change
+has finished evaluating. Each sample records the completed Maya send,
+Unreal's matching applied generation across all components, and the readback
+time. A repeated pose identifies the prior sample
 whose display it reuses. Set `pose_realtime_test_delay` in seconds to delay the
 second sample's send when checking the measurement. For an additional LOD
-run, set the zero-based `pose_force_lod`. The sequence case uses normal follow
-notifications, and checks both objects, every negotiated Morph and the native
-cut in the same displayed frame. Record the first stop already established
-on entry. An extra evaluation can change stateful rig joints. Preserve every
+run, set the zero-based `pose_force_lod`.
+
+The sequence case uses normal follow notifications and checks both objects,
+every negotiated Morph and the native cut in the same displayed frame.
+Record the first stop already established on entry. An extra evaluation can change stateful rig joints. Preserve every
 requested repeat and return jump. The references use Binding Origin so they
 can be compared with the same Maya input in the archived real-time samples.
 Regular production scenarios retain their level-world placement.
-The standalone `pose_reference_cache` scenario
-uses the same production Binding and Maya capture panel on an empty level.
+
+The standalone `pose_reference_cache` scenario uses the same production
+Binding and Maya capture panel on an empty level.
 Specify the inclusive integer `pose_cache_range` and keep the saved Maya
 playback and animation ranges in the input record. The cache export measures
 the payload from completed socket writes and the actual sizes of both Maya
@@ -405,22 +427,36 @@ through submission, excluding `maya_time_change` and async socket send) and
 
 **Recorded baselines (#45):**
 
-- *Maya 2024 synthetic comparison* (`a735a3e8` → `415e007f`, 1,399 bones / 108
-  curves): changing-pose mean / p95 fell from **13.735 / 15.300 ms** to
-  **7.562 / 8.474 ms** (loopback packets **102 → 57**); stationary-pose mean /
-  p95 fell from **14.997 / 33.117 ms** to **0.652 / 0.821 ms** (loopback
-  packets **92 → 1**, 119 duplicate poses skipped).
-- *C04 cross-host calibration* (2026-11-19, product `5b5b188c`, Maya 2024 +
-  stock UE 5.7.4 CL 51494982 `-NullRHI`, frames 120–400, 10 s motion + ≥2 s
-  stationary, `maya-prefs-minimal` with `pluginPrefs.mel` SHA-256
-  `6aa456abf66e689a0fe584fa4344ed0d7ccb3082048088c75961276693132fa0`):
-  Calibration 1 & 2 measured **3.823 / 3.645 Hz** sends and **3.823 / 3.743 Hz**
-  pose applications (~119.2–119.5 editor FPS, 0/0 stationary); 80% of the lower
-  calibration rate rounded down to 0.1 Hz sets the **2.9 Hz** gate floor.
-  Verification cleared it at **5.171 Hz** sends, **5.170 Hz** applications,
-  **119.50** editor FPS and **0/0** stationary. Maya's evaluated character input
-  check was the longest stage (**63.4–69.4 ms** out of **78.4–85.1 ms** per
-  sample through submission), making it the primary target for #49.
+The Maya 2024 synthetic comparison used 1,399 bones and 108 curves. The
+stationary run at `415e007f` skipped 119 duplicate poses.
+
+| Pose | Revision | Mean (ms) | p95 (ms) | Loopback packets |
+| --- | --- | ---: | ---: | ---: |
+| Changing | `a735a3e8` | 13.735 | 15.300 | 102 |
+| Changing | `415e007f` | 7.562 | 8.474 | 57 |
+| Stationary | `a735a3e8` | 14.997 | 33.117 | 92 |
+| Stationary | `415e007f` | 0.652 | 0.821 | 1 |
+
+The C04 cross-host calibration on 2026-11-19 used product `5b5b188c`,
+Maya 2024 and stock UE 5.7.4 CL 51494982 with `-NullRHI`. It covered frames
+120–400 with 10 s of motion and ≥2 s stationary. The `maya-prefs-minimal`
+template had `pluginPrefs.mel` SHA-256
+`6aa456abf66e689a0fe584fa4344ed0d7ccb3082048088c75961276693132fa0`.
+
+| Run | Maya sends (Hz) | Unreal pose applications (Hz) |
+| --- | ---: | ---: |
+| Calibration 1 | 3.823 | 3.823 |
+| Calibration 2 | 3.645 | 3.743 |
+| Verification | 5.171 | 5.170 |
+
+The **2.9 Hz** floor is 80% of the lower calibration rate rounded down to
+0.1 Hz. Verification passed. The editor ran at ~119.2–119.5 FPS during
+calibration and 119.50 FPS during verification. Stationary counts (sends /
+pose applications) were 0/0 in calibration and 0/0 in verification.
+
+Checking Maya's evaluated character input took 63.4–69.4 ms of the
+78.4–85.1 ms per sample through submission. It was the longest stage and
+the primary target for #49.
 
 For the cross-host gate, use the same C04 production character, scene and
 Binding in Animation with native Maya playback over frames 120–400 on Maya 2024
@@ -461,13 +497,16 @@ and point `AdditionalPluginDirectories` at `unreal/`. Use the paired Maya
 archive's extracted `scripts` for `maya.scripts`.
 
 Copy [background-updates.json](acceptance-fixtures/background-updates.json) to
-`<fixtures>` and fill paths, assets, `display_bones` (each visible display
-mapped to moving streamed bones), distinct `oracle_frames`, consecutive
-`motion_frames`, optional `parts` (all enabled and checked for identity/count)
-and explicit `thresholds` with a `rationale`: `connected_min_hz` > max(3 Hz
-engine throttle cap, `baseline_max_hz`), plus `reference_ratio_min`,
-`producer_min_hz`, `pose_ratio_min` and `recovery_ratio_max`. Keep the same
-fixture and preference-template hash when comparing runs.
+`<fixtures>` and fill in the paths and assets. Keep the same fixture and
+preference-template hash when comparing runs.
+
+- Map each visible display to moving streamed bones in `display_bones`.
+  If supplying `parts`, enable all of them and check their identity and count.
+- Use distinct `oracle_frames` and consecutive `motion_frames`.
+- Set explicit `thresholds` and give a `rationale`. The `connected_min_hz`
+  threshold must exceed both the 3 Hz engine throttle cap and
+  `baseline_max_hz`. Also set `reference_ratio_min`, `producer_min_hz`,
+  `pose_ratio_min` and `recovery_ratio_max`.
 
 Run from the repository root with system Python, a new `--evidence` directory
 and `--seconds` ≥ 8 (default 12):

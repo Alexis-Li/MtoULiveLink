@@ -2,7 +2,7 @@
 
 ## User manuals
 
-- [README.md](../README.md) / [README_CN.md](../README_CN.md) — First-time installation, workflows, troubleshooting, and limits (aligned EN/ZH manuals).
+- [README.md](../README.md) / [README_CN.md](../README_CN.md) — First-time installation, workflows, troubleshooting and limits in English and Chinese.
 - [CHANGELOG.md](../CHANGELOG.md) — User-visible version history and upgrade notes.
 
 ## Development and rules
@@ -10,11 +10,11 @@
 - [AGENTS.md](../AGENTS.md) — Repository rules, reading map, host contracts, handoff rules, and default check commands.
 - [CONTEXT.md](../CONTEXT.md) — Canonical product terminology and exact definitions.
 - [architecture.md](architecture.md) — Module map, code entry points, and state ownership across Maya and Unreal.
-- [roadmap.md](roadmap.md) — Current branch scope, persistent constraints, known limits, and planned milestones.
+- [roadmap.md](roadmap.md) — Current product scope, ongoing constraints, known limits and candidates for the next stage.
 - [workflow.md](workflow.md) — Design, experiments, review, Issue/PR lifecycle, [local Topia builds](workflow.md#local-builds-for-topia), versioning, changelog, and release rules.
 - [testing.md](testing.md) — Opt-in host tests, GUI acceptance procedures, performance baselines, and iteration rules.
 - [Maya sampler](../maya/MtoULiveLink/native/README.md) — Build and package the native Maya 2024 component from source.
-- [acceptance-fixtures/README.md](acceptance-fixtures/README.md) — Placeholder templates for opt-in production acceptance fixtures.
+- [acceptance-fixtures/README.md](acceptance-fixtures/README.md) — Templates with placeholders for opt-in production acceptance fixtures.
 
 ## Protocol contract
 

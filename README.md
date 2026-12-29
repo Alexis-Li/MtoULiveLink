@@ -2,15 +2,21 @@
 
 [中文说明](README_CN.md)
 
-MtoU_LiveLink connects Maya and Unreal Editor on the same computer. Adjust
-character animation, BlendShapes and garments in Maya and preview the results
-in Unreal in real time. As you scrub or play in Maya, a Level Sequence in
-Unreal can follow the same frame and switch cameras at each cut.
+MtoU_LiveLink connects Maya and Unreal Editor on the same computer.
+[Connect your character](#first-connection) to adjust animation and BlendShapes
+in Maya and preview the results in Unreal in real time. As you pose the character
+in Maya, you can also [check garment deformation](#garment-model-preview) in Unreal.
+When you [drive a Level Sequence from Maya](#drive-a-level-sequence-from-maya),
+Unreal follows the frame you scrub or play in Maya and switches cameras at each cut.
 
-You can also cache animation for playback and preview a second skeletal object
-alongside your character without creating animation or preview assets. Update
-cameras in Maya directly from Unreal, or import a camera package and optional
-scene geometry offline.
+To review a section repeatedly, capture it in Maya and [play the cache](#animation-preview)
+in Unreal. In real-time preview and while a sequence follows Maya, you can preview
+a [second skeletal object](#second-object) alongside your character. You don't need
+to create animation or preview assets.
+
+While connected, click **更新相机** in Maya to [import cameras from Unreal](#import-cameras-from-unreal)
+or update previously imported cameras. You can also import a camera package
+and optional scene geometry offline.
 
 This guide covers [v1.2.0](CHANGELOG.md#120---2026-12-29).
 If you downloaded [v1.0.0](https://github.com/Alexis-Li/MtoULiveLink/releases/tag/v1.0.0),
@@ -22,7 +28,7 @@ In that release, Unreal drives Maya's timeline.
 - Windows 64-bit
 - Autodesk Maya 2024 with a scene rate of 1–60 fps for live connections
 - Stock Unreal Editor 5.7.4
-- Editor use only; Play In Editor (PIE) is not supported.
+- Editor use only. Play In Editor (PIE) is not supported.
 
 Compatibility with modified or third-party Unreal Engine 5.7 builds is not guaranteed.
 
@@ -44,8 +50,8 @@ display the same version number as a release, so avoid mixing components.
 1. Extract the complete Maya archive to a folder you will keep. It includes
    the prebuilt sampler for Maya 2024 on 64-bit Windows, ready to use in Maya.
 2. Open Maya and drag the folder's `install.mel` into a viewport.
-3. Confirm the prompt. An **MtoU** button appears on the shelf (an existing one
-   is kept); click it to open the tool.
+3. Confirm the prompt. Click **MtoU** on the shelf to open the tool. The installer
+   keeps the existing button or adds one if needed.
 
 The installer creates `modules/MtoULiveLink.mod` in your Maya user directory
 (usually `Documents/maya`). **Keep the extracted folder in place.** If Maya
@@ -85,18 +91,19 @@ Maya and Unreal components upgrade and roll back as a pair. Use both components
 from the same release or development build, even when upgrading from an
 earlier protocol v12 development build. End the current session first.
 
+- **Before upgrading**, check whether an Animation Blueprint or another tool
+  reads the old Live Link subjects `MtoU_Character` or `MtoU_Secondary`. Switch
+  those subscriptions to another animation input. MtoU previews directly on
+  its Binding Actors.
 - **Upgrade.** Close Unreal Editor and replace the entire `MtoULiveLink` plugin
   folder using one method above. The precompiled archive needs no rebuild.
   Reopen the editor. Drag the new Maya component's `install.mel` into Maya and
-  follow the installer prompts before reconnecting. In the new Maya panel, set the character and
-  any second object in **连接** the first time you open each scene. An earlier
-  **Follow Scene** transmission limit becomes **60** fps.
-- **Recapture old temporary caches.** On Maya's **预览** page, choose **缓存播放**
-  and click **捕获并上传** for the range you want to review.
-- **Update external Animation Blueprints.** If a Blueprint or other tool reads
-  the old Live Link subjects `MtoU_Character` or `MtoU_Secondary`, switch that
-  subscription to another animation input before upgrading. MtoU previews on
-  its Binding Actors directly.
+  follow the installer prompts.
+- **After upgrading**, open the Maya panel in each scene and set the character
+  and any second object on **连接** before the first connection in that scene.
+  An earlier **Follow Scene** transmission limit becomes **60** fps.
+  To review animation from an old temporary cache, recapture the range on
+  Maya's **预览** page with **缓存播放** and **捕获并上传**.
 - **Roll back.** Drag the previous Maya component's `install.mel` into Maya. If
   the previous release has no `install.mel`, first delete the files listed
   under removal, then install it as its instructions describe. Restore the
@@ -108,21 +115,24 @@ earlier protocol v12 development build. End the current session first.
 
 ## Prepare your character
 
-- Maya must contain the bones that deform the enabled Unreal meshes and their
-  complete ancestor chains, including intermediate groups. Names and parent
-  relationships must match. Duplicated Maya short names may map to imported
-  numeric or 32-digit hash suffixes under the same parent; the connection reports
-  those mappings. Unused exported branches do not prevent connection, but one
-  Unreal bone is driven by exactly one Maya bone: rename a Maya bone when two of
-  them publish the same name under the same parent.
-- Select the deformation root and click **设置角色** on the **连接** page. A
-  Display controller is optional. The outfit is the current visible set of
-  meshes skinned to that
-  skeleton. Hidden meshes, including those hidden by an ancestor, LOD visibility
-  or a visibility override, do not contribute BlendShapes. Visible Template and
-  Reference meshes do. A unique recognised Display enum keeps its outfit label;
-  otherwise the panel uses sorted mesh names. **选择 Display 控制器** optionally
-  chooses a label; it does not choose the participating meshes.
+Check the bones that deform each enabled Unreal mesh. Maya needs those bones
+and every parent up to the root, including intermediate groups. Names and
+parent relationships must match. Unused exported branches do not block a connection.
+
+Maya bones on different branches can share a short name. If Unreal appends
+a numeric suffix or `_` followed by exactly 32 hexadecimal digits to the full
+short name on import, MtoU looks for a unique match under the matched parent
+and reports the mapping. Each Unreal bone can have only one Maya driver.
+If two Maya bones under the same parent send the same name, rename one in Maya.
+
+To set the character, select just the deformation root joint. The outfit
+consists of the visible meshes skinned to that skeleton. Meshes hidden by
+their own visibility, an ancestor, LOD visibility or a visibility override
+do not contribute BlendShapes. Visible Template and Reference meshes do.
+**选择 Display 控制器** affects only the outfit label. If MtoU recognizes a
+single Display enum, the panel uses its label. Otherwise it lists the mesh
+names in sorted order.
+
 - For garment preview, prepare a **Preview Static Mesh** aligned with the
   Primary Driver garment. Keep garment and non-garment geometry in separate
   imported material slots.
@@ -134,7 +144,7 @@ earlier protocol v12 development build. End the current session first.
 
 When one character is delivered as several Skeletal Meshes, assign the garment
 source as the Primary Driver and add the other meshes under **Additional Parts**
-on the Binding. All enabled parts pose and display under one connection:
+on the Binding. All enabled parts move and appear together over one connection.
 
 - Only the Primary Driver supplies garment resolution, weight transfer, and
   **Preview Morph transfer**.
@@ -143,49 +153,52 @@ on the Binding. All enabled parts pose and display under one connection:
   any LOD, including their ancestors, must agree in hierarchy and reference pose.
   A part's own secondary bones receive Maya animation even when the Primary
   does not contain them. Disabled parts add no bone requirements.
-- After adding clothing and secondary bones, import the new clothing, update
-  the enabled parts. A connected session renegotiates automatically for the same
-  character and targets. Update older meshes only if their own bind
-  pose or weights changed. A missing required Maya bone or an incompatible
-  shared bone blocks connection and names the affected part and bone.
-- A Morph Target that only a part owns still streams, and a name owned by
-  several parts receives the same value on each of them.
-- Adding, removing, enabling, disabling, or replacing a part ends the old
-  session and automatically negotiates a new one for the same character and
-  targets. A generated garment preview survives. Click **刷新预览** (Refresh Preview) after
-  changing the Primary Driver, the Preview Static Mesh, the **Driver Garment Slot Override**, or
-  relevant imported data.
-- Renaming a part or reordering the list needs no reconnect.
+- When you add clothing and secondary bones, import the new clothing and update
+  the enabled parts. Update older meshes only if their own bind pose or weights
+  changed. A missing required Maya bone or an incompatible shared bone blocks
+  the connection. The message identifies the affected part and bone.
+- A Morph Target unique to one part still receives animation. Morph Targets
+  with the same name on several parts receive the same value.
+- Adding, removing, enabling, disabling or replacing a part ends the current
+  session. MtoU reconnects automatically to the same character and targets
+  and keeps the generated garment preview. Renaming or reordering parts
+  leaves the connection open.
+- Click **刷新预览** (Refresh Preview) after changing the Primary Driver, the
+  Preview Static Mesh, the **Driver Garment Slot Override** or relevant imported data.
 
 ## First connection
 
 1. In Unreal, open **Tools > MtoU Live Link**. **首次设置检查** (First setup
    check) shows the MtoU listener, Binding Actors in the level, the Maya
    connection, and what to do for each outstanding step.
-2. Create an **MtoU_LiveLink Binding** asset, assign its **Primary Driver
-   Skeletal Mesh**, add any **Additional Parts**, and drag the asset from the
-   Content Browser into the level. Use **选中** to select a Binding Actor or
-   **定位** to frame it. Automatic single-character connection requires exactly
-   one Binding Actor. If the level contains several, select the main
-   character's Actor and click **配对为主角色** under **Maya 对象配对** in Details.
-   For a second object, click **配对为副对象** on its Actor.
-3. In Maya, click the **MtoU** shelf button. On the **连接** page, select the
-   deformation root joint and click **设置角色**. Use **重设** when choosing a new
-   root. This page shows the character, outfit, root path, and bone, BlendShape
-   and outfit mesh counts. **选择 Display 控制器**, **选中重名骨骼** when available,
-   and the second-object controls are on this page. Hover a shortened name or
-   path to read it in full.
-4. Switch the workflow to **动画** and click **连接** in the header. Pose, scrub,
+2. Create an **MtoU_LiveLink Binding** asset and assign its **Primary Driver
+   Skeletal Mesh**. Add any separate meshes under **Additional Parts**.
+   Drag the asset from the Content Browser into the level.
+3. For a single character, MtoU can choose the Actor automatically if the
+   level has only one Binding Actor. If there are several, select the main character's Actor
+   and click **配对为主角色** under **Maya 对象配对** in Details. For a second
+   object, click **配对为副对象** on its Actor.
+4. In Maya, click the **MtoU** shelf button. Select the deformation root joint
+   and click **设置角色** on the **连接** page.
+5. Switch the workflow to **动画** and click **连接** in the header. Pose, scrub,
    or play in Maya to preview the result in Unreal.
-5. When you finish posing, click **断开** in the Maya header. Unreal restores
-   the character's previous animation driver and update settings.
+
+When you finish previewing, click **断开** in the Maya header. Unreal restores
+the character's previous animation driver and update settings.
+
+To find a Binding Actor in the level, use **选中** to select it or **定位** to
+frame it in Unreal. Maya's **连接** page shows the character, outfit, root path
+and counts of bones, BlendShapes and outfit meshes. Hover a shortened name or
+path to read it in full. Use **重设** to choose a new root. Here you can also
+use **选择 Display 控制器**, set or remove a second object, or click **选中重名骨骼**
+when Maya reports duplicate names.
 
 In the primary Binding Actor’s **预览控制 > 角色坐标**, **关卡坐标** is the default.
 The character follows its placement in Maya, including animation on parent
 groups. Moving, rotating or scaling the Binding Actor leaves the connected
 preview in place. Choose **以 Binding 为原点** to preview origin-based animation
 at the Actor’s placement, as in earlier releases. The level saves this choice
-on the Actor and the primary controls it for the whole connected set.
+on the primary Actor. It applies to both the character and any second object.
 
 In **关卡坐标**, you can import the mesh and its animation together or import
 the mesh in its bind pose and add the animation separately. If Unreal imports
@@ -255,40 +268,53 @@ stay unchanged. A minimized editor does not draw its viewport.
 
 ## Changes while connected
 
-For the same captured Maya character and Unreal targets, changing the visible
-outfit mesh set, **动画** / **模型**, **传递 BS**, **Additional Parts**,
-or the primary Actor’s **角色坐标** ends the old session and automatically
-negotiates the latest inputs. This
-also applies to Undo/Redo and relevant Driver or Preview input/reimport changes.
-Reconnecting clears the old cache and stops the sequence from following Maya.
-A successful connection returns to real-time preview. Capture the cache again
-for Cached Playback or click **开始联动** to resume following Maya.
-A **角色坐标** change reuses the generated garment preview.
-A label-only rename, a part reorder, a Template/Reference style change with the
-same visible mesh set, and garment comparison keep the current session.
+Changing only a label, reordering parts or comparing garments keeps the
+connection open. Switching Template or Reference display styles also keeps
+the connection open if the same meshes remain visible.
 
-Both hosts show **正在重新连接**. **连接** is disabled during this step, and
-**断开** cancels the operation. Usable differences and failures appear in status and
-diagnostics without a Maya confirmation dialog. Old-session preparation has a
-5-second limit and the whole automatic operation has a 32-second limit; ongoing
-edits do not extend them. A failure or timeout stops the operation without retries.
+**When does MtoU reconnect automatically?**
 
-The targets must remain the same instances. Setting another Maya character,
-deleting or unloading its root, opening or creating a scene, closing the Maya
-panel, changing or closing the Unreal level, deleting or replacing a
-participating Actor, changing its Binding instance, or changing
-pairing stops the connection. Recreating an object with the same name does not
-resume it. After a manual disconnect, network interruption or failed reconnection,
-further edits leave the tool disconnected.
-Inspect the reason in the Maya panel, the MtoU Live Link panel or Actor Details,
-correct the input and click **连接** explicitly. An Unreal restart requires
-that explicit connection too.
+If you keep the same Maya character and Unreal targets, the following changes
+end the old session and start a new connection with the latest settings.
 
-In Model preview, click **刷新预览** (Refresh Preview) after a Primary Driver, Preview Static Mesh,
-**Driver Garment Slot Override** or relevant imported-data change. Automatic
-negotiation stops if Preview is not ready; it never refreshes it for you. An
-explicit refresh also ends streaming and requires **连接** afterwards.
-Animation does not require a ready garment Preview.
+- Change which outfit meshes are visible, switch between **动画** and **模型**
+  or change **传递 BS**.
+- Add, remove, enable, disable or replace **Additional Parts**, or change
+  **角色坐标** on the primary Actor. Switching coordinates keeps the generated
+  garment preview.
+- Change or reimport relevant Driver or Preview inputs. The same rules apply
+  when you undo or redo any of these changes.
+
+While both hosts show **正在重新连接**, **连接** is disabled. Click **断开** to
+cancel. Status and diagnostics show differences that still allow preview
+as well as failures. Maya won't ask you to confirm. Preparing the old session
+takes up to 5 seconds. The entire operation has a 32-second limit. Further
+edits do not extend either limit. A failure or timeout stops the operation
+without retries.
+
+Automatic reconnection clears the old cache and stops the sequence from
+following Maya. A successful connection returns to real-time preview.
+Recapture the animation for Cached Playback or click **开始联动** to resume
+following Maya.
+
+**When do I need to reconnect manually?**
+
+- In Maya, changing or resetting the character, deleting or unloading its root, opening
+  or creating a scene, or closing the Maya panel ends the connection.
+- In Unreal, changing or closing the level, deleting or replacing a connected
+  Actor, changing its Binding instance or changing the pairing also ends the
+  connection. Recreating an object with the same name won't restore it.
+- Further edits won't reconnect you after a manual disconnect, network loss,
+  failed reconnection or Unreal restart.
+
+Check the reason in the Maya panel, Unreal's **MtoU Live Link** panel or Actor
+Details. Correct the problem and click **连接** in Maya.
+
+For **模型**, click **刷新预览** (Refresh Preview) after changing the Primary
+Driver, Preview Static Mesh, **Driver Garment Slot Override** or relevant
+imported data. Automatic reconnection stops if the garment preview isn't ready.
+MtoU won't refresh it for you. A manual refresh also ends the connection,
+so click **连接** when it finishes. **动画** doesn't require a ready garment preview.
 
 ## Animation preview
 
@@ -305,26 +331,30 @@ when capture starts. Capture leaves Maya's playback range as it was. Single
 frames and negative start frames are supported. If the scene frame rate changes
 during capture, start the capture again at the desired rate.
 
-In **常用操作** on Unreal's **MtoU Live Link** panel, check the source range, rate,
-current applied source frame, and cache state. **播放** starts from the first frame, and
-**再次播放** replays a cache retained by a stop or a completed run. **暂停** holds
-the current pose and the cache for as long as you need, and **继续** carries on
-from that pose without replaying the paused time. **停止** ends the attempt and
-keeps both the cache and the held pose. To inspect one frame, type an integer
-Maya source frame beside **定位** and click it: Unreal displays that frame and
-holds it paused. Seeking accepts integer source frames sampled by this capture.
-If seeking fails, check **最近诊断** and retry using the displayed range. **循环播放**
-wraps from the last frame back to the first and shows the current round. Turning
-it off completes the current round. Locating and looping reuse the uploaded
-cache. Natural completion holds the final frame. To prepare a new range in Maya,
-click **捕获并上传** again; the old UE playback ends before sampling begins.
-On Maya's **预览** page, switch back to **实时** to clear the Unreal cache and
-resume live poses.
-After a connection loss, reconnect. If a compatible complete local cache
-remains, choose **缓存播放** and click **上传保留缓存**. The cache status on Maya's
-**预览** page shows capture, upload, ready, playback, pause, seek, loop, stop,
-and failure. A run completed after a seek or a loop round is reported as a
-playback segment.
+In Unreal, open **常用操作** in the **MtoU Live Link** panel to see the source
+frame range, frame rate, current applied source frame and cache state.
+
+- Click **播放** to start from the first frame. Playback ends on the last frame.
+  Click **停止** to end playback early and keep the cache and current pose.
+  After playback stops or finishes, click **再次播放** to replay the cache.
+- **暂停** holds the current pose and cache for as long as you need. **继续**
+  resumes from that pose without replaying the paused time.
+- To inspect one frame, enter an integer Maya source frame sampled in this
+  capture beside **定位**, then click **定位**. Unreal displays the frame and
+  pauses. If the seek fails, check **最近诊断** and retry within the displayed range.
+- **循环播放** returns to the first frame after the last and shows the current
+  round. Turning it off lets the current round finish. Seeking and looping
+  both use the uploaded cache.
+
+Maya's **预览** page shows the cache status during capture, upload, playback,
+pause, seek and loop, and when the cache is ready, stopped or failed. A run
+that finishes after a seek or a loop round is reported as 播放段完成.
+
+To review a different range, set it in Maya and click **捕获并上传** again.
+Unreal ends the old playback before sampling begins. Switch back to **实时**
+to clear the Unreal cache and resume live poses. After a connection loss,
+reconnect. If Maya still has a complete, compatible local cache, choose
+**缓存播放** and click **上传保留缓存**.
 
 A capture has a 20,000-frame limit and a 1 GiB upload limit. Choose a shorter
 range if you exceed a limit. Invalid ranges fail before sampling. Sampling or
@@ -389,8 +419,8 @@ imported cameras and geometry.
 ## Drive a Level Sequence from Maya
 
 Use the Maya timeline to check animation and camera cuts in the Unreal level
-viewport. Following Maya leaves its camera, views, resolution gate, playback
-state, playback range and undo history unchanged.
+viewport. While Unreal follows Maya, Maya keeps its camera, views, resolution
+gate, playback state, playback range and undo history unchanged.
 
 1. [Connect the character](#first-connection). Keep the Binding Actor in the level
    and out of the sequence. Open the Level Sequence in Unreal, stop playback
@@ -462,19 +492,23 @@ second object first.
 ## Garment model preview
 
 1. On the Unreal Binding, assign the garment **Preview Static Mesh**.
-2. Click **刷新预览** (Refresh Preview) on the Binding Actor and wait for the Preview status to
-   show ready, warning, or failed. A failure names the cause in Chinese while
-   connection remains a separate status. Expand **高级设置与诊断** to inspect and
-   copy the original error; the rest of the Driver character remains visible.
+2. Click **刷新预览** (Refresh Preview) on the Binding Actor. Wait for the preview
+   status to show ready, warning or failed. The connection has a separate
+   status. If the refresh fails, the panel explains why in Chinese. Expand
+   **高级设置与诊断** to inspect and copy the original error. The rest of the
+   Driver character remains visible.
 3. On Maya's **连接** page, select **模型** and check the outfit and **传递 BS**.
    Click **连接** in the header.
 4. Pose the character in Maya to inspect garment deformation in Unreal.
 5. In the Binding Actor's **预览控制**, click **显示原始服装** and **显示生成服装**
    to compare the same pose under the same actor transform, camera, and light.
-   The body and enabled Additional Parts remain visible. This control requires
-   a ready Generated Preview; if disabled, read the Preview status or hover the
-   button for the next step. 当前显示：原始角色 after a failed or invalidated
-   Preview is for inspection and is not a Model comparison result.
+   The body and enabled Additional Parts remain visible.
+
+You can compare garments once the Generated Preview is ready. If the buttons
+are disabled, check the preview status or hover over a button for instructions
+on refreshing or correcting the inputs. If the preview failed or became invalid
+and the panel shows 当前显示：原始角色, you can inspect the original character
+but cannot compare the two garments.
 
 ## Common problems
 
@@ -482,10 +516,10 @@ second object first.
 | --- | --- |
 | Does Unreal keep updating when Maya is in front? | During a connection, Unreal keeps background editor and viewport updates active. You can leave **Use Less CPU when in Background** enabled. Disconnecting restores your normal background behavior without changing that preference or viewport Realtime. A minimized editor does not draw its viewport. |
 | Maya reports an incomplete MtoU_LiveLink install | The message names the missing file. Extract the whole Maya component again, drag its `install.mel` into a Maya viewport, then restart Maya. |
-| The MtoU button still opens the earlier version after installation | The current Maya session had already loaded the earlier version; restart Maya. |
+| The MtoU button still opens the earlier version after installation | Restart Maya to unload the previous version. |
 | Maya reports 连接失败 · 插件协议版本不匹配 | Check **诊断 > 完整诊断** or the popup for the versions loaded on both hosts. Missing values appear as a dash or 未知（对端未提供）. If an older Maya component only says “Maya 与 UE 插件版本不匹配”, search Unreal's Output Log for `another protocol version`. Reinstall both components from the same release or development build, restart both hosts and reconnect. |
 | A character appears at a different spot after upgrading | Use **关卡坐标** to match the Maya scene, or switch to **以 Binding 为原点** on the primary Actor to preserve origin-based placement. For a Maya scene whose display units are metres or another non-centimetre unit, review any Actor offsets or scale added to compensate for the old unit conversion. |
-| Skeleton mismatch | Use **复制完整诊断** to check the reported root cause: the first unmapped Maya path and parent, the blocked Maya and unreached Unreal counts, and any suggested import rename. When the details report that one required bone is claimed by two Maya bones, rename one of them in Maya. Then check the selected Maya root, the hierarchy, and whether the Unreal Driver mesh is up to date. |
+| Skeleton mismatch | Click **复制完整诊断** and check the first unmapped Maya bone's full path and parent. The report also lists the counts of blocked Maya descendants and unreached Unreal bones, plus any suggested import rename. If two Maya bones claim the same required Unreal bone, rename one in Maya. Then check the selected Maya root, the hierarchy and whether the Unreal Driver mesh is up to date. |
 | An Additional Part is rejected | **复制完整诊断** captures the part and the reason. Check the shared **Skeleton** asset, the reported required bones and their parent chains in Maya, and the shared reference poses. If skin weights cannot be read, rebuild or reimport the mesh with CPU skin data available. |
 | Preview refresh fails | Check mesh alignment and separate garment/body material slots. Correct the reported issue and refresh again. |
 | Auto garment selection rejects an intentionally reduced mesh | Inspect the source for duplicates or mixed garment/body slots. If the reduction is intentional, set **Driver Garment Slot Override** on the Binding to the garment's separate slots, then refresh and inspect the result. |
@@ -493,13 +527,12 @@ second object first.
 | The sequence cannot start following Maya or stops on one frame | Match the frame rates, allow cinematic control in a perspective level viewport and confirm the sequence has a camera at this frame. Check the Camera Cuts track and camera binding, then click **开始联动** again. |
 | The camera package is too large for **更新相机** | Use **导出相机到 Maya** in Unreal, then [import the package from a file](#import-from-a-file) in Maya. |
 | The same character appears twice in Unreal | Choose the original character to replace under **Maya 对象配对** on the Binding Actor, then start following again. See [Drive a Level Sequence from Maya](#drive-a-level-sequence-from-maya). |
-| Connection stops after a change | Same-subject input changes normally negotiate automatically; read the stopped reason if they fail. Model requires a ready Preview: refresh after changing or reimporting its inputs, then click **连接**. Explicit Refresh, subject replacement, manual disconnect and failures require **连接**; later edits do not resume them. See [Changes while connected](#changes-while-connected). |
+| Connection stops after a change | If the character and targets are unchanged, check why automatic reconnection stopped. For **模型**, click **刷新预览** after changing or reimporting garment preview inputs. Click **连接** in Maya after a manual refresh, a change of character or target, a manual disconnect or a failed reconnection. See [Changes while connected](#changes-while-connected). |
 
-Keep the Binding Actor that takes part in the connection and its level loaded
-while previewing; deleting that actor or unloading its level ends the connection.
-Placing, refreshing or deleting a Binding Actor that does not take part leaves
-the connected targets unchanged. A new negotiation never substitutes a different
-Actor for a target that was replaced or removed.
+Keep the connected Binding Actor in the level and the level loaded during
+preview. Deleting the Actor or unloading its level ends the connection. MtoU
+won't substitute another Actor when reconnecting. Placing, refreshing or
+deleting an unconnected Binding Actor leaves the current targets unchanged.
 
 ## License
 

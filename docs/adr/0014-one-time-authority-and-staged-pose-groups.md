@@ -19,10 +19,12 @@ Only the Unreal cache clock can drive Cached Playback. Maya reserves time
 control while either operation is starting and retains it until the operation
 ends. Unreal owns the mode revision. Its selection revision also distinguishes
 a reopened root or a changed replacement. These identities prevent a late
-start or sample from controlling the wrong preview. Manual Unreal playback,
-scrubbing or piloting a viewport releases follow. Evaluating a focused
-subsequence in isolation skips parent tracks, so follow requires the full
-root evaluation. Reconnecting starts in Real-time Preview with follow off.
+start or sample from controlling the wrong preview.
+
+Follow requires evaluation of the full root because evaluating a focused
+subsequence in isolation skips parent tracks. Manual Unreal playback,
+scrubbing or piloting a viewport releases follow. Reconnecting starts in
+Real-time Preview with follow off.
 
 The Binding Actor stays in the level. The editor resolves the selected
 original by instance and binding, or by live Actor, and excludes its primitives

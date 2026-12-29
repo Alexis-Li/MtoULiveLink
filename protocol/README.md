@@ -5,6 +5,10 @@ component and the Unreal plugin implement; neither host reads the other's
 source, configuration or runtime files. Its executable form is
 [`conformance.json`](conformance.json), which both hosts' test suites run.
 
+[Version pairing](#version-pairing) · [Binary validation order](#validation-order) ·
+[Message reference](#message-reference) · [Rejection codes](#rejection-codes) ·
+[Shot package file contract](#shot-package-file-contract)
+
 | File | Role |
 | --- | --- |
 | `README.md` | This contract: transport, identities, messages, workflows, limits and rejection codes |
@@ -53,23 +57,24 @@ three distinct layers:
 | `hello_ack.source_instance_id` | The Unreal listener instance, independent of the editor panel and map; unloading and restarting the service replaces it |
 | `ready.target_instance_id` | One actual target object, including its World, Actor, Binding instance, object slot and pairing generation; replacing any of these invalidates the identity, including the otherwise unpaired unique Actor |
 
-Every `hello`, ordinary and automatic, requires `maya_subject_id`. Every
-same-version `hello_ack` requires `source_instance_id`, and every `ready`
-requires a known `object_id` and non-empty `target_instance_id`. Greeting
-`targets` contains only explicitly paired objects: it cannot replace the
-actual target identity in `ready`. Unknown or duplicate object ids and duplicate
-actual target identities are `INVALID_MESSAGE`. All objects of the negotiated
-set must be Ready before Unreal applies the selected character space or either
-host begins sampling or display takeover.
+Maya sends only `hello` and waits for a valid `hello_ack` before sending the
+complete ordered init set. Each receiver checks the protocol version before
+validating the greeting identities. No legacy mode bypasses this barrier.
 
-Maya sends **only hello**, receives and validates a legal hello acknowledgement,
-and only then sends the complete ordered init set. Missing, empty or wrongly
-typed identities in a same-v12 peer cause `INVALID_MESSAGE` with a diagnostic
-to update both hosts together: missing listener identity prevents sending init;
-missing target identity prevents sampling and display takeover; missing Maya identity
-closes before negotiation or any Actor/scene mutation. An earlier version is
-still rejected by the existing version check first. There is no legacy mode
-that bypasses this barrier.
+For peers on v12, a missing, empty or wrongly typed identity causes
+`INVALID_MESSAGE` with a diagnostic to update both hosts together.
+
+| Message | Required identity | Effect of an invalid identity |
+| --- | --- | --- |
+| `hello` (ordinary or automatic) | `maya_subject_id` | Unreal closes the connection before negotiation or any Actor or scene change. |
+| Same-version `hello_ack` | `source_instance_id` | Maya sends no init. |
+| Each `ready` | Known `object_id` and non-empty `target_instance_id` | Sampling and display takeover cannot begin. |
+
+Greeting `targets` lists only explicitly paired objects. Each `ready` must
+still identify the actual target. Unknown or duplicate object ids and
+duplicate actual target identities are `INVALID_MESSAGE`. All objects in the
+negotiated set must be Ready before Unreal applies the selected character
+space or either host begins sampling or display takeover.
 
 For an automatic hello Maya additionally sends the single-use `restart_token`
 from the old listener. Unreal validates that token **on the game thread** against
@@ -215,19 +220,22 @@ numeric quota beyond complete fitting records and the negotiated manifests.
    A failed object ends the whole set. Maya checks the space revision on every
    `ready` before starting the stream.
 
-`blendshapes_enabled: false` still sends the complete `curves` manifest and
-all its curve values in poses. `ready.accepted_morph_count` stays zero and
-Unreal applies no transferred curves. In the
-Model workflow the accepted Morph set is the intersection of the Maya manifest
-with the union of Morph names on the Generated Preview, the Primary Driver and
-the enabled Additional Parts, so a name only the Driver or a part owns is
-accepted and drives that mesh
-([ADR 0011](../docs/adr/0011-activate-only-current-outfit-morphs.md)). A
-current outfit that declares no BlendShapes negotiates with an empty accepted
-Morph set. With BlendShape transfer enabled, a non-empty manifest whose
-intersection with that union is empty is refused with
-`PREVIEW_MORPH_MISMATCH`, and a partial intersection is accepted with a
-warning.
+With `blendshapes_enabled: false`, Maya still sends the complete `curves`
+manifest and all curve values in poses. `ready.accepted_morph_count` stays
+zero and Unreal applies no transferred curves.
+
+With BlendShape transfer enabled in the Model workflow, Unreal matches the
+Maya manifest against the union of Morph names on the Generated Preview,
+the Primary Driver and the enabled Additional Parts. The accepted Morph set
+is the intersection. A name found only on the Driver or on one part still
+drives that mesh if it appears in the manifest
+([ADR 0011](../docs/adr/0011-activate-only-current-outfit-morphs.md)).
+
+- If the current outfit declares no BlendShapes, Unreal accepts an empty
+  Morph set.
+- If the manifest is non-empty and no names match, Unreal refuses negotiation
+  with `PREVIEW_MORPH_MISMATCH`.
+- Unreal accepts a partial intersection with a warning.
 
 With one object, a single placed Binding Actor needs no pairing; more than one
 needs an explicit pairing (`MULTIPLE_BINDING_ACTORS`) and none is
@@ -453,39 +461,30 @@ playback-segment semantics are in
 3. Unreal validates the whole upload atomically and answers `cache_ready`. A
    partial or rejected upload is discarded entirely and never becomes playable;
    semantic cache validation errors keep the connection.
-4. The user plays, pauses, resumes, seeks, loops and stops in Unreal. Unreal
-   applies at most one pose per game-thread update on its own monotonic clock,
-   never bursts overdue frames, and stops with `CACHED_PLAYBACK_PERFORMANCE`
-   instead of skipping or stretching. It reports `cache_playing` before an
-   attempt's progress, pause, seek, loop, completion or stop, and every later
-   outcome carries the same `play_id`.
+4. The user plays, pauses, resumes, seeks, loops and stops from the MtoU
+   panel in Unreal. Unreal applies at most one pose per game-thread update
+   on its own monotonic clock, never bursts overdue frames, and stops with
+   `CACHED_PLAYBACK_PERFORMANCE` instead of skipping or stretching.
+   It reports `cache_playing` before an attempt's progress, pause, seek,
+   loop, completion or stop, and every later outcome carries the same
+   `play_id`.
 5. `cache_clear` with a new `clear_id` releases the cache; Unreal echoes the
    identities it dropped in `cache_cleared`. Maya waits for the matching
    acknowledgement before resuming realtime, starting another capture or
    starting Sequence follow. If the clear cannot be queued or the acknowledgement
    times out, Maya ends the connection so Unreal releases its cache.
 
-Cache errors are routed by identity like the other outcomes. Only a
-recoverable cache error that belongs to an existing upload or play attempt
-carries an identity, and only a positive one:
+Only recoverable cache errors tied to an existing upload or play attempt
+carry identities. Each identity must be positive.
 
-- a refused `cache_begin` with a valid `upload_id` (`CACHE_METADATA_INVALID`,
-  `CACHE_PAYLOAD_TOO_LARGE`, `CACHE_REVISION_MISMATCH`) and the semantic
-  kind-2 and `cache_end` errors of the upload being received carry that
-  `upload_id`; after a refused `cache_begin`, the frames and end of that upload
-  are dropped without further answers;
-- a complete kind-2 packet from an upload other than the active one is
-  `CACHE_INVALID_STATE` with the packet's `upload_id`. The active upload
-  stays intact and Maya ignores the diagnostic when the identity is stale.
-  Packets of an already refused begin remain suppressed as described above;
-- a refused play start and `CACHED_PLAYBACK_PERFORMANCE` carry the attempt's
-  `play_id` and the `upload_id` of the cache it plays;
-- a refused pause, resume or seek carries the active `play_id` when an attempt
-  exists; stopping is never refused;
-- a `cache_clear` with an old or repeated `clear_id` is refused with
-  `CACHE_METADATA_INVALID` and carries **no** identity, because it belongs to
-  no current operation (only an accepted clear reports identities, in
-  `cache_cleared`).
+| Failure | Identities in the error and effect on the operation |
+| --- | --- |
+| Unreal refuses `cache_begin` with a valid `upload_id` (`CACHE_METADATA_INVALID`, `CACHE_PAYLOAD_TOO_LARGE`, `CACHE_REVISION_MISMATCH`) | That `upload_id`. Unreal drops subsequent frames and the end of that upload without further replies. |
+| Semantic error in a kind-2 packet or `cache_end` for the upload in progress | The current `upload_id`. |
+| A complete kind-2 packet names a different upload, except one already refused at `cache_begin` | `CACHE_INVALID_STATE` carries the packet's `upload_id`. The active upload stays intact. Maya ignores the diagnostic if the identity is stale. |
+| Refused play start or `CACHED_PLAYBACK_PERFORMANCE` | The attempt's `play_id` and the cache's `upload_id`. |
+| Refused pause, resume or seek | The active `play_id` if an attempt exists. Stopping is never refused. |
+| Old or repeated `clear_id` in `cache_clear` | `CACHE_METADATA_INVALID` carries **no** identity because the clear belongs to no current operation. Only an accepted clear reports identities in `cache_cleared`. |
 
 A `cache_begin` whose `upload_id` is missing or is not a JSON number exactly
 representable as a signed 32-bit integer is `INVALID_MESSAGE` without an
@@ -494,19 +493,17 @@ identity and closes the connection. A zero or negative signed 32-bit
 connection. A truncated kind-2 packet is `INVALID_MESSAGE` without an
 identity and closes the connection at structural validation.
 
-While Maya uploads it acts only on an error whose `upload_id` equals the
-current upload. While a cache is ready, playing or stopping it acts only on
-an error whose `play_id` equals the current attempt. In its other cache states,
-Maya acts on no cache error. Any other cache error, with an older
-identity or none, is ignored, so a stale `cache_clear` refusal arriving during
-a new upload never fails or clears that upload.
+During upload, Maya acts only on errors whose `upload_id` matches the
+current upload. While a cache is ready, playing or stopping, Maya acts only
+on errors whose `play_id` matches the current attempt. In all other cache
+states it ignores cache errors. An older or missing identity never matches.
+For example, a stale `cache_clear` refusal cannot fail or clear a new upload.
 
 `cache_complete.scope` is `cache` only when one unbroken segment applied every
 pose once, in order, from the first frame within the duration bound; after a
 seek or a completed loop round it is `segment` with that segment's range and
-count. Playback is started, paused, resumed, sought, looped and stopped from
-the Unreal Binding Actor only: Maya sends no playback command, and `cache_play`
-and `cache_stop` are not protocol messages.
+count. Unreal alone controls playback. Maya sends no playback commands.
+Neither `cache_play` nor `cache_stop` is a protocol message.
 
 ### Cache record storage and budgets
 
@@ -593,21 +590,24 @@ playback command or undo operation in Maya as a result of following.
 
 ### Camera comparison and explicit update
 
-Maya sends `camera_reference` at Ready and when the imported reference
-changes, including Undo and Redo. The tuple is either an empty path, two
-zero dimensions and an empty digest, or a nonempty sequence asset path,
-positive int32 width and height and the imported `shots_digest`. A digest is
-exactly 64 lowercase hexadecimal digits. Compare the current Unreal sequence
-at those dimensions using the [shot fingerprints](#fingerprints) when the
-path matches. In `sequence_scene`, a valid `shots_digest` requires a nonempty
-sequence path and the positive int32 pixel dimensions `digest_width` and
-`digest_height` used for that comparison. When unavailable, send an empty
-digest and two zeros. A change in dimensions leaves `selection_revision`
-unchanged. Show a notice only when the source and dimensions match the
-current Maya reference and both digests are valid and different. A late
-comparison for another resolution can still carry current level information.
-Sampling a whole range is tied to comparison, edits and explicit requests.
-Ordinary timeline movement needs no full-range sampling.
+Maya sends `camera_reference` at Ready and whenever the imported reference
+changes, including Undo and Redo. A cleared reference has an empty path,
+two zero dimensions and an empty digest. Otherwise Maya sends a nonempty
+sequence asset path, positive int32 width and height and the imported
+`shots_digest`. A digest is exactly 64 lowercase hexadecimal digits.
+
+When the path matches, Unreal compares the current sequence at the supplied
+dimensions using the [shot fingerprints](#fingerprints). In `sequence_scene`,
+a valid `shots_digest` requires a nonempty sequence path and the positive
+int32 pixel dimensions `digest_width` and `digest_height` used for comparison.
+When the digest is unavailable, send an empty digest and two zeros.
+A change in dimensions leaves `selection_revision` unchanged.
+
+Show a notice only when the source and dimensions match the current Maya
+reference and both digests are valid and different. A late comparison for
+another resolution can still carry current level information. Full-range
+sampling is tied to comparison, edits and explicit requests. Ordinary
+timeline movement needs no full-range sampling.
 
 A button click sends `camera_request` with the observed selection and a
 nonempty sequence path. Only one request may be outstanding. Unreal checks
