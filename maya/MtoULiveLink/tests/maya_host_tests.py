@@ -2076,7 +2076,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
                     disk_usage=lambda unused: (1, 1, 1 << 40), timer_api=timer)
                 holder["cached"] = cached
                 cached.enter()
-                cached.capture(lambda unused_size, unused_frames: True)
+                cached.capture()
                 while cached.view.state in (cached.CAPTURING, cached.CLEARING):
                     timer.fire()
                 self.assertEqual([(1, 3), (2, 3)], progress)

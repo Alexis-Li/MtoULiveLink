@@ -2815,7 +2815,7 @@ class CachedPlaybackTests(unittest.TestCase):
     def _capture_to_upload(self, cached, stream):
         completed = self._types(stream).count("cache_end")
         self.timeline.fps = 2.0
-        cached.capture(lambda unused_size, unused_frames: True)
+        cached.capture()
         # Exactly one cache_end per capture: an earlier capture of the same
         # fake stream must not satisfy this wait.
         self.timer.fire_until(
@@ -2953,8 +2953,7 @@ class CachedPlaybackTests(unittest.TestCase):
         with mock.patch.object(self.timeline, "playback_range",
                                side_effect=AssertionError("custom range must not query playback")):
             self.timeline.fps = 30.0
-            cached.capture(lambda unused_size, unused_frames: True,
-                           capture_range=(-2, -2))
+            cached.capture(capture_range=(-2, -2))
         self.timeline.ranges = (100, 120)
         self.timer.fire_until(lambda: "cache_end" in self._types(stream))
         begin = [message for message in stream.submitted
@@ -3085,7 +3084,7 @@ class CachedPlaybackTests(unittest.TestCase):
         changes = []
         cached, stream = self._attached(changes.append)
         cached.enter()
-        cached.capture(lambda unused_size, unused_frames: True)
+        cached.capture()
         self.timer.fire()
         self.assertEqual(mtou_cache.CachedPlayback.CAPTURING, cached.view.state)
         self.assertEqual((False, False, True, False),
@@ -3107,23 +3106,14 @@ class CachedPlaybackTests(unittest.TestCase):
         cancelled = [view.diagnostic for view in changes if view.diagnostic]
         self.assertEqual("CACHED_PLAYBACK_CANCELLED", cancelled[-1]["code"])
 
-    def test_large_cache_decline_and_disk_preflight_publish_stable_failures(self):
-        confirmations = []
-        cached, unused_stream = self._attached()
-        cached.enter()
-        with patch_global("CACHE_CONFIRMATION_BYTES", 1):
-            cached.capture(lambda size, frames: confirmations.append((size, frames)) or False)
-            self.timer.fire()
-        self.assertEqual(mtou_cache.CachedPlayback.REALTIME, cached.view.state)
-        self.assertEqual(4, confirmations[0][1])
-
+    def test_disk_preflight_publishes_stable_failure(self):
         diagnostics = []
         cached, unused_stream = self._attached(
             lambda view: diagnostics.append(view.diagnostic),
             disk_usage=lambda unused: type("Usage", (), {"free": 0})())
         cached.enter()
         with self.assertRaises(mtou_cache.CachedPlaybackError) as caught:
-            cached.capture(lambda unused_size, unused_frames: True)
+            cached.capture()
         self.assertEqual("CACHED_PLAYBACK_SPACE", caught.exception.code)
         self.timer.fire()
         # The space failure deleted the partial cache, cleared Unreal
@@ -3137,7 +3127,7 @@ class CachedPlaybackTests(unittest.TestCase):
         cached.enter()
         with patch_global("UPLOAD_CHUNK_FRAMES", 2):
             self.timeline.fps = 2.0
-            cached.capture(lambda unused_size, unused_frames: True)
+            cached.capture()
             self.timer.fire_until(
                 lambda: cached.view.state == mtou_cache.CachedPlayback.UPLOADING)
             self.timer.fire()
@@ -3620,7 +3610,7 @@ class CachedPlaybackTests(unittest.TestCase):
 
         partial, unused_stream = self._attached()
         partial.enter()
-        partial.capture(lambda unused_size, unused_frames: True)
+        partial.capture()
         self.timer.fire()
         self.assertIsNone(partial.detach(mtou_session.StreamingSessionEvent(
             "failed", diagnostic=mtou_diagnostics.make_diagnostic("STREAM_INTERRUPTED"))))
@@ -3672,7 +3662,7 @@ class CachedPlaybackTests(unittest.TestCase):
         cached, stream = self._attached(
             changes.append, cache_factory=CorruptFactory)
         cached.enter()
-        cached.capture(lambda unused_size, unused_frames: True)
+        cached.capture()
 
         def failed_realtime_view():
             return any(
@@ -3695,7 +3685,7 @@ class CachedPlaybackTests(unittest.TestCase):
         self.timeline.ranges = (0, mtou_config.MAX_CACHE_FRAME_COUNT)
 
         with self.assertRaises(mtou_cache.CachedPlaybackError) as caught:
-            cached.capture(lambda unused_size, unused_frames: True)
+            cached.capture()
 
         self.assertEqual("CACHED_PLAYBACK_FRAME_LIMIT", caught.exception.code)
         # Zero frames were captured, no owned data exists, and the cached
@@ -3724,7 +3714,7 @@ class CachedPlaybackTests(unittest.TestCase):
         scene = self._scene()
         cached, stream = self._attached(changes.append, scene=scene)
         cached.enter()
-        cached.capture(lambda unused_size, unused_frames: True)
+        cached.capture()
         self.timer.fire()
         self.assertEqual(1, scene.sample_world.call_count)
         self.assertTrue(list(pathlib.Path(self.temp.name).iterdir()))
@@ -4158,8 +4148,7 @@ class ControllerLifecycleTests(unittest.TestCase):
         controller._refresh_fps = mock.Mock(return_value=24.0)
 
         controller.capture_cache()
-        cached.capture.assert_called_once_with(
-            controller._confirm_large_cache, capture_range=None)
+        cached.capture.assert_called_once_with(capture_range=None)
         controller.set_capture_range(True, -12, 80)
         controller.capture_cache()
         self.assertEqual((-12, 80), cached.capture.call_args.kwargs["capture_range"])

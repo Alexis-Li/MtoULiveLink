@@ -118,9 +118,8 @@ enum class EMtoULinkSessionState : uint8
 };
 
 /**
- * Display component of one enabled Additional Part. Each part evaluates the
- * one character Live Link subject itself, so the whole character poses from the
- * same session, while the Primary Driver stays the only source of garment
+ * Each enabled Additional Part uses the same session pose as the Primary
+ * Driver. Only the Primary Driver supplies garment
  * Preview data and accepted Preview Morphs.
  */
 UCLASS(ClassGroup = MtoULiveLink)
@@ -214,17 +213,6 @@ public:
      * editor requested the end. An actor that never streamed stays Idle.
      */
     void NoteSessionEnded();
-
-    /**
-     * The Live Link subject every display of this actor evaluates: the
-     * primary character's subject unless a session negotiated the actor as the
-     * second object of its set.
-     */
-
-    /**
-     * The displays evaluate their subject only while a session negotiated this
-     * actor as one object of its set; any other placed actor shows no stream.
-     */
 
     /** The Actor belongs to the editor World's current MtoU pose display. */
     bool IsPoseDisplayActive() const { return PoseDisplayOwner != nullptr; }
@@ -462,9 +450,6 @@ private:
     };
 
     TArray<FMtoUObservedPartMesh> ObservedPartMeshes;
-
-    /** The subject the negotiated session publishes this actor's object as; never saved. */
-    /** A session negotiated this actor as an object of its set; never saved. */
 
     TWeakObjectPtr<USkeletalMesh> ObservedDriverMesh;
     TWeakObjectPtr<UStaticMesh> ObservedPreviewMesh;

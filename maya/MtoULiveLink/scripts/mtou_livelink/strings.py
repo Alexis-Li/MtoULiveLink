@@ -506,13 +506,10 @@ TEXT = {
     "frame_unit": " 帧",
     "choose_outfit_attribute": "选择服装属性",
     "multiple_outfit_attributes": "找到多个候选属性，请选择：",
-    "confirm_large_cache": "确认大型缓存",
-    "large_cache_size": "本次捕获约 {0:.2f} GiB（{1} 帧），是否继续？",
     "connection_warning": "MtoU 连接警告",
     "connection_problem": "MtoU 连接问题",
     "view_full_diagnostics": "查看完整诊断",
     "ok": "确定",
-    "continue": "继续",
     "cancel": "取消",
     "close": "关闭",
 

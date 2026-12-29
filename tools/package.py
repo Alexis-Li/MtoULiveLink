@@ -27,7 +27,7 @@ from build_maya_sampler import (
 )
 
 PRODUCT = "MtoULiveLink"
-MAYA_INCLUDED = ("scripts", "plug-ins", "icons", "presets", "install.mel")
+MAYA_INCLUDED = ("scripts", "install.mel")
 LEGAL_FILES = ("LICENSE", "NOTICE")
 
 

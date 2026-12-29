@@ -15,7 +15,6 @@ import uuid
 
 from .config import (
     CACHED_MODE,
-    CACHE_CONFIRMATION_BYTES,
     CACHE_FILE_PREFIX,
     CACHE_FORMAT_VERSION,
     CACHE_FRAMES_SUFFIX,
@@ -1082,15 +1081,6 @@ class CachedPlayback(object):
                 "Unable to determine available temporary-disk space.",
                 details=str(exc))
 
-    @staticmethod
-    def _invoke_confirmation(callback, estimated_size, total_frames):
-        if callback is None:
-            return True
-        try:
-            return bool(callback(estimated_size, total_frames))
-        except TypeError:
-            return bool(callback(estimated_size))
-
     def _make_cache(self, revision, capture_start, capture_end, scene_fps, bones, curves):
         begin = getattr(self._cache_factory, "begin", None)
         if begin is None:
@@ -1155,7 +1145,7 @@ class CachedPlayback(object):
         finally:
             self._capture_original_frame = None
 
-    def capture(self, confirm_large_cache=None, capture_range=None):
+    def capture(self, capture_range=None):
         if self._phase == "capturing":
             return self
         revision = self._ensure_ready()
@@ -1209,11 +1199,6 @@ class CachedPlayback(object):
                 "CACHED_PLAYBACK_SPACE", "The temporary directory is too small for the capture.",
                 "requires {0} bytes, free {1} bytes".format(estimated_size, free_bytes))
             raise self._capture_failure(error)
-        if (estimated_size > CACHE_CONFIRMATION_BYTES
-                and not self._invoke_confirmation(confirm_large_cache, estimated_size, total_frames)):
-            self._capture_failure(CachedPlaybackError(
-                "CACHED_PLAYBACK_CANCELLED", "Large cache confirmation was declined."))
-            return self
         self._capture_revision = revision
         self._capture_start = start_frame
         self._capture_end = end_frame

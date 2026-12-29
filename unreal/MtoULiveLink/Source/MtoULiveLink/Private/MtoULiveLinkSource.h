@@ -203,7 +203,6 @@ public:
     int32 GetQueuedCacheFrameCount() const;
 
     void SetSequenceHooks(const FMtoUSequenceHooks& Hooks);
-    const FMtoUSequenceHooks& GetSequenceHooks() const { return SequenceHooks; }
     bool RequestSequenceFollow(bool bEnabled, FString& OutError, FString& OutCode);
     void StopSequenceFollow(const FString& Error, const FString& Code);
     bool RequestRemoveObject(FString& OutError, FString& OutCode);

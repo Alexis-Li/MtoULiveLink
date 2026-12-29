@@ -335,9 +335,6 @@ class Controller:
             raise InteractionCancelled()
         return chosen
 
-    def _confirm_large_cache(self, estimated_size, total_frames):
-        return bool(self._request("large_cache", (estimated_size, total_frames)))
-
     def _request(self, kind, data):
         if self._interact is not None and not self.closed:
             return self._interact(kind, data)
@@ -854,8 +851,7 @@ class Controller:
             cached = self._ensure_cached_playback()
             self._cache_status = text("cache_preparing")
             self._publish()
-            cached.capture(self._confirm_large_cache,
-                           capture_range=self._selected_capture_range())
+            cached.capture(capture_range=self._selected_capture_range())
         except CachedPlaybackError as error:
             diagnostic = make_diagnostic(
                 error.code if error.code in DIAGNOSTICS else "INTERNAL_ERROR",
