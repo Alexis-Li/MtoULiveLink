@@ -20,6 +20,7 @@
 #include "MtoULiveLinkSource.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
+#include "ReferenceSkeleton.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "Editor.h"
@@ -88,6 +89,86 @@ bool Relative(const FMatrix& World, const FMatrix& Parent, FMatrix& Local)
     Local = World * Inverse;
     return true;
 }
+
+// The composition supplies the reference pose, never an evaluated pose.
+// Reconstruct each animated local from the raw Maya snapshot once, including
+// branches contributed only by an additional part.
+bool CharacterLocals(const FReferenceSkeleton& Required, const TArray<int32>& RequiredToMaya,
+    const TArray<FMatrix>& BindComponents, const TArray<FMatrix>& CurrentComponents,
+    TMap<FName, FTransform>& Locals, FAutomationTestBase& Test)
+{
+    TArray<FMatrix> References, Targets;
+    for (int32 Index = 0; Index < Required.GetNum(); ++Index)
+    {
+        const int32 Parent = Required.GetParentIndex(Index);
+        const FName Name = Required.GetBoneName(Index);
+        const int32 Maya = RequiredToMaya[Index];
+        FMatrix Ref = Required.GetRefBonePose()[Index].ToMatrixWithScale();
+        if (Parent != INDEX_NONE) { Ref = Ref * References[Parent]; }
+        FMatrix BindInverse;
+        if (!VectorMatrixInverse(&BindInverse, &BindComponents[Maya]))
+        {
+            Test.AddError(TEXT("Fixture bind inverse failed for ") + Name.ToString());
+            return false;
+        }
+        const FMatrix Target = Ref * BindInverse * CurrentComponents[Maya];
+        FMatrix Local = Target;
+        if (Parent != INDEX_NONE && !Relative(Target, Targets[Parent], Local))
+        {
+            Test.AddError(TEXT("Fixture target parent inverse failed for ") + Name.ToString());
+            return false;
+        }
+        References.Add(Ref);
+        Targets.Add(Target);
+        Locals.Add(Name, FTransform(Local));
+    }
+    return true;
+}
+
+TArray<FTransform> ExpectedMeshPose(const FReferenceSkeleton& Mesh, const TMap<FName, FTransform>& Locals)
+{
+    TArray<FTransform> Expected;
+    for (int32 Index = 0; Index < Mesh.GetNum(); ++Index)
+    {
+        const int32 Parent = Mesh.GetParentIndex(Index);
+        const FTransform* Animated = Locals.Find(Mesh.GetBoneName(Index));
+        const FTransform& Local = Animated ? *Animated : Mesh.GetRefBonePose()[Index];
+        Expected.Add(Parent == INDEX_NONE ? Local : Local * Expected[Parent]);
+    }
+    return Expected;
+}
+
+struct FCharacterPoseError
+{
+    double Position = 0.0, Axis = 0.0;
+    FString PositionWorst, AxisWorst;
+
+    void Compare(const FString& Label, const FTransform& Expected, const FTransform& Actual)
+    {
+        const double Distance = FVector::Distance(Expected.GetLocation(), Actual.GetLocation());
+        if (Distance > Position)
+        {
+            Position = Distance;
+            PositionWorst = Label;
+        }
+        const FMatrix ExpectedMatrix = Expected.ToMatrixWithScale();
+        const FMatrix ActualMatrix = Actual.ToMatrixWithScale();
+        for (EAxis::Type Direction : {EAxis::X, EAxis::Y, EAxis::Z})
+        {
+            const double Difference = FVector::Distance(
+                ExpectedMatrix.GetScaledAxis(Direction).GetSafeNormal(0.0),
+                ActualMatrix.GetScaledAxis(Direction).GetSafeNormal(0.0));
+            if (Difference > Axis)
+            {
+                Axis = Difference;
+                AxisWorst = Label;
+            }
+        }
+    }
+
+    bool PositionsMatch() const { return Position < 0.1; }
+    bool AxesMatch() const { return Axis < 1.e-3; }
+};
 
 // Explicit opt-in, asset-independent acceptance harness. The supplied project
 // owns the assets; only a transient actor/binding and a disposable Maya process
@@ -567,10 +648,10 @@ private:
                 * (Parent < 0 ? FMatrix::Identity : CurrentComponents[Parent]));
         }
 
-        TMap<FName, int32> MayaByName;
-        for (int32 Index = 0; Index < Required.GetNum(); ++Index)
+        TMap<FName, FTransform> Locals;
+        if (!CharacterLocals(Required, RequiredToMaya, BindComponents, CurrentComponents, Locals, *Test))
         {
-            MayaByName.Add(Required.GetBoneName(Index), RequiredToMaya[Index]);
+            return false;
         }
         TArray<USkeletalMeshComponent*> Displays{Actor->GetSkeletalMeshComponent()};
         for (const TObjectPtr<UMtoUCharacterPartComponent>& Part : Actor->GetCharacterPartComponents())
@@ -581,11 +662,7 @@ private:
             }
         }
 
-        // Each mesh renders its own bone subset and uses its own imported
-        // bind pose. A bone present by name can be unused on another mesh or
-        // at this LOD. Check every bone in each component's actual pose.
-        double PositionError = 0.0, AxisError = 0.0;
-        FString PositionWorst, AxisWorst;
+        FCharacterPoseError Error;
         TSet<FName> ComparedNames;
         int32 ComparedRows = 0;
         for (USkeletalMeshComponent* Display : Displays)
@@ -605,67 +682,17 @@ private:
             {
                 return false;
             }
-            TArray<FMatrix> RefComponents, TargetComponents;
-            TArray<FTransform> Expected;
+            const TArray<FTransform> Expected = ExpectedMeshPose(MeshSkeleton, Locals);
             int32 MappedBones = 0;
-            for (int32 Index = 0; Index < MeshSkeleton.GetNum(); ++Index)
-            {
-                const int32 Parent = MeshSkeleton.GetParentIndex(Index);
-                const FName Name = MeshSkeleton.GetBoneName(Index);
-                FTransform Local = MeshSkeleton.GetRefBonePose()[Index];
-                const FMatrix ParentRef = Parent < 0 ? FMatrix::Identity : RefComponents[Parent];
-                const FMatrix ParentTarget = Parent < 0 ? FMatrix::Identity : TargetComponents[Parent];
-                const FMatrix Ref = Local.ToMatrixWithScale() * ParentRef;
-                FMatrix Target = Local.ToMatrixWithScale() * ParentTarget;
-                if (const int32* Maya = MayaByName.Find(Name))
-                {
-                    FMatrix BindInverse, TargetLocal;
-                    if (!VectorMatrixInverse(&BindInverse, &BindComponents[*Maya]))
-                    {
-                        Test->AddError(TEXT("Fixture bind inverse failed for ") + Name.ToString());
-                        return false;
-                    }
-                    Target = Ref * BindInverse * CurrentComponents[*Maya];
-                    if (!Relative(Target, ParentTarget, TargetLocal))
-                    {
-                        Test->AddError(TEXT("Fixture target parent inverse failed for ") + Name.ToString());
-                        return false;
-                    }
-                    Local = FTransform(TargetLocal);
-                }
-                RefComponents.Add(Ref);
-                TargetComponents.Add(Target);
-                Expected.Add(Parent < 0 ? Local : Local * Expected[Parent]);
-            }
             for (const FBoneIndexType Index : MeshBones)
             {
                 const FName Name = MeshSkeleton.GetBoneName(Index);
-                if (!MayaByName.Contains(Name))
+                // Also verify reference-only bones, without counting them as Maya rows.
+                Error.Compare(Mesh->GetName() + TEXT("/") + Name.ToString(), Expected[Index], Displayed[Index]);
+                if (Locals.Contains(Name))
                 {
-                    continue;
-                }
-                ++MappedBones;
-                ComparedNames.Add(Name);
-                const FTransform& Actual = Displayed[Index];
-                const double Distance = FVector::Distance(Expected[Index].GetLocation(), Actual.GetLocation());
-                const FString Label = Mesh->GetName() + TEXT("/") + Name.ToString();
-                if (Distance > PositionError)
-                {
-                    PositionError = Distance;
-                    PositionWorst = Label;
-                }
-                const FMatrix ExpectedMatrix = Expected[Index].ToMatrixWithScale();
-                const FMatrix ActualMatrix = Actual.ToMatrixWithScale();
-                for (EAxis::Type Axis : {EAxis::X, EAxis::Y, EAxis::Z})
-                {
-                    const double Difference = FVector::Distance(
-                        ExpectedMatrix.GetScaledAxis(Axis).GetSafeNormal(0.0),
-                        ActualMatrix.GetScaledAxis(Axis).GetSafeNormal(0.0));
-                    if (Difference > AxisError)
-                    {
-                        AxisError = Difference;
-                        AxisWorst = Label;
-                    }
+                    ++MappedBones;
+                    ComparedNames.Add(Name);
                 }
             }
             if (!Test->TestTrue(TEXT("every displayed mesh has source-driven bones at this LOD"), MappedBones > 0))
@@ -675,18 +702,25 @@ private:
             ComparedRows += MappedBones;
         }
         Test->AddInfo(FString::Printf(TEXT("%s pose %d: %d bones on %d mesh rows; max position %.9g cm (%s), axis %.9g (%s)"),
-            *Workflow, Pose, ComparedNames.Num(), ComparedRows, PositionError, *PositionWorst, AxisError, *AxisWorst));
+            *Workflow, Pose, ComparedNames.Num(), ComparedRows, Error.Position, *Error.PositionWorst, Error.Axis, *Error.AxisWorst));
         const bool bPositions = Test->TestTrue(TEXT("actual component positions match the Maya bind-relative oracle"),
-            PositionError < 0.1);
+            Error.PositionsMatch());
         const bool bAxes = Test->TestTrue(TEXT("actual component axes match the Maya bind-relative oracle"),
-            AxisError < 1.e-3);
+            Error.AxesMatch());
         const bool bTarget = Test->TestTrue(TEXT("workflow selects the intended display"), Actor->GetDisplayTarget() ==
             (Workflow == TEXT("model") ? EMtoUDisplayTarget::GeneratedPreview : EMtoUDisplayTarget::Driver));
         // The Model follower has its own morph weights even when it follows
         // the generated mesh for bones.
-        if (Workflow == TEXT("model") && Actor->GetModelFollowerComponent())
+        if (Workflow == TEXT("model"))
         {
-            Displays.Add(Actor->GetModelFollowerComponent());
+            USkeletalMeshComponent* Follower = Actor->GetModelFollowerComponent();
+            if (!Test->TestTrue(TEXT("the original driver follows the generated mesh for bones"),
+                Follower && Follower->IsRegistered() && Follower->GetSkeletalMeshAsset() == Binding->SkeletalMesh.Get()
+                && Follower->LeaderPoseComponent.Get() == Actor->GetSkeletalMeshComponent()))
+            {
+                return false;
+            }
+            Displays.Add(Follower);
         }
         const TArray<TSharedPtr<FJsonValue>>* CurveNames = nullptr;
         const TArray<TSharedPtr<FJsonValue>>* CurveValues = nullptr;
@@ -724,10 +758,10 @@ private:
         Result->SetNumberField(TEXT("negotiated_bones"), Required.GetNum());
         Result->SetNumberField(TEXT("compared_bones"), ComparedNames.Num());
         Result->SetNumberField(TEXT("compared_mesh_bone_rows"), ComparedRows);
-        Result->SetStringField(TEXT("max_position_bone"), PositionWorst);
-        Result->SetNumberField(TEXT("max_position_cm"), PositionError);
-        Result->SetStringField(TEXT("max_axis_bone"), AxisWorst);
-        Result->SetNumberField(TEXT("max_axis_error"), AxisError);
+        Result->SetStringField(TEXT("max_position_bone"), Error.PositionWorst);
+        Result->SetNumberField(TEXT("max_position_cm"), Error.Position);
+        Result->SetStringField(TEXT("max_axis_bone"), Error.AxisWorst);
+        Result->SetNumberField(TEXT("max_axis_error"), Error.Axis);
         Result->SetObjectField(TEXT("unreal_display"), MtoUPoseEvidence::Actor(*Actor));
         const FString Record = FPaths::Combine(Evidence, FString::Printf(TEXT("%s-pose-%d.json"), *Workflow, Pose));
         WriteCharacterJson(Record, Result.ToSharedRef());
@@ -746,6 +780,47 @@ private:
     bool bPreviewStages = true;
 };
 }
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUCharacterOracleTest,
+    "MtoULiveLink.Editor.Preview.CharacterPoseOracle",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FMtoUCharacterOracleTest::RunTest(const FString& Parameters)
+{
+    const FName Root(TEXT("root")), Shared(TEXT("shared")), Tip(TEXT("tip")), Extra(TEXT("extra"));
+    const auto Offset = [](double X) { return FTransform(FVector(X, 0, 0)); };
+    FReferenceSkeleton Required, Part;
+    {
+        FReferenceSkeletonModifier Modifier(Required, nullptr);
+        Modifier.Add(FMeshBoneInfo(Root, Root.ToString(), INDEX_NONE), Offset(1));
+        Modifier.Add(FMeshBoneInfo(Shared, Shared.ToString(), 0), Offset(2));
+        Modifier.Add(FMeshBoneInfo(Tip, Tip.ToString(), 1), Offset(3));
+    }
+    {
+        FReferenceSkeletonModifier Modifier(Part, nullptr);
+        Modifier.Add(FMeshBoneInfo(Root, Root.ToString(), INDEX_NONE), Offset(1));
+        Modifier.Add(FMeshBoneInfo(Extra, Extra.ToString(), 0), Offset(7));
+        Modifier.Add(FMeshBoneInfo(Shared, Shared.ToString(), 0), Offset(2.15));
+        Modifier.Add(FMeshBoneInfo(Tip, Tip.ToString(), 2), Offset(3));
+    }
+    const auto Matrix = [Offset](double X) { return Offset(X).ToMatrixWithScale(); };
+    TMap<FName, FTransform> Locals;
+    if (!CharacterLocals(Required, {0, 1, 2}, {Matrix(0), Matrix(3), Matrix(5)},
+        {Matrix(4), Matrix(9), Matrix(13)}, Locals, *this)) { return false; }
+    const TArray<FTransform> Expected = ExpectedMeshPose(Part, Locals);
+    TestTrue(TEXT("unmapped child retains its reference local under the animated root"), Expected[1].Equals(Offset(12)));
+    TestTrue(TEXT("shared bone uses the composition reference"), Expected[2].Equals(Offset(9)));
+    TestTrue(TEXT("part-specific child receives independent motion"), Expected[3].Equals(Offset(14)));
+
+    FCharacterPoseError Error;
+    Error.Compare(TEXT("shared"), Expected[2], Offset(9.15));
+    TestFalse(TEXT("using the part reference on a shared bone fails position"), Error.PositionsMatch());
+    TestTrue(TEXT("translation alone leaves axes intact"), Error.AxesMatch());
+    FTransform Rotated = Offset(14);
+    Rotated.SetRotation(FQuat(FVector::UpVector, 0.002));
+    Error.Compare(TEXT("tip"), Expected[3], Rotated);
+    TestFalse(TEXT("a rotated branch fails the axis check"), Error.AxesMatch());
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUCharacterAcceptanceTest,
     "MtoUOptIn.Editor.Preview.CharacterAcceptance",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
