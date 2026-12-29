@@ -268,7 +268,8 @@ def pose_wire_case_inputs(corpus: dict) -> list[dict]:
         state = case.get("state", {})
         if not isinstance(state, dict):
             raise ValueError(f"pose wire case {case_id} state must be an object")
-        _validate_pose_outcome(case_id, case.get("expected"), state)
+        packet = wire_by_id[case["packets"][-1]] if "packets" in case else wire
+        _validate_pose_outcome(case_id, case.get("expected"), state, packet)
         if "eof" in case and type(case["eof"]) is not bool:
             raise ValueError(f"pose wire case {case_id} eof must be boolean")
         chunks = case.get("chunk_sizes", [])
@@ -282,7 +283,7 @@ def pose_wire_case_inputs(corpus: dict) -> list[dict]:
     return inputs
 
 
-def _validate_pose_outcome(case_id: str, expected: object, state: dict) -> None:
+def _validate_pose_outcome(case_id: str, expected: object, state: dict, packet: bytes) -> None:
     prefix = f"pose wire case {case_id}"
     if (not isinstance(expected, dict)
             or type(expected.get("accepted")) is not bool
@@ -316,9 +317,22 @@ def _validate_pose_outcome(case_id: str, expected: object, state: dict) -> None:
         raise ValueError(f"{prefix} cannot discard the active upload")
     if upload == "receiving" and expected["close"]:
         raise ValueError(f"{prefix} cannot keep receiving after disconnection")
+    upload_id = expected.get("upload_id")
+    if expected.get("play_id") is not None:
+        raise ValueError(f"{prefix} binary pose replies cannot identify a playback attempt")
     if code and code.startswith("CACHE_"):
         if expected["close"] or (code != "CACHE_INVALID_STATE" and upload != "discarded"):
             raise ValueError(f"{prefix} cache rejection must keep the connection and drop only its upload")
+        # Kind 2 stores its upload id after the 8-byte length and 40-byte header.
+        if (type(upload_id) is not int or not 1 <= upload_id <= 2**31 - 1
+                or packet[13:14] != b"\x02" or packet[48:52] != upload_id.to_bytes(4, "little")):
+            raise ValueError(f"{prefix} cache rejection must identify the packet's upload")
+        current = uploading and state["cache"].get("upload_id") == upload_id
+        expects_current = code != "CACHE_INVALID_STATE"
+        if current != expects_current or upload_id == state.get("rejected_cache_upload_id"):
+            raise ValueError(f"{prefix} cache rejection disagrees with the active or refused upload")
+    elif upload_id is not None:
+        raise ValueError(f"{prefix} only a cache rejection can identify an upload")
     display = "applied" if accepted and not uploading else "held"
     if expected["display"] != display:
         raise ValueError(f"{prefix} expected.display must be {display}")

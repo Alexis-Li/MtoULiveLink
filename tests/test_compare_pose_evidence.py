@@ -77,7 +77,8 @@ class ComparePoseEvidenceTests(unittest.TestCase):
                                               "world_matrices": [MATRIX], "curves": []}]}}
         if sequence:
             ue.update(mode="sequence", mode_revision=4, sequence_sample={
-                "maya_frame": frame, "objects": 1, "delivery": delivery})
+                "maya_frame": frame, "root_frame": frame + 0.00001, "session": 3,
+                "objects": 1, "applied": 1, "delivery": delivery})
         else:
             sent_before = 2 if reuse else 1
             maya.update(realtime_delivery=delivery, realtime_pose={
@@ -165,6 +166,12 @@ class ComparePoseEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "binary"):
             self.compare_pair("realtime-0", maya, ue)
 
+    def test_realtime_display_cannot_belong_to_an_old_session(self):
+        maya, ue = self.live_pair()
+        ue["realtime"]["generation"] = "2/1/2"
+        with self.assertRaisesRegex(ValueError, "realtime"):
+            self.compare_pair("realtime-0", maya, ue)
+
     def test_world_alignment_checks_the_applied_frame(self):
         maya, _ = self.live_pair()
         del maya["realtime_pose"], maya["realtime_delivery"]
@@ -175,7 +182,9 @@ class ComparePoseEvidenceTests(unittest.TestCase):
         maya, ue = self.live_pair(sequence=True)
         self.assertEqual(1, self.compare_pair("sequence-0", maya, ue)["display_samples"])
         sample = ue["sequence_sample"]
-        for record, key, value in ((sample, "maya_frame", 119), (ue, "mode_revision", 5),
+        for record, key, value in ((sample, "maya_frame", 119), (sample, "root_frame", 119),
+                                   (sample, "session", 4), (sample, "applied", 0),
+                                   (sample["delivery"], "sent", 0), (ue, "mode_revision", 5),
                                    (sample["delivery"], "payload_sha256", "stale"),
                                    (maya["objects"]["character"], "revision", 2)):
             with self.subTest(key=key):

@@ -269,6 +269,7 @@ def realtime_delivery(source, display, pose, context):
     applied = display["realtime"]
     reuse = requested["reuse"]
     require(display["mode"] == "realtime" and not pose.metadata and type(reuse) is bool
+            and isinstance(applied["generation"], str) and applied["generation"].startswith(f"{pose.session_id}/")
             and requested["sha256"] == applied["sha256"] == delivered["sha256"]
             and same_frame(requested["frame"], source["frame"])
             and (reuse or same_frame(requested["frame"], pose.maya_frame))
@@ -315,7 +316,9 @@ def check_source_wire(directory, source, display, name):
         delivered = sample["delivery"]
         require(display["mode"] == "sequence" and "mode_revision" in pose.metadata
                 and display["mode_revision"] == delivered["mode_revision"] == pose.metadata["mode_revision"]
-                and sample["objects"] == len(pose.objects)
+                and sample["session"] == pose.session_id and sample["objects"] == len(pose.objects)
+                and sample["applied"] > 0 and delivered["sent"] > 0
+                and same_frame(sample["root_frame"], sample["maya_frame"])
                 and same_frame(sample["maya_frame"], pose.maya_frame)
                 and same_frame(source["frame"], pose.maya_frame),
                 context, "sequence delivery and display disagree")

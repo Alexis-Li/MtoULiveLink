@@ -243,12 +243,22 @@ class ProjectToolTests(unittest.TestCase):
             ("sequence-old-mode", {"replies": 1}),
             ("sequence-old-mode", {"close": True}),
             ("sequence-old-mode", {"display": "applied"}),
+            ("sequence-old-mode", {"upload_id": 12}),
+            ("realtime-single-zero-curves", {"play_id": 1}),
+            ("cache-replaced-upload-frame-truncated", {"upload_id": 4}),
             ("cache-index-zero", {"display": "applied"}),
             ("cache-index-zero", {"upload": "discarded"}),
             ("cache-frame-of-replaced-upload", {"upload": "none"}),
             ("cache-frame-of-replaced-upload", {"upload": "discarded"}),
+            ("cache-frame-of-replaced-upload", {"upload_id": None}),
+            ("cache-frame-of-replaced-upload", {"upload_id": 5}),
+            ("cache-frame-of-replaced-upload", {"upload_id": 3}),
             ("cache-index-skipped", {"upload": "receiving"}),
             ("cache-index-skipped", {"close": True}),
+            ("cache-index-skipped", {"upload_id": None}),
+            ("cache-index-skipped", {"upload_id": 0}),
+            ("cache-index-skipped", {"upload_id": 4}),
+            ("cache-index-skipped", {"upload_id": 5.0}),
         ):
             with self.subTest(case=identifier, changes=changes):
                 case = cases[identifier]
@@ -262,7 +272,10 @@ class ProjectToolTests(unittest.TestCase):
 
         # A late packet for a refused upload leaves the current upload intact.
         late = cases["cache-frame-of-replaced-upload"]
+        with mock.patch.dict(late["state"]["cache"], upload_id=late["expected"]["upload_id"]):
+            self.assertTrue(module.validate_corpus(corpus))
         late["state"]["rejected_cache_upload_id"] = late["expected"]["upload_id"]
+        self.assertTrue(module.validate_corpus(corpus))
         late["expected"] = dict(accepted=False, close=False, display="held", upload="receiving", replies=0)
         self.assertEqual([], module.validate_corpus(corpus))
 
