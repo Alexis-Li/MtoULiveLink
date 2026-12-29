@@ -9,6 +9,8 @@ import contextlib
 import io
 import pathlib
 import select
+import socket
+import threading
 import sys
 import types
 import unittest
@@ -19,7 +21,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 from character_space_fixture import level_world
-from pose_fixture import sample, world_matrix
+from pose_fixture import recv_outgoing, sample, world_matrix
 from mtou_livelink import pose_wire, timeline
 from mtou_livelink import config as mtou_config
 from mtou_livelink import controller as mtou_controller
@@ -285,10 +287,99 @@ class _FakeOpenMaya(object):
         self.MMessage = _Message
 
 
+class FirstPoseTests(unittest.TestCase):
+    def test_sampling_waits_for_a_complete_distinct_set(self):
+        for reply, reason in (
+                (ready(CHARACTER, target_instance_id="secondary-target"), "object_id"),
+                (ready(SECONDARY, target_instance_id="character-target"), "duplicate target_instance_id"),
+                ({"type": "error", "code": "ANCHOR_MISMATCH", "message": "placement",
+                  "details": "secondary anchor"}, "secondary anchor"),
+                (ready(SECONDARY), None)):
+            with self.subTest(reply=reply):
+                self._check_first_pose(reply, reason)
+
+    def _check_first_pose(self, reply, reason):
+        primary, secondary = primary_scene(), secondary_scene()
+        waiting = threading.Event()
+        connected = threading.Event()
+        events = []
+        read_reply = mtou_session.SenderWorker._read_handshake_reply
+        run_connected = mtou_session.SenderWorker._run_connected
+        local, peer = socket.socketpair()
+        local.setblocking(False)
+        peer.settimeout(3)
+
+        def connect(worker):
+            worker._socket = local
+            return local
+
+        def read(worker, sock, expected):
+            if expected == "ready" and first_consumed.is_set():
+                waiting.set()
+            result = read_reply(worker, sock, expected)
+            if expected == "ready":
+                first_consumed.set()
+            return result
+
+        def stream(worker, sock):
+            connected.set()
+            run_connected(worker, sock)
+
+        first_consumed = threading.Event()
+        with local, peer, contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(mtou_session, "om", _FakeOpenMaya()))
+            stack.enter_context(mock.patch.object(mtou_session, "cmds", mock.MagicMock()))
+            stack.enter_context(mock.patch.object(timeline.MayaTimeline, "sample_time",
+                                                  return_value=(1.0, 24.0)))
+            stack.enter_context(mock.patch.object(mtou_session.mayaapi, "run_deferred",
+                                                  lambda action, unused: action()))
+            stack.enter_context(mock.patch.multiple(
+                mtou_session.SenderWorker, _connect=connect,
+                _read_handshake_reply=read, _run_connected=stream))
+            session = mtou_session.StreamingSession.start(
+                primary, 24.0, events.append, playback_state=lambda: False, secondary_scene=secondary)
+            stack.callback(session.stop)
+            worker = session._worker
+            self.assertEqual("hello", mtou_protocol.recv_message(peer)["type"])
+            peer.sendall(mtou_protocol.encode_message(GREETING))
+            for obj in (CHARACTER, SECONDARY):
+                self.assertEqual(obj, mtou_protocol.recv_message(peer)["object_id"])
+            peer.sendall(mtou_protocol.encode_message(ready(CHARACTER)))
+            self.assertTrue(waiting.wait(2), worker.status())
+            session._sample_and_submit(force=True)
+            self.assertEqual((0, 0, []), (primary.samples, secondary.samples, events))
+            self.assertFalse(select.select([peer], [], [], 0)[0])
+
+            peer.sendall(mtou_protocol.encode_message(reply))
+            if reason:
+                worker.join(2)
+                self.assertFalse(worker.is_alive())
+                self.assertFalse(connected.is_set())
+                session._sample_and_submit(force=True)
+                self.assertEqual((0, 0), (primary.samples, secondary.samples))
+                self.assertEqual(["failed"], [event.kind for event in events])
+                self.assertEqual(reply.get("code", "INVALID_MESSAGE"), events[0].diagnostic["code"])
+                self.assertIn(reason, events[0].diagnostic["details"])
+                if reply["type"] == "ready":
+                    self.assertEqual("INVALID_MESSAGE", mtou_protocol.recv_message(peer)["code"])
+                self.assertEqual(b"", peer.recv(1))
+                return
+
+            self.assertTrue(connected.wait(2), worker.status())
+            session._sample_and_submit(force=True)
+            frame = recv_outgoing(peer)
+            self.assertEqual(["ready"], [event.kind for event in events])
+            self.assertEqual((1, 1), (primary.samples, secondary.samples))
+            self.assertEqual((4242, 1, 1), (frame.session_id, frame.set_revision, frame.space_revision))
+            self.assertEqual([0, 1], [row.slot for row in frame.objects])
+            for row, value in zip(frame.objects, (1.0, 2.0)):
+                self.assertEqual(((world_matrix(value),) * 2, (value,)), pose_wire.pose_values(row))
+
+
 class FakeWorker(object):
     """The sender worker surface a streaming session drives."""
 
-    def __init__(self, init_messages, hello_message=None, on_reply=None):
+    def __init__(self, init_messages, hello_message, on_reply=None):
         self.init_messages = init_messages
         self.hello_message = hello_message
         self.frames = []

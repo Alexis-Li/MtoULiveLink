@@ -18,6 +18,7 @@ for directory in (TESTS.parent / "scripts", PROTOCOL):
         sys.path.insert(0, str(directory))
 
 from generate_unreal_corpus import pose_wire_case_inputs  # noqa: E402
+from sender_fixture import description
 from mtou_livelink import config, pose_wire, protocol, session  # noqa: E402
 
 CORPUS = json.loads((PROTOCOL / "conformance.json").read_text(encoding="utf-8"))
@@ -124,8 +125,7 @@ class GreetingCorpusTests(unittest.TestCase):
         hello = protocol.make_hello_message(
             "2024", "cm", 1, 30, capabilities=capabilities, plugin_version=None,
             maya_subject_id="maya-subject")
-        init = {"type": "init", "object_id": "character", "revision": 7,
-                "workflow": workflow, "set_revision": 1}
+        init = description(workflow=workflow)
         routed = Queue()
 
         def on_reply(reply):
@@ -148,9 +148,7 @@ class GreetingCorpusTests(unittest.TestCase):
         step = scenario["steps"][0]
         ack = step["expected"]["ack"]
         self.send(receiver, ack)
-        self.assertEqual({"type": "init", "object_id": "character", "revision": 7,
-                          "workflow": "animation", "set_revision": 1, "space_revision": 1},
-                         protocol.recv_message(receiver))
+        self.assertEqual(description(), protocol.recv_message(receiver))
 
     def ready(self, receiver):
         self.send(receiver, {"type": "ready", "object_id": "character", "revision": 7,

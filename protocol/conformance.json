@@ -2658,14 +2658,44 @@
           "hair/tip -> tip1"
         ],
         "workflow": "animation",
-        "target_morph_count": 5,
+        "target_morph_count": 4,
         "accepted_morph_count": 3,
         "target_instance_id": "target-character",
-        "object_id": "character"
+        "object_id": "character",
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 3
       },
       "expected": {
         "accepted": true,
         "close": false
+      },
+      "context": {
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 3,
+        "object_id": "character",
+        "target_instance_id": "target-character",
+        "revision": 7,
+        "workflow": "animation",
+        "blendshapes_enabled": true,
+        "maya_curves": [
+          "Smile",
+          "Blink_L",
+          "Frown",
+          "Blink_R"
+        ],
+        "mesh_morphs": [
+          [
+            "Smile",
+            "Blink_L"
+          ],
+          [
+            "Smile",
+            "Frown",
+            "Corrective"
+          ]
+        ]
       }
     },
     {
@@ -2684,14 +2714,144 @@
         ],
         "bone_name_remaps": [],
         "workflow": "model",
-        "target_morph_count": 12,
+        "target_morph_count": 8,
         "accepted_morph_count": 7,
         "target_instance_id": "target-character",
-        "object_id": "character"
+        "object_id": "character",
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 3
       },
       "expected": {
         "accepted": true,
         "close": false
+      },
+      "context": {
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 3,
+        "object_id": "character",
+        "target_instance_id": "target-character",
+        "revision": 7,
+        "workflow": "model",
+        "blendshapes_enabled": true,
+        "maya_curves": [
+          "Smile",
+          "Blink_L",
+          "Blink_R",
+          "Frown",
+          "Jaw",
+          "Cheek",
+          "Brow"
+        ],
+        "mesh_morphs": [
+          [
+            "Smile",
+            "Blink_L",
+            "Blink_R",
+            "Frown"
+          ],
+          [
+            "Smile",
+            "Jaw",
+            "Cheek",
+            "Brow",
+            "UnrealOnly"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ready-model-disabled",
+      "operation": "ready",
+      "applies_to": [
+        "maya",
+        "unreal"
+      ],
+      "payload": {
+        "type": "ready",
+        "revision": 7,
+        "missing_in_unreal": [],
+        "missing_in_maya": [
+          "Corrective"
+        ],
+        "bone_name_remaps": [],
+        "workflow": "model",
+        "target_morph_count": 2,
+        "accepted_morph_count": 0,
+        "target_instance_id": "target-character",
+        "object_id": "character",
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 3
+      },
+      "expected": {
+        "accepted": true,
+        "close": false
+      },
+      "context": {
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 3,
+        "object_id": "character",
+        "target_instance_id": "target-character",
+        "revision": 7,
+        "workflow": "model",
+        "blendshapes_enabled": false,
+        "maya_curves": [
+          "Smile"
+        ],
+        "mesh_morphs": [
+          [
+            "Smile",
+            "Corrective"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ready-model-no-curves",
+      "operation": "ready",
+      "applies_to": [
+        "maya",
+        "unreal"
+      ],
+      "payload": {
+        "type": "ready",
+        "revision": 7,
+        "missing_in_unreal": [],
+        "missing_in_maya": [
+          "Corrective"
+        ],
+        "bone_name_remaps": [],
+        "workflow": "model",
+        "target_morph_count": 1,
+        "accepted_morph_count": 0,
+        "target_instance_id": "target-character",
+        "object_id": "character",
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 3
+      },
+      "expected": {
+        "accepted": true,
+        "close": false
+      },
+      "context": {
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 3,
+        "object_id": "character",
+        "target_instance_id": "target-character",
+        "revision": 7,
+        "workflow": "model",
+        "blendshapes_enabled": true,
+        "maya_curves": [],
+        "mesh_morphs": [
+          [
+            "Corrective"
+          ]
+        ]
       }
     },
     {
@@ -2710,15 +2870,37 @@
         "missing_in_maya": [],
         "bone_name_remaps": [],
         "workflow": "model",
-        "target_morph_count": 0,
-        "accepted_morph_count": 0,
+        "target_morph_count": 1,
+        "accepted_morph_count": 1,
         "future": true,
         "target_instance_id": "target-character",
-        "object_id": "character"
+        "object_id": "character",
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 3
       },
       "expected": {
         "accepted": true,
         "close": false
+      },
+      "context": {
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 3,
+        "object_id": "character",
+        "target_instance_id": "target-character",
+        "revision": 7,
+        "workflow": "model",
+        "blendshapes_enabled": true,
+        "maya_curves": [
+          "笑",
+          "Smile"
+        ],
+        "mesh_morphs": [
+          [
+            "Smile"
+          ]
+        ]
       }
     },
     {
@@ -2736,14 +2918,17 @@
         "target_morph_count": 0,
         "accepted_morph_count": 0,
         "target_instance_id": "target-character",
-        "object_id": "character"
+        "object_id": "character",
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 3
       },
       "expected": {
         "accepted": false,
         "error_code": "INVALID_MESSAGE",
         "close": true,
         "keywords": [
-          "bone_name_remaps"
+          "requires field 'bone_name_remaps'"
         ]
       }
     },
@@ -2763,14 +2948,17 @@
         "target_morph_count": 0,
         "accepted_morph_count": 0,
         "target_instance_id": "target-character",
-        "object_id": "character"
+        "object_id": "character",
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 3
       },
       "expected": {
         "accepted": false,
         "error_code": "INVALID_MESSAGE",
         "close": true,
         "keywords": [
-          "missing_in_unreal"
+          "field 'missing_in_unreal' has the wrong JSON type"
         ]
       }
     },
@@ -2789,14 +2977,17 @@
         "target_morph_count": 0,
         "accepted_morph_count": 0,
         "target_instance_id": "target-character",
-        "object_id": "character"
+        "object_id": "character",
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 3
       },
       "expected": {
         "accepted": false,
         "error_code": "INVALID_MESSAGE",
         "close": true,
         "keywords": [
-          "workflow"
+          "requires field 'workflow'"
         ]
       }
     },
@@ -2815,14 +3006,17 @@
         "workflow": "model",
         "accepted_morph_count": 0,
         "target_instance_id": "target-character",
-        "object_id": "character"
+        "object_id": "character",
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 3
       },
       "expected": {
         "accepted": false,
         "error_code": "INVALID_MESSAGE",
         "close": true,
         "keywords": [
-          "target_morph_count"
+          "requires field 'target_morph_count'"
         ]
       }
     },
@@ -2842,14 +3036,17 @@
         "target_morph_count": "many",
         "accepted_morph_count": 0,
         "target_instance_id": "target-character",
-        "object_id": "character"
+        "object_id": "character",
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 3
       },
       "expected": {
         "accepted": false,
         "error_code": "INVALID_MESSAGE",
         "close": true,
         "keywords": [
-          "target_morph_count"
+          "field 'target_morph_count' has the wrong JSON type"
         ]
       }
     },
@@ -2868,14 +3065,17 @@
         "target_morph_count": 0,
         "accepted_morph_count": 0,
         "target_instance_id": "target-character",
-        "object_id": "character"
+        "object_id": "character",
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 3
       },
       "expected": {
         "accepted": false,
         "error_code": "INVALID_MESSAGE",
         "close": true,
         "keywords": [
-          "revision"
+          "requires field 'revision'"
         ]
       }
     },
@@ -6193,16 +6393,19 @@
           "hair/tip -> tip1"
         ],
         "workflow": "animation",
-        "target_morph_count": 5,
+        "target_morph_count": 4,
         "accepted_morph_count": 3,
-        "object_id": "character"
+        "object_id": "character",
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 3
       },
       "expected": {
         "accepted": false,
         "close": true,
         "error_code": "INVALID_MESSAGE",
         "keywords": [
-          "target_instance_id"
+          "requires field 'target_instance_id'"
         ]
       }
     },
@@ -6225,17 +6428,20 @@
           "hair/tip -> tip1"
         ],
         "workflow": "animation",
-        "target_morph_count": 5,
+        "target_morph_count": 4,
         "accepted_morph_count": 3,
         "target_instance_id": "",
-        "object_id": "character"
+        "object_id": "character",
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 3
       },
       "expected": {
         "accepted": false,
         "close": true,
         "error_code": "INVALID_MESSAGE",
         "keywords": [
-          "target_instance_id"
+          "field 'target_instance_id' must be a non-empty string"
         ]
       }
     },
@@ -6258,17 +6464,20 @@
           "hair/tip -> tip1"
         ],
         "workflow": "animation",
-        "target_morph_count": 5,
+        "target_morph_count": 4,
         "accepted_morph_count": 3,
         "target_instance_id": 7,
-        "object_id": "character"
+        "object_id": "character",
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 3
       },
       "expected": {
         "accepted": false,
         "close": true,
         "error_code": "INVALID_MESSAGE",
         "keywords": [
-          "target_instance_id"
+          "field 'target_instance_id' has the wrong JSON type"
         ]
       }
     },
@@ -6399,17 +6608,20 @@
           "hair/tip -> tip1"
         ],
         "workflow": "animation",
-        "target_morph_count": 5,
+        "target_morph_count": 4,
         "accepted_morph_count": 3,
         "target_instance_id": "target-character",
-        "object_id": "unknown"
+        "object_id": "unknown",
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 3
       },
       "expected": {
         "accepted": false,
         "close": true,
         "error_code": "INVALID_MESSAGE",
         "keywords": [
-          "object_id"
+          "ready names an unknown object_id"
         ]
       }
     },
@@ -6432,17 +6644,20 @@
           "hair/tip -> tip1"
         ],
         "workflow": "animation",
-        "target_morph_count": 5,
+        "target_morph_count": 4,
         "accepted_morph_count": 3,
         "target_instance_id": "target-character",
-        "object_id": ""
+        "object_id": "",
+        "session_id": 4242,
+        "set_revision": 1,
+        "space_revision": 3
       },
       "expected": {
         "accepted": false,
         "close": true,
         "error_code": "INVALID_MESSAGE",
         "keywords": [
-          "object_id"
+          "ready names an unknown object_id"
         ]
       }
     },
@@ -8139,10 +8354,13 @@
             "hair/tip -> tip1"
           ],
           "workflow": "animation",
-          "target_morph_count": 5,
+          "target_morph_count": 4,
           "accepted_morph_count": 3,
           "target_instance_id": "target-A",
-          "object_id": "character"
+          "object_id": "character",
+          "session_id": 4242,
+          "set_revision": 1,
+          "space_revision": 3
         },
         {
           "type": "ready",
@@ -8157,10 +8375,13 @@
             "hair/tip -> tip1"
           ],
           "workflow": "animation",
-          "target_morph_count": 5,
+          "target_morph_count": 4,
           "accepted_morph_count": 3,
           "target_instance_id": "target-B",
-          "object_id": "secondary"
+          "object_id": "secondary",
+          "session_id": 4242,
+          "set_revision": 1,
+          "space_revision": 3
         }
       ],
       "negotiated_set": [
@@ -8192,10 +8413,13 @@
             "hair/tip -> tip1"
           ],
           "workflow": "animation",
-          "target_morph_count": 5,
+          "target_morph_count": 4,
           "accepted_morph_count": 3,
           "target_instance_id": "target-A",
-          "object_id": "character"
+          "object_id": "character",
+          "session_id": 4242,
+          "set_revision": 1,
+          "space_revision": 3
         }
       ],
       "negotiated_set": [
@@ -8207,7 +8431,7 @@
         "close": true,
         "error_code": "INVALID_MESSAGE",
         "keywords": [
-          "complete"
+          "must cover the complete object set"
         ]
       }
     },
@@ -8231,10 +8455,13 @@
             "hair/tip -> tip1"
           ],
           "workflow": "animation",
-          "target_morph_count": 5,
+          "target_morph_count": 4,
           "accepted_morph_count": 3,
           "target_instance_id": "target-A",
-          "object_id": "character"
+          "object_id": "character",
+          "session_id": 4242,
+          "set_revision": 1,
+          "space_revision": 3
         },
         {
           "type": "ready",
@@ -8249,10 +8476,13 @@
             "hair/tip -> tip1"
           ],
           "workflow": "animation",
-          "target_morph_count": 5,
+          "target_morph_count": 4,
           "accepted_morph_count": 3,
-          "target_instance_id": "target-A",
-          "object_id": "character"
+          "target_instance_id": "target-B",
+          "object_id": "character",
+          "session_id": 4242,
+          "set_revision": 1,
+          "space_revision": 3
         }
       ],
       "negotiated_set": [
@@ -8264,7 +8494,7 @@
         "close": true,
         "error_code": "INVALID_MESSAGE",
         "keywords": [
-          "duplicate"
+          "duplicate object_id"
         ]
       }
     },
@@ -8288,10 +8518,13 @@
             "hair/tip -> tip1"
           ],
           "workflow": "animation",
-          "target_morph_count": 5,
+          "target_morph_count": 4,
           "accepted_morph_count": 3,
           "target_instance_id": "target-A",
-          "object_id": "character"
+          "object_id": "character",
+          "session_id": 4242,
+          "set_revision": 1,
+          "space_revision": 3
         },
         {
           "type": "ready",
@@ -8306,10 +8539,13 @@
             "hair/tip -> tip1"
           ],
           "workflow": "animation",
-          "target_morph_count": 5,
+          "target_morph_count": 4,
           "accepted_morph_count": 3,
           "target_instance_id": "target-A",
-          "object_id": "secondary"
+          "object_id": "secondary",
+          "session_id": 4242,
+          "set_revision": 1,
+          "space_revision": 3
         }
       ],
       "negotiated_set": [
@@ -8321,7 +8557,7 @@
         "close": true,
         "error_code": "INVALID_MESSAGE",
         "keywords": [
-          "duplicate"
+          "duplicate target_instance_id"
         ]
       }
     },
@@ -8345,10 +8581,13 @@
             "hair/tip -> tip1"
           ],
           "workflow": "animation",
-          "target_morph_count": 5,
+          "target_morph_count": 4,
           "accepted_morph_count": 3,
           "target_instance_id": "target-A",
-          "object_id": "character"
+          "object_id": "character",
+          "session_id": 4242,
+          "set_revision": 1,
+          "space_revision": 3
         },
         {
           "type": "ready",
@@ -8363,22 +8602,24 @@
             "hair/tip -> tip1"
           ],
           "workflow": "animation",
-          "target_morph_count": 5,
+          "target_morph_count": 4,
           "accepted_morph_count": 3,
           "target_instance_id": "target-B",
-          "object_id": "unknown"
+          "object_id": "secondary",
+          "session_id": 4242,
+          "set_revision": 1,
+          "space_revision": 3
         }
       ],
       "negotiated_set": [
-        "character",
-        "secondary"
+        "character"
       ],
       "expected": {
         "accepted": false,
         "close": true,
         "error_code": "INVALID_MESSAGE",
         "keywords": [
-          "unknown"
+          "unknown object_id"
         ]
       }
     },
