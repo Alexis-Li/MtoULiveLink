@@ -7,11 +7,11 @@ Linked issues belong to the [collection tracker](https://github.com/Alexis-Li/Al
 ### Upgrade notes
 
 - Install both components from one release or build, even between v12 builds. Use the complete Maya package on Maya 2024, 64-bit Windows. (#14, #42, #46, #47, #49, #50)
-- **Sequence 联动** replaces **镜头联动**. Leave the Binding Actor in the level, outside the sequence. Use **替换角色** for an existing character, scrub in Maya to drive Unreal and use **更新相机** for a Maya copy of the cameras. (#50)
+- **Sequence 联动** replaces **镜头联动**. Leave the Binding Actor in the level, outside the sequence. Use **替换角色** for an existing character. Start **Sequence 联动**, then scrub in Maya to drive Unreal. Use **更新相机** for a Maya copy of the cameras. (#50)
 - Before upgrading, move Animation Blueprints and tools off `MtoU_Character` and `MtoU_Secondary` to another animation input. Afterwards, recapture old caches in Maya with **缓存播放 > 捕获并上传**. (#49)
 - All Binding Actors now default to Maya placement (**关卡坐标**). For the old placement, select **以 Binding 为原点** on the main Actor. Review offsets and scale used to compensate for non-centimetre Maya units. (#41)
 - Set the character and any second object per scene in Maya's **连接**. **Follow Scene** limits become 60 fps. (#47)
-- Camera packages replace scene reference. Both hosts' scene reference controls and the Maya window are gone. You can remove old `MtoU_UE_SceneRef` nodes manually. (#42, #40)
+- Camera packages replace scene reference. Both hosts' scene reference controls and Maya's **MtoU 场景参考** window are gone. You can remove old `MtoU_UE_SceneRef` nodes manually. (#42, #40)
 
 ### Added
 

@@ -53,7 +53,7 @@ For real-time preview, adjust **传输上限** under **预览 > 实时** in Maya
 To review a clip repeatedly, use **动画** with just the main character connected.
 
 1. In Maya, open **预览 > 缓存播放**, choose **播放范围** or **自定义** and click **捕获并上传**. Integer endpoints are inclusive. Negative frames and single frames work. Each capture is limited to 20,000 frames and 1 GiB. Recapture if the frame rate changes during sampling.
-2. Once ready, use **播放** or enable **循环播放** under **MtoU Live Link > 常用操作** in Unreal. To go directly to a frame, enter a sampled integer Maya source frame and click **定位**. Unreal displays that frame and pauses.
+2. Once ready, click **播放** under **MtoU Live Link > 常用操作** in Unreal to start playback. For repeats, check **循环播放** first. To jump to a frame without starting playback, enter a sampled integer Maya source frame and click **定位**. Unreal displays that frame and pauses.
 3. Capture again to change clips. Switching to **实时** clears the Unreal cache. After reconnecting, if Maya still has a complete compatible copy, click **上传保留缓存** under **缓存播放**.
 
 Sampling or upload failure returns to real-time preview. Shorten the range if you exceed a limit. After a playback failure, replay the same cache.
@@ -70,10 +70,10 @@ Open the Level Sequence in Unreal and pause Maya playback. If using a cache, swi
 
 Use a file when offline, when a package is too large for a live update or when you want scene geometry. No Binding Actor is required.
 
+**Importing the accompanying FBX replaces previously imported scene geometry and clears Maya's undo and redo history.** On name conflicts, Maya keeps the existing object and renames the incoming one.
+
 1. Open the Level Sequence in Unreal. Click **导出相机到 Maya** on the Sequencer toolbar and choose the resolution and destination. For geometry, check **同时导出场景** and the objects to include.
 2. In Maya, use **相机 > 从文件导入相机…** to select the package folder or `shot_package.json`. Keep any `scene.fbx` beside the JSON.
-
-**Importing the accompanying FBX replaces previously imported scene geometry and clears Maya's undo and redo history.** On name conflicts, Maya keeps the existing object and renames the incoming one.
 
 ### Check the result
 
@@ -136,7 +136,8 @@ Disconnect first. Use both components from the same release or development build
 - **Incomplete installation.** Extract the entire Maya archive, drag in `install.mel` again and restart Maya.
 - **Version mismatch.** Check the loaded versions in Maya's **诊断 > 完整诊断**, reinstall matching components and restart both hosts.
 - **Facial expressions do not move.** Check the outfit and match Maya BlendShape names to Unreal Morph Targets. **动画** applies matches automatically. Only **模型** requires **传递 BS** on **连接** and **刷新预览** after source asset changes.
-- **Skeleton mismatch.** Use **复制完整诊断** in Unreal to check the first unmatched bone's full path and parent. If two Maya bones point to one required Unreal bone, rename one. For unreadable part weights, rebuild or reimport with CPU skinning data retained.
+- **Skeleton mismatch.** Use **复制完整诊断** in Unreal to check the first unmatched bone's full path and parent. If two Maya bones point to one required Unreal bone, rename one.
+- **Unreadable part weights.** Rebuild or reimport with CPU skinning data retained.
 - **Incorrect unweighted root orientation.** Keep the original FBX. **关卡坐标** corrects the root only when the file and skinned bones confirm the bind pose. Otherwise it uses Unreal's reference orientation.
 
 ### Diagnostics and performance
