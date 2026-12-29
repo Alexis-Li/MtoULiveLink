@@ -203,6 +203,17 @@ public:
                 Actor.IsValid() ? *UEnum::GetValueAsString(Actor->GetConnectionState()) : TEXT("no actor")));
             return true;
         }
+        // Hold this pose through the viewport draw, including the first frame after Refresh.
+        if (!PendingScreenshot.IsEmpty())
+        {
+            if (FScreenshotRequest::IsScreenshotRequested()) { return false; }
+            if (!Test->TestTrue(TEXT("viewport capture was written"), FPaths::FileExists(PendingScreenshot)))
+            {
+                Test->AddError(PendingScreenshot);
+                return true;
+            }
+            PendingScreenshot.Reset();
+        }
         // This latent test is in the actual editor world, which drives the
         // pose owner once per editor frame.
         Source->Update();
@@ -264,29 +275,12 @@ public:
             if (FPlatformTime::Seconds() - Settled < 2.0) { return false; }
             if (!CheckPose(Result)) { return true; }
             const FString Label = FString::Printf(TEXT("%s-pose-%d"), *Workflow, Pose);
-            if (!FParse::Param(FCommandLine::Get(), TEXT("NullRHI")))
-            {
-                FScreenshotRequest::RequestScreenshot(FPaths::Combine(Evidence, Label + TEXT(".png")), false, false);
-                // The viewport captures on a later tick. Keep this pose until
-                // the image has been written instead of switching Maya to the
-                // next pose while the screenshot is still pending.
-                Stage = 10;
-                Settled = FPlatformTime::Seconds();
-            }
+            CaptureViewport(Label);
             Test->AddInfo(TEXT("Accepted ") + Label);
-            if (Stage != 10 && ++Pose < Fixture->GetArrayField(TEXT("poses")).Num())
-            {
-                Send(TEXT("pose"), Pose); Settled = 0;
-            }
-            else if (Stage != 10)
-            {
-                Stage = bPreviewStages ? 3 : 9; Settled = FPlatformTime::Seconds();
-            }
+            Stage = 10;
         }
         else if (Stage == 10)
         {
-            if (FScreenshotRequest::IsScreenshotRequested() || FPlatformTime::Seconds() - Settled < 1.0)
-            { return false; }
             if (++Pose < Fixture->GetArrayField(TEXT("poses")).Num())
             {
                 Send(TEXT("pose"), Pose); Settled = 0; Stage = 2;
@@ -320,11 +314,35 @@ public:
             {
                 Test->TestTrue(TEXT("Refresh replaces generated description"), Before.GeneratedPreview != Ready.GeneratedPreview);
             }
+            Test->TestTrue(TEXT("the replacement immediately owns the display"),
+                Actor->GetDisplayTarget() == EMtoUDisplayTarget::GeneratedPreview
+                && Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset() == Ready.GeneratedPreview);
+            // Check before a later editor tick or another connection can clear a stale weight.
+            TArray<USkeletalMeshComponent*> Components;
+            Actor->GetComponents(Components);
+            for (const USkeletalMeshComponent* Display : Components)
+            {
+                if (!Display->IsRegistered() || !Display->GetSkeletalMeshAsset()) { continue; }
+                for (const UMorphTarget* Morph : Display->GetSkeletalMeshAsset()->GetMorphTargets())
+                {
+                    if (!FMath::IsNearlyZero(MtoUEditorPoseTest::DisplayedMorph(*Display, *Morph)))
+                    {
+                        Test->AddError(FString::Printf(TEXT("Refresh retained %s on %s"),
+                            *Morph->GetName(), *Display->GetName()));
+                        return true;
+                    }
+                }
+            }
+            const FString Label = Workflow + TEXT("-refreshed");
+            WriteCharacterJson(FPaths::Combine(Evidence, Label + TEXT(".json")), MtoUPoseEvidence::Actor(*Actor));
+            CaptureViewport(Label);
             Send(TEXT("disconnected")); Stage = 5; Settled = FPlatformTime::Seconds();
         }
         else if (Stage == 5)
         {
             if (!Acknowledged(Result) || FPlatformTime::Seconds() - Settled < 2.0) { return false; }
+            Test->TestTrue(TEXT("refresh leaves the actor disconnected before explicit reconnect"),
+                Actor->GetConnectionState() == EMtoUConnectionState::Disconnected);
             Test->TestNull(TEXT("refresh clears the last complete display group"),
                 Source->GetLastDisplayedSampleForTest(TEXT("character")));
             Test->TestFalse(TEXT("refresh returns the generated mesh's animation writer"),
@@ -353,6 +371,11 @@ public:
             if (!Settled) { Settled = FPlatformTime::Seconds(); return false; }
             if (FPlatformTime::Seconds() - Settled < 2.0) { return false; }
             if (!CheckPose(Result)) { return true; }
+            CaptureViewport(Workflow + TEXT("-pose-0"));
+            Stage = 11;
+        }
+        else if (Stage == 11)
+        {
             Send(TEXT("stop")); Stage = 8;
             StopDeadline = FPlatformTime::Seconds() + 30.0;
         }
@@ -390,6 +413,16 @@ public:
         return false;
     }
 private:
+    FString PendingScreenshot;
+    void CaptureViewport(const FString& Label)
+    {
+        if (FApp::CanEverRender())
+        {
+            PendingScreenshot = FPaths::Combine(Evidence, Label + TEXT(".png"));
+            FScreenshotRequest::RequestScreenshot(PendingScreenshot, false, false);
+            GEditor->RedrawLevelEditingViewports(true);
+        }
+    }
     FString JsonText(TSharedPtr<FJsonObject> Object)
     {
         FString Text; FJsonSerializer::Serialize(Object.ToSharedRef(), TJsonWriterFactory<>::Create(&Text)); return Text;
@@ -737,7 +770,7 @@ private:
         {
             ExpectedMorphs.Add(FName(*(*CurveNames)[Index]->AsString()), (*CurveValues)[Index]->AsNumber());
         }
-        int32 MorphCount = 0;
+        int32 MorphCount = 0, NonzeroMorphCount = 0;
         double MorphError = 0.0;
         for (const USkeletalMeshComponent* Display : Displays)
         {
@@ -745,14 +778,15 @@ private:
             {
                 if (const double* Value = ExpectedMorphs.Find(Morph->GetFName()))
                 {
-                    MorphError = FMath::Max(MorphError, FMath::Abs(*Value
-                        - MtoUEditorPoseTest::DisplayedMorph(*Display, *Morph)));
+                    const float Actual = MtoUEditorPoseTest::DisplayedMorph(*Display, *Morph);
+                    MorphError = FMath::Max(MorphError, FMath::Abs(*Value - Actual));
+                    if (!FMath::IsNearlyZero(Actual)) { ++NonzeroMorphCount; }
                     ++MorphCount;
                 }
             }
         }
-        Test->AddInfo(FString::Printf(TEXT("%d actual Morph weights compared, maximum error %.9g"),
-            MorphCount, MorphError));
+        Test->AddInfo(FString::Printf(TEXT("%d actual Morph weights compared, %d nonzero, maximum error %.9g"),
+            MorphCount, NonzeroMorphCount, MorphError));
         const bool bMorphs = Test->TestTrue(TEXT("actual Morph weights match the Maya snapshot"),
             MorphError <= 0.0001);
         Result->SetNumberField(TEXT("negotiated_bones"), Required.GetNum());
