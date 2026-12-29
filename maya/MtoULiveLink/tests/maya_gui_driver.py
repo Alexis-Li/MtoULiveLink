@@ -1060,6 +1060,34 @@ def cache_panel_state():
             "time": cmds.currentTime(query=True)}
 
 
+def observe_cache_ready(panel):
+    """Only credit the upload started by this capture on this session."""
+    from mtou_livelink.strings import text
+
+    request = RESULT.get("cache_request")
+    if not request or request["id"] != RESULT["ack"]:
+        return
+    cached = CONTROLLER._cached_playback
+    view = CONTROLLER._cached_view
+    if not cached or not view or view.state != "READY" or not view.cache_summary:
+        return
+    summary = view.cache_summary
+    session = CONTROLLER._session_id_of(CONTROLLER._session)
+    label = gui.control(PANEL, "cacheStatus")
+    progress = gui.control(PANEL, "cacheProgress")
+    panel.update(cache_status=label.text(), cache_progress=progress.value(),
+                 cache_upload=cached._active_upload_id, cache_session=session,
+                 cache_range=summary.capture_range)
+    first, last = request["range"]
+    if (session and session == request["session"] and panel["mode"] == "cached"
+            and cached._active_upload_id == request["previous_upload"] + 1
+            and summary.capture_range == (first, last)
+            and view.current == view.total == summary.frame_count == last - first + 1
+            and label.isVisible() and label.text() == text("cache_ready")
+            and progress.isVisible() and progress.value() == progress.maximum()):
+        panel["ready_request"] = request["id"]
+
+
 def capture_over_limit():
     from unittest.mock import patch
     from mtou_livelink.config import MAX_CACHE_FRAME_COUNT
@@ -1145,6 +1173,10 @@ def run_command(command):
             "authority": gui.control(PANEL, "timeAuthority").text(),
             "beam_animation": PANEL.beam.animation_active,
         }
+        if name == "cache-ready" and RESULT.get("cache_request"):
+            if "ready_request" not in RESULT["panel"]:
+                raise AssertionError("Maya cache left Ready before the screenshot")
+            RESULT["panel_capture_state"][name]["cache"] = RESULT["panel"]
         grab_windows(name)
         if not was_open:
             diagnostic_window.close()
@@ -1203,6 +1235,11 @@ def run_command(command):
     elif action == "capture":
         start, end = command["range"]
         gui.set_capture_range(PANEL, start, end)
+        if command.get("check_ready_panel"):
+            RESULT["cache_request"] = {
+                "id": command["id"], "range": [start, end],
+                "session": CONTROLLER._session_id_of(CONTROLLER._session),
+                "previous_upload": CONTROLLER._cached_playback._upload_id}
         gui.click(PANEL, "captureButton")
     elif action == "set_secondary":
         select_secondary()
@@ -1320,6 +1357,7 @@ def tick():
             "cached_state": getattr(view, "state", None) if view else None,
             "status": panel_status(),
             "controls": control_states()}
+        observe_cache_ready(RESULT["panel"])
         poll_command()
         write_result()
     except Exception:
