@@ -1,8 +1,8 @@
 # MtoU 产品范围与下一阶段
 
-当前正式版为 [1.2.0](https://github.com/Alexis-Li/MtoULiveLink/releases/tag/v1.2.0)（2026-12-29）。1.1 里程碑已合入 `main`，未单独发布。从 1.0.0 升级请参阅[升级说明](../CHANGELOG.md#120---2026-12-29)和[手册](../README_CN.md)。其他资料见[文档目录](README.md)。
+当前正式版为 [1.2.0](https://github.com/Alexis-Li/MtoULiveLink/releases/tag/v1.2.0)（2026-12-29）。[1.1 里程碑](https://github.com/Alexis-Li/MtoULiveLink/pull/72)随 1.2.0 一起交付，未单独发布。从 1.0.0 升级请参阅[升级说明](../CHANGELOG.md#120---2026-12-29)和[手册](../README_CN.md)。其他资料见[文档目录](README.md)。
 
-## 1.2 当前范围
+## 1.2.0 已发布功能
 
 - **实时预览**　Animation 可在主角色之外再预览一个骨骼道具或副角色。Model 仅支持单角色。Additional Parts 属于同一角色的组成。
 - **姿势传输与显示**　实时预览、缓存和 Sequence 联动使用同一套骨骼与表情记录。UE 直接更新 Binding Actor 上的完整姿势，连接独立于引擎 Live Link（[ADR 0016](adr/0016-apply-complete-world-matrix-pose-groups.md)）。
@@ -30,9 +30,17 @@
 - 1.1 预览工作流联合验收未覆盖交互视口逐帧观察和生产规模下生成预览后的失败内存测量。
 - [Sequence 联动 #50](https://github.com/Alexis-Li/MtoULiveLink/issues/50) 已在官方 UE 5.7.4 验证过场切换和[多部件角色的隐藏与恢复](https://github.com/Alexis-Li/MtoULiveLink/issues/67)。[原项目的对话和灯光事件](https://github.com/Alexis-Li/MtoULiveLink/issues/68)未验证，属于[通用版验收范围](testing.md#unreal-acceptance-scope)之外的项目逻辑。
 
+## 发布后维护
+
+截至 2026-12-29，[姿势验收与协议检查](https://github.com/Alexis-Li/MtoULiveLink/pull/77)已合入开发分支，未改变两端产品行为。以下三轮已立项，尚未实施。每轮独立验收，具体范围以工单为准。
+
+1. [基础清理 #78](https://github.com/Alexis-Li/MtoULiveLink/issues/78)　移除无法触发的缓存确认、无调用的接口和无用打包配置，保留容量保护和安装包内容。
+2. [连接与角色协商 #79](https://github.com/Alexis-Li/MtoULiveLink/issues/79)　对齐握手样例、骨骼匹配和会话状态检查，验证失败恢复后再移除旧接口。
+3. [相机采样与导入 #80](https://github.com/Alexis-Li/MtoULiveLink/issues/80)　清理旧镜头联动的冗余处理，逐帧核对真实镜头的离线导入和在线更新效果。
+
 ## 下一阶段候选
 
-[直接驱动关卡角色 #51](https://github.com/Alexis-Li/MtoULiveLink/issues/51) 作为独立候选，暂缓调研，不影响 [1.2 交付 #43](https://github.com/Alexis-Li/MtoULiveLink/issues/43)。以下方向尚未立项。下一阶段讨论需求时再决定优先级和取舍。
+[直接驱动关卡角色 #51](https://github.com/Alexis-Li/MtoULiveLink/issues/51) 暂缓调研。以下方向尚未立项。
 
 - 多对象缓存播放，以及由 Sequencer 时间驱动的缓存；
 - 更多对象（超过一个副对象）与更广的内容类型支持；

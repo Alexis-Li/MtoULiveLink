@@ -14,8 +14,8 @@
 
 从 [v1.2.0 发布页](https://github.com/Alexis-Li/MtoULiveLink/releases/tag/v1.2.0) 下载两个压缩包。已装旧版请先看[升级说明](#升级回退与卸载)。
 
-1. 完整解压 `MtoULiveLink-1.2.0.zip`。把 `install.mel` 拖进 Maya 视口，确认安装。工具架上会出现 **MtoU** 按钮。
-2. 关闭 UE。把 `MtoULiveLink-1.2.0-UE5.7.zip` 里的整个 `MtoULiveLink` 文件夹解压到 `<Project>/Plugins/`，保留 `Binaries` 和 `Source`。纯蓝图项目也无需编译，路径可含中文。
+1. 完整解压 [`MtoULiveLink-1.2.0.zip`](https://github.com/Alexis-Li/MtoULiveLink/releases/download/v1.2.0/MtoULiveLink-1.2.0.zip)。把 `install.mel` 拖进 Maya 视口，确认安装。工具架上会出现 **MtoU** 按钮。
+2. 关闭 UE。把 [`MtoULiveLink-1.2.0-UE5.7.zip`](https://github.com/Alexis-Li/MtoULiveLink/releases/download/v1.2.0/MtoULiveLink-1.2.0-UE5.7.zip) 里的整个 `MtoULiveLink` 文件夹解压到 `<Project>/Plugins/`，保留 `Binaries` 和 `Source`。纯蓝图项目也无需编译，路径可含中文。
 3. 确认 `<Project>/Plugins/MtoULiveLink/MtoULiveLink.uplugin` 存在。打开项目，在 **编辑 > 插件** 启用 **MtoU_LiveLink**，重启 UE。无需启用内置的 **Live Link**。
 
 **请保留 Maya 解压目录，别移动或删除。** 如果 Maya 无法直接加载该路径，安装器会复制到用户 Maya 目录下的 `modules/MtoULiveLink`。只有安装器明确提示可以删除时，才能删掉解压目录。

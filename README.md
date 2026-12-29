@@ -14,8 +14,8 @@ Use 64-bit Windows, Maya 2024 (scene rate of 1–60 fps while connected) and sto
 
 Download both archives from the [v1.2.0 release](https://github.com/Alexis-Li/MtoULiveLink/releases/tag/v1.2.0). If you already use MtoU, read the [upgrade instructions](#upgrade-rollback-and-removal) first.
 
-1. Extract all of `MtoULiveLink-1.2.0.zip`. Drag `install.mel` into a Maya viewport and confirm. Look for **MtoU** on the shelf.
-2. Close Unreal Editor. Extract the entire `MtoULiveLink` folder from `MtoULiveLink-1.2.0-UE5.7.zip` into `<Project>/Plugins/`, including `Binaries` and `Source`. Blueprint-only projects need no compiler. Chinese characters in the project path are fine.
+1. Extract all of [`MtoULiveLink-1.2.0.zip`](https://github.com/Alexis-Li/MtoULiveLink/releases/download/v1.2.0/MtoULiveLink-1.2.0.zip). Drag `install.mel` into a Maya viewport and confirm. Look for **MtoU** on the shelf.
+2. Close Unreal Editor. Extract the entire `MtoULiveLink` folder from [`MtoULiveLink-1.2.0-UE5.7.zip`](https://github.com/Alexis-Li/MtoULiveLink/releases/download/v1.2.0/MtoULiveLink-1.2.0-UE5.7.zip) into `<Project>/Plugins/`, including `Binaries` and `Source`. Blueprint-only projects need no compiler. Chinese characters in the project path are fine.
 3. Check for `<Project>/Plugins/MtoULiveLink/MtoULiveLink.uplugin`. Open the project, enable **MtoU_LiveLink** under **Edit > Plugins** and restart the editor. The built-in **Live Link** plugin is optional.
 
 **Keep the extracted Maya folder in place.** If Maya cannot load that path directly, the installer copies the tool to `modules/MtoULiveLink` in your Maya user directory. Delete the extracted folder only if the installer says you can (解压目录可以删除).

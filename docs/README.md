@@ -10,7 +10,7 @@
 - [AGENTS.md](../AGENTS.md) — Repository rules, reading map, host contracts, handoff rules, and default check commands.
 - [CONTEXT.md](../CONTEXT.md) — Canonical product terminology and exact definitions.
 - [architecture.md](architecture.md) — Module map, code entry points, and state ownership across Maya and Unreal.
-- [roadmap.md](roadmap.md) — Current product scope, ongoing constraints, known limits and candidates for the next stage.
+- [roadmap.md](roadmap.md) — Released features, known limits, [post-release maintenance](roadmap.md#发布后维护) and future candidates.
 - [workflow.md](workflow.md) — Design, experiments, review, Issue/PR lifecycle, [local Topia builds](workflow.md#local-builds-for-topia), versioning, changelog, and release rules.
 - [testing.md](testing.md) — Opt-in host tests, GUI acceptance procedures, performance baselines, and iteration rules.
 - [Maya sampler](../maya/MtoULiveLink/native/README.md) — Build and package the native Maya 2024 component from source.
