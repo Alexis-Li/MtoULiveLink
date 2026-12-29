@@ -5,6 +5,12 @@
 
 #include "MtoULiveLinkSource.h"
 
+FSimpleMulticastDelegate& MtoUOnCacheSwitchChanged()
+{
+    static FSimpleMulticastDelegate Changed;
+    return Changed;
+}
+
 void MtoUSetSequenceHooks(const FMtoUSequenceHooks& Hooks)
 {
     if (const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveSource().Pin())
@@ -58,18 +64,22 @@ FMtoUTimeControlView FMtoULiveLinkSource::GetTimeControlView() const
     View.bSequenceSupported = View.bConnected && NegotiatedHello.bSequenceFollow;
     View.bTransitioning = Sequence.bPromptPending;
     View.bFollowing = Sequence.bFollowing;
+    View.bWaitingForCheck = Sequence.IntentDeadline > 0;
+    View.bExitPermitted = Sequence.bExitPermitted;
+    View.bSwitchCancelled = Sequence.bSwitchCancelled;
     View.ModeRevision = Sequence.ModeRevision;
     View.Error = Sequence.Error;
     View.ErrorCode = Sequence.Code;
     if (CacheSession.GetState() != EMtoUCacheState::Idle)
     {
         View.Authority = EMtoUTimeAuthority::Cache;
+        View.bSwitchCancelled &= Sequence.Intent.UploadId == CacheSession.GetActiveUploadId();
+        View.bExitPermitted |= View.bSwitchCancelled && Sequence.bAwaitingDisposition;
         const EMtoUCacheState State = CacheSession.GetState();
         View.bCanSwitchFromCache = Sequence.bPeerSupportsSwitch && SequenceHooks.Preflight
             && (State == EMtoUCacheState::Ready || State == EMtoUCacheState::Playing
                 || State == EMtoUCacheState::Paused || State == EMtoUCacheState::Completed
                 || State == EMtoUCacheState::Stopped);
-        View.bWaitingForCheck = Sequence.IntentDeadline > 0;
     }
     return View;
 }
@@ -114,7 +124,11 @@ void FMtoULiveLinkSource::PublishSequenceState()
 void FMtoULiveLinkSource::ChangeSequenceState(bool bEnabled, const FString& Error, const FString& Code)
 {
     const bool bRelease = Sequence.bFollowing && !bEnabled;
+    const bool bCompletingSwitch = Sequence.IntentDeadline > 0;
+    Sequence.IntentDeadline = 0;
+    Sequence.bExitPermitted = false;
     Sequence.bPromptPending = false;
+    Sequence.bSwitchCancelled = false;
     Sequence.bFollowing = bEnabled;
     Sequence.Error = Error;
     Sequence.Code = Code;
@@ -148,6 +162,23 @@ void FMtoULiveLinkSource::ChangeSequenceState(bool bEnabled, const FString& Erro
         RecordSequenceRefusal(Code, Error);
     }
     PublishSequenceState();
+    if (bCompletingSwitch) { MtoUOnCacheSwitchChanged().Broadcast(); }
+}
+
+void FMtoULiveLinkSource::CancelCacheSwitch()
+{
+    if (Sequence.IntentDeadline <= 0) { return; }
+    Sequence.IntentDeadline = 0;
+    EnqueueControlReplyOnGameThread(GameThreadSession,
+        FMtoUProtocol::EncodeCacheFollowNotice(TEXT("cancel"), Sequence.Intent));
+    Sequence.bAwaitingDisposition = Sequence.bExitPermitted;
+    if (Sequence.bExitPermitted)
+    {
+        // A clear acknowledgement and its ordinary start can already be in transit.
+        ChangeSequenceState(false);
+    }
+    Sequence.bSwitchCancelled = true;
+    MtoUOnCacheSwitchChanged().Broadcast();
 }
 
 void FMtoULiveLinkSource::StopSequenceFollow(const FString& Error, const FString& Code)
@@ -167,7 +198,7 @@ void FMtoULiveLinkSource::RefreshSequenceScene()
     }
     if (Sequence.IntentDeadline > 0 && FPlatformTime::Seconds() >= Sequence.IntentDeadline)
     {
-        Sequence.IntentDeadline = 0;
+        CancelCacheSwitch();
         Sequence.Error = TEXT("Maya 未确认切换，请检查缓存状态并重试。");
         Sequence.Code = TEXT("SEQUENCE_UNAVAILABLE");
     }
@@ -192,7 +223,7 @@ void FMtoULiveLinkSource::RefreshSequenceScene()
             return;
         }
         ++Sequence.SelectionRevision;
-        Sequence.IntentDeadline = 0;
+        CancelCacheSwitch();
     }
     else if (Scene == Sequence.Scene)
     {
@@ -220,9 +251,7 @@ bool FMtoULiveLinkSource::RequestSequenceFollow(bool bEnabled, FString& OutError
     {
         if (Sequence.IntentDeadline > 0)
         {
-            Sequence.IntentDeadline = 0;
-            EnqueueControlReplyOnGameThread(GameThreadSession,
-                FMtoUProtocol::EncodeCacheFollowNotice(TEXT("cancel"), Sequence.Intent));
+            CancelCacheSwitch();
             return true;
         }
         // Cancel a pending prompt immediately, including a reply still in transit.
@@ -268,6 +297,8 @@ bool FMtoULiveLinkSource::RequestSequenceFollow(bool bEnabled, FString& OutError
         }
         if (Sequence.IntentDeadline > 0) { return true; }
         FMtoUSequenceMessage& Intent = Sequence.Intent;
+        Sequence.bSwitchCancelled = false;
+        Intent = {};
         Intent.SessionId = static_cast<int32>(GameThreadSession);
         Intent.SetRevision = NegotiatedSetRevision;
         Intent.SelectionRevision = Sequence.SelectionRevision;
@@ -303,9 +334,13 @@ void FMtoULiveLinkSource::HandleSequenceMessage(const FMtoUSequenceMessage& Mess
     }
     if (Message.Kind == EKind::CacheCancel)
     {
-        if (Message.IntentId == Sequence.LastIntent && Message.RequestId == Sequence.LastCacheCheck)
+        if ((Sequence.IntentDeadline > 0 || Sequence.bSwitchCancelled) && Sequence.Intent.MatchesSwitch(Message))
         {
             Sequence.IntentDeadline = 0;
+            Sequence.bExitPermitted = false;
+            Sequence.bSwitchCancelled = true;
+            Sequence.bAwaitingDisposition = false;
+            MtoUOnCacheSwitchChanged().Broadcast();
         }
         return;
     }
@@ -325,15 +360,27 @@ void FMtoULiveLinkSource::HandleSequenceMessage(const FMtoUSequenceMessage& Mess
     const bool bCurrentSelection = Message.SelectionRevision == Sequence.SelectionRevision
         && !Sequence.Scene.SequencePath.IsEmpty();
     FString Error, Code;
-    if (Message.Kind == EKind::CacheCheck)
+    if (Message.Kind == EKind::CacheCheck || Message.Kind == EKind::CacheAccept)
     {
-        if (!Sequence.bPeerSupportsSwitch || Message.RequestId <= Sequence.LastCacheCheck
-            || (Message.IntentId && (Message.IntentId != Sequence.LastIntent || Sequence.IntentDeadline <= 0)))
+        const bool bAccept = Message.Kind == EKind::CacheAccept;
+        if (!Sequence.bPeerSupportsSwitch || Sequence.bExitPermitted) { return; }
+        if (bAccept)
         {
-            return;
+            if (Sequence.IntentDeadline <= 0 || !Sequence.Intent.MatchesSwitch(Message)) { return; }
         }
-        Sequence.LastCacheCheck = Message.RequestId;
-        Sequence.IntentDeadline = 0;
+        else
+        {
+            if (Message.RequestId <= Sequence.LastCacheCheck
+                || (Message.IntentId && (Message.IntentId != Sequence.Intent.IntentId
+                    || Sequence.IntentDeadline <= 0 || Sequence.Intent.RequestId != 0)))
+            {
+                return;
+            }
+            Sequence.bSwitchCancelled = false;
+            Sequence.LastCacheCheck = Message.RequestId;
+            Sequence.Intent = Message;
+            Sequence.IntentDeadline = FPlatformTime::Seconds() + 5.0;
+        }
         if (!bCurrentSelection || Message.ModeRevision != Sequence.ModeRevision
             || Message.SetRevision != NegotiatedSetRevision || Message.UploadId != CacheSession.GetActiveUploadId()
             || Message.PlayId != CacheSession.GetActivePlayId() || !GetTimeControlView().bCanSwitchFromCache
@@ -360,10 +407,18 @@ void FMtoULiveLinkSource::HandleSequenceMessage(const FMtoUSequenceMessage& Mess
                 Code = TEXT("SEQUENCE_UNAVAILABLE");
             }
         }
+        if (!Sequence.Intent.MatchesSwitch(Message) || Sequence.IntentDeadline <= 0) { return; }
         Sequence.Error = Error;
         Sequence.Code = Code;
+        if (!Code.IsEmpty()) { Sequence.IntentDeadline = 0; }
+        else if (bAccept)
+        {
+            Sequence.bExitPermitted = true;
+            Sequence.IntentDeadline = FPlatformTime::Seconds() + 5.0;
+        }
         EnqueueControlReplyOnGameThread(GameThreadSession,
-            FMtoUProtocol::EncodeCacheFollowNotice(TEXT("result"), Message, Code, Error));
+            FMtoUProtocol::EncodeCacheFollowNotice(bAccept ? TEXT("confirmed") : TEXT("result"), Message, Code, Error));
+        MtoUOnCacheSwitchChanged().Broadcast();
         return;
     }
     if (Message.Kind == FMtoUSequenceMessage::EKind::CameraRequest)

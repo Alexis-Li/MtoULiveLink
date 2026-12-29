@@ -328,17 +328,17 @@ SEQUENCE_REPLIES = ("sequence_prompt", "sequence_state", "sequence_scene", "came
 
 
 def cache_follow_notice(event, session_id, **fields):
-    return dict(type="extension", capability="sequence_follow", name="cache_follow_v1",
+    return dict(type="extension", capability="sequence_follow", name="cache_follow_v2",
                 payload=dict(fields, event=event, session_id=session_id))
 
 
 def cache_follow_payload(reply):
     """Unknown or incomplete optional notifications grant no authority."""
-    if (reply.get("capability") != "sequence_follow" or reply.get("name") != "cache_follow_v1"):
+    if (reply.get("capability") != "sequence_follow" or reply.get("name") != "cache_follow_v2"):
         return None
     body = reply.get("payload", {})
     event = body.get("event")
-    if event not in ("support", "intent", "result", "cancel"):
+    if event not in ("support", "intent", "result", "confirmed", "cancel"):
         return None
     fields = ["session_id"]
     if event != "support":
@@ -352,9 +352,11 @@ def cache_follow_payload(reply):
         minimum = 0 if key in ("play_id", "mode_revision", "intent_id", "request_id") else 1
         if value is None or not minimum <= value <= 2147483647:
             return None
-    if event in ("intent", "cancel") and (not body["intent_id"] or body["request_id"]):
+    if event == "intent" and (not body["intent_id"] or body["request_id"]):
         return None
-    if event == "result" and (not body["request_id"] or not isinstance(body.get("code"), str)
+    if event == "cancel" and not (body["intent_id"] or body["request_id"]):
+        return None
+    if event in ("result", "confirmed") and (not body["request_id"] or not isinstance(body.get("code"), str)
                               or not isinstance(body.get("message"), str)
                               or bool(body["code"]) != bool(body["message"])):
         return None

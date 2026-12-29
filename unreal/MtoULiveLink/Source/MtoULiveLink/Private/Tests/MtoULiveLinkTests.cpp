@@ -14487,6 +14487,13 @@ bool FMtoUSequenceCacheOrderTest::RunTest(const FString&)
     FMtoUSessionEndMaya Maya(F);
     if (!Maya.Connect(*this, true)) { return false; }
     TSharedPtr<FJsonObject> Reply;
+    FMtoUSequenceMessage Legacy;
+    const TArray<uint8> LegacyBytes = Utf8(TEXT("{\"type\":\"extension\",\"capability\":\"sequence_follow\","
+        "\"name\":\"cache_follow_v1\",\"payload\":{\"event\":\"support\",\"session_id\":1}}"));
+    FString LegacyCapability, LegacyError;
+    TestTrue(TEXT("the previous extension remains valid but grants no switch capability"),
+        FMtoUProtocol::ParseExtension(LegacyBytes, LegacyCapability, LegacyError)
+        && !FMtoUProtocol::ReadCacheFollowNotice(LegacyBytes, Legacy));
     const TArray<uint8> Enter = Packet(TEXT("{\"type\":\"cache_enter\"}"));
     const auto Clear = [](int32 Id)
     {
@@ -14847,6 +14854,7 @@ bool FMtoUMayaSequenceHostTest::RunTest(const FString& Parameters)
     FString Handled;
     bool bChanged = false;
     bool bPauseRequested = false;
+    bool bCancelledExit = false;
     const auto Held = [&]()
     {
         const FMtoUCachePlaybackView Cache = F.Actor->GetCachePlaybackView();
@@ -14890,10 +14898,39 @@ bool FMtoUMayaSequenceHostTest::RunTest(const FString& Parameters)
                 F.Hooks.Selection = OpenSelection;
                 ++F.Hooks.Selection.SelectionId;
             }
-            else if (Phase == TEXT("change_target"))
+            else if (Phase == TEXT("cancel_result"))
             {
                 TestTrue(TEXT("wrong rate preserves paused position and loop"), Held() && Checks == 1);
                 bWrongRate = false;
+                RequestSwitch();
+            }
+            else if (Phase == TEXT("result_held"))
+            {
+                TestTrue(TEXT("UE can still cancel a queued successful result"), View.bWaitingForCheck && Held());
+                FString Error, Code;
+                TestTrue(TEXT("cancel UE intent before Maya consumes result"), MtoURequestSequenceFollow(false, Error, Code));
+            }
+            else if (Phase == TEXT("cancel_grant"))
+            {
+                TestTrue(TEXT("cancellation kept position, loop and mode"), Held() && Checks == 2);
+                RequestSwitch();
+            }
+            else if (Phase == TEXT("grant_held"))
+            {
+                TestTrue(TEXT("grant is cancellable before delivery"), Held() && View.bExitPermitted);
+                FString Error, Code;
+                TestTrue(TEXT("cancel the grant"), MtoURequestSequenceFollow(false, Error, Code));
+            }
+            else if (Phase == TEXT("change_target"))
+            {
+                const auto Cache = F.Actor->GetCachePlaybackView();
+                TestTrue(TEXT("expired grant kept paused position and loop"), View.ModeRevision == 1
+                    && !View.bWaitingForCheck && !View.bExitPermitted && View.bSwitchCancelled
+                    && Cache.State == EMtoUCacheState::Paused && Cache.bLoopEnabled && Cache.CurrentSourceFrame == 2);
+                RequestSwitch();
+            }
+            else if (Phase == TEXT("cancel_clear"))
+            {
                 RequestSwitch();
             }
             else if (Phase == TEXT("loop_ready") || Phase == TEXT("pause_ready"))
@@ -14913,6 +14950,16 @@ bool FMtoUMayaSequenceHostTest::RunTest(const FString& Parameters)
             F.Hooks.Selection.SequencePath = TEXT("/Game/New.New");
             F.Hooks.Selection.SequenceName = TEXT("New");
             bChanged = true;
+        }
+        if (Handled == TEXT("cancel_clear") && !bCancelledExit && View.Authority == EMtoUTimeAuthority::Maya)
+        {
+            FString Error, Code;
+            TestTrue(TEXT("UE can cancel while the cache clear is unacknowledged in Maya"),
+                View.bWaitingForCheck && F.Hooks.BeginCalls == 0 && MtoURequestSequenceFollow(false, Error, Code));
+            const auto Cancelled = F.Source->GetTimeControlView();
+            TestTrue(TEXT("abort fences the old start and reports realtime"), Cancelled.bSwitchCancelled
+                && !Cancelled.bWaitingForCheck && Cancelled.ModeRevision == View.ModeRevision + 1);
+            bCancelledExit = true;
         }
         if (Handled == TEXT("pause_ready") && !bPauseRequested)
         {
@@ -14961,7 +15008,9 @@ bool FMtoUMayaSequenceHostTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("every displayed root and seek match in the same engine frame"), bDisplayMatches);
     TestTrue(TEXT("Maya's full requested frame order reached the display"), Received == Expected);
     TestTrue(TEXT("new target, timeout and refusal never start; both valid switches release"),
-        Checks == 5 && bChanged && bPauseRequested && F.Hooks.BeginCalls == 2 && F.Hooks.EndCalls == 2
+        Checks == 14 && Result->GetBoolField(TEXT("expired_grant"))
+        && bCancelledExit && Result->GetBoolField(TEXT("cancel_before_clear"))
+        && Result->GetBoolField(TEXT("cancel_after_clear")) && bChanged && bPauseRequested && F.Hooks.BeginCalls == 2 && F.Hooks.EndCalls == 2
         && Result->GetBoolField(TEXT("clear_timeout")) && Result->GetNumberField(TEXT("loop_round")) > 0);
     TestTrue(TEXT("first displayed sample on both starts matches the restored Maya time"),
         FirstFrames.Num() == 2 && FirstFrames[0] == Expected[0] && FirstFrames[1] == Expected.Last());

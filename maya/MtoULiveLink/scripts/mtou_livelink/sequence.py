@@ -67,6 +67,7 @@ class SequenceFollow:
         self.switch = None
         self.switch_deadline = None
         self.switch_clearing = False
+        self.switch_accepted = False
 
     @property
     def reserved(self):

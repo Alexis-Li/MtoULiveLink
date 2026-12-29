@@ -1737,6 +1737,7 @@ class Controller:
     def _cancel_switch(self, message, code=""):
         seq = self._sequence
         switch, seq.switch = seq.switch, None
+        seq.switch_accepted = False
         seq.code = code
         seq.message = text("switch_cancel_pending") if seq.switch_clearing else message
         if switch and self._session_ready():
@@ -1830,8 +1831,17 @@ class Controller:
         elif event == "cancel":
             seq.last_intent = max(seq.last_intent, body["intent_id"])
             if seq.switch and seq.switch["intent_id"] == body["intent_id"]:
-                self._cancel_switch(text("switch_cancelled"))
-        elif (event == "result" and seq.switch and not seq.switch_clearing
+                # Before receiving the check UE only knows the original intent
+                # and captured rate. Later cancellations echo the exact check.
+                if body["request_id"]:
+                    matches = all(body[key] == value for key, value in seq.switch.items())
+                else:
+                    matches = all(body[key] == value for key, value in seq.switch.items()
+                                  if key not in ("scene_fps", "request_id"))
+                if matches:
+                    self._cancel_switch(text("switch_cancelled"))
+        elif (event == ("confirmed" if seq.switch_accepted else "result")
+              and seq.switch and not seq.switch_clearing
               and all(body[key] == value for key, value in seq.switch.items())):
             self._poll_switch()
             if not seq.switch:
@@ -1840,7 +1850,18 @@ class Controller:
                 self._cancel_switch(body["message"], body["code"])
             elif not self._switch_matches():
                 self._cancel_switch(text("switch_changed"), "SEQUENCE_UNAVAILABLE")
+            elif event == "result":
+                # A successful check can already be queued ahead of UE's cancel.
+                # Only a second, still-live decision can authorize leaving.
+                try:
+                    self._session.submit_sequence(cache_follow_notice("accept", **seq.switch))
+                except StreamingSessionError as error:
+                    self._cancel_switch(str(error), "SEQUENCE_UNAVAILABLE")
+                    return
+                seq.switch_accepted = True
+                seq.message = text("switch_accepted")
             else:
+                seq.switch_accepted = False
                 seq.switch_clearing = True
                 seq.message = text("switch_clearing")
                 self._cached_playback.leave()
@@ -1891,6 +1912,9 @@ class Controller:
                 self._operation_succeeded("sequence")
             if not self._cached_owns_session():
                 self._status = self._sequence.message
+            elif not reply["code"] and not reply["enabled"]:
+                self._sequence.message = text("switch_cancel_pending" if self._sequence.switch_clearing
+                                              else "switch_cancelled")
         self._publish()
 
     def _cached_owns_session(self):

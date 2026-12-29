@@ -100,7 +100,7 @@ struct FMtoURestartMessage
 /** One of the three optional controls sent by Maya to a Ready session. */
 struct FMtoUSequenceMessage
 {
-    enum class EKind : uint8 { Control, CameraReference, CameraRequest, CacheSupport, CacheCheck, CacheCancel };
+    enum class EKind : uint8 { Control, CameraReference, CameraRequest, CacheSupport, CacheCheck, CacheAccept, CacheCancel };
     EKind Kind = EKind::Control;
     int32 SessionId = 0;
     int32 SelectionRevision = 0;
@@ -114,6 +114,14 @@ struct FMtoUSequenceMessage
     int32 UploadId = 0;
     int32 PlayId = 0;
     FString SequencePath;
+
+    bool MatchesSwitch(const FMtoUSequenceMessage& Other) const
+    {
+        return SessionId == Other.SessionId && SetRevision == Other.SetRevision
+            && SelectionRevision == Other.SelectionRevision && ModeRevision == Other.ModeRevision
+            && UploadId == Other.UploadId && PlayId == Other.PlayId && IntentId == Other.IntentId
+            && RequestId == Other.RequestId && SceneFps == Other.SceneFps;
+    }
 };
 
 /** Maya removes the second object; SetRevision names the new set. */

@@ -1207,7 +1207,7 @@ bool FMtoUProtocol::ReadCacheFollowNotice(const TArray<uint8>& Payload, FMtoUSeq
     FString Error, Name, Event;
     Out = {};
     if (!ParseObject(Payload, Object, Error, FJsonSerializer::EFlags::StoreNumbersAsStrings)
-        || !GetStringField(Object, TEXT("name"), Name, Error) || Name != TEXT("cache_follow_v1")
+        || !GetStringField(Object, TEXT("name"), Name, Error) || Name != TEXT("cache_follow_v2")
         || !GetOptionalObject(Object, TEXT("payload"), Body, Error) || !Body
         || !GetStringField(Body, TEXT("event"), Event, Error)
         || !GetIntegerToken(Body, TEXT("session_id"), Out.SessionId, Error) || Out.SessionId <= 0)
@@ -1219,9 +1219,11 @@ bool FMtoUProtocol::ReadCacheFollowNotice(const TArray<uint8>& Payload, FMtoUSeq
         Out.Kind = FMtoUSequenceMessage::EKind::CacheSupport;
         return true;
     }
-    if (Event != TEXT("check") && Event != TEXT("cancel")) { return false; }
-    Out.Kind = Event == TEXT("check") ? FMtoUSequenceMessage::EKind::CacheCheck
-                                      : FMtoUSequenceMessage::EKind::CacheCancel;
+    using EKind = FMtoUSequenceMessage::EKind;
+    if (Event == TEXT("check")) { Out.Kind = EKind::CacheCheck; }
+    else if (Event == TEXT("accept")) { Out.Kind = EKind::CacheAccept; }
+    else if (Event == TEXT("cancel")) { Out.Kind = EKind::CacheCancel; }
+    else { return false; }
     return GetIntegerToken(Body, TEXT("set_revision"), Out.SetRevision, Error) && Out.SetRevision > 0
         && GetIntegerToken(Body, TEXT("selection_revision"), Out.SelectionRevision, Error) && Out.SelectionRevision > 0
         && GetIntegerToken(Body, TEXT("mode_revision"), Out.ModeRevision, Error) && Out.ModeRevision >= 0
@@ -1239,7 +1241,7 @@ TArray<uint8> FMtoUProtocol::EncodeCacheFollowNotice(const TCHAR* Event, const F
     const TSharedRef<FJsonObject> Object = MakeShared<FJsonObject>();
     Object->SetStringField(TEXT("type"), TEXT("extension"));
     Object->SetStringField(TEXT("capability"), TEXT("sequence_follow"));
-    Object->SetStringField(TEXT("name"), TEXT("cache_follow_v1"));
+    Object->SetStringField(TEXT("name"), TEXT("cache_follow_v2"));
     const TSharedRef<FJsonObject> Body = MakeShared<FJsonObject>();
     Object->SetObjectField(TEXT("payload"), Body);
     Body->SetStringField(TEXT("event"), Event);
