@@ -469,6 +469,8 @@ Each fingerprint is a lowercase hex SHA-256 string. The byte layout below is ind
 - `pose_wire_cases` holds complete wire bytes including the 8-byte length. Literal `wire_hex` examples use spaces only for readability. For a derived case, `base` and `edits` can replace byte ranges, append bytes or truncate a literal to keep the reference bytes visible once. The generator applies these edits directly to bytes. Tests consume the expanded `wire_hex`. Each case states the negotiated identities, row shapes and any cache or Sequence follow state. Expectations state acceptance, connection, display and upload outcome, any reply identity and selected decoded values. `chunk_sizes` gives TCP delivery splits; `eof` closes the input after the listed bytes.
 - `wire_scenarios` refers to the same bytes and real control messages for stateful checks. It covers pending display, removing the second object, mode changes, cache upload isolation, and the handshake and capability diagnostics on both sides of a connection.
 
+For binary pose cases, a rejection with a reply names its `error_code`. A silent drop explicitly sets `replies` to zero, leaves the connection open and preserves any active upload. Both keep the display held. Accepted cache packets also hold the display until playback. The generator checks these outcomes together.
+
 The generator's `--check` verifies both Unreal projections, including the independent shot package corpus. The frozen Maya decomposition evidence in [`pose_matrix_reference/`](pose_matrix_reference/) is separate from this wire corpus.
 
 ## Changing the protocol

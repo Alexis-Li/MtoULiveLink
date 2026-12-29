@@ -227,6 +227,45 @@ class ProjectToolTests(unittest.TestCase):
         self.assertEqual(len(truncated) - 8, int.from_bytes(truncated[:8], "big"))
         self.assertEqual(cases["cache-replaced-upload-frame-wrong-slot"][8:-1], truncated[8:])
 
+    def test_pose_wire_outcomes_distinguish_rejection_silence_and_acceptance(self):
+        module = _load_generator("generate_mtou_unreal_corpus_pose_outcomes")
+        corpus = module.load_corpus()
+        cases = {case["id"]: case for case in corpus["pose_wire_cases"]}
+        for identifier, changes in (
+            ("realtime-single-zero-curves", {"error_code": "INVALID_MESSAGE"}),
+            ("realtime-single-zero-curves", {"close": True}),
+            ("realtime-single-zero-curves", {"display": "held"}),
+            ("outer-length-zero", {"error_code": None}),
+            ("outer-length-zero", {"display": "applied"}),
+            ("outer-length-zero", {"replies": 0}),
+            ("sequence-old-mode", {"replies": None}),
+            ("sequence-old-mode", {"replies": False}),
+            ("sequence-old-mode", {"replies": 1}),
+            ("sequence-old-mode", {"close": True}),
+            ("sequence-old-mode", {"display": "applied"}),
+            ("cache-index-zero", {"display": "applied"}),
+            ("cache-index-zero", {"upload": "discarded"}),
+            ("cache-frame-of-replaced-upload", {"upload": "none"}),
+            ("cache-frame-of-replaced-upload", {"upload": "discarded"}),
+            ("cache-index-skipped", {"upload": "receiving"}),
+            ("cache-index-skipped", {"close": True}),
+        ):
+            with self.subTest(case=identifier, changes=changes):
+                case = cases[identifier]
+                modified = {**case["expected"], **changes}
+                for key, value in changes.items():
+                    if value is None:
+                        del modified[key]
+                with mock.patch.dict(case, expected=modified):
+                    errors = module.validate_corpus(corpus)
+                self.assertTrue(any(identifier in error for error in errors), errors)
+
+        # A late packet for a refused upload leaves the current upload intact.
+        late = cases["cache-frame-of-replaced-upload"]
+        late["state"]["rejected_cache_upload_id"] = late["expected"]["upload_id"]
+        late["expected"] = dict(accepted=False, close=False, display="held", upload="receiving", replies=0)
+        self.assertEqual([], module.validate_corpus(corpus))
+
     def test_pose_wire_edits_reject_unknown_base_and_out_of_bounds_changes(self):
         module = _load_generator("generate_mtou_unreal_corpus_pose_invalid")
         corpus = module.load_corpus()

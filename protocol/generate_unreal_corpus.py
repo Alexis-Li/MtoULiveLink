@@ -265,20 +265,10 @@ def pose_wire_case_inputs(corpus: dict) -> list[dict]:
         except (IndexError, KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"pose wire case {case_id} has invalid wire input") from exc
         wire_by_id[case_id] = wire
-        expected = case.get("expected")
-        if (not isinstance(expected, dict)
-                or type(expected.get("accepted")) is not bool
-                or type(expected.get("close")) is not bool
-                or expected.get("display") not in ("applied", "held")
-                or expected.get("upload") not in ("none", "receiving", "discarded")):
-            raise ValueError(
-                f"pose wire case {case_id} needs connection, display and upload outcomes")
-        if expected.get("error_code") is not None and expected["error_code"] not in ERROR_CODES:
-            raise ValueError(f"pose wire case {case_id} has an unknown error code")
-        if "kind" in expected and expected["kind"] not in ERROR_KINDS:
-            raise ValueError(f"pose wire case {case_id} has an unknown error kind")
-        if "state" in case and not isinstance(case["state"], dict):
+        state = case.get("state", {})
+        if not isinstance(state, dict):
             raise ValueError(f"pose wire case {case_id} state must be an object")
+        _validate_pose_outcome(case_id, case.get("expected"), state)
         if "eof" in case and type(case["eof"]) is not bool:
             raise ValueError(f"pose wire case {case_id} eof must be boolean")
         chunks = case.get("chunk_sizes", [])
@@ -290,6 +280,48 @@ def pose_wire_case_inputs(corpus: dict) -> list[dict]:
                   if key not in ("base", "edits", "packets", "wire_hex")}
         inputs.append(dict(output, wire_hex=wire.hex()))
     return inputs
+
+
+def _validate_pose_outcome(case_id: str, expected: object, state: dict) -> None:
+    prefix = f"pose wire case {case_id}"
+    if (not isinstance(expected, dict)
+            or type(expected.get("accepted")) is not bool
+            or type(expected.get("close")) is not bool
+            or expected.get("display") not in ("applied", "held")
+            or expected.get("upload") not in ("none", "receiving", "discarded")):
+        raise ValueError(f"{prefix} needs connection, display and upload outcomes")
+    accepted = expected["accepted"]
+    code = expected.get("error_code")
+    if code is not None and (not isinstance(code, str) or code not in ERROR_CODES):
+        raise ValueError(f"{prefix} has an unknown error code")
+    if "kind" in expected and (code is None or not isinstance(expected["kind"], str)
+                               or expected["kind"] not in ERROR_KINDS):
+        raise ValueError(f"{prefix} error kind 'failure' requires an error code")
+    if accepted and (expected["close"] or code is not None):
+        raise ValueError(f"{prefix} cannot accept a pose with an error or disconnection")
+    if not accepted and code is None and (expected["close"] or "replies" not in expected):
+        raise ValueError(f"{prefix} needs an error code or an explicit silent drop with replies=0")
+    if "replies" in expected:
+        replies = expected["replies"]
+        if type(replies) is not int or replies != int(code is not None):
+            raise ValueError(f"{prefix} reply count disagrees with its error code")
+
+    # Cache packets are stored for later playback. A stale pose or a late
+    # packet from a refused upload cannot change the display or cancel an upload.
+    uploading = isinstance(state.get("cache"), dict)
+    upload = expected["upload"]
+    if (upload != "none") != uploading:
+        raise ValueError(f"{prefix} upload outcome disagrees with state.cache")
+    if upload == "discarded" and code in (None, "CACHE_INVALID_STATE"):
+        raise ValueError(f"{prefix} cannot discard the active upload")
+    if upload == "receiving" and expected["close"]:
+        raise ValueError(f"{prefix} cannot keep receiving after disconnection")
+    if code and code.startswith("CACHE_"):
+        if expected["close"] or (code != "CACHE_INVALID_STATE" and upload != "discarded"):
+            raise ValueError(f"{prefix} cache rejection must keep the connection and drop only its upload")
+    display = "applied" if accepted and not uploading else "held"
+    if expected["display"] != display:
+        raise ValueError(f"{prefix} expected.display must be {display}")
 
 
 def _pose_case_bytes(case: dict, wire_by_id: dict[str, bytes]) -> bytes:
