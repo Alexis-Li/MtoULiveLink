@@ -680,7 +680,7 @@ def snapshot():
             world = list(matrix[12:15])
             joints[short] = {"world": world, "axes": world_axes(matrix)}
         morphs = {}
-        if object_id == "character":
+        if object_id == "character" and not FIXTURE.get("component_morphs"):
             for name in RESULT.get("keyed_morphs", []):
                 plugs = morph_plugs(name)
                 if plugs:
@@ -692,6 +692,15 @@ def snapshot():
                 (FIXTURE.get("pose_evidence") and RESULT.get("stage") == "pose_reference_sequence")):
             scene = CONTROLLER._scene if object_id == "character" else CONTROLLER._secondary_scene
             objects[object_id]["morph_agreement"] = negotiated_morph_snapshot(object_id, scene, now)
+    if FIXTURE.get("component_morphs"):
+        scene = CONTROLLER._scene
+        agreement = negotiated_morph_snapshot("character", scene, now, components=True)
+        objects["character"]["morph_agreement"] = agreement
+        # Preserve the raw nonzero oracle for BS-off. A keyed but hidden
+        # garment does not belong to this session's input.
+        objects["character"]["morphs"] = {
+            name: agreement["weights"][name] for name in RESULT["keyed_morphs"]
+            if name in agreement["weights"]}
     if observing_swap():
         remember_swap_pose(now, required=True)
     status = CONTROLLER.snapshot()["sequence"]
@@ -699,7 +708,7 @@ def snapshot():
             "morphs": objects["character"]["morphs"], "objects": objects, "status": status}
 
 
-def negotiated_morph_snapshot(object_id, scene, now):
+def negotiated_morph_snapshot(object_id, scene, now, components=False):
     """Read raw Maya weights at this exact time for all negotiated curve names."""
     with POSE_LOCK:
         init = POSE_WIRE["init_" + object_id]
@@ -707,19 +716,29 @@ def negotiated_morph_snapshot(object_id, scene, now):
     if isinstance(init, bytes):
         init = json.loads(init)
     manifest = init["curves"]
-    if (init["workflow"] != "animation" or ready["revision"] != init["revision"]
+    session = CONTROLLER._session_id_of(CONTROLLER._session)
+    if ((not components and init["workflow"] != "animation")
+            or (components and (ready["workflow"] != init["workflow"] or ready["session_id"] != session))
+            or ready["revision"] != init["revision"]
             or tuple(manifest) != tuple(scene.snapshot().curve_names)):
         raise RuntimeError(f"The configured Maya curves differ from the negotiated {object_id} manifest")
     missing = set(ready.get("missing_in_unreal", ready.get("missing_curves", ())))
     accepted = [name for name in manifest if name not in missing]
+    if components and init["workflow"] == "model" and not init["blendshapes_enabled"]:
+        accepted = []
     if len(accepted) != ready["accepted_morph_count"] or missing.difference(manifest):
         raise RuntimeError(f"Unreal Ready reported inconsistent Morph coverage for {object_id}")
     plugs = {curve["name"]: curve["plugs"][0] for curve in scene._subject["curves"]}
-    weights = {name: cmds.getAttr(plugs[name], time=now) for name in accepted}
+    names = manifest if components else accepted
+    weights = {name: cmds.getAttr(plugs[name], time=now) for name in names}
     if any(not math.isfinite(weight) for weight in weights.values()):
         raise RuntimeError(f"Maya returned a nonfinite Morph weight for {object_id}")
-    return {"manifest": manifest, "accepted": accepted, "weights": weights,
-            "revision": init["revision"], "session": CONTROLLER._session_id_of(CONTROLLER._session)}
+    result = {"manifest": manifest, "accepted": accepted, "weights": weights,
+              "revision": init["revision"], "session": session}
+    if components:
+        result.update(ready=ready, blendshapes_enabled=init["blendshapes_enabled"],
+                      mesh_paths=scene.snapshot().mesh_paths)
+    return result
 
 
 def world_snapshot():
@@ -1034,6 +1053,67 @@ def stop_motion():
     RESULT["motion"]["stopped_seconds"] = time.perf_counter()
 
 
+def cache_panel_state():
+    return {"status": gui.control(PANEL, "cacheStatus").text(),
+            "mode": CONTROLLER.snapshot()["mode"],
+            "capture_enabled": gui.control(PANEL, "captureButton").isEnabled(),
+            "time": cmds.currentTime(query=True)}
+
+
+def observe_cache_ready(panel):
+    """Only credit the upload started by this capture on this session."""
+    from mtou_livelink.strings import text
+
+    request = RESULT.get("cache_request")
+    if not request or request["id"] != RESULT["ack"]:
+        return
+    cached = CONTROLLER._cached_playback
+    view = CONTROLLER._cached_view
+    if not cached or not view or view.state != "READY" or not view.cache_summary:
+        return
+    summary = view.cache_summary
+    session = CONTROLLER._session_id_of(CONTROLLER._session)
+    label = gui.control(PANEL, "cacheStatus")
+    progress = gui.control(PANEL, "cacheProgress")
+    panel.update(cache_status=label.text(), cache_progress=progress.value(),
+                 cache_upload=cached._active_upload_id, cache_session=session,
+                 cache_range=summary.capture_range)
+    first, last = request["range"]
+    if (session and session == request["session"] and panel["mode"] == "cached"
+            and cached._active_upload_id == request["previous_upload"] + 1
+            and summary.capture_range == (first, last)
+            and view.current == view.total == summary.frame_count == last - first + 1
+            and label.isVisible() and label.text() == text("cache_ready")
+            and progress.isVisible() and progress.value() == progress.maximum()):
+        panel["ready_request"] = request["id"]
+
+
+def capture_over_limit():
+    from unittest.mock import patch
+    from mtou_livelink.config import MAX_CACHE_FRAME_COUNT
+
+    gui.set_capture_range(PANEL, 0, MAX_CACHE_FRAME_COUNT)
+    probe = RESULT["capture_limit"] = {"before": cache_panel_state()}
+    scene = CONTROLLER._scene
+    with patch.object(scene, "sample_world", wraps=scene.sample_world) as sample:
+        gui.click(PANEL, "captureButton")
+        probe["samples"] = sample.call_count
+
+
+def check_capture_recovery():
+    from mtou_livelink.strings import text
+
+    probe = RESULT["capture_limit"]
+    probe["after"] = cache_panel_state()
+    codes = [(item["diagnostic"] or {}).get("code") for item in RESULT["dialogs"]
+             if item["stage"] == "cache-limit"]
+    if (codes != ["CACHED_PLAYBACK_FRAME_LIMIT"] or PANEL._message_boxes
+            or probe["samples"] or probe["after"] != probe["before"]
+            or not probe["after"]["capture_enabled"]
+            or text("cache_preparing") in probe["after"]["status"]):
+        raise AssertionError(f"Over-limit cache did not recover: {codes}, {probe}")
+
+
 def run_command(command):
     global SWAP_STOP
     action = command.get("action")
@@ -1093,6 +1173,10 @@ def run_command(command):
             "authority": gui.control(PANEL, "timeAuthority").text(),
             "beam_animation": PANEL.beam.animation_active,
         }
+        if name == "cache-ready" and RESULT.get("cache_request"):
+            if "ready_request" not in RESULT["panel"]:
+                raise AssertionError("Maya cache left Ready before the screenshot")
+            RESULT["panel_capture_state"][name]["cache"] = RESULT["panel"]
         grab_windows(name)
         if not was_open:
             diagnostic_window.close()
@@ -1144,9 +1228,18 @@ def run_command(command):
         gui.page(PANEL, gui.PREVIEW)
         target = command["target"]
         gui.click(PANEL, "cachedMode" if target == "cached" else "realtimeMode")
+    elif action == "capture_over_limit":
+        capture_over_limit()
+    elif action == "check_capture_recovery":
+        check_capture_recovery()
     elif action == "capture":
         start, end = command["range"]
         gui.set_capture_range(PANEL, start, end)
+        if command.get("check_ready_panel"):
+            RESULT["cache_request"] = {
+                "id": command["id"], "range": [start, end],
+                "session": CONTROLLER._session_id_of(CONTROLLER._session),
+                "previous_upload": CONTROLLER._cached_playback._upload_id}
         gui.click(PANEL, "captureButton")
     elif action == "set_secondary":
         select_secondary()
@@ -1264,6 +1357,7 @@ def tick():
             "cached_state": getattr(view, "state", None) if view else None,
             "status": panel_status(),
             "controls": control_states()}
+        observe_cache_ready(RESULT["panel"])
         poll_command()
         write_result()
     except Exception:
@@ -1307,7 +1401,7 @@ def start():
         open_scene()
         CALLBACKS = gui.CallbackCensus.install()
         install_session_census()
-        if FIXTURE.get("pose_evidence") is True or FIXTURE.get("morph_evidence") is True:
+        if any(FIXTURE.get(key) for key in ("pose_evidence", "morph_evidence", "component_morphs")):
             install_pose_wire_recorder()
         launch_panel()
         if FIXTURE.get("legacy_display"):

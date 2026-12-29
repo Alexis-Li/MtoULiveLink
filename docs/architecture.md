@@ -43,7 +43,7 @@ Maya 入口以 `maya/MtoULiveLink/scripts/` 为基准。
 | --- | --- |
 | `MtoULiveLink` / `MtoULiveLinkModule.cpp`、`MtoULiveLinkSource.*` | Runtime 模块持有本机监听。网络线程收发、验包并限制排队的数据量，主线程独立于关卡处理控制消息 |
 | `MtoULiveLink` / `MtoUPairing.*`、`MtoURestart.cpp`、`MtoURestartOperation.h` | 记录 Maya 对象与 Actor 的配对，复查连接对象身份，管理一次性重连许可、超时和停止原因 |
-| `MtoULiveLink` / `MtoUPanelState.*` | Runtime 的公开面板快照与会话级缓存、结束预览接口 |
+| `MtoULiveLink` / `MtoUPanelState.*` | 向面板分别提供监听服务状态、当前会话身份和阶段、诊断、缓存控制及结束预览接口。监听服务在连接期间仍可处于 `Listening`，判断旧会话是否结束需核对会话身份和阶段 |
 | `MtoULiveLink` / `MtoULiveLinkProtocol.*`、`MtoUPoseWire.*` | UE 端控制消息和二进制姿势组验证 |
 | `MtoULiveLink` / `MtoUConnectionNegotiator.*`、`MtoUPoseMath.*` | 根据角色快照和实际网格建立绑定与骨骼映射，在 UE 换算姿势并校核关卡坐标下的结构根 |
 | `MtoULiveLink` / `MtoUPoseDisplay.*`、`MtoUPoseAnimInstance.*` | 目标 Editor World 内准备、提交、读回或恢复整组姿势，按实际网格和 LOD 驱动骨骼与 Morph |

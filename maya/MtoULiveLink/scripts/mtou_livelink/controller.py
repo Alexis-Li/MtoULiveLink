@@ -335,9 +335,6 @@ class Controller:
             raise InteractionCancelled()
         return chosen
 
-    def _confirm_large_cache(self, estimated_size, total_frames):
-        return bool(self._request("large_cache", (estimated_size, total_frames)))
-
     def _request(self, kind, data):
         if self._interact is not None and not self.closed:
             return self._interact(kind, data)
@@ -850,21 +847,26 @@ class Controller:
             return
         self._diagnostics.begin("cache")
         self._cache_attempt = self._diagnostics.stamp
+        previous_view, previous_status = self._cached_view, self._cache_status
         try:
             cached = self._ensure_cached_playback()
             self._cache_status = text("cache_preparing")
             self._publish()
-            cached.capture(self._confirm_large_cache,
-                           capture_range=self._selected_capture_range())
+            cached.capture(capture_range=self._selected_capture_range())
         except CachedPlaybackError as error:
             diagnostic = make_diagnostic(
                 error.code if error.code in DIAGNOSTICS else "INTERNAL_ERROR",
                 error.message, details=error.details)
+            if error.display_text:
+                diagnostic["summary"], diagnostic["solution"] = error.display_text
             self._show_error(diagnostic)
         except (RuntimeError, ValueError) as error:
             diagnostic = make_diagnostic("INTERNAL_ERROR", str(error), details=str(error))
             self._show_error(diagnostic)
         finally:
+            # Preflight can reject the range before publishing a playback view.
+            if self._cached_view is previous_view:
+                self._cache_status = previous_status
             self._publish()
 
     def upload_cache(self):
@@ -973,10 +975,7 @@ class Controller:
         details = error.details if error.details != error.code else ""
         if description:
             details = description.format(**context)
-        diagnostic = make_diagnostic(code, message, details=details)
-        if error.duplicate_paths:
-            diagnostic["duplicate_paths"] = list(error.duplicate_paths)
-        return diagnostic
+        return make_diagnostic(code, message, details=details)
 
     def _capture_scene(self, root, display=None, display_attribute=None,
                        saved_display_uuid=None, restoring=False, discover_display=True):

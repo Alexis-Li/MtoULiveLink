@@ -5,7 +5,7 @@
 
 import os
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 PROTOCOL_VERSION = 12
 
@@ -35,8 +35,6 @@ def _port(value, default=54321):
 
 PORT = _port(os.environ.get("MTOU_LIVELINK_PORT"))
 
-SUBJECT_NAME = "MtoU_Character"
-
 CURVE_VALUE_TOLERANCE = 1.0e-6
 
 BIND_MATRIX_TOLERANCE = 1.0e-5
@@ -64,8 +62,6 @@ CACHE_FRAMES_SUFFIX = ".frames"
 CACHE_PARTIAL_METADATA_SUFFIX = ".partial.json"
 
 CACHE_PARTIAL_FRAMES_SUFFIX = ".partial.frames"
-
-CACHE_CONFIRMATION_BYTES = 1 << 30
 
 CACHE_STALE_SECONDS = 24 * 60 * 60
 

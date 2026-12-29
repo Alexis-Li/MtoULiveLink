@@ -272,7 +272,6 @@ void MtoUNotifyEditorWorldCleanup(UWorld* World, bool bSessionEnded, bool bClean
 
 FMtoULiveLinkSource::FMtoULiveLinkSource(uint16 InPort)
     : ConfiguredPort(InPort)
-    , Status(TEXT("Starting listener..."))
 {
     CacheSession.SetPublish([this](TConstArrayView<uint8> Payload)
     {
@@ -596,12 +595,6 @@ void FMtoULiveLinkSource::Update()
     UpdateRealtimePeerMetrics(Now);
 }
 
-FText FMtoULiveLinkSource::GetSourceStatus() const
-{
-    FScopeLock Lock(&StatusMutex);
-    return FText::FromString(Status);
-}
-
 bool FMtoULiveLinkSource::StartListener()
 {
     if (Thread)
@@ -611,7 +604,6 @@ bool FMtoULiveLinkSource::StartListener()
     bStopRequested.Store(false);
     bSourceValid.Store(true);
     SetListenerState(EMtoUListenerState::Starting, ConfiguredPort);
-    SetStatus(TEXT("Starting listener..."));
     Thread.Reset(FRunnableThread::Create(
         this,
         *FString::Printf(TEXT("MtoULiveLink_%u"), ConfiguredPort),
@@ -621,7 +613,6 @@ bool FMtoULiveLinkSource::StartListener()
     {
         const FString Error = TEXT("Failed to start the MtoU_LiveLink listener thread.");
         SetListenerState(EMtoUListenerState::Failed, ConfiguredPort, Error);
-        SetStatus(Error);
         return false;
     }
     ControlTicker = FTSTicker::GetCoreTicker().AddTicker(
@@ -655,7 +646,6 @@ void FMtoULiveLinkSource::StopListener()
     }
     bSourceValid.Store(false);
     SetListenerState(EMtoUListenerState::Stopped, 0);
-    SetStatus(TEXT("Stopped"));
     if (IsInGameThread())
     {
         // End each connection still held on the game thread, including one
@@ -955,6 +945,23 @@ int32 FMtoULiveLinkSource::GetQueuedCacheFrameCount() const
     return CacheCommands.GetPendingFrameCount();
 }
 #if WITH_DEV_AUTOMATION_TESTS
+bool FMtoULiveLinkSource::IsSessionReleasedForTest(uint64 SessionId, const TCHAR* Reason) const
+{
+    const FMtoUPanelSessionView Panel = GetPanelSessionView();
+    // The listener stays available throughout validation and streaming. Neither its
+    // state nor a recorded reason alone implies the worker and game thread are done.
+    const bool bReleased = SessionId != 0 && Panel.ListenerState == EMtoUListenerState::Listening
+        && Panel.PrimarySessionId == SessionId && Panel.LastEndReason.SessionId == SessionId
+        && Panel.LastEndReason.Code == Reason
+        && (Panel.Phase == EMtoUSessionPhase::Ended || Panel.Phase == EMtoUSessionPhase::Error)
+        && !GetTimeControlView().bConnected && GameThreadSession == 0
+        && NegotiatedHello.MayaSubjectId.IsEmpty() && SessionObjects.IsEmpty()
+        && GetQueuedControlMessageCount() == 0 && GetQueuedCacheFrameCount() == 0
+        && QueuedOutgoingControls.Load() == 0 && GetCacheSessionState() == EMtoUCacheState::Idle;
+    FScopeLock Lock(&PendingMutex);
+    return bReleased && CurrentWorkerSession == 0;
+}
+
 int32 FMtoULiveLinkSource::GetQueuedControlMessageCount() const
 {
     return CacheCommands.GetPendingControlCount();
@@ -977,7 +984,6 @@ uint32 FMtoULiveLinkSource::Run()
     {
         const FString Error = TEXT("Socket subsystem is unavailable.");
         SetListenerState(EMtoUListenerState::Failed, ConfiguredPort, Error);
-        SetStatus(Error);
         return 1;
     }
 
@@ -994,7 +1000,6 @@ uint32 FMtoULiveLinkSource::Run()
         {
             const FString Error = TEXT("Failed to create the MtoU_LiveLink listener socket.");
             SetListenerState(EMtoUListenerState::Failed, ConfiguredPort, Error);
-            SetStatus(Error);
             return 1;
         }
         if (bValidAddress
@@ -1014,7 +1019,6 @@ uint32 FMtoULiveLinkSource::Run()
             UE_LOG(LogMtoULiveLinkSource, Warning, TEXT("%s"), *Error);
         }
         SetListenerState(EMtoUListenerState::Failed, ConfiguredPort, Error);
-        SetStatus(Error);
         CloseSocket(*SocketSubsystem, ListenSocket);
         if (ErrorCode != SE_EADDRINUSE)
         {
@@ -1034,10 +1038,7 @@ uint32 FMtoULiveLinkSource::Run()
     TSharedRef<FInternetAddr> BoundAddress = SocketSubsystem->CreateInternetAddr();
     ListenSocket->GetAddress(*BoundAddress);
     const int32 ActualPort = BoundAddress->GetPort();
-    const FString ListeningStatus = FString::Printf(
-        TEXT("Listening on 127.0.0.1:%d"), ActualPort);
     SetListenerState(EMtoUListenerState::Listening, static_cast<uint16>(ActualPort));
-    SetStatus(ListeningStatus);
 
     uint64 ActiveSession = 0;
     FString TransportDetails;
@@ -1194,14 +1195,6 @@ uint32 FMtoULiveLinkSource::Run()
         WorkerHello = {};
 
         Decoder = FMtoUFrameDecoder();
-        if (!bStopRequested.Load())
-        {
-            FScopeLock Lock(&RestartMutex);
-            if (Restart.Phase == FMtoURestartOperation::EPhase::Stopped)
-            { SetStatus(Restart.Code + TEXT(": ") + Restart.Detail); }
-            else if (Restart.IsActive()) { SetStatus(TEXT("Reconnecting after inputs changed...")); }
-            else { SetStatus(ListeningStatus); }
-        }
     };
 
     auto SendErrorAndDisconnect = [&](const FString& Code, const FString& Message)
@@ -1452,7 +1445,6 @@ uint32 FMtoULiveLinkSource::Run()
                         PendingFrame.Reset();
                         BeginPanelSession(ActiveSession, Restart.IsActive());
                     }
-                    SetStatus(TEXT("Validating Maya character..."));
                 }
             }
         }
@@ -1519,7 +1511,6 @@ uint32 FMtoULiveLinkSource::Run()
                             }
                             NotePanelConnected(ActiveSession, Reply.NegotiationWarning);
                         }
-                        SetStatus(TEXT("Connected to Maya"));
                     }
                 }
                 if (!Reply.RemovedObjectId.IsEmpty())
@@ -2202,7 +2193,6 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
     // so a name that only some meshes own still reaches the meshes that have it.
     USkeletalMesh* Mesh = bModelWorkflow ? Readiness.GeneratedPreview : DriverMesh;
     FMtoUTargetDescription Target;
-    Target.bAllowUnusedSourceBones = true;
     Target.BoneOwners = Composition.BoneOwners;
     const FReferenceSkeleton& Required = Composition.RequiredSkeleton;
     for (int32 Index = 0; Index < Required.GetNum(); ++Index)
@@ -2548,22 +2538,6 @@ void FMtoULiveLinkSource::DrainHellosOnGameThread()
         }
         bool bAllowed = true;
         const bool bAutomatic = !Hello.Message.RestartToken.IsEmpty();
-        if (GreetedSession == Hello.SessionId)
-        {
-            if (Hello.Message.MayaSubjectId == MayaSubjectId)
-            {
-                // A duplicate greeting cannot change any negotiated capability.
-                EnqueueControlReplyOnGameThread(Hello.SessionId, FMtoUProtocol::EncodeHelloAck(
-                    static_cast<int32>(Hello.SessionId), NegotiatedHello.bSequenceFollow, NegotiatedHello.bCache,
-                    NegotiatedHello.bModel, MtoUPairedTargets(), SessionSpace, SourceInstanceId,
-                    NegotiatedHello.bRealtimeMetrics));
-            }
-            else
-            {
-                RequestSessionEndOnGameThread(Hello.SessionId, EMtoUSessionEndReason::SubjectChanged);
-            }
-            continue;
-        }
         if (bAutomatic)
         {
             const bool bSameSubjects = ValidateSubjectsOnGameThread();
@@ -3315,66 +3289,48 @@ void FMtoULiveLinkSource::ApplyCacheTransitionOnGameThread(
     switch (Transition.Kind)
     {
         case EKind::Entered:
-            SetStatus(TEXT("Cached Playback entry; holding recent pose"));
-            break;
         case EKind::Receiving:
-            SetStatus(FString::Printf(
-                TEXT("Receiving animation cache (%d frames)..."), Transition.FrameCount));
             break;
         case EKind::Ready:
-            SetStatus(TEXT("Cached animation ready"));
             Packet = FMtoUProtocol::EncodeCacheReady(
                 Transition.UploadId, Transition.Revision, Transition.FrameCount);
             break;
         case EKind::Playing:
-            SetStatus(TEXT("Playing cached animation locally"));
             Packet = FMtoUProtocol::EncodeCachePlaying(
                 Transition.UploadId, Transition.PlayId, Transition.bLoopEnabled);
             break;
         case EKind::Paused:
-            SetStatus(TEXT("Cached playback paused; current pose held"));
             Packet = FMtoUProtocol::EncodeCachePaused(
                 Transition.PlayId, Transition.AppliedFrames, Transition.SourceFrame);
             break;
         case EKind::Resumed:
-            SetStatus(TEXT("Cached playback resumed from the held pose"));
             Packet = FMtoUProtocol::EncodeCacheResumed(
                 Transition.PlayId, Transition.AppliedFrames, Transition.SourceFrame);
             break;
         case EKind::Seeked:
             ClearCacheSeekDiagnostic(SessionId);
-            SetStatus(TEXT("Cached playback positioned; pose held"));
             Packet = FMtoUProtocol::EncodeCacheSeeked(
                 Transition.PlayId, Transition.SourceFrame.GetValue(), Transition.AppliedFrames);
             break;
         case EKind::Looped:
-            SetStatus(TEXT("Cached playback looped to the first frame"));
             Packet = FMtoUProtocol::EncodeCacheLooped(
                 Transition.PlayId, Transition.LoopRound, Transition.SourceFrame.GetValue());
             break;
         case EKind::LoopChanged:
-            SetStatus(Transition.bLoopEnabled
-                ? TEXT("Cached playback will loop")
-                : TEXT("Cached playback completes the current round"));
             Packet = FMtoUProtocol::EncodeCacheLoopChanged(
                 Transition.PlayId, Transition.bLoopEnabled);
             break;
         case EKind::Stopped:
-            SetStatus(TEXT("Cached playback stopped; last applied frame held"));
             if (Transition.PlayId > 0)
             {
                 Packet = FMtoUProtocol::EncodeCacheStopped(Transition.PlayId);
             }
             break;
         case EKind::Cleared:
-            SetStatus(TEXT("Connected to Maya"));
             Packet = FMtoUProtocol::EncodeCacheCleared(
                 Transition.UploadId, Transition.PlayId, Transition.ClearId);
             break;
         case EKind::Completed:
-            SetStatus(Transition.bWholeCacheScope
-                ? TEXT("Cached playback complete; final frame held")
-                : TEXT("Cached playback segment complete; final frame held"));
             Packet = FMtoUProtocol::EncodeCacheComplete(
                 Transition.PlayId,
                 Transition.FrameCount,
@@ -3384,7 +3340,6 @@ void FMtoULiveLinkSource::ApplyCacheTransitionOnGameThread(
                 Transition.EndFrame);
             break;
         case EKind::PerformanceFailed:
-            SetStatus(TEXT("Cached playback missed the captured scene rate"));
             RecordDiagnostic({SessionId, Transition.ErrorCode,
                 TEXT("Local playback fell behind the captured scene rate."), Transition.Details,
                 EMtoUDiagnosticSeverity::Error, TEXT("Cache")});
@@ -3431,7 +3386,6 @@ void FMtoULiveLinkSource::EnqueueControlReplyOnGameThread(uint64 SessionId, TArr
     if (!TryAdmitOutgoingControl())
     {
         // Overflow is an error, never an unbounded backlog.
-        SetStatus(TEXT("Outgoing control queue overflow."));
         const FMtoUDiagnosticRecord Reason{static_cast<uint64>(SessionId), TEXT("RESOURCE_LIMIT"),
             TEXT("The outgoing control queue overflowed."),
             FString::Printf(TEXT("%d undelivered control messages"), FMtoUProtocol::MaxControlQueue),
@@ -3477,7 +3431,6 @@ void FMtoULiveLinkSource::EnqueueErrorOnGameThread(
     }
     EndedSession = GameThreadSession;
     ResetSequence();
-    SetStatus(Code + TEXT(": ") + Message);
     FMtoUOutgoing Reply;
     Reply.SessionId = GameThreadSession;
     Reply.Packet = FMtoUProtocol::EncodeError(Code, Message, Details);
@@ -3508,10 +3461,4 @@ bool FMtoULiveLinkSource::IsSessionPublishableOnGameThread(uint64 SessionId) con
         { return false; }
     }
     return ValidateSubjectsOnGameThread() && IsCurrentSession(SessionId);
-}
-
-void FMtoULiveLinkSource::SetStatus(const FString& InStatus)
-{
-    FScopeLock Lock(&StatusMutex);
-    Status = InStatus;
 }

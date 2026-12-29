@@ -53,7 +53,8 @@ def milliseconds(samples):
 
 
 def run_case(cmds, scene, session_module, protocol, case, sample_count):
-    worker = session_module.SenderWorker(None)
+    from sender_fixture import sender
+    worker = sender()
     worker._hello_reply = {"session_id": 1}
     worker._space = protocol.character_space(protocol.BINDING_ORIGIN_SPACE, 1, {
         "location_cm": [0, 0, 0], "rotation_deg": dict.fromkeys(("roll", "pitch", "yaw"), 0),

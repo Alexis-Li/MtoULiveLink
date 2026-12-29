@@ -15,6 +15,11 @@ REALTIME_STAGE_LABELS = (
 )
 
 
+CACHE_SINGLE_FRAME_LIMIT = (
+    "单帧缓存数据超过 32 MiB，尚未采样",
+    "请减少传输的骨骼或 BlendShape 数量后重新捕获。")
+
+
 DIAGNOSTICS = {
     "PROTOCOL_VERSION_MISMATCH": (
         "连接失败 · 插件协议版本不匹配",
@@ -111,9 +116,6 @@ DIAGNOSTICS = {
     "INVALID_DISPLAY_ATTRIBUTE": (
         "所选服装属性已失效",
         "请重新设置 Display 控制器并选择带有 Clothes 选项的枚举属性。"),
-    "DUPLICATE_BONE_NAMES": (
-        "骨架中存在重名骨骼",
-        "可以继续连接并由 UE 尝试映射；也可点击“选中重名骨骼”定位整理。"),
     "BONE_NAME_REMAP": (
         "UE 已自动映射重名骨骼",
         "连接可用；建议后续统一 Maya 与 UE 的骨骼名称，并保留本次映射详情。"),
@@ -190,11 +192,11 @@ DIAGNOSTICS = {
         "缓存上传未能完成",
         "已恢复实时预览，连接保持。请再次切换到“缓存播放”并点击“捕获并上传”。"),
     "CACHED_PLAYBACK_FRAME_LIMIT": (
-        "缓存帧数超过 20,000 上限，捕获已提前停止",
-        "请缩短 Playback Range 后重新捕获。"),
+        "捕获范围超过 20,000 帧，尚未采样",
+        "请缩短捕获范围后重试。"),
     "CACHED_PLAYBACK_PAYLOAD_LIMIT": (
-        "缓存编码体积超过 1 GiB 上限，捕获已提前停止",
-        "请缩短 Playback Range 或减少 BlendShape 数量后重新捕获。"),
+        "缓存数据总量超过 1 GiB，尚未采样",
+        "请缩短捕获范围后重试。"),
     "CACHED_PLAYBACK_PERFORMANCE": (
         "缓存回放跟不上捕获帧率，已停止",
         "已完整保留缓存；请关闭占用性能的程序后在 UE 中再次播放。"),
@@ -506,13 +508,10 @@ TEXT = {
     "frame_unit": " 帧",
     "choose_outfit_attribute": "选择服装属性",
     "multiple_outfit_attributes": "找到多个候选属性，请选择：",
-    "confirm_large_cache": "确认大型缓存",
-    "large_cache_size": "本次捕获约 {0:.2f} GiB（{1} 帧），是否继续？",
     "connection_warning": "MtoU 连接警告",
     "connection_problem": "MtoU 连接问题",
     "view_full_diagnostics": "查看完整诊断",
     "ok": "确定",
-    "continue": "继续",
     "cancel": "取消",
     "close": "关闭",
 

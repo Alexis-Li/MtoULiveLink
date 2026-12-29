@@ -14,8 +14,8 @@ Use 64-bit Windows, Maya 2024 (scene rate of 1–60 fps while connected) and sto
 
 Download both archives from the [v1.2.0 release](https://github.com/Alexis-Li/MtoULiveLink/releases/tag/v1.2.0). If you already use MtoU, read the [upgrade instructions](#upgrade-rollback-and-removal) first.
 
-1. Extract all of `MtoULiveLink-1.2.0.zip`. Drag `install.mel` into a Maya viewport and confirm. Look for **MtoU** on the shelf.
-2. Close Unreal Editor. Extract the entire `MtoULiveLink` folder from `MtoULiveLink-1.2.0-UE5.7.zip` into `<Project>/Plugins/`, including `Binaries` and `Source`. Blueprint-only projects need no compiler. Chinese characters in the project path are fine.
+1. Extract all of [`MtoULiveLink-1.2.0.zip`](https://github.com/Alexis-Li/MtoULiveLink/releases/download/v1.2.0/MtoULiveLink-1.2.0.zip). Drag `install.mel` into a Maya viewport and confirm. Look for **MtoU** on the shelf.
+2. Close Unreal Editor. Extract the entire `MtoULiveLink` folder from [`MtoULiveLink-1.2.0-UE5.7.zip`](https://github.com/Alexis-Li/MtoULiveLink/releases/download/v1.2.0/MtoULiveLink-1.2.0-UE5.7.zip) into `<Project>/Plugins/`, including `Binaries` and `Source`. Blueprint-only projects need no compiler. Chinese characters in the project path are fine.
 3. Check for `<Project>/Plugins/MtoULiveLink/MtoULiveLink.uplugin`. Open the project, enable **MtoU_LiveLink** under **Edit > Plugins** and restart the editor. The built-in **Live Link** plugin is optional.
 
 **Keep the extracted Maya folder in place.** If Maya cannot load that path directly, the installer copies the tool to `modules/MtoULiveLink` in your Maya user directory. Delete the extracted folder only if the installer says you can (解压目录可以删除).
@@ -52,7 +52,7 @@ For real-time preview, adjust **传输上限** under **预览 > 实时** in Maya
 
 To review a clip repeatedly, use **动画** with just the main character connected.
 
-1. In Maya, open **预览 > 缓存播放**, choose **播放范围** or **自定义** and click **捕获并上传**. Integer endpoints are inclusive. Negative frames and single frames work. Each capture is limited to 20,000 frames and 1 GiB. Recapture if the frame rate changes during sampling.
+1. In Maya, open **预览 > 缓存播放**, choose **播放范围** or **自定义** and click **捕获并上传**. Integer endpoints are inclusive. Negative frames and single frames work. Each frame is limited to 32 MiB. A capture can contain up to 20,000 frames and 1 GiB in total. Recapture if the frame rate changes during sampling.
 2. Once ready, click **播放** under **MtoU Live Link > 常用操作** in Unreal to start playback. For repeats, check **循环播放** first. To jump to a frame without starting playback, enter a sampled integer Maya source frame and click **定位**. Unreal displays that frame and pauses.
 3. Capture again to change clips. Switching to **实时** clears the Unreal cache. After reconnecting, if Maya still has a complete compatible copy, click **上传保留缓存** under **缓存播放**.
 

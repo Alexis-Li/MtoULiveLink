@@ -1,7 +1,7 @@
 {
   "FileVersion": 3,
-  "Version": 11,
-  "VersionName": "1.2.0",
+  "Version": 12,
+  "VersionName": "1.2.1",
   "FriendlyName": "MtoU_LiveLink",
   "Description": "Streams evaluated Maya character animation into the Unreal Editor. Copyright (C) 2026 Alexis-Li. Free software under GPL-3.0-only; no warranty. See LICENSE and NOTICE.",
   "Category": "Animation",

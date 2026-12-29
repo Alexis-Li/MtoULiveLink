@@ -19,6 +19,7 @@ if str(SCRIPTS) not in sys.path:
 
 import MtoULiveLink as MODULE  # noqa: E402
 from character_space_fixture import level_world
+from sender_fixture import acknowledgement, description, hello, sender
 from pose_fixture import outgoing_type, realtime_packet, sample as pose_sample, values, world_matrix
 from mtou_livelink import pose_wire
 from mtou_livelink import (  # noqa: E402
@@ -752,7 +753,7 @@ class StreamingSessionTests(unittest.TestCase):
         registered = []
 
         class FakeWorker(object):
-            def __init__(self, init_message, hello_message=None, on_reply=None):
+            def __init__(self, init_message, hello_message, on_reply=None):
                 self.init_message = init_message
                 self.hello_message = hello_message
                 self.started = False
@@ -830,7 +831,7 @@ class StreamingSessionTests(unittest.TestCase):
         class FakeWorker(object):
             instance = None
 
-            def __init__(self, init_message, hello_message=None, on_reply=None):
+            def __init__(self, init_message, hello_message, on_reply=None):
                 del init_message
                 self.hello_message = hello_message
                 self.submitted = []
@@ -979,7 +980,7 @@ class StreamingSessionTests(unittest.TestCase):
         class FakeWorker(object):
             instance = None
 
-            def __init__(self, init_message, hello_message=None, on_reply=None):
+            def __init__(self, init_message, hello_message, on_reply=None):
                 del init_message
                 self.hello_message = hello_message
                 self.stop_count = 0
@@ -1062,7 +1063,7 @@ class StreamingSessionTests(unittest.TestCase):
         timer_callbacks = []
 
         class FakeWorker(object):
-            def __init__(self, init_message, hello_message=None, on_reply=None):
+            def __init__(self, init_message, hello_message, on_reply=None):
                 del init_message
                 self.hello_message = hello_message
 
@@ -1141,7 +1142,7 @@ class StreamingSessionTests(unittest.TestCase):
         removed = []
 
         class FakeWorker(object):
-            def __init__(self, init_message, hello_message=None, on_reply=None):
+            def __init__(self, init_message, hello_message, on_reply=None):
                 del init_message
                 self.hello_message = hello_message
 
@@ -1255,7 +1256,7 @@ class StreamingSessionTests(unittest.TestCase):
         timers = []
 
         class DisconnectedWorker(object):
-            def __init__(self, init_message, hello_message=None, on_reply=None):
+            def __init__(self, init_message, hello_message, on_reply=None):
                 del init_message
                 self.hello_message = hello_message
 
@@ -1309,7 +1310,7 @@ class StreamingSessionTests(unittest.TestCase):
             session_id = 71
             space_revision = 1
 
-            def __init__(self, init_message, hello_message=None, on_reply=None):
+            def __init__(self, init_message, hello_message, on_reply=None):
                 del init_message
                 self.hello_message = hello_message
 
@@ -1570,243 +1571,87 @@ class StreamingSessionTests(unittest.TestCase):
         scene.sample_world.assert_not_called()
 
 
+def _ready_reply(**fields):
+    return dict({
+        "type": "ready", "session_id": 1, "object_id": "character",
+        "target_instance_id": "hero-target", "revision": 7,
+        "set_revision": 1, "space_revision": 1, "workflow": "animation",
+        "missing_in_unreal": [], "missing_in_maya": [], "bone_name_remaps": [],
+        "target_morph_count": 0, "accepted_morph_count": 0,
+    }, **fields)
+
+
+def _handshake(init, greeting, reply):
+    worker = mtou_session.SenderWorker(init, hello())
+    peer = _ScriptedPeerSocket([greeting, reply])
+    with mock.patch.object(worker, "_connect", return_value=peer), \
+            mock.patch.object(worker, "_run_connected") as connected:
+        worker.run()
+    return worker, connected.called, peer.sent
+
+
 class SenderLifecycleTests(unittest.TestCase):
-    def test_ready_reply_must_echo_the_init_revision(self):
-        worker = mtou_session.SenderWorker({"type": "init", "revision": 7})
-
-        class MismatchSocket(object):
-            def __init__(self):
-                self.reply = mtou_protocol.encode_message({
-                    "type": "ready", "target_instance_id": "hero-target", "object_id": "character", "revision": 8,
-                    "missing_in_unreal": [], "missing_in_maya": [],
-                    "bone_name_remaps": [], "workflow": "animation",
-                    "target_morph_count": 0, "accepted_morph_count": 0,
-                })
-
-            def settimeout(self, timeout):
-                pass
-
-            def recv(self, size):
-                chunk, self.reply = self.reply[:size], self.reply[size:]
-                return chunk
-
-            def sendall(self, packet):
-                pass
-
-            def close(self):
-                pass
-
-        fake_socket = MismatchSocket()
-
-        def selectable(unused_rlist, unused_wlist, unused_xlist, unused_timeout):
-            worker.stop()
-            return ([], [], [])
-
-        with mock.patch.object(worker, "_connect", return_value=fake_socket), \
-             mock.patch.object(worker, "_send_initial", return_value=True), \
-             mock.patch.object(select, "select", side_effect=selectable):
-            worker.run()
-
-        state, _, _, diagnostic = worker.status()
-        self.assertEqual("error", state)
-        self.assertEqual("INVALID_MESSAGE", diagnostic["code"])
-        self.assertIn("revision", diagnostic["details"])
-
     def test_bone_driven_outfit_treats_unreal_only_morphs_as_expected(self):
-        identity = [0, 0, 0, 0, 0, 0, 1, 1, 1, 1]
+        for curves in ([], ["Smile"]):
+            with self.subTest(curves=curves):
+                init = description(curves, workflow="model")
+                reply = _ready_reply(workflow="model", missing_in_maya=["Projected"],
+                                     target_morph_count=1 + len(curves), accepted_morph_count=len(curves))
+                worker, connected, _ = _handshake(init, acknowledgement(), reply)
+                self.assertTrue(connected)
+                state, detail, warning, diagnostic = worker.status()
+                self.assertEqual(("ready", "Connected", None), (state, detail, diagnostic))
+                self.assertEqual(bool(curves), warning["has_warning"])
+                self.assertEqual(["Projected"] if curves else [], warning["missing_in_maya"])
 
-        def connect_with(manifest_curves):
-            init_message = mtou_protocol.make_init_message(
-                [["root", -1, identity]], manifest_curves, 7,
-                mtou_config.WORKFLOW_MODEL, True)
-            worker = mtou_session.SenderWorker(init_message)
+    def test_ready_must_echo_each_negotiated_field(self):
+        case = next(row for row in CORPUS["cases"] if row["id"] == "ready-basic")
+        context = case["context"]
+        init = description(context["maya_curves"], context["revision"],
+                           workflow=context["workflow"], set_revision=context["set_revision"])
+        greeting = acknowledgement(context["session_id"], context["space_revision"])
+        for field in ("session_id", "set_revision", "space_revision", "revision", "workflow"):
+            for variant in ("missing", "wrong-type", "mismatch"):
+                with self.subTest(field=field, variant=variant):
+                    reply = dict(case["payload"])
+                    if variant == "missing":
+                        del reply[field]
+                        reason = "requires field '{}'".format(field)
+                    elif variant == "wrong-type":
+                        reply[field] = 1 if field == "workflow" else str(context[field])
+                        reason = "field '{}' has the wrong JSON type".format(field)
+                    else:
+                        reply[field] = "model" if field == "workflow" else context[field] + 1
+                        mtou_protocol.validate_reply(reply)
+                        reason = "{}: expected {!r}, ready reported {!r}".format(
+                            field, context[field], reply[field])
+                    worker, connected, _ = _handshake(init, greeting, reply)
+                    self.assertFalse(connected)
+                    state, _, _, diagnostic = worker.status()
+                    self.assertEqual("error", state)
+                    self.assertEqual("INVALID_MESSAGE", diagnostic["code"])
+                    self.assertIn(reason, diagnostic["details"])
 
-            class ReadySocket(object):
-                def __init__(self):
-                    self.reply = mtou_protocol.encode_message({
-                        "type": "ready", "target_instance_id": "hero-target", "revision": 7,
-                        "object_id": init_message["object_id"],
-                        "set_revision": init_message["set_revision"],
-                        "space_revision": init_message["space_revision"],
-                        "missing_in_unreal": [],
-                        "missing_in_maya": ["Projected"],
-                        "bone_name_remaps": [], "workflow": "model",
-                        "target_morph_count": 1, "accepted_morph_count": 0,
-                    })
-
-                def settimeout(self, timeout):
-                    pass
-
-                def recv(self, size):
-                    chunk, self.reply = self.reply[:size], self.reply[size:]
-                    return chunk
-
-                def send(self, packet):
-                    return len(packet)
-
-                def close(self):
-                    pass
-
-            fake_socket = ReadySocket()
-            observed = []
-
-            def selectable(unused_rlist, unused_wlist, unused_xlist, unused_timeout):
-                if not observed:
-                    # The first poll runs after the ready reply was processed.
-                    observed.append(worker.status())
-                worker.stop()
-                return ([], [], [])
-
-            with mock.patch.object(worker, "_connect", return_value=fake_socket), \
-                 mock.patch.object(worker, "_send_initial", return_value=True), \
-                 mock.patch.object(select, "select", side_effect=selectable):
-                worker.run()
-            return observed[0]
-
-        # A zero-name manifest is intentionally bone-driven: UE-only generated
-        # Morphs are expected and must not raise the expression-coverage
-        # warning.
-        state, detail, warning, diagnostic = connect_with([])
-        self.assertEqual("ready", state)
-        self.assertEqual("Connected", detail)
-        self.assertFalse(warning["has_warning"])
-        self.assertEqual([], warning["missing_in_maya"])
-        self.assertIsNone(diagnostic)
-
-        # A declared manifest keeps the expression-coverage warning.
-        _, _, warning, _ = connect_with(["Smile"])
-        self.assertTrue(warning["has_warning"])
-        self.assertEqual(["Projected"], warning["missing_in_maya"])
-
-    def test_ready_reply_must_echo_the_negotiated_identity(self):
-        identity = [0, 0, 0, 0, 0, 0, 1, 1, 1, 1]
-        ready_reply = {
-            "type": "ready", "target_instance_id": "hero-target", "revision": 7,
-            "object_id": "character", "set_revision": 1, "space_revision": 1,
-            "session_id": 4242,
-            "missing_in_unreal": [], "missing_in_maya": [],
-            "bone_name_remaps": [], "workflow": "model",
-            "target_morph_count": 0, "accepted_morph_count": 0,
-        }
-        greeting = {
-            "type": "hello_ack", "pose_contract": "world_matrix_v1", "source_instance_id": "ue-source", "version": mtou_config.PROTOCOL_VERSION,
-            "session_id": 4242,
-            "capabilities": dict(mtou_protocol.DEFAULT_CAPABILITIES),
-            "targets": [{"object_id": "character", "kind": "skeletal_mesh",
-                         "binding_path": "/Game/Characters/Hero", "generation": "1"}],
-            "space": level_world(),
-        }
-
-        def run_with_ready_reply(reply, greeting=greeting):
-            init_message = mtou_protocol.make_init_message(
-                [["root", -1, identity]], ["Smile"], 7,
-                mtou_config.WORKFLOW_MODEL, True, "character", 1, 1)
-            worker = mtou_session.SenderWorker(
-                init_message,
-                mtou_protocol.make_hello_message("2024", "cm", 1.0, 24.0, maya_subject_id="maya-subject"))
-            stream = b""
-            if greeting is not None:
-                stream += mtou_protocol.encode_message(greeting)
-            packet = mtou_protocol.encode_message(reply)
-
-            class HandshakeSocket(object):
-                def __init__(self):
-                    self.reply = stream + packet
-
-                def settimeout(self, timeout):
-                    pass
-
-                def recv(self, size):
-                    chunk, self.reply = self.reply[:size], self.reply[size:]
-                    return chunk
-
-                def send(self, packet):
-                    return len(packet)
-
-                def close(self):
-                    pass
-
-            fake_socket = HandshakeSocket()
-            observed = []
-
-            def selectable(unused_rlist, unused_wlist, unused_xlist, unused_timeout):
-                if not observed:
-                    # The first poll runs after the handshake reply was read.
-                    observed.append(worker.status())
-                worker.stop()
-                return ([], [], [])
-
-            with mock.patch.object(worker, "_connect", return_value=fake_socket), \
-                 mock.patch.object(worker, "_send_initial", return_value=True), \
-                 mock.patch.object(select, "select", side_effect=selectable):
-                worker.run()
-            # A refused handshake never reaches the poll loop, so the status it
-            # left behind is the outcome.
-            return observed[0] if observed else worker.status()
-
-        # The echoed object identity is what makes the answer belong to the
-        # negotiated object set, so a foreign set revision is a refusal.
-        state, _, _, diagnostic = run_with_ready_reply(
-            dict(ready_reply, set_revision=2))
-        self.assertEqual("error", state)
-        self.assertEqual("INVALID_MESSAGE", diagnostic["code"])
-        self.assertIn("set_revision", diagnostic["details"])
-
-        # The session identity is the one the greeting acknowledged.
-        state, _, _, diagnostic = run_with_ready_reply(
-            dict(ready_reply, session_id=4243), greeting)
-        self.assertEqual("error", state)
-        self.assertEqual("INVALID_MESSAGE", diagnostic["code"])
-        self.assertIn("session_id", diagnostic["details"])
-
-        # The matching identity reaches the ready state.
-        state, detail, _, diagnostic = run_with_ready_reply(ready_reply, greeting)
-        self.assertEqual("ready", state)
-        self.assertEqual("Connected", detail)
-        self.assertIsNone(diagnostic)
+    def test_ready_revisions_and_session_are_positive_int32(self):
+        for field in ("session_id", "set_revision", "space_revision"):
+            for value in (False, 0, -1, 1.5, 2147483648):
+                with self.subTest(field=field, value=value), self.assertRaisesRegex(
+                        ValueError, field + " must be a positive int32"):
+                    mtou_protocol.validate_reply(_ready_reply(**{field: value}))
 
     @staticmethod
     def _ready_then(*messages):
-        """A socket that answers the handshake with ready, then ``messages``."""
-        packet = mtou_protocol.encode_message({
-            "type": "ready", "target_instance_id": "hero-target", "object_id": "character", "revision": 7,
-            "missing_in_unreal": [], "missing_in_maya": [],
-            "bone_name_remaps": [], "workflow": "animation",
-            "target_morph_count": 0, "accepted_morph_count": 0,
-        })
-        for message in messages:
-            packet += mtou_protocol.encode_message(message)
-
-        class ScriptedSocket(object):
-            def __init__(self):
-                self.reply = packet
-
-            def settimeout(self, timeout):
-                pass
-
-            def recv(self, size):
-                # An empty read is Unreal closing the connection.
-                chunk, self.reply = self.reply[:size], self.reply[size:]
-                return chunk
-
-            def sendall(self, packet):
-                pass
-
-            def close(self):
-                pass
-
-        return ScriptedSocket()
+        return _ScriptedPeerSocket([acknowledgement(), _ready_reply(), *messages])
 
     def _run_until_read(self, worker, fake_socket):
         """Run the sender loop until every scripted message was read."""
         def selectable(unused_rlist, unused_wlist, unused_xlist, unused_timeout):
-            if fake_socket.reply:
+            if fake_socket._incoming:
                 return ([fake_socket], [], [])
             worker.stop()
             return ([], [], [])
 
         with mock.patch.object(worker, "_connect", return_value=fake_socket), \
-             mock.patch.object(worker, "_send_initial", return_value=True), \
              mock.patch.object(select, "select", side_effect=selectable):
             worker.run()
 
@@ -1818,13 +1663,11 @@ class SenderLifecycleTests(unittest.TestCase):
             return mtou_session.route_reply(
                 reply, control, reported.append, worker.note_reason)
 
-        worker = mtou_session.SenderWorker({"type": "init", "revision": 7},
-                                           on_reply=route)
+        worker = sender(on_reply=route)
         fake_socket = self._ready_then({
             "type": "error", "code": "INVALID_MESSAGE", "message": "bad frame",
             "details": "transform count mismatch"})
         with mock.patch.object(worker, "_connect", return_value=fake_socket), \
-             mock.patch.object(worker, "_send_initial", return_value=True), \
              mock.patch.object(select, "select", return_value=([fake_socket], [], [])):
             worker.run()
 
@@ -1837,9 +1680,7 @@ class SenderLifecycleTests(unittest.TestCase):
 
     def test_routed_replies_keep_the_connection(self):
         received = []
-        worker = mtou_session.SenderWorker(
-            {"type": "init", "revision": 7},
-            on_reply=lambda reply: received.append(reply) is None)
+        worker = sender(on_reply=lambda reply: received.append(reply) is None)
         cache_ready = {"type": "cache_ready", "upload_id": 1, "revision": 7,
                        "frame_count": 321}
         fake_socket = self._ready_then(cache_ready)
@@ -1852,8 +1693,7 @@ class SenderLifecycleTests(unittest.TestCase):
         self.assertEqual("disconnected", worker.status()[0])
 
     def test_a_message_the_connection_does_not_accept_ends_it(self):
-        worker = mtou_session.SenderWorker({"type": "init", "revision": 7},
-                                           on_reply=lambda reply: False)
+        worker = sender(on_reply=lambda reply: False)
         fake_socket = self._ready_then({
             "type": "cache_ready", "upload_id": 1, "revision": 7, "frame_count": 1})
 
@@ -1880,9 +1720,7 @@ class SenderLifecycleTests(unittest.TestCase):
         for name, message in undefined.items():
             with self.subTest(name=name):
                 received = []
-                worker = mtou_session.SenderWorker(
-                    {"type": "init", "revision": 7},
-                    on_reply=lambda reply, received=received:
+                worker = sender(on_reply=lambda reply, received=received:
                         received.append(reply) is None)
                 self._run_until_read(worker, self._ready_then(message))
                 state, _, _, diagnostic = worker.status()
@@ -1897,9 +1735,7 @@ class SenderLifecycleTests(unittest.TestCase):
              "kind": "failure"},
         ]
         received = []
-        worker = mtou_session.SenderWorker(
-            {"type": "init", "revision": 7},
-            on_reply=lambda reply: received.append(reply) is None)
+        worker = sender(on_reply=lambda reply: received.append(reply) is None)
         fake_socket = self._ready_then(*errors)
         fake_socket.recv = (lambda size, recv=fake_socket.recv:
                             recv(size) or b"\x00")
@@ -1922,9 +1758,7 @@ class SenderLifecycleTests(unittest.TestCase):
                 if state != mtou_config.REALTIME_MODE:
                     control.acquire(state, object(), receive=self.fail)
                 received = []
-                worker = mtou_session.SenderWorker(
-                    {"type": "init", "revision": 7},
-                    on_reply=lambda reply, control=control, received=received:
+                worker = sender(on_reply=lambda reply, control=control, received=received:
                     mtou_session.route_reply(reply, control, received.append))
                 fake_socket = self._ready_then(*statements)
                 fake_socket.recv = (lambda size, recv=fake_socket.recv:
@@ -1935,331 +1769,155 @@ class SenderLifecycleTests(unittest.TestCase):
                 self.assertEqual(statements, received)
 
     def test_ordered_controls_survive_the_switch_back_to_latest_mode(self):
-        worker = mtou_session.SenderWorker({"type": "init", "revision": 7})
-
-        class RecordingSocket(object):
-            def __init__(self):
-                self.sent = []
-                self.reply = mtou_protocol.encode_message({
-                    "type": "ready", "target_instance_id": "hero-target", "object_id": "character", "revision": 7,
-                    "missing_in_unreal": [], "missing_in_maya": [],
-                    "bone_name_remaps": [], "workflow": "animation",
-                    "target_morph_count": 0, "accepted_morph_count": 0})
-
-            def settimeout(self, timeout):
-                pass
-
-            def recv(self, size):
-                if not self.reply:
-                    raise EOFError("done")
-                chunk, self.reply = self.reply[:size], self.reply[size:]
-                return chunk or b"\x00"
-
-            def send(self, packet):
-                self.sent.append(bytes(packet))
-                return len(packet)
-
-            def close(self):
-                pass
-
-        fake_socket = RecordingSocket()
-        worker.begin_ordered()
-        worker.submit_ordered({"type": "cache_clear", "clear_id": 1})
-        row = pose_wire.PoseObject.from_sample(0, pose_sample(1, (world_matrix(1),)))
+        worker = sender()
+        peer = self._ready_then()
+        row = pose_wire.PoseObject.from_sample(0, pose_sample(7, (world_matrix(1),)))
         cached = pose_wire.encode_pose_packet(
             pose_wire.CACHE, 1, 1, 1, 1, 24, (row,), {"upload_id": 1, "index": 0})
-        worker.submit_ordered(cached, pose_capability="cache")
-        # Switch back to latest mode without discarding queued work, then
-        # queue a fresh live pose that must follow it.
-        worker.end_ordered(discard_pending=False)
-        realtime = realtime_packet(2)
-        worker.submit(realtime)
+        realtime = realtime_packet(2, revision=7)
+        clear = {"type": "cache_clear", "clear_id": 1}
+        expected = b"".join(map(mtou_protocol.encode_message, (hello(), description(), clear)))
+        expected += cached + realtime
+        run_connected = worker._run_connected
 
-        def selectable(unused_rlist, unused_wlist, unused_xlist, unused_timeout):
-            if len(fake_socket.sent) >= 3:
+        def enqueue(sock):
+            worker.begin_ordered()
+            worker.submit_ordered(clear)
+            worker.submit_ordered(cached, pose_capability="cache")
+            worker.end_ordered(discard_pending=False)
+            worker.submit(realtime)
+            run_connected(sock)
+
+        def selectable(*args):
+            if len(peer.sent) >= len(expected):
                 worker.stop()
-            # Never report readability so the runtime read path stays idle
-            # while the queued controls and live frames drain in order.
             return ([], [], [])
 
-        with mock.patch.object(worker, "_connect", return_value=fake_socket), \
-             mock.patch.object(worker, "_send_initial", return_value=True), \
-             mock.patch.object(select, "select", side_effect=selectable):
+        with mock.patch.object(worker, "_connect", return_value=peer), \
+                mock.patch.object(worker, "_run_connected", side_effect=enqueue), \
+                mock.patch.object(select, "select", side_effect=selectable):
             worker.run()
-
-        self.assertEqual(3, len(fake_socket.sent))
-        self.assertIn(b'"cache_clear"', fake_socket.sent[0])
-        self.assertEqual(cached, fake_socket.sent[1])
-        self.assertEqual(realtime, fake_socket.sent[2])
+        self.assertEqual(expected, peer.sent)
 
     def test_stop_during_connection_prevents_init_and_terminates(self):
         entered = threading.Event()
         released = threading.Event()
+        peer = mock.Mock()
 
-        class BlockingSocket(object):
-            def __init__(self):
-                self.sent = []
-                self._reply = mtou_protocol.encode_message({
-                    "type": "ready", "target_instance_id": "hero-target", "missing_in_unreal": [], "missing_in_maya": [],
-                    "bone_name_remaps": [], "workflow": "animation",
-                    "target_morph_count": 0, "accepted_morph_count": 0})
+        def connect(address):
+            entered.set()
+            released.wait(2.0)
+            return errno.EINPROGRESS
 
-            def settimeout(self, timeout):
-                pass
-
-            def setblocking(self, blocking):
-                pass
-
-            def connect(self, address):
-                entered.set()
-                released.wait(2.0)
-
-            def connect_ex(self, address):
-                entered.set()
-                released.wait(2.0)
-                return errno.EINPROGRESS
-
-            def shutdown(self, how):
-                released.set()
-
-            def close(self):
-                released.set()
-
-            def sendall(self, packet):
-                self.sent.append(packet)
-
-            def recv(self, size):
-                chunk, self._reply = self._reply[:size], self._reply[size:]
-                return chunk
-
-        fake_socket = BlockingSocket()
-        with mock.patch.object(socket, "socket", return_value=fake_socket):
-            worker = mtou_session.SenderWorker({"type": "init", "revision": 7})
+        peer.connect_ex.side_effect = connect
+        peer.shutdown.side_effect = lambda how: released.set()
+        with mock.patch.object(socket, "socket", return_value=peer):
+            worker = sender()
             worker.start()
-            self.assertTrue(entered.wait(1.0))
-            worker.stop()
             try:
+                self.assertTrue(entered.wait(1.0))
+                worker.stop()
                 worker.join(0.2)
                 self.assertFalse(worker.is_alive())
-                self.assertEqual([], fake_socket.sent)
+                peer.send.assert_not_called()
             finally:
                 released.set()
                 worker.join(1.0)
 
-    def test_stop_after_connection_check_prevents_init(self):
-        checked = threading.Event()
-        released = threading.Event()
+    def test_stop_after_connection_or_init_send_decision_prevents_write(self):
+        for phase in ("sending hello", "sending init message"):
+            with self.subTest(phase=phase):
+                worker = sender()
+                peer = _ScriptedPeerSocket([acknowledgement()])
+                remaining = worker._remaining
+                reached = []
 
-        class PausingEvent(object):
-            def __init__(self):
-                self._event = threading.Event()
-                self._checks = 0
+                def stop_before_write(deadline, awaiting):
+                    timeout = remaining(deadline, awaiting)
+                    if awaiting == phase:
+                        reached.append(phase)
+                        worker.stop()
+                    return timeout
 
-            def is_set(self):
-                result = self._event.is_set()
-                self._checks += 1
-                if self._checks == 3:
-                    checked.set()
-                    released.wait(1.0)
-                return result
+                with mock.patch.object(worker, "_connect", return_value=peer), \
+                        mock.patch.object(worker, "_remaining", side_effect=stop_before_write):
+                    worker.run()
+                self.assertEqual([phase], reached)
+                self.assertEqual(b"" if phase == "sending hello" else mtou_protocol.encode_message(hello()),
+                                 peer.sent)
+                self.assertEqual("disconnected", worker.status()[0])
 
-            def set(self):
-                self._event.set()
+    def test_stop_closes_socket_while_hello_or_init_write_blocks(self):
+        for phase in ("hello", "init"):
+            with self.subTest(phase=phase):
+                worker = sender()
+                peer = _ScriptedPeerSocket([acknowledgement()])
+                worker._socket = peer
+                blocked = threading.Event()
+                released = threading.Event()
+                stopped = threading.Event()
+                attempts = []
+                send = peer.send
 
-        class ReadySocket(object):
-            def __init__(self):
-                self.sent = []
-                self._reply = mtou_protocol.encode_message({
-                    "type": "ready", "target_instance_id": "hero-target", "missing_in_unreal": [], "missing_in_maya": [],
-                    "bone_name_remaps": [], "workflow": "animation",
-                    "target_morph_count": 0, "accepted_morph_count": 0})
+                def block(packet):
+                    if phase == "init" and not peer.sent:
+                        return send(packet)
+                    attempts.append(bytes(packet))
+                    raise BlockingIOError()
 
-            def settimeout(self, timeout):
-                pass
+                def wait_for_shutdown(*args):
+                    blocked.set()
+                    released.wait(2.0)
+                    return [], [], []
 
-            def setblocking(self, blocking):
-                pass
+                peer.send = block
+                peer.shutdown = lambda how: released.set()
+                with mock.patch.object(worker, "_connect", return_value=peer), \
+                        mock.patch.object(select, "select", side_effect=wait_for_shutdown):
+                    worker.start()
+                    try:
+                        self.assertTrue(blocked.wait(1.0))
+                        stopper = threading.Thread(target=lambda: (worker.stop(), stopped.set()))
+                        stopper.start()
+                        self.assertTrue(stopped.wait(0.2))
+                        stopper.join(1.0)
+                        self.assertTrue(peer.closed)
+                        worker.join(0.2)
+                        self.assertFalse(worker.is_alive())
+                        self.assertEqual([mtou_protocol.encode_message(
+                            hello() if phase == "hello" else description())], attempts)
+                        self.assertEqual(b"" if phase == "hello" else mtou_protocol.encode_message(hello()),
+                                         peer.sent)
+                    finally:
+                        released.set()
+                        worker.join(1.0)
 
-            def connect_ex(self, address):
-                return 0
+    def test_continuous_partial_writes_cannot_extend_hello_or_init_timeout(self):
+        for phase in ("sending hello", "sending init message"):
+            with self.subTest(phase=phase):
+                worker = sender()
+                peer = _ScriptedPeerSocket([acknowledgement()])
+                send = peer.send
+                clock = mock.Mock(return_value=0.0)
 
-            def shutdown(self, how):
-                pass
+                def partial(packet):
+                    if phase == "sending init message" and not peer.sent:
+                        return send(packet)
+                    clock.return_value += 1.0
+                    return send(packet[:1])
 
-            def close(self):
-                pass
-
-            def sendall(self, packet):
-                self.sent.append(packet)
-
-            def recv(self, size):
-                chunk, self._reply = self._reply[:size], self._reply[size:]
-                return chunk
-
-        fake_socket = ReadySocket()
-        with mock.patch.object(socket, "socket", return_value=fake_socket):
-            worker = mtou_session.SenderWorker({"type": "init", "revision": 7})
-            worker._stop_event = PausingEvent()
-            worker.start()
-            self.assertTrue(checked.wait(1.0))
-            worker.stop()
-            released.set()
-            worker.join(0.2)
-            self.assertFalse(worker.is_alive())
-            self.assertEqual([], fake_socket.sent)
-
-    def test_stop_after_send_decision_prevents_init_write(self):
-        decision_released = threading.Event()
-        resume_write = threading.Event()
-
-        class PausingLock(object):
-            def __init__(self):
-                self._lock = threading.Lock()
-                self._releases = 0
-
-            def __enter__(self):
-                self._lock.acquire()
-                return self
-
-            def __exit__(self, exc_type, exc_value, traceback):
-                self._releases += 1
-                pause = self._releases == 2
-                self._lock.release()
-                if pause:
-                    decision_released.set()
-                    resume_write.wait(1.0)
-
-        class PausingWriteSocket(object):
-            def __init__(self):
-                self.sent = []
-
-            def settimeout(self, timeout):
-                pass
-
-            def setblocking(self, blocking):
-                pass
-
-            def connect_ex(self, address):
-                return 0
-
-            def shutdown(self, how):
-                pass
-
-            def close(self):
-                pass
-
-            def send(self, packet):
-                if not resume_write.is_set():
-                    raise OSError(errno.EWOULDBLOCK, "send would block")
-                self.sent.append(bytes(packet))
-                return len(packet)
-
-        fake_socket = PausingWriteSocket()
-
-        def pause_writable(readable, writable, errors, timeout):
-            resume_write.wait(timeout)
-            return [], writable, []
-
-        with mock.patch.object(socket, "socket", return_value=fake_socket), \
-             mock.patch.object(select, "select", side_effect=pause_writable):
-            worker = mtou_session.SenderWorker({"type": "init", "revision": 7})
-            worker._lock = PausingLock()
-            worker.start()
-            self.assertTrue(decision_released.wait(1.0))
-            worker.stop()
-            resume_write.set()
-            worker.join(0.2)
-            self.assertFalse(worker.is_alive())
-            self.assertEqual([], fake_socket.sent)
-
-    def test_stop_closes_socket_while_initial_send_blocks(self):
-        send_started = threading.Event()
-        release_send = threading.Event()
-        stop_finished = threading.Event()
-
-        class BlockingSendSocket(object):
-            def __init__(self):
-                self._reply = mtou_protocol.encode_message({
-                    "type": "ready", "target_instance_id": "hero-target", "missing_in_unreal": [], "missing_in_maya": [],
-                    "bone_name_remaps": [], "workflow": "animation",
-                    "target_morph_count": 0, "accepted_morph_count": 0})
-                self.closed = False
-
-            def settimeout(self, timeout):
-                pass
-
-            def setblocking(self, blocking):
-                pass
-
-            def connect_ex(self, address):
-                return 0
-
-            def shutdown(self, how):
-                self.closed = True
-                release_send.set()
-
-            def close(self):
-                self.closed = True
-                release_send.set()
-
-            def sendall(self, packet):
-                send_started.set()
-                release_send.wait(2.0)
-
-            def send(self, packet):
-                send_started.set()
-                raise OSError(errno.EWOULDBLOCK, "send would block")
-
-            def recv(self, size):
-                chunk, self._reply = self._reply[:size], self._reply[size:]
-                return chunk
-
-        fake_socket = BlockingSendSocket()
-
-        def block_writable(readable, writable, errors, timeout):
-            release_send.wait(2.0)
-            return [], writable, []
-
-        with mock.patch.object(socket, "socket", return_value=fake_socket), \
-             mock.patch.object(select, "select", side_effect=block_writable):
-            worker = mtou_session.SenderWorker({"type": "init", "revision": 7})
-            worker.start()
-            self.assertTrue(send_started.wait(1.0))
-            stopper = threading.Thread(target=lambda: (worker.stop(), stop_finished.set()))
-            stopper.start()
-            try:
-                self.assertTrue(stop_finished.wait(0.2))
-                self.assertTrue(fake_socket.closed)
-                worker.join(0.2)
-                self.assertFalse(worker.is_alive())
-            finally:
-                release_send.set()
-                stopper.join(1.0)
-                worker.join(1.0)
-
-    def test_initial_send_times_out_during_continuous_partial_writes(self):
-        class FakeClock(object):
-            now = 0.0
-
-            def monotonic(self):
-                return self.now
-
-        clock = FakeClock()
-
-        class PartialSendSocket(object):
-            def send(self, packet):
-                clock.now += 1.0
-                return 1
-
-        worker = mtou_session.SenderWorker({"type": "init", "revision": 7})
-        with mock.patch.object(time, "monotonic", side_effect=clock.monotonic):
-            worker._init_deadline = 5.0
-            with self.assertRaisesRegex(socket.timeout,
-                                        "timed out sending init message"):
-                worker._send_initial(PartialSendSocket())
-
-        self.assertEqual(5.0, clock.now)
-
+                peer.send = partial
+                with mock.patch.object(worker, "_connect", return_value=peer), \
+                        mock.patch.object(time, "monotonic", clock):
+                    worker.run()
+                self.assertEqual(5.0, clock.return_value)
+                greeting = mtou_protocol.encode_message(hello())
+                self.assertEqual(greeting[:5] if phase == "sending hello" else
+                                 greeting + mtou_protocol.encode_message(description())[:5], peer.sent)
+                state, _, _, diagnostic = worker.status()
+                self.assertEqual("error", state)
+                self.assertEqual("UNREAL_NOT_REACHABLE", diagnostic["code"])
+                self.assertEqual("timed out " + phase, diagnostic["details"])
 
 
 class _ScriptedPeerSocket(object):
@@ -2461,6 +2119,11 @@ class VersionMismatchHandshakeTests(unittest.TestCase):
             list(diagnostic["version_lines"]))
         self.assertIsNone(worker.hello_reply())
 
+    def test_mismatched_ack_version_precedes_missing_fields(self):
+        worker, _, diagnostic = self.handshake({"type": "hello_ack", "version": 11})
+        self.assertEqual("PROTOCOL_VERSION_MISMATCH", diagnostic["code"])
+        self.assertIsNone(worker.hello_reply())
+
     def test_a_hello_ack_without_an_integer_version_stays_an_invalid_message(self):
         for version in ("11", 11.5, None, True):
             with self.subTest(version=version):
@@ -2496,6 +2159,28 @@ class VersionMismatchHandshakeTests(unittest.TestCase):
 class PlaybackCacheTests(unittest.TestCase):
     def _frame(self, value, revision=7):
         return pose_sample(revision, (world_matrix(value),))
+
+    def test_largest_possible_disk_cache_stays_within_the_wire_budget(self):
+        # Maximal integer field widths except frame_count. Even at 32 MiB
+        # there are at most six digits of bones and seven digits of curves.
+        bones, curves = 100000, 5000000
+        record = mtou_cache.PlaybackCache.record_size(bones, curves)
+        saving = pose_wire.cache_payload_size(bones, curves) - record
+        self.assertEqual(48, saving)
+        with __import__("tempfile").TemporaryDirectory() as directory:
+            cache = mtou_cache.PlaybackCache.begin(
+                2147483647, -2147483648, -2147483648, 1.0000000000000002,
+                bones, curves, temp_dir=directory, capture_time=-1.7976931348623157e308)
+            try:
+                # Both fps values have 17 significant digits. Allow four
+                # extra digits for frame counts up to 20,000.
+                metadata = cache.completed_disk_bytes - record + 4
+            finally:
+                cache.delete()
+        budget = mtou_config.MAX_CACHE_PAYLOAD_BYTES
+        for count in range(1, mtou_config.MAX_CACHE_FRAME_COUNT + 1):
+            wire = min(count * mtou_config.MAX_MESSAGE_BYTES, budget)
+            self.assertLessEqual(wire - saving * count + metadata, budget, count)
 
     def test_begin_metadata_write_failure_removes_partial_files(self):
         with __import__("tempfile").TemporaryDirectory() as directory:
@@ -2628,6 +2313,25 @@ class PlaybackCacheTests(unittest.TestCase):
             self.assertIn(cache.metadata_path, removed)
             self.assertFalse(os.path.exists(cache.metadata_path))
             self.assertTrue(os.path.exists(unrelated))
+
+    def test_stale_cleanup_after_interrupted_write_preserves_similar_files(self):
+        import os
+        with __import__("tempfile").TemporaryDirectory() as directory:
+            cache = mtou_cache.PlaybackCache.begin(
+                1, -1, 1, 24.0, 1, 0, temp_dir=directory)
+            cache.append(-1, 24.0, self._frame(-1, revision=1))
+            cache._writer.close()  # Simulate exit before finalization.
+            owned = {cache._partial_metadata_path, cache._partial_frames_path}
+            for path in owned:
+                os.utime(path, (1, 1))
+            copy = pathlib.Path(directory, "other-" + pathlib.Path(cache._partial_metadata_path).name)
+            original = pathlib.Path(cache._partial_metadata_path).read_bytes()
+            copy.write_bytes(original)
+            os.utime(copy, (1, 1))
+            removed = mtou_cache.PlaybackCache.cleanup_stale(
+                temp_dir=directory, now=mtou_config.CACHE_STALE_SECONDS + 2)
+            self.assertEqual(owned, set(removed))
+            self.assertEqual(original, copy.read_bytes())
 
     def test_stale_cleanup_requires_owned_metadata_filename(self):
         import os
@@ -2815,7 +2519,7 @@ class CachedPlaybackTests(unittest.TestCase):
     def _capture_to_upload(self, cached, stream):
         completed = self._types(stream).count("cache_end")
         self.timeline.fps = 2.0
-        cached.capture(lambda unused_size, unused_frames: True)
+        cached.capture()
         # Exactly one cache_end per capture: an earlier capture of the same
         # fake stream must not satisfy this wait.
         self.timer.fire_until(
@@ -2953,8 +2657,7 @@ class CachedPlaybackTests(unittest.TestCase):
         with mock.patch.object(self.timeline, "playback_range",
                                side_effect=AssertionError("custom range must not query playback")):
             self.timeline.fps = 30.0
-            cached.capture(lambda unused_size, unused_frames: True,
-                           capture_range=(-2, -2))
+            cached.capture(capture_range=(-2, -2))
         self.timeline.ranges = (100, 120)
         self.timer.fire_until(lambda: "cache_end" in self._types(stream))
         begin = [message for message in stream.submitted
@@ -3085,7 +2788,7 @@ class CachedPlaybackTests(unittest.TestCase):
         changes = []
         cached, stream = self._attached(changes.append)
         cached.enter()
-        cached.capture(lambda unused_size, unused_frames: True)
+        cached.capture()
         self.timer.fire()
         self.assertEqual(mtou_cache.CachedPlayback.CAPTURING, cached.view.state)
         self.assertEqual((False, False, True, False),
@@ -3107,23 +2810,14 @@ class CachedPlaybackTests(unittest.TestCase):
         cancelled = [view.diagnostic for view in changes if view.diagnostic]
         self.assertEqual("CACHED_PLAYBACK_CANCELLED", cancelled[-1]["code"])
 
-    def test_large_cache_decline_and_disk_preflight_publish_stable_failures(self):
-        confirmations = []
-        cached, unused_stream = self._attached()
-        cached.enter()
-        with patch_global("CACHE_CONFIRMATION_BYTES", 1):
-            cached.capture(lambda size, frames: confirmations.append((size, frames)) or False)
-            self.timer.fire()
-        self.assertEqual(mtou_cache.CachedPlayback.REALTIME, cached.view.state)
-        self.assertEqual(4, confirmations[0][1])
-
+    def test_disk_preflight_publishes_stable_failure(self):
         diagnostics = []
         cached, unused_stream = self._attached(
             lambda view: diagnostics.append(view.diagnostic),
             disk_usage=lambda unused: type("Usage", (), {"free": 0})())
         cached.enter()
         with self.assertRaises(mtou_cache.CachedPlaybackError) as caught:
-            cached.capture(lambda unused_size, unused_frames: True)
+            cached.capture()
         self.assertEqual("CACHED_PLAYBACK_SPACE", caught.exception.code)
         self.timer.fire()
         # The space failure deleted the partial cache, cleared Unreal
@@ -3137,7 +2831,7 @@ class CachedPlaybackTests(unittest.TestCase):
         cached.enter()
         with patch_global("UPLOAD_CHUNK_FRAMES", 2):
             self.timeline.fps = 2.0
-            cached.capture(lambda unused_size, unused_frames: True)
+            cached.capture()
             self.timer.fire_until(
                 lambda: cached.view.state == mtou_cache.CachedPlayback.UPLOADING)
             self.timer.fire()
@@ -3620,7 +3314,7 @@ class CachedPlaybackTests(unittest.TestCase):
 
         partial, unused_stream = self._attached()
         partial.enter()
-        partial.capture(lambda unused_size, unused_frames: True)
+        partial.capture()
         self.timer.fire()
         self.assertIsNone(partial.detach(mtou_session.StreamingSessionEvent(
             "failed", diagnostic=mtou_diagnostics.make_diagnostic("STREAM_INTERRUPTED"))))
@@ -3672,7 +3366,7 @@ class CachedPlaybackTests(unittest.TestCase):
         cached, stream = self._attached(
             changes.append, cache_factory=CorruptFactory)
         cached.enter()
-        cached.capture(lambda unused_size, unused_frames: True)
+        cached.capture()
 
         def failed_realtime_view():
             return any(
@@ -3695,7 +3389,7 @@ class CachedPlaybackTests(unittest.TestCase):
         self.timeline.ranges = (0, mtou_config.MAX_CACHE_FRAME_COUNT)
 
         with self.assertRaises(mtou_cache.CachedPlaybackError) as caught:
-            cached.capture(lambda unused_size, unused_frames: True)
+            cached.capture()
 
         self.assertEqual("CACHED_PLAYBACK_FRAME_LIMIT", caught.exception.code)
         # Zero frames were captured, no owned data exists, and the cached
@@ -3705,6 +3399,78 @@ class CachedPlaybackTests(unittest.TestCase):
         self.assertEqual(mtou_cache.CachedPlayback.CACHED_IDLE, cached.view.state)
         self.assertEqual((True, False, False, True),
                          self._capabilities(cached.view))
+
+    def test_fixed_payload_and_frame_limits_before_sampling(self):
+        # Use sized ranges in the scene snapshot. Only metadata and an empty
+        # frame file are needed to exercise the real capture preflight.
+        for count, size in ((1, 32 << 20), (64, 16 << 20), (20000, 192)):
+            with self.subTest(count=count):
+                scene = self._scene()
+                controller = mtou_controller.Controller()
+                cached, stream = self._attached(
+                    scene=scene, on_change=controller._on_cached_playback_view)
+                bones, tail = divmod(size - pose_wire.cache_payload_size(0, 0),
+                                     pose_wire.MATRIX_BYTES)
+                curves = tail // pose_wire.CURVE_BYTES
+                self.assertEqual(size, pose_wire.cache_payload_size(bones, curves))
+                snapshot = mock.Mock(revision=stream.revision, bones=range(bones),
+                                     duplicate_paths=(), mesh_paths=(),
+                                     curve_names=range(curves))
+                scene.snapshot.return_value = snapshot
+                if count == 20000:
+                    invalid, code = (-count, 0), "CACHED_PLAYBACK_FRAME_LIMIT"
+                else:
+                    snapshot.curve_names = range(curves + 1)
+                    invalid, code = (-count, -1), "CACHED_PLAYBACK_PAYLOAD_LIMIT"
+                with self.assertRaises(mtou_cache.CachedPlaybackError) as caught:
+                    cached.capture(capture_range=invalid)
+                self.assertEqual(code, caught.exception.code)
+                self.assertFalse(stream.time_control.cache_holds_connection())
+                self.assertEqual([], list(pathlib.Path(self.temp.name).iterdir()))
+                controller._session = stream
+                controller._scene = scene
+                controller._cached_playback = cached
+                controller._interact = mock.Mock()
+                cached.enter()
+                self.timeline.ranges = invalid
+                previous_status = controller.snapshot()["cache_status"]
+                before = list(self.timeline.set_frames)
+                for custom in (True, False):
+                    with self.subTest(custom=custom):
+                        controller.set_capture_range(custom, *invalid)
+                        controller.capture_cache()
+                        kind, diagnostic = controller._interact.call_args.args
+                        self.assertEqual("error", kind)
+                        self.assertEqual(code, diagnostic["code"])
+                        panel = controller.snapshot()
+                        self.assertEqual(previous_status, panel["cache_status"])
+                        self.assertEqual(code, panel["diagnostic"]["code"])
+                        self.assertTrue(panel["actions"]["capture"][0])
+                        scene.sample_world.assert_not_called()
+                        self.assertEqual(before, self.timeline.set_frames)
+                        dialog = mtou_diagnostics.diagnostic_dialog_text(diagnostic)
+                        if count == 1:
+                            self.assertEqual((262143, 17), (bones, len(snapshot.curve_names)))
+                            self.assertIn("33554436", diagnostic["details"])
+                            self.assertIn("32 MiB", dialog)
+                            self.assertIn("骨骼", dialog)
+                            self.assertIn("BlendShape", dialog)
+                            self.assertNotIn("1 GiB", dialog)
+                            self.assertNotIn("缩短", dialog)
+                        else:
+                            self.assertIn("20,000 帧" if count == 20000 else "1 GiB", dialog)
+                            self.assertIn("缩短捕获范围", dialog)
+                            self.assertNotIn("32 MiB", dialog)
+                        self.assertIn("尚未采样", dialog)
+                self.assertEqual(2, controller._interact.call_count)
+                snapshot.curve_names = range(curves)
+                controller.set_capture_range(True, -count, -1)
+                controller.capture_cache()
+                self.assertEqual(2, controller._interact.call_count)
+                self.assertEqual(cached.CAPTURING, cached.view.state)
+                scene.sample_world.assert_not_called()
+                self.assertIn("0/{0}".format(count), controller.snapshot()["cache_status"])
+                cached.discard()
 
     def test_capture_rejects_a_range_one_byte_over_the_exact_payload_limit(self):
         cached, stream = self._attached()
@@ -3724,7 +3490,7 @@ class CachedPlaybackTests(unittest.TestCase):
         scene = self._scene()
         cached, stream = self._attached(changes.append, scene=scene)
         cached.enter()
-        cached.capture(lambda unused_size, unused_frames: True)
+        cached.capture()
         self.timer.fire()
         self.assertEqual(1, scene.sample_world.call_count)
         self.assertTrue(list(pathlib.Path(self.temp.name).iterdir()))
@@ -4158,8 +3924,7 @@ class ControllerLifecycleTests(unittest.TestCase):
         controller._refresh_fps = mock.Mock(return_value=24.0)
 
         controller.capture_cache()
-        cached.capture.assert_called_once_with(
-            controller._confirm_large_cache, capture_range=None)
+        cached.capture.assert_called_once_with(capture_range=None)
         controller.set_capture_range(True, -12, 80)
         controller.capture_cache()
         self.assertEqual((-12, 80), cached.capture.call_args.kwargs["capture_range"])
@@ -4282,7 +4047,7 @@ class ControllerLifecycleTests(unittest.TestCase):
     def test_connection_performance_exposes_active_sampler_and_delivery_measurements(self):
         controller = mtou_controller.Controller()
         controller._session = session = mtou_session.StreamingSession(mock.Mock(), 24.0, None)
-        session._worker = worker = mtou_session.SenderWorker(None)
+        session._worker = worker = sender()
         worker._set_status("ready", "Connected")
         worker.submit(realtime_packet())
         worker.submit(realtime_packet())
@@ -4651,7 +4416,7 @@ class WorkflowTests(unittest.TestCase):
         worker = mock.Mock(session_id=71, space_revision=1)
         worker.status.return_value = ("connecting", "Connecting", None, None)
 
-        def worker_factory(init_messages, hello_message=None, on_reply=None, **kwargs):
+        def worker_factory(init_messages, hello_message, on_reply=None, **kwargs):
             # One init per object of the set; a one-character set sends one.
             self.assertEqual(1, len(init_messages))
             captured["init"] = init_messages[0]
@@ -4822,7 +4587,30 @@ class ProtocolTests(unittest.TestCase):
     def _assert_maya_conformance_case(self, case):
         operation = case["operation"]
         expected = case["expected"]
+        if operation == "ready" and expected["accepted"]:
+            context = case["context"]
+            greeting = acknowledgement(context["session_id"], context["space_revision"])
+            init = description(
+                context["maya_curves"], context["revision"], workflow=context["workflow"],
+                object_id=context["object_id"], set_revision=context["set_revision"],
+                blendshapes_enabled=context["blendshapes_enabled"])
+            reply = case["payload"]
+            self.assertEqual(reply, mtou_protocol.validate_reply(reply))
+            worker, connected, sent = _handshake(init, greeting, reply)
+            self.assertTrue(connected, worker.status())
+            self.assertEqual("ready", worker.status()[0])
+            self.assertEqual((greeting["source_instance_id"],
+                              {context["object_id"]: context["target_instance_id"]}),
+                             worker.restart_identities())
+            self.assertEqual(mtou_protocol.encode_message(hello()) + mtou_protocol.encode_message(
+                dict(init, space_revision=context["space_revision"])), sent)
+            if case["id"] == "ready-utf8-and-unknown-field":
+                self.assertTrue(reply["future"])
+                self.assertEqual(["\u7b11"], worker.status()[2]["missing_in_unreal"])
+            return
         if operation == "ready_set":
+            for reply in case["payloads"]:
+                self.assertEqual(reply, mtou_protocol.validate_reply(reply))
             if expected["accepted"]:
                 actual = mtou_protocol.validate_ready_identities(case["payloads"], case["negotiated_set"])
                 self.assertEqual({row["object_id"]: row["target_instance_id"] for row in case["payloads"]}, actual)
@@ -5158,31 +4946,14 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual("spine_01", mtou_scene.normalize_name("|Rig|Hero:spine_01"))
         self.assertEqual("jaw", mtou_scene.normalize_name("|Rig|show:Hero:jaw"))
 
-    def test_hierarchy_is_parent_first_and_rejects_duplicates(self):
-        children = {"|root": ["|root|a", "|root|b"], "|root|a": ["|root|a|tip"]}
+    def test_hierarchy_preserves_parent_order_and_namespaced_duplicates(self):
+        children = {"|root": ["|root|A:arm", "|root|B:arm"],
+                    "|root|A:arm": ["|root|A:arm|tip"]}
         records = mtou_scene.build_hierarchy("|root", lambda path: children.get(path, []))
-        self.assertEqual(["root", "a", "tip", "b"], [record["name"] for record in records])
-        self.assertEqual([-1, 0, 1, 0], [record["parent"] for record in records])
-        with self.assertRaisesRegex(
-                mtou_scene.DuplicateBoneNamesError,
-                "duplicate normalized bone names: arm") as caught:
-            mtou_scene.build_hierarchy(
-                "|root",
-                lambda path: ["|root|A:arm", "|root|B:arm"]
-                if path == "|root" else [],
-            )
-        self.assertEqual(["|root|A:arm", "|root|B:arm"], caught.exception.paths)
-        diagnostic = mtou_scene.duplicate_bone_diagnostic(caught.exception)
-        self.assertEqual("DUPLICATE_BONE_NAMES", diagnostic["code"])
-        self.assertEqual(caught.exception.paths, diagnostic["duplicate_paths"])
-        self.assertIn("|root|A:arm", diagnostic["details"])
-        allowed = mtou_scene.build_hierarchy(
-            "|root",
-            lambda path: ["|root|A:arm", "|root|B:arm"]
-            if path == "|root" else [],
-            allow_duplicates=True,
-        )
-        self.assertEqual(["root", "arm", "arm"], [item["name"] for item in allowed])
+        self.assertEqual(["root", "arm", "tip", "arm"], [item["name"] for item in records])
+        self.assertEqual([-1, 0, 1, 0], [item["parent"] for item in records])
+        self.assertEqual({"arm": ["|root|A:arm", "|root|B:arm"]},
+                         mtou_scene.duplicate_bone_paths(records))
 
     def test_units_and_basis_conversion(self):
         self.assertEqual(100.0, mtou_space.centimeters_per_unit("m"))
@@ -5374,7 +5145,7 @@ class StructuralHierarchyTests(unittest.TestCase):
         fake_cmds, _ = self._fake_cmds(children, types, joint_descendants)
         with patch_global("cmds", fake_cmds):
             records = mtou_scene.build_hierarchy(
-                "|root", mtou_scene.maya_children, allow_duplicates=True)
+                "|root", mtou_scene.maya_children)
         self.assertEqual(
             ["root", "spine_02", "spine_03", "joints_grp", "spine_04"],
             [record["name"] for record in records])
@@ -5415,7 +5186,7 @@ class StructuralHierarchyTests(unittest.TestCase):
         fake_cmds, _ = self._fake_cmds(children, types, joint_descendants)
         with patch_global("cmds", fake_cmds):
             records = mtou_scene.build_hierarchy(
-                "|root", mtou_scene.maya_children, allow_duplicates=True)
+                "|root", mtou_scene.maya_children)
         paths = [record["path"] for record in records]
         self.assertEqual(
             ["|root", "|root|j1", "|root|j1|T1",
@@ -5452,11 +5223,9 @@ class StructuralHierarchyTests(unittest.TestCase):
         fake_cmds, _ = self._fake_cmds(children, types, joint_descendants)
         with patch_global("cmds", fake_cmds):
             hero = mtou_scene.build_hierarchy(
-                "|Group|Hero:root", mtou_scene.maya_children,
-                allow_duplicates=True)
+                "|Group|Hero:root", mtou_scene.maya_children)
             villain = mtou_scene.build_hierarchy(
-                "|Group|Villain:root", mtou_scene.maya_children,
-                allow_duplicates=True)
+                "|Group|Villain:root", mtou_scene.maya_children)
         self.assertEqual(
             ["|Group|Hero:root", "|Group|Hero:root|Hero:grp",
              "|Group|Hero:root|Hero:grp|Hero:arm"],
@@ -5482,7 +5251,7 @@ class StructuralHierarchyTests(unittest.TestCase):
         fake_cmds, _ = self._fake_cmds(children, types, {})
         with patch_global("cmds", fake_cmds):
             records = mtou_scene.build_hierarchy(
-                "|root", mtou_scene.maya_children, allow_duplicates=True)
+                "|root", mtou_scene.maya_children)
         self.assertEqual(["root", "a", "tip", "b"],
                          [record["name"] for record in records])
         self.assertEqual([-1, 0, 1, 0],
@@ -5577,8 +5346,7 @@ class StructuralHierarchyTests(unittest.TestCase):
             ],
         }
         records = mtou_scene.build_hierarchy(
-            "|Group|root", lambda path: children.get(path, []),
-            allow_duplicates=True)
+            "|Group|root", lambda path: children.get(path, []))
         by_name = {}
         for record in records:
             by_name.setdefault(record["name"], []).append(record["path"])

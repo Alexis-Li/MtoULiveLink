@@ -27,6 +27,7 @@ if str(SCRIPTS) not in sys.path:
 
 from maya_shot_import_host_tests import ShotImportHostTests
 from character_space_fixture import level_world
+from sender_fixture import sender
 from pose_fixture import outgoing_type, recv_outgoing, sample as pose_sample, values, world_matrix
 from mtou_livelink import pose_wire
 from mtou_livelink import (  # noqa: E402
@@ -150,7 +151,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         return group, root, display
 
     def _ready_pose_session(self, scene, secondary=None):
-        worker = mtou_session.SenderWorker(None)
+        worker = sender()
         worker._hello_reply = {"session_id": 71, "capabilities": {"sequence_follow": True}}
         space = level_world()
         worker._space = mtou_protocol.character_space(
@@ -1262,14 +1263,18 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         cmds.joint(name="duplicateTip")
         paths = cmds.ls("duplicateTip", long=True, type="joint")
 
-        class FakeScene(object):
-            @staticmethod
-            def snapshot():
-                return mtou_scene.CharacterSnapshot(
-                    1, "|duplicateRoot", "Clothes01", [], [], paths)
-
+        mesh = cmds.polyCube(name="body")[0]
+        cmds.skinCluster(root, mesh)
+        scene = mtou_scene.CharacterScene.capture(root)
+        self.addCleanup(scene.close)
+        self.assertEqual((("duplicateRoot", -1), ("leftHair", 0), ("duplicateTip", 1),
+                          ("rightHair", 0), ("duplicateTip", 3)), scene.snapshot().bones)
         controller = mtou_controller.Controller()
-        controller._scene = FakeScene()
+        controller._scene = scene
+        panel = controller.snapshot()
+        self.assertEqual(2, len(paths))
+        self.assertEqual(sorted(paths), sorted(panel["duplicates"]))
+        self.assertTrue(panel["actions"]["select_duplicates"][0])
         controller.select_duplicate_bones()
 
         self.assertEqual(sorted(paths), sorted(cmds.ls(selection=True, long=True)))
@@ -1676,7 +1681,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         class FakeWorker(object):
             instance = None
 
-            def __init__(self, init_messages, hello_message=None, on_reply=None):
+            def __init__(self, init_messages, hello_message, on_reply=None):
                 # One init per object of the set; this session has one object.
                 self.init_message = init_messages[0]
                 self.init_count = len(init_messages)
@@ -1951,7 +1956,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         events = []
 
         class FakeWorker(object):
-            def __init__(self, init_message, hello_message=None, on_reply=None):
+            def __init__(self, init_message, hello_message, on_reply=None):
                 pass
 
             def start(self):
@@ -2076,7 +2081,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
                     disk_usage=lambda unused: (1, 1, 1 << 40), timer_api=timer)
                 holder["cached"] = cached
                 cached.enter()
-                cached.capture(lambda unused_size, unused_frames: True)
+                cached.capture()
                 while cached.view.state in (cached.CAPTURING, cached.CLEARING):
                     timer.fire()
                 self.assertEqual([(1, 3), (2, 3)], progress)

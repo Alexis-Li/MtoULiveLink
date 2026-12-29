@@ -200,8 +200,6 @@ class ConnectionHarness(unittest.TestCase):
                 mock.patch.object(mtou_timeline.MayaTimeline, "sample_time",
                                   lambda timeline: (float(timeline.current_frame()), 24.0)),
                 mock.patch.object(mtou_session.SenderWorker, "_connect", connect),
-                mock.patch.object(mtou_session.SenderWorker, "_send_initial",
-                                  lambda worker, sock: True),
                 mock.patch.object(select, "select", fake_select),
                 mock.patch.object(mtou_controller.Controller, "_notify_diagnostic",
                                   lambda controller, diagnostic, warning=False:
@@ -970,6 +968,39 @@ class DuringUploadTests(ConnectionHarness):
                         "the upload to reach cache_end")
         self.assertEqual("uploading", cached._phase)
         return len(self.socket.types())
+
+    def test_failed_and_cancelled_capture_restore_first_pose_and_allow_retry(self):
+        cached = self.controller._cached_playback
+        for failure, weight in (("space", 0.25), ("cancel", 0.75)):
+            mark = len(self.socket.types())
+            self.controller._scene.pose = sample(REVISION, (BIND,), (weight,))
+            if failure == "space":
+                with mock.patch.object(cached, "_disk_usage", return_value=0):
+                    with self.assertRaises(mtou_cache.CachedPlaybackError) as caught:
+                        cached.capture(capture_range=(-3, -1))
+                self.assertEqual("CACHED_PLAYBACK_SPACE", caught.exception.code)
+            else:
+                cached.capture(capture_range=(-3, -1))
+                self.fire_timers()
+                self.assertEqual(-3, cached._timeline.current_frame())
+                cached.cancel_capture()
+            end = self.wait_for_sent(mark, ["cache_enter", "cache_clear", "realtime_pose"],
+                                     "first live pose after " + failure)
+            pose = self.socket.sent[end - 1]
+            self.assertEqual(1, cached._timeline.current_frame())
+            self.assertEqual(1, pose.maya_frame)
+            self.assertEqual(struct.pack("<f", weight), pose.objects[0].curve_bytes)
+            self.assertIs(self.session, self.controller._session)
+        self.start_upload()
+        self.make_ready()
+        mark = len(self.socket.types())
+        self.controller._scene.pose = sample(REVISION, (BIND,), (0.5,))
+        self.mode(mtou_config.REALTIME_MODE)
+        end = self.wait_for_sent(mark, ["cache_clear", "realtime_pose"], "live pose after clear")
+        pose = self.socket.sent[end - 1]
+        self.assertEqual(1, pose.maya_frame)
+        self.assertEqual(struct.pack("<f", 0.5), pose.objects[0].curve_bytes)
+        self.assertIs(self.session, self.controller._session)
 
     def make_ready(self):
         cached = self.controller._cached_playback

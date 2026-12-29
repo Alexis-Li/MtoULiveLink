@@ -360,11 +360,6 @@ FMtoUCacheTransition FMtoUCacheSession::HandleCommand(const FMtoUCacheCommand& C
             Result.Details = TEXT("Unknown cache command failure.");
         }
         ErrorDetails = Result.ErrorCode + TEXT(": ") + Result.Details;
-        // Recoverable failures that release cached ownership restore live
-        // refresh. Rejections that retain ownership preserve its demand.
-        if (AcceptsLiveFrames())
-        {
-        }
     }
     return Result;
 }
@@ -773,9 +768,6 @@ FMtoUCacheTransition FMtoUCacheSession::HandleLoopChange(bool bEnabled)
                  " the cache state is %s."),
             ToString(State));
         ErrorDetails = Result.ErrorCode + TEXT(": ") + Result.Details;
-        if (AcceptsLiveFrames())
-        {
-        }
         return Result;
     }
     bLoopEnabled = bEnabled;

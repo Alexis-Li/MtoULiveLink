@@ -31,27 +31,33 @@ public:
 
     bool Select(AMtoULiveLinkActor& Actor, EMtoUCharacterSpace Mode)
     {
+        return SelectEntry(Actor, ModeText(Actor.GetDisplayedCharacterSpace()), ModeText(Mode))
+            && Actor.GetCharacterSpace() == Mode;
+    }
+
+    bool SelectEntry(AMtoULiveLinkActor& Actor, const FString& CurrentLabel, const FString& EntryLabel)
+    {
         Draw(Actor);
         const FKeyEvent Enter(EKeys::Enter, FModifierKeysState(), 0u, false, 0u, 0u);
         if (!Combo)
         {
-            const auto Control = FindTextParent(View.ToSharedRef(), ModeText(Actor.GetDisplayedCharacterSpace()), TEXT("SComboButton"));
+            const auto Control = FindTextParent(View.ToSharedRef(), CurrentLabel, TEXT("SComboButton"));
             if (!Control || !Control->IsEnabled())
             {
-                LastObservation = TEXT("The editable mode label is not in the Details tree");
+                LastObservation = TEXT("The editable label is not in the Details tree");
                 return false;
             }
             Combo = StaticCastSharedPtr<SComboButton>(Control);
             const FReply Reply = Control->OnKeyDown(Control->GetCachedGeometry(), Enter);
             LastObservation = Reply.IsEventHandled() && Combo->IsOpen()
-                ? TEXT("The mode menu opened") : TEXT("The mode menu button did not open");
+                ? TEXT("The menu opened") : TEXT("The menu button did not open");
             if (!Combo->IsOpen())
             {
                 Combo.Reset();
             }
             return false;
         }
-        const auto Entry = FindTextParent(Combo.ToSharedRef(), ModeText(Mode), TEXT("SMenuEntryButton"));
+        const auto Entry = FindTextParent(Combo.ToSharedRef(), EntryLabel, TEXT("SMenuEntryButton"));
         if (!Entry || !Entry->IsEnabled())
         {
             LastObservation = Combo->IsOpen() ? TEXT("The requested option was not found in the open menu")
@@ -66,8 +72,8 @@ public:
         Entry->OnKeyDown(Geometry, Enter);
         Entry->OnKeyUp(Geometry, Enter);
         Close();
-        LastObservation = TEXT("Activated the requested mode option in the Details menu");
-        return Actor.GetCharacterSpace() == Mode;
+        LastObservation = TEXT("Activated the requested option in the Details menu");
+        return true;
     }
 
     bool FindReadOnlyFollower(AMtoULiveLinkActor& Actor, bool& bReadOnly)

@@ -598,17 +598,6 @@ class PanelWindow(QtWidgets.QDialog):
     def _interact(self, kind, data):
         if kind == "choose_enum":
             return self._choose_outfit_attribute(data)
-        if kind == "large_cache":
-            size, total = data
-            dialog = QtWidgets.QMessageBox(self)
-            dialog.setWindowTitle(text("confirm_large_cache"))
-            dialog.setText(text("large_cache_size").format(size / float(1 << 30), total))
-            proceed = dialog.addButton(text("continue"), QtWidgets.QMessageBox.AcceptRole)
-            cancel = dialog.addButton(text("cancel"), QtWidgets.QMessageBox.RejectRole)
-            dialog.setDefaultButton(proceed)
-            dialog.setEscapeButton(cancel)
-            qt_compat.dialog_exec(dialog)
-            return dialog.clickedButton() is proceed
         if kind == "remove_imported_scene":
             dialog = named(QtWidgets.QMessageBox(self), "removeImportedSceneDialog")
             dialog.setWindowTitle(text("remove_imported_scene"))

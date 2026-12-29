@@ -178,6 +178,15 @@ public:
         return Source.GameThreadSession;
     }
 
+    static FString TargetInstance(const FMtoULiveLinkSource& Source, const AMtoULiveLinkActor* Actor)
+    {
+        for (const auto& Subject : Source.ProtectedSubjects)
+        {
+            if (Subject.Actor.Get() == Actor) { return Subject.InstanceId; }
+        }
+        return {};
+    }
+
     static void DeliverDelayed(FMtoULiveLinkSource& Source, uint64 OldSession)
     {
         FMtoUCacheCommand Frame;
@@ -234,6 +243,10 @@ public:
     static void SendControl(FMtoULiveLinkSource& Source, const TArray<uint8>& Packet)
     {
         Source.EnqueueControlReplyOnGameThread(Source.GreetedSession, Packet);
+    }
+    static int32 PeakOutgoing(const FMtoULiveLinkSource& Source)
+    {
+        return Source.OutgoingControlPeak.Load();
     }
     static int32 OutgoingQueued(const FMtoULiveLinkSource& Source)
     {
@@ -597,23 +610,29 @@ bool ObserveDisplayedPose(const FMtoULiveLinkSource& Source, const FString& Obje
     return !Out.Transforms.IsEmpty();
 }
 
-bool WaitForStatus(const TSharedRef<FMtoULiveLinkSource>& Source, const FString& Text)
+bool WaitForListener(const TSharedRef<FMtoULiveLinkSource>& Source)
 {
     return PollUntil([&]()
     {
-        const FString Status = Source->GetSourceStatus().ToString();
-        return Status.Contains(Text) || (Text == TEXT("Listening on")
-            && (Status.Contains(TEXT("RESTART_")) || Status.Contains(TEXT("SUBJECT_CHANGED"))));
+        return Source->GetPanelSessionView().ListenerState == EMtoUListenerState::Listening;
     });
 }
 
-int32 ListeningPort(const TSharedRef<FMtoULiveLinkSource>& Source)
+bool WaitForRelease(FMtoULiveLinkSource& Source, const TCHAR* Reason = TEXT("STREAM_INTERRUPTED"))
 {
-    const FString Status = Source->GetSourceStatus().ToString();
-    int32 Separator = INDEX_NONE;
-    return Status.FindLastChar(TEXT(':'), Separator)
-        ? FCString::Atoi(*Status.Mid(Separator + 1))
-        : 0;
+    const uint64 SessionId = Source.GetPanelSessionView().PrimarySessionId;
+    return PollUntil([&]()
+    {
+        Source.Update();
+        return Source.IsSessionReleasedForTest(SessionId, Reason);
+    });
+}
+
+bool IsStreaming(const FMtoULiveLinkSource& Source, uint64 SessionId)
+{
+    const FMtoUPanelSessionView View = Source.GetPanelSessionView();
+    return SessionId != 0 && View.PrimarySessionId == SessionId && View.bConnected
+        && Source.GetTimeControlView().bConnected;
 }
 
 FSocket* BindLoopback(ISocketSubsystem& SocketSubsystem, uint16 Port, bool bListen)
@@ -1462,41 +1481,55 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
             };
             if (Operation == TEXT("ready"))
             {
-                auto Names = [&](const TCHAR* Field)
+                const TSharedPtr<FJsonObject> Context = Case->GetObjectField(TEXT("context"));
+                FMtoUCharacterDescription Character;
+                FMtoUTargetDescription Target;
+                Character.Bones = {{TEXT("root"), INDEX_NONE}};
+                Target.Bones = Character.Bones;
+                if (Id == TEXT("ready-basic"))
                 {
-                    TArray<FName> Result;
-                    for (const TSharedPtr<FJsonValue>& Value : Source->GetArrayField(Field))
+                    // The two branches share a Maya short name. The importer renamed only one.
+                    Character.Bones.Append({{TEXT("hair"), 0}, {TEXT("tip"), 1},
+                        {TEXT("face"), 0}, {TEXT("tip"), 3}});
+                    Target.Bones = Character.Bones;
+                    Target.Bones[2].Name = TEXT("tip1");
+                }
+                for (const TSharedPtr<FJsonValue>& Curve : Context->GetArrayField(TEXT("maya_curves")))
+                {
+                    Character.CurveNames.Add(FName(*Curve->AsString()));
+                }
+                FMtoUCharacterComposition Composition;
+                for (const TSharedPtr<FJsonValue>& Mesh : Context->GetArrayField(TEXT("mesh_morphs")))
+                {
+                    FMtoUCharacterPartResolution& Part = Composition.Parts.AddDefaulted_GetRef();
+                    Part.bPrimary = Composition.Parts.Num() == 1;
+                    Part.bEnabled = true;
+                    Part.Mesh = NewObject<USkeletalMesh>();
+                    for (const TSharedPtr<FJsonValue>& Name : Mesh->AsArray())
                     {
-                        Result.Add(FName(*Value->AsString()));
+                        TestTrue(*(Id + TEXT(" registers ") + Name->AsString()),
+                            AddUniformMorph(*Part.Mesh, FName(*Name->AsString()), FVector3f(1, 0, 0)));
                     }
-                    return Result;
-                };
-                TArray<FString> Remaps;
-                for (const TSharedPtr<FJsonValue>& Value : Source->GetArrayField(TEXT("bone_name_remaps")))
+                }
+                Composition.AppendMorphNames(Target.MorphTargetNames);
+                const FMtoUNegotiationOutcome Outcome = FMtoUConnectionNegotiator::Negotiate(Character, Target);
+                const FString Workflow = Context->GetStringField(TEXT("workflow"));
+                const bool bModel = Workflow == FMtoUWorkflows::Model;
+                const bool bTransmit = Context->GetBoolField(TEXT("blendshapes_enabled"));
+                if (!TestTrue(*(Id + TEXT(" permits Ready")), Outcome.bUsable
+                    && (!bModel || !bTransmit || Character.CurveNames.IsEmpty() || !Outcome.AcceptedCurveNames.IsEmpty())))
                 {
-                    Remaps.Add(Value->AsString());
+                    continue;
                 }
                 PacketBytes = FMtoUProtocol::EncodeReady(
-                    Names(TEXT("missing_in_unreal")),
-                    Names(TEXT("missing_in_maya")),
-                    Remaps,
-                    Source->GetStringField(TEXT("workflow")),
-                    static_cast<int32>(Source->GetNumberField(TEXT("target_morph_count"))),
-                    static_cast<int32>(Source->GetNumberField(TEXT("accepted_morph_count"))),
-                    static_cast<int32>(Source->GetNumberField(TEXT("revision"))),
-                    Source->HasField(TEXT("session_id"))
-                        ? static_cast<int32>(Source->GetNumberField(TEXT("session_id")))
-                        : INDEX_NONE,
-                    Source->HasField(TEXT("object_id"))
-                        ? Source->GetStringField(TEXT("object_id"))
-                        : FString(),
-                    Source->HasField(TEXT("set_revision"))
-                        ? static_cast<int32>(Source->GetNumberField(TEXT("set_revision")))
-                        : INDEX_NONE,
-                    Source->HasField(TEXT("space_revision"))
-                        ? static_cast<int32>(Source->GetNumberField(TEXT("space_revision")))
-                        : INDEX_NONE,
-                    Source->GetStringField(TEXT("target_instance_id")));
+                    Outcome.MayaOnlyMorphNames, Outcome.UnrealOnlyMorphNames, Outcome.BoneNameMappings,
+                    Workflow, Target.MorphTargetNames.Num(), bModel && !bTransmit ? 0 : Outcome.AcceptedCurveNames.Num(),
+                    static_cast<int32>(Context->GetNumberField(TEXT("revision"))),
+                    static_cast<int32>(Context->GetNumberField(TEXT("session_id"))),
+                    Context->GetStringField(TEXT("object_id")),
+                    static_cast<int32>(Context->GetNumberField(TEXT("set_revision"))),
+                    static_cast<int32>(Context->GetNumberField(TEXT("space_revision"))),
+                    Context->GetStringField(TEXT("target_instance_id")));
             }
             else if (Operation == TEXT("hello_ack"))
             {
@@ -1653,7 +1686,7 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
                 if (Operation == TEXT("ready"))
                 {
                     RequiredFields = {
-                        TEXT("revision"),
+                        TEXT("revision"), TEXT("session_id"), TEXT("set_revision"), TEXT("space_revision"),
                         TEXT("missing_in_unreal"), TEXT("missing_in_maya"),
                         TEXT("bone_name_remaps"), TEXT("workflow"),
                         TEXT("target_morph_count"), TEXT("accepted_morph_count"),
@@ -1731,8 +1764,18 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
                 }
                 for (const TCHAR* Field : RequiredFields)
                 {
-                    TestTrue(*FString::Printf(TEXT("%s required field %s"), *Id, Field),
-                        Encoded->HasField(Field));
+                    if (Operation == TEXT("ready"))
+                    {
+                        const auto Actual = Encoded->TryGetField(Field);
+                        const auto ExpectedField = Source->TryGetField(Field);
+                        TestTrue(*(Id + TEXT(" negotiated value for ") + Field),
+                            Actual.IsValid() && ExpectedField.IsValid() && *Actual == *ExpectedField);
+                    }
+                    else
+                    {
+                        TestTrue(*FString::Printf(TEXT("%s required field %s"), *Id, Field),
+                            Encoded->HasField(Field));
+                    }
                 }
                 const auto CheckCharacterSpace = [&](const FJsonObject& Actual,
                     const FJsonObject& ExpectedSpace, const TCHAR* ModeField)
@@ -1762,36 +1805,11 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
                             Rotation->GetNumberField(Field), ExpectedRotation->GetNumberField(Field), 1.0e-6);
                     }
                 };
-                if (Operation == TEXT("ready")
-                    || Operation == TEXT("cache_ready"))
+                if (Operation == TEXT("cache_ready"))
                 {
                     TestEqual(*FString::Printf(TEXT("%s echoes the negotiated revision"), *Id),
                         static_cast<int32>(Encoded->GetNumberField(TEXT("revision"))),
                         static_cast<int32>(Source->GetNumberField(TEXT("revision"))));
-                }
-                if (Operation == TEXT("ready"))
-                {
-                    TestEqual(*(Id + TEXT(" actual target identity")),
-                        Encoded->GetStringField(TEXT("target_instance_id")),
-                        Source->GetStringField(TEXT("target_instance_id")));
-                    // Ready must identify the negotiated session, set and space.
-                    for (const TCHAR* IdentityField : {TEXT("session_id"), TEXT("set_revision"),
-                            TEXT("space_revision")})
-                    {
-                        if (Source->HasField(IdentityField))
-                        {
-                            TestEqual(
-                                *FString::Printf(TEXT("%s echoes %s"), *Id, IdentityField),
-                                static_cast<int32>(Encoded->GetNumberField(IdentityField)),
-                                static_cast<int32>(Source->GetNumberField(IdentityField)));
-                        }
-                    }
-                    if (Source->HasField(TEXT("object_id")))
-                    {
-                        TestEqual(*FString::Printf(TEXT("%s echoes object_id"), *Id),
-                            Encoded->GetStringField(TEXT("object_id")),
-                            Source->GetStringField(TEXT("object_id")));
-                    }
                 }
                 if (Operation == TEXT("hello_ack"))
                 {
@@ -3063,41 +3081,6 @@ bool FMtoUInitValidationTest::RunTest(const FString& Parameters)
 
     FMtoUFrameDecoder Decoder;
     TArray<uint8> ReplyPayload;
-    TArray<uint8> Ready = FMtoUProtocol::EncodeReady(
-        {FName(TEXT("Blink_R"))},
-        {FName(TEXT("Corrective"))},
-        {TEXT("hair_7/tip -> tip1")},
-        FMtoUWorkflows::Animation,
-        5,
-        2,
-        9);
-    Decoder.Append(Ready.GetData(), Ready.Num());
-    TestTrue(TEXT("ready reply is framed"), Decoder.Pop(ReplyPayload, Error) == EMtoUDecodeResult::Message);
-    TestTrue(TEXT("ready reply names missing curve"), FromUtf8(ReplyPayload).Contains(TEXT("Blink_R")));
-    TestTrue(TEXT("ready reply names Unreal-only morph"),
-        FromUtf8(ReplyPayload).Contains(TEXT("Corrective")));
-    TestTrue(TEXT("ready reply reports bone name remapping"),
-        FromUtf8(ReplyPayload).Contains(TEXT("tip1")));
-    TSharedPtr<FJsonObject> ReadyJson;
-    TestTrue(TEXT("ready reply is valid JSON"), JsonObjectFromBytes(ReplyPayload, ReadyJson));
-    if (ReadyJson.IsValid())
-    {
-        TestEqual(TEXT("ready reply echoes the negotiated workflow"),
-            ReadyJson->GetStringField(TEXT("workflow")), FString(TEXT("animation")));
-        TestEqual(TEXT("ready reply reports the target morph count"),
-            static_cast<int32>(ReadyJson->GetNumberField(TEXT("target_morph_count"))), 5);
-        TestEqual(TEXT("ready reply reports the accepted morph count"),
-            static_cast<int32>(ReadyJson->GetNumberField(TEXT("accepted_morph_count"))), 2);
-    }
-    TArray<uint8> ModelReady = FMtoUProtocol::EncodeReady({}, {}, {}, FMtoUWorkflows::Model, 12, 7, 9);
-    Decoder.Append(ModelReady.GetData(), ModelReady.Num());
-    TArray<uint8> ModelReplyPayload;
-    TestTrue(TEXT("model ready reply is framed"),
-        Decoder.Pop(ModelReplyPayload, Error) == EMtoUDecodeResult::Message);
-    TestTrue(TEXT("model ready reply echoes the model workflow"),
-        FromUtf8(ModelReplyPayload).Contains(TEXT("\"workflow\":\"model\""))
-        && FromUtf8(ModelReplyPayload).Contains(TEXT("\"target_morph_count\":12"))
-        && FromUtf8(ModelReplyPayload).Contains(TEXT("\"accepted_morph_count\":7")));
     TArray<uint8> Failure = FMtoUProtocol::EncodeError(
         TEXT("SKELETON_MISMATCH"), TEXT("bad skeleton"), TEXT("Missing in Unreal: jaw"));
     Decoder.Append(Failure.GetData(), Failure.Num());
@@ -3571,6 +3554,7 @@ bool FMtoUConnectionNegotiatorTest::RunTest(const FString& Parameters)
 
     FMtoUTargetDescription AmbiguousTarget = AutoRenamedTarget;
     AmbiguousTarget.Bones[6] = {FName(TEXT("tip_22")), 4};
+    AmbiguousTarget.Bones.Add({FName(TEXT("tip_31")), 5});
     const FMtoUNegotiationOutcome Ambiguous =
         FMtoUConnectionNegotiator::Negotiate(DuplicateCharacter, AmbiguousTarget);
     TestFalse(TEXT("multiple numeric-suffix candidates are blocking"), Ambiguous.bUsable);
@@ -3582,6 +3566,16 @@ bool FMtoUConnectionNegotiatorTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("ambiguity blocks its descendant instead of guessing"),
         Ambiguous.DescendantsBlockedByParent.Num() == 1
         && Ambiguous.DescendantsBlockedByParent[0].Contains(TEXT("tip_3")));
+
+    TestTrue(TEXT("the first blocking ambiguity reports its source path and impact before details"),
+        Ambiguous.FirstFailure.IsSet()
+        && Ambiguous.FirstFailure->MayaPath == TEXT("root/hair_7/tip_2")
+        && Ambiguous.FirstFailure->ExpectedParent == TEXT("hair_7")
+        && Ambiguous.FirstFailure->BlockedDescendants == 1
+        && Ambiguous.FirstFailure->UnreachedUnreal == 1
+        && Ambiguous.UnreachedUnrealBones == TArray<FString>({TEXT("tip_31")})
+        && Ambiguous.TechnicalDetails().StartsWith(TEXT("Root cause"))
+        && Ambiguous.TechnicalDetails().Contains(TEXT("Descendants blocked by parent")));
 
     // Hash-suffixed import renames: an Unreal import may rename a duplicated
     // short name with the complete short name plus a generated 32-digit hash.
@@ -3647,17 +3641,8 @@ bool FMtoUConnectionNegotiatorTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("the branch below it is unreached rather than extra"),
         UnmatchedHash.UnreachedUnrealBones == TArray<FString>(
             {TEXT("FACIAL_C_12IPV_NeckB2"), TEXT("neck_01")}));
-    TestTrue(TEXT("the root cause leads with the complete Maya path and parent"),
-        UnmatchedHash.FirstFailure.IsSet()
-        && UnmatchedHash.FirstFailure->MayaPath == TEXT("root/spine_02/joints_grp/spine_04")
-        && UnmatchedHash.FirstFailure->ExpectedParent == TEXT("joints_grp"));
-    TestTrue(TEXT("the root cause counts its blocked and unreached nodes"),
-        UnmatchedHash.FirstFailure->BlockedDescendants == 2
-        && UnmatchedHash.FirstFailure->UnreachedUnreal == 2);
-    TestTrue(TEXT("the root cause renders before the descendant lists"),
-        UnmatchedHash.TechnicalDetails().Find(TEXT("Root cause")) != INDEX_NONE
-        && UnmatchedHash.TechnicalDetails().Find(TEXT("Root cause"))
-            < UnmatchedHash.TechnicalDetails().Find(TEXT("Descendants blocked by parent")));
+    TestTrue(TEXT("skipping an unused source branch never invents a Maya failure"),
+        !UnmatchedHash.FirstFailure.IsSet() && UnmatchedHash.DescendantsBlockedByParent.IsEmpty());
 
     const FMtoUCharacterDescription DuplicateLeafCharacter = {
         {
@@ -3716,9 +3701,11 @@ bool FMtoUConnectionNegotiatorTest::RunTest(const FString& Parameters)
         TwoHashCandidates.MappingAmbiguities.Num() == 1
         && TwoHashCandidates.MappingAmbiguities[0].Contains(TEXT("tip")));
     TestTrue(TEXT("the sibling branch still maps"),
-        TwoHashCandidates.MissingBones.IsEmpty() && TwoHashCandidates.ExtraBones.Num() == 2);
+        TwoHashCandidates.ExtraBones.Num() == 2
+        && !TwoHashCandidates.ExtraBones.Contains(TEXT("tip")));
     TestTrue(TEXT("ambiguity hints list both competing candidates"),
         TwoHashCandidates.FirstFailure.IsSet()
+        && TwoHashCandidates.TechnicalDetails().Contains(TEXT("Possible import rename"))
         && TwoHashCandidates.FirstFailure->RenameHints == TArray<FString>(
             {HashRename(TEXT("tip"), HeadHash).ToString(),
                 HashRename(TEXT("tip"), LeafHash).ToString()}));
@@ -3747,8 +3734,8 @@ bool FMtoUConnectionNegotiatorTest::RunTest(const FString& Parameters)
             DuplicateLeafCharacter, DuplicateLeafTarget(FName(*RejectedName), FName(TEXT("tip2"))));
         TestFalse(FString::Printf(TEXT("'%s' is not accepted as an import rename"), *RejectedName),
             Rejected.bUsable);
-        TestTrue(FString::Printf(TEXT("'%s' leaves the Maya name missing"), *RejectedName),
-            Rejected.MissingBones.Contains(TEXT("tip")));
+        TestTrue(FString::Printf(TEXT("'%s' is the only unmatched required target"), *RejectedName),
+            Rejected.ExtraBones == TArray<FString>({RejectedName}));
     }
 
     // A rename never crosses parents: the hash-shaped Unreal bone stays below
@@ -3760,6 +3747,7 @@ bool FMtoUConnectionNegotiatorTest::RunTest(const FString& Parameters)
                 {FName(TEXT("left")), 0},
                 {FName(TEXT("tip")), 1},
                 {FName(TEXT("right")), 0},
+                {FName(TEXT("tip")), 0},
             },
             {},
         },
@@ -3773,13 +3761,7 @@ bool FMtoUConnectionNegotiatorTest::RunTest(const FString& Parameters)
             {},
         });
     TestFalse(TEXT("a hash rename below another parent stays unusable"), WrongParentRename.bUsable);
-    TestTrue(TEXT("the Maya branch finds no candidate below its own parent"),
-        WrongParentRename.MissingBones == TArray<FString>({TEXT("tip")}));
-    TestTrue(TEXT("the hint names the mismatching parent"),
-        WrongParentRename.FirstFailure.IsSet()
-        && WrongParentRename.FirstFailure->RenameHints.Num() == 1
-        && WrongParentRename.FirstFailure->RenameHints[0].Contains(TEXT("does not match")));
-    TestTrue(TEXT("the unmapped rename stays a confirmed extra bone"),
+    TestTrue(TEXT("the required hash target under the other parent stays unmatched"),
         WrongParentRename.ExtraBones == TArray<FString>(
             {HashRename(TEXT("tip"), LeafHash).ToString()}));
 
@@ -3805,11 +3787,9 @@ bool FMtoUConnectionNegotiatorTest::RunTest(const FString& Parameters)
         && ReusedTarget.MappingAmbiguities[0].Contains(TEXT("2 Maya bones"))
         && ReusedTarget.MappingAmbiguities[0].Contains(TEXT("root/tip")));
     TestTrue(TEXT("the contested target is explained instead of listed as missing or extra"),
-        ReusedTarget.MissingBones.IsEmpty()
-        && ReusedTarget.ExtraBones.IsEmpty() && ReusedTarget.UnreachedUnrealBones.IsEmpty());
+        ReusedTarget.ExtraBones.IsEmpty() && ReusedTarget.UnreachedUnrealBones.IsEmpty());
 
-    // A hash-shaped name for an unduplicated Maya name is a hint, never a
-    // mapping: the strict candidate rules still decide.
+    // A unique Maya short name cannot claim a hash-shaped target.
     const FMtoUNegotiationOutcome UniqueHashOnly = FMtoUConnectionNegotiator::Negotiate(
         FMtoUCharacterDescription{
             {
@@ -3826,16 +3806,8 @@ bool FMtoUConnectionNegotiatorTest::RunTest(const FString& Parameters)
             {},
         });
     TestFalse(TEXT("a hash rename never replaces an exact unique Maya name"), UniqueHashOnly.bUsable);
-    TestTrue(TEXT("the unique Maya name stays missing"),
-        UniqueHashOnly.MissingBones == TArray<FString>({TEXT("arm")}));
     TestTrue(TEXT("the hash-shaped Unreal bone is a confirmed extra"),
         UniqueHashOnly.ExtraBones == TArray<FString>({HashRename(TEXT("arm"), LeafHash).ToString()}));
-    TestTrue(TEXT("the hint explains why the candidate was not applied"),
-        UniqueHashOnly.FirstFailure.IsSet()
-        && UniqueHashOnly.FirstFailure->RenameHints.Num() == 1
-        && UniqueHashOnly.FirstFailure->RenameHints[0].Contains(TEXT("not duplicated")));
-    TestTrue(TEXT("hints are rendered behind the root cause"),
-        UniqueHashOnly.TechnicalDetails().Contains(TEXT("Possible import rename")));
 
     const FMtoUCharacterDescription BranchCharacter = {
         {
@@ -3860,13 +3832,9 @@ bool FMtoUConnectionNegotiatorTest::RunTest(const FString& Parameters)
     };
     const FMtoUNegotiationOutcome BrokenBranches =
         FMtoUConnectionNegotiator::Negotiate(BranchCharacter, BrokenBranchesTarget);
-    TestFalse(TEXT("missing and extra bones are blocking"), BrokenBranches.bUsable);
-    TestTrue(TEXT("independent branch failures are both reported"),
-        BrokenBranches.MissingBones.Contains(TEXT("left"))
-        && BrokenBranches.MissingBones.Contains(TEXT("right_child")));
-    TestTrue(TEXT("a failed parent records its blocked descendant"),
-        BrokenBranches.DescendantsBlockedByParent.Num() == 1
-        && BrokenBranches.DescendantsBlockedByParent[0].Contains(TEXT("left_child")));
+    TestFalse(TEXT("unmatched required targets block negotiation"), BrokenBranches.bUsable);
+    TestTrue(TEXT("unrelated Maya branches produce no false mapping failures"),
+        !BrokenBranches.FirstFailure.IsSet() && BrokenBranches.DescendantsBlockedByParent.IsEmpty());
     TestTrue(TEXT("unmatched target bones below a mapped parent are confirmed extra"),
         BrokenBranches.ExtraBones == TArray<FString>(
             {TEXT("extra"), TEXT("wrong_left"), TEXT("wrong_right_child")}));
@@ -3901,25 +3869,14 @@ bool FMtoUConnectionNegotiatorTest::RunTest(const FString& Parameters)
     TestFalse(TEXT("a parent mismatch below a mapped branch stays blocking"), MismatchedParent.bUsable);
     TestTrue(TEXT("the mismatching parent is reported once against both parents"),
         MismatchedParent.ParentMismatches.Num() == 1
-        && MismatchedParent.ParentMismatches[0].Contains(TEXT("arm"))
+        && MismatchedParent.ParentMismatches[0].Contains(TEXT("root/left/arm"))
         && MismatchedParent.ParentMismatches[0].Contains(TEXT("left"))
         && MismatchedParent.ParentMismatches[0].Contains(TEXT("right")));
-    TestTrue(TEXT("the branch below a mismatching parent is blocked, not published"),
-        MismatchedParent.DescendantsBlockedByParent.Num() == 1
-        && MismatchedParent.DescendantsBlockedByParent[0].Contains(TEXT("hand")));
-    TestTrue(TEXT("a child of a mismatching parent is not a confirmed extra bone"),
-        MismatchedParent.ExtraBones.IsEmpty()
+    TestTrue(TEXT("the wrong Maya path cannot supply the required arm or its descendants"),
+        MismatchedParent.ExtraBones == TArray<FString>({TEXT("arm")})
         && MismatchedParent.UnreachedUnrealBones == TArray<FString>({TEXT("hand")}));
-    TestTrue(TEXT("the root cause keeps the mismatch as the first failure"),
-        MismatchedParent.FirstFailure.IsSet()
-        && MismatchedParent.FirstFailure->MayaPath == TEXT("root/left/arm")
-        && MismatchedParent.FirstFailure->ExpectedParent == TEXT("left")
-        && MismatchedParent.FirstFailure->Reason.Contains(TEXT("below right"))
-        && MismatchedParent.FirstFailure->BlockedDescendants == 1
-        && MismatchedParent.FirstFailure->UnreachedUnreal == 1);
 
-    // Several same-named Unreal bones under different parents are explained as
-    // one ambiguity and are just as unmapped, so their children stay unreached.
+    // A wrong-parent source cannot supply either target, even if their names agree.
     const FMtoUCharacterDescription AmbiguousParentCharacter = {
         {
             {FName(TEXT("root")), INDEX_NONE},
@@ -3944,19 +3901,13 @@ bool FMtoUConnectionNegotiatorTest::RunTest(const FString& Parameters)
     const FMtoUNegotiationOutcome AmbiguousParent =
         FMtoUConnectionNegotiator::Negotiate(AmbiguousParentCharacter, AmbiguousParentTarget);
     TestFalse(TEXT("several mismatching parents stay blocking"), AmbiguousParent.bUsable);
-    TestTrue(TEXT("both mismatching parents are explained as one ambiguity"),
-        AmbiguousParent.MappingAmbiguities.Num() == 1
-        && AmbiguousParent.MappingAmbiguities[0].Contains(TEXT("arm")));
-    TestTrue(TEXT("the branch below them is unreached while the plain extras stay listed"),
-        AmbiguousParent.UnreachedUnrealBones == TArray<FString>({TEXT("hand")})
+    TestTrue(TEXT("both wrong parents are identified against the published path"),
+        AmbiguousParent.ParentMismatches == TArray<FString>({
+            TEXT("root/left/arm: Maya=left, Unreal=first"),
+            TEXT("root/left/arm: Maya=left, Unreal=second")}));
+    TestTrue(TEXT("neither arm nor the hand below it was reached"),
+        AmbiguousParent.UnreachedUnrealBones == TArray<FString>({TEXT("arm"), TEXT("arm"), TEXT("hand")})
         && AmbiguousParent.ExtraBones == TArray<FString>({TEXT("first"), TEXT("second")}));
-    TestTrue(TEXT("the root cause reports the first unmapped path and its impact"),
-        BrokenBranches.FirstFailure.IsSet()
-        && BrokenBranches.FirstFailure->MayaPath == TEXT("root/left")
-        && BrokenBranches.FirstFailure->ExpectedParent == TEXT("root")
-        && BrokenBranches.FirstFailure->Reason.Contains(TEXT("no Unreal bone"))
-        && BrokenBranches.FirstFailure->BlockedDescendants == 1
-        && BrokenBranches.FirstFailure->UnreachedUnreal == 1);
     TestTrue(TEXT("Morph comparison does not run for a blocking skeleton"),
         BrokenBranches.AcceptedCurveIndices.IsEmpty()
         && BrokenBranches.MayaOnlyMorphNames.IsEmpty()
@@ -3998,7 +3949,8 @@ bool FMtoUConnectionNegotiatorTest::RunTest(const FString& Parameters)
         FMtoUConnectionNegotiator::Negotiate(DuplicateRootName, SuffixedRoot);
     TestFalse(TEXT("numeric suffix remapping requires an already mapped parent"), RootRename.bUsable);
     TestTrue(TEXT("a root typo is reported as missing instead of fuzzy matched"),
-        RootRename.MissingBones.Contains(TEXT("root")));
+        RootRename.ExtraBones == TArray<FString>({TEXT("root1")})
+        && RootRename.UnreachedUnrealBones == TArray<FString>({TEXT("child")}));
 
     const FMtoUCharacterDescription SourceSiblingOrder = {
         {
@@ -4076,8 +4028,8 @@ bool FMtoUSourceShutdownTest::RunTest(const FString& Parameters)
     }
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(0);
-    TestTrue(TEXT("port zero source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
-    const int32 Port = ListeningPort(Source);
+    TestTrue(TEXT("port zero source reaches listening state"), WaitForListener(Source));
+    const int32 Port = Source->GetPanelSessionView().Port;
     TestTrue(TEXT("ephemeral listening port is reported"), Port > 0 && Port <= MAX_uint16);
 
     Source->StopListener();
@@ -4137,7 +4089,7 @@ bool FMtoUSourceSocketFlowTest::RunTest(const FString& Parameters)
     TestNotNull(TEXT("placed binding actor is created"), Actor);
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
+    TestTrue(TEXT("source reaches listening state"), WaitForListener(Source));
 
     AMtoULiveLinkActor* ExtraActor = World ? AddBoundActor(*World) : nullptr;
     TestNotNull(TEXT("second binding actor fixture is created"), ExtraActor);
@@ -4156,7 +4108,7 @@ bool FMtoUSourceSocketFlowTest::RunTest(const FString& Parameters)
         ExtraActor->MarkAsGarbage();
     }
     TestTrue(TEXT("source returns to listening after actor-count rejection"),
-        WaitForStatus(Source, TEXT("Listening on")));
+        WaitForRelease(*Source, TEXT("MULTIPLE_BINDING_ACTORS")));
 
     FSocket* Primary = ConnectGreetedLoopback(*SocketSubsystem, Port);
     TestNotNull(TEXT("first Maya client connects"), Primary);
@@ -4418,9 +4370,8 @@ bool FMtoUSourceSocketFlowTest::RunTest(const FString& Parameters)
     {
         FPlatformProcess::Sleep(0.05f);
         Source->Update();
-        // Wire silence is the wire-level guarantee; Live Link keeps older
-        // frames evaluable, so the actor-visible proof is that the intruding
-        // translation never appears while the cache owns playback.
+        // Check both wire silence and the displayed pose. The intruding
+        // translation must never appear while the cache owns playback.
         uint8 Buffer[4096];
         int32 Read = 0;
         const bool bSilent = !Primary->Recv(Buffer, sizeof(Buffer), Read) || Read <= 0;
@@ -4602,7 +4553,7 @@ bool FMtoUSourceSocketFlowTest::RunTest(const FString& Parameters)
         Primary && WaitForClose(*Primary));
 
     TestTrue(TEXT("disconnected session returns source to listening"),
-        WaitForStatus(Source, TEXT("Listening on")));
+        WaitForRelease(*Source, TEXT("INVALID_MESSAGE")));
     const bool bDisconnectedFrameCleared = PollUntil([&]()
     {
         Pump();
@@ -4697,7 +4648,7 @@ bool FMtoUCacheClearRestoresLivePreviewTest::RunTest(const FString& Parameters)
 #endif
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
+    TestTrue(TEXT("source reaches listening state"), WaitForListener(Source));
 
     const USkeletalMesh* TestMesh = Actor
         ? Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset()
@@ -4818,9 +4769,8 @@ bool FMtoUCacheClearRestoresLivePreviewTest::RunTest(const FString& Parameters)
             {
                 return false;
             }
-            // The transient test world tick does not drive skeletal animation;
-            // the explicit component animation tick is the per-frame editor
-            // path that evaluates the Live Link instance into bone transforms.
+            // The transient test world does not tick skeletal animation.
+            // Evaluate the displayed pose before reading the bone transforms.
             Display->TickAnimation(1.0f / 60.0f, false);
             Display->RefreshBoneTransforms();
             // World space is what the viewport shows: it follows the stream
@@ -4969,11 +4919,10 @@ bool FMtoUCacheClearRestoresLivePreviewTest::RunTest(const FString& Parameters)
     SendLiveAndExpect(Primary, FVector(71.0, 72.0, 73.0), TEXT("live frame after recovery is sent"));
 
     // Disconnect under base-off releases demand and preserves
-    // the disabled base. The worker reports Listening immediately, but the
-    // game-thread disconnect cleanup runs on Update, so pump it first.
+    // the disabled base after the game thread consumes the disconnect.
     DestroySocket(*SocketSubsystem, Primary);
     TestTrue(TEXT("disconnected session returns source to listening"),
-        WaitForStatus(Source, TEXT("Listening on")));
+        WaitForRelease(*Source));
     TestTrue(TEXT("disconnect cleanup removes the background update demand"), PollUntil([&]()
         {
             Source->Update();
@@ -5071,20 +5020,11 @@ bool FMtoUCacheClearRestoresLivePreviewTest::RunTest(const FString& Parameters)
     }
     return true;
 }
-// Natural-refresh proof for Issue #38. The simple CacheClear test above keeps
-// the connection/preference matrix with manually pumped Live Link and
-// component animation ticks. This latent test keeps the same cached
-// enter/clear and recoverable-error preconditions but proves the actual
-// editor refresh: the binding actor lives in the real viewport-driven editor
-// world, and every displayed-bone observation below reads
-// GetBoneTransform only. The observation lambdas never call
-// Source->Update, LiveLinkClient.ForceTick, TickAnimation, or
-// RefreshBoneTransforms; between the socket send and the bone read only the
-// editor main loop (LiveLinkClient::Tick -> Source::Update plus the natural
-// component tick behind the editor owner's realtime frame request) may advance the
-// pose. Control-plane steps (negotiation, cache_enter/clear, error acks)
-// still pump Source->Update for determinism; the display proof itself does
-// not.
+// Natural-refresh proof for Issue #38. The simple CacheClear test above
+// manually advances the source and components. Here only the editor main
+// loop advances the pose between the socket send and GetBoneTransform in
+// the viewport world. Control steps still pump Source->Update for negotiation,
+// cache entry, clear and error acknowledgements.
 struct FMtoUNaturalRefreshState
 {
     TSharedPtr<FMtoULiveLinkSource> PreviousSource;
@@ -5092,6 +5032,7 @@ struct FMtoUNaturalRefreshState
     ISocketSubsystem* SocketSubsystem = nullptr;
     FSocket* Client = nullptr;
     TSharedPtr<FMtoULiveLinkSource> Source;
+    uint64 StreamingSession = 0;
     UWorld* EditorWorld = nullptr;
     AMtoULiveLinkActor* Actor = nullptr;
     FName RootBoneId = NAME_None;
@@ -5228,7 +5169,7 @@ bool FMtoUCacheClearNaturalRefreshTest::RunTest(const FString& Parameters)
         State->Source = Source;
         State->PreviousSource = MtoUSetActiveSource(Source);
         State->bActiveSourceSet = true;
-        Self->TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
+        Self->TestTrue(TEXT("source reaches listening state"), WaitForListener(Source));
 
         USkeletalMeshComponent* DisplayComponent = Actor->GetSkeletalMeshComponent();
         Self->TestNotNull(TEXT("binding actor exposes its skeletal mesh component"), DisplayComponent);
@@ -5273,10 +5214,11 @@ bool FMtoUCacheClearNaturalRefreshTest::RunTest(const FString& Parameters)
             ReceivePacket(*Client, Payload, [&]() { Source->Update(); }, false, &State->MetricsDecoder));
         Self->TestTrue(TEXT("ready response is received"),
             FromUtf8(Payload).Contains(TEXT("\"type\":\"ready\"")));
+        State->StreamingSession = Source->GetPanelSessionView().PrimarySessionId;
         Self->TestTrue(TEXT("connected stream requests background updates"), HasDemand());
         Self->TestTrue(TEXT("ready establishes the connection without a pose packet"), PollUntil([&]()
         {
-            return Source->GetSourceStatus().ToString() == TEXT("Connected to Maya");
+            return IsStreaming(*Source, State->StreamingSession);
         }, 1.0));
         const TOptional<FMtoURealtimeMetrics> BeforePose = Source->GetRealtimeMetrics(*State->Actor);
         Self->TestTrue(TEXT("negotiation supplies no preview timing samples"),
@@ -5508,8 +5450,8 @@ bool FMtoUCacheClearNaturalRefreshTest::RunTest(const FString& Parameters)
                 Metrics->Apply.Count, uint64(3));
             Self->TestTrue(TEXT("actual application timing is sampled"), Metrics->Apply.LatestSeconds > 0.0);
             Self->TestTrue(TEXT("editor frames are measured separately while idle"), Metrics->EditorFPS > 0);
-            Self->TestEqual(TEXT("idle preview stays connected without more packets"),
-                State->Source->GetSourceStatus().ToString(), FString(TEXT("Connected to Maya")));
+            Self->TestTrue(TEXT("idle preview stays connected without more packets"),
+                IsStreaming(*State->Source, State->StreamingSession));
             return true;
         },
         [Self]() -> bool
@@ -5658,7 +5600,7 @@ bool FMtoUCacheSessionReconnectTest::RunTest(const FString& Parameters)
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
     // This workflow negotiates without explicit pairing.
     const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
-    TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
+    TestTrue(TEXT("source reaches listening state"), WaitForListener(Source));
 
     const USkeletalMesh* TestMesh = Actor
         ? Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset()
@@ -5723,16 +5665,6 @@ bool FMtoUCacheSessionReconnectTest::RunTest(const FString& Parameters)
         }
         return FromUtf8(Payload);
     };
-    auto WaitListening = [&]() -> bool
-    {
-        return PollUntil([&]()
-        {
-            Source->Update();
-            return (Source->GetSourceStatus().ToString().Contains(TEXT("Listening on"))
-            || Source->GetSourceStatus().ToString().Contains(TEXT("RESTART_"))
-            || Source->GetSourceStatus().ToString().Contains(TEXT("SUBJECT_CHANGED")));
-        });
-    };
     auto WaitNoSubject = [&]() -> bool
     {
         return PollUntil([&]()
@@ -5743,10 +5675,7 @@ bool FMtoUCacheSessionReconnectTest::RunTest(const FString& Parameters)
             return !ObserveDisplayedPose(*Source, TEXT("character"), StaleFrame);
         });
     };
-    // Live Link keeps the first cached pose of a play only once the ready
-    // subject is registered with the client, which its tick does after the
-    // static data arrives; a play that starts before that shows the poll loop
-    // only the second pose. The wait is on that state, not on a duration.
+    // Wait for the negotiated actor to own the pose display before the first play.
     auto WarmSubject = [&]() -> bool
     {
         return PollUntil([&]()
@@ -5840,7 +5769,7 @@ bool FMtoUCacheSessionReconnectTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("stale in-flight upload is sent before transport loss"),
         SendText(Primary, TEXT("{\"type\":\"cache_begin\",\"upload_id\":2,\"revision\":9,\"fps\":30,\"start_frame\":2001,\"end_frame\":2002,\"frame_count\":2,\"payload_size\":648}")));
     DestroySocket(*SocketSubsystem, Primary);
-    TestTrue(TEXT("transport loss returns source to listening"), WaitListening());
+    TestTrue(TEXT("transport loss returns source to listening"), WaitForRelease(*Source));
     TestTrue(TEXT("transport loss clears the last streamed pose"), WaitNoSubject());
 
     // Session B on the same source/listener: the new negotiation must accept
@@ -5930,7 +5859,7 @@ bool FMtoUCacheSessionReconnectTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("increasing upload stays usable after stale rejections"),
         ReceiveText(Reconnect).Contains(TEXT("\"upload_id\":2")));
     DestroySocket(*SocketSubsystem, Reconnect);
-    TestTrue(TEXT("second transport loss returns source to listening"), WaitListening());
+    TestTrue(TEXT("second transport loss returns source to listening"), WaitForRelease(*Source));
     TestTrue(TEXT("second loss clears the last streamed pose"), WaitNoSubject());
 
     // Session C proves repeated reconnects stay consistent with no hidden
@@ -5963,7 +5892,7 @@ bool FMtoUCacheSessionReconnectTest::RunTest(const FString& Parameters)
             PlayToCompletion(Third, 1, FVector(61.0, 62.0, 63.0), FVector(71.0, 72.0, 73.0), Completion));
     }
     DestroySocket(*SocketSubsystem, Third);
-    TestTrue(TEXT("final disconnect returns source to listening"), WaitListening());
+    TestTrue(TEXT("final disconnect returns source to listening"), WaitForRelease(*Source));
 
     MtoUClearTarget(*Actor);
     MtoUSetActiveSource(PreviousSource);
@@ -6689,7 +6618,7 @@ bool FMtoUCacheBackpressureSocketTest::RunTest(const FString& Parameters)
     TestNotNull(TEXT("placed binding actor is created"), Actor);
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
+    TestTrue(TEXT("source reaches listening state"), WaitForListener(Source));
 
     FSocket* Primary = ConnectGreetedLoopback(*SocketSubsystem, Port);
     TestNotNull(TEXT("Maya client connects"), Primary);
@@ -6712,6 +6641,7 @@ bool FMtoUCacheBackpressureSocketTest::RunTest(const FString& Parameters)
         *Primary, Payload, [&]() { Source->Update(); }));
     TestTrue(TEXT("connection reached ready"),
         FromUtf8(Payload).Contains(TEXT("\"type\":\"ready\"")));
+    const uint64 StreamingSession = Source->GetPanelSessionView().PrimarySessionId;
 
     // The Game Thread is now stalled: no Update() runs. A flood sender thread
     // uploads far more cache frames than the frozen intake budget allows.
@@ -6760,7 +6690,7 @@ bool FMtoUCacheBackpressureSocketTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("the worker held back real demand (queue actually filled)"),
         ObservedQueuedPeak > 0);
     TestTrue(TEXT("the streaming session is still open during backpressure"),
-        Source->GetSourceStatus().ToString().Contains(TEXT("Connected to Maya")));
+        IsStreaming(*Source, StreamingSession));
 
     // Worker teardown completes while the producer is mid-backpressure.
     const double TeardownStart = FPlatformTime::Seconds();
@@ -6982,7 +6912,7 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
     // This workflow negotiates without explicit pairing.
     const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
-    TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
+    TestTrue(TEXT("source reaches listening state"), WaitForListener(Source));
 
     auto DriverInitPacket = [&](
         const FString& Workflow,
@@ -7046,7 +6976,7 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
         Actor && Actor->GetPreviewReadiness().State == EMtoUPreviewState::None
         && Actor->GetPreviewReadiness().GeneratedPreview == nullptr);
     TestTrue(TEXT("source returns to listening after model rejection"),
-        WaitForStatus(Source, TEXT("Listening on")));
+        WaitForRelease(*Source, TEXT("PREVIEW_NOT_READY")));
 
     USkeletalMesh* GeneratedPreview = Actor && VisibleTargetBefore
         ? DuplicateObject<USkeletalMesh>(VisibleTargetBefore, Actor)
@@ -7148,7 +7078,7 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
         && BoneOnlyAnimation->PropertyValues.IsEmpty());
     DestroySocket(*SocketSubsystem, BoneOnlyClient);
     TestTrue(TEXT("source returns to listening after bone-only disconnect"),
-        WaitForStatus(Source, TEXT("Listening on")));
+        WaitForRelease(*Source));
     TestTrue(TEXT("bone-only disconnect keeps and displays the Generated Preview"),
         Actor && Actor->GetPreviewReadiness().GeneratedPreview == GeneratedPreview
         && Actor->GetPreviewReadiness().IsUsable()
@@ -7179,7 +7109,7 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
         && Actor->GetModelDiagnostics().Contains(TEXT("ORANGE: Bone-only diagnostic")));
     DestroySocket(*SocketSubsystem, EmptyIntersectionClient);
     TestTrue(TEXT("source returns to listening after empty-intersection bone-only disconnect"),
-        WaitForStatus(Source, TEXT("Listening on")));
+        WaitForRelease(*Source));
 
     FSocket* BoneDrivenClient = ConnectForInit();
     TestNotNull(TEXT("bone-driven model client connects"), BoneDrivenClient);
@@ -7243,7 +7173,7 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
         BoneDrivenClient && WaitForClose(*BoneDrivenClient));
     DestroySocket(*SocketSubsystem, BoneDrivenClient);
     TestTrue(TEXT("source returns to listening after bone-driven disconnect"),
-        WaitForStatus(Source, TEXT("Listening on")));
+        WaitForRelease(*Source, TEXT("BIND_POSE_INVALID")));
 
     FSocket* BlendshapeClient = ConnectForInit();
     TestNotNull(TEXT("BlendShape-enabled model client connects"), BlendshapeClient);
@@ -7264,7 +7194,7 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
         Actor && Actor->GetPreviewReadiness().State == EMtoUPreviewState::Ready
         && Actor->GetPreviewReadiness().IsUsable());
     TestTrue(TEXT("source returns to listening after BlendShape rejection"),
-        WaitForStatus(Source, TEXT("Listening on")));
+        WaitForRelease(*Source, TEXT("PREVIEW_MORPH_MISMATCH")));
 
     FSocket* PartialClient = ConnectForInit();
     TestNotNull(TEXT("partial Morph model client connects"), PartialClient);
@@ -7389,7 +7319,7 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
         || FMath::IsNearlyZero(NeverAcceptedValue));
     DestroySocket(*SocketSubsystem, PartialClient);
     TestTrue(TEXT("source returns to listening after partial Model disconnect"),
-        WaitForStatus(Source, TEXT("Listening on")));
+        WaitForRelease(*Source));
 
     FSocket* FullClient = ConnectForInit();
     TestNotNull(TEXT("full Morph model client connects"), FullClient);
@@ -7407,7 +7337,7 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
         && FromUtf8(Payload).Contains(TEXT("\"accepted_morph_count\":4")));
     DestroySocket(*SocketSubsystem, FullClient);
     TestTrue(TEXT("source returns to listening after full Model disconnect"),
-        WaitForStatus(Source, TEXT("Listening on")));
+        WaitForRelease(*Source));
 
     FSocket* AnimationClient = ConnectForInit();
     TestNotNull(TEXT("animation client connects"), AnimationClient);
@@ -7442,7 +7372,7 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
 
     DestroySocket(*SocketSubsystem, AnimationClient);
     TestTrue(TEXT("source returns to listening after Animation disconnect"),
-        WaitForStatus(Source, TEXT("Listening on")));
+        WaitForRelease(*Source));
     TestTrue(TEXT("Animation disconnect preserves the Driver display target"),
         Actor->GetDisplayTarget() == EMtoUDisplayTarget::Driver
         && SkeletalMeshComponent->GetSkeletalMeshAsset() == VisibleTargetBefore);
@@ -7809,20 +7739,26 @@ bool FMtoUSourceBindRecoveryTest::RunTest(const FString& Parameters)
         return false;
     }
     TSharedRef<FMtoULiveLinkSource> First = MakeShared<FMtoULiveLinkSource>(0);
-    TestTrue(TEXT("first source reaches listening state"), WaitForStatus(First, TEXT("Listening on")));
-    const int32 Port = ListeningPort(First);
+    TestTrue(TEXT("first source reaches listening state"), WaitForListener(First));
+    const int32 Port = First->GetPanelSessionView().Port;
     TestTrue(TEXT("first source reports its ephemeral port"), Port > 0 && Port <= MAX_uint16);
 
     AddExpectedError(
         TEXT("Failed to bind MtoU_LiveLink"), EAutomationExpectedErrorFlags::Contains, 1);
     TSharedRef<FMtoULiveLinkSource> Second =
         MakeShared<FMtoULiveLinkSource>(static_cast<uint16>(Port));
-    TestTrue(TEXT("second source reports an actionable bind failure"), WaitForStatus(Second, TEXT("bind")));
-    TestTrue(TEXT("first source retains exclusive ownership"), WaitForStatus(First, TEXT("Listening on")));
-    TestTrue(TEXT("bind failure remains visible in the panel"),
-        Second->GetPanelSessionView().ListenerState == EMtoUListenerState::Failed);
+    TestTrue(TEXT("second source reports an actionable bind failure"), PollUntil([&]()
+    {
+        const FMtoUPanelSessionView View = Second->GetPanelSessionView();
+        return View.ListenerState == EMtoUListenerState::Failed
+            && View.ListenerErrorCode == TEXT("LISTENER_START_FAILED") && View.ListenerRawError.Contains(TEXT("bind"));
+    }));
+    TestTrue(TEXT("first source retains exclusive ownership"), WaitForListener(First));
     First->StopListener();
-    TestTrue(TEXT("second source listens after the port is released"), WaitForStatus(Second, TEXT("Listening on")));
+    TestTrue(TEXT("second source listens after the port is released"), WaitForListener(Second));
+    TestTrue(TEXT("the recovered listener clears the failure"),
+        Second->GetPanelSessionView().ListenerErrorCode.IsEmpty()
+        && Second->GetPanelSessionView().LastDiagnostic.IsEmpty());
     Second->StopListener();
     return true;
 }
@@ -7902,7 +7838,7 @@ bool FMtoUSessionTerminationBoundaryTest::RunTest(const FString& Parameters)
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
     // This workflow negotiates without explicit pairing.
     const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
-    TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
+    TestTrue(TEXT("source reaches listening state"), WaitForListener(Source));
 
     const FReferenceSkeleton* TestSkeleton = Driver ? &Driver->GetRefSkeleton() : nullptr;
     TestTrue(TEXT("test mesh has at least one bone"), TestSkeleton && TestSkeleton->GetNum() >= 1);
@@ -7943,14 +7879,7 @@ bool FMtoUSessionTerminationBoundaryTest::RunTest(const FString& Parameters)
     Actor->NotifySourceAssetChanged(Binding->PreviewStaticMesh, TEXT("test reimport"));
     TestTrue(TEXT("reimport ends the negotiated session on the wire"),
         Primary && WaitForClose(*Primary));
-    const bool bReturnedToListening = PollUntil([&]()
-    {
-        Source->Update();
-        return (Source->GetSourceStatus().ToString().Contains(TEXT("Listening on"))
-            || Source->GetSourceStatus().ToString().Contains(TEXT("RESTART_"))
-            || Source->GetSourceStatus().ToString().Contains(TEXT("SUBJECT_CHANGED")))
-            && !Source->GetTimeControlView().bConnected;
-    });
+    const bool bReturnedToListening = WaitForRelease(*Source, TEXT("RESTART_TIMEOUT"));
     TestTrue(TEXT("source returns to listening after the boundary termination"), bReturnedToListening);
     TestTrue(TEXT("terminated actor shows the true disconnected state"),
         Actor && Actor->GetConnectionState() == EMtoUConnectionState::Error
@@ -7984,6 +7913,7 @@ bool FMtoUSessionTerminationBoundaryTest::RunTest(const FString& Parameters)
         NegotiateModelReady(Second).Contains(TEXT("\"type\":\"ready\"")));
     TestTrue(TEXT("a new session replaces the ended one"),
         Actor && Actor->GetLinkSessionState() == EMtoULinkSessionState::Streaming);
+    const uint64 DestroyedSession = Source->GetPanelSessionView().PrimarySessionId;
     Actor->Destroy();
     TestTrue(TEXT("actor destruction ends the live session on the wire"),
         Second && WaitForClose(*Second));
@@ -7992,12 +7922,10 @@ bool FMtoUSessionTerminationBoundaryTest::RunTest(const FString& Parameters)
         Source->Update();
         TickPoseWorld(World);
         FObservedPose StaleFrame;
-        return (Source->GetSourceStatus().ToString().Contains(TEXT("Listening on"))
-            || Source->GetSourceStatus().ToString().Contains(TEXT("RESTART_"))
-            || Source->GetSourceStatus().ToString().Contains(TEXT("SUBJECT_CHANGED")))
+        return Source->IsSessionReleasedForTest(DestroyedSession, TEXT("SUBJECT_CHANGED"))
             && !ObserveDisplayedPose(*Source, TEXT("character"), StaleFrame);
     });
-    TestTrue(TEXT("actor destruction leaves no active subject"), bDestroyedCleanup);
+    TestTrue(TEXT("actor destruction leaves no active pose display"), bDestroyedCleanup);
     DestroySocket(*SocketSubsystem, Second);
 
     // Late duplicate requests stay idempotent and never affect a later host.
@@ -8070,7 +7998,7 @@ bool FMtoUPieTargetPolicyTest::RunTest(const FString& Parameters)
     CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
+    TestTrue(TEXT("source reaches listening state"), WaitForListener(Source));
 
     USkeletalMesh* Driver = EditorActor
         ? EditorActor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset()
@@ -8099,13 +8027,7 @@ bool FMtoUPieTargetPolicyTest::RunTest(const FString& Parameters)
         && PieActor && PieActor->GetConnectionState() == EMtoUConnectionState::Disconnected);
     DestroySocket(*SocketSubsystem, Client);
     TestTrue(TEXT("source returns to listening after the PIE-era session"),
-        PollUntil([&]()
-        {
-            Source->Update();
-            return (Source->GetSourceStatus().ToString().Contains(TEXT("Listening on"))
-            || Source->GetSourceStatus().ToString().Contains(TEXT("RESTART_"))
-            || Source->GetSourceStatus().ToString().Contains(TEXT("SUBJECT_CHANGED")));
-        }));
+        WaitForRelease(*Source));
 
     // Discovery still fails closed for a genuine second editor target.
     AMtoULiveLinkActor* ExtraEditorActor = EditorWorld ? AddBoundActor(*EditorWorld) : nullptr;
@@ -8213,7 +8135,7 @@ bool FMtoUWorldUnloadTerminationTest::RunTest(const FString& Parameters)
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
     // This workflow negotiates without explicit pairing.
     const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
-    TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
+    TestTrue(TEXT("source reaches listening state"), WaitForListener(Source));
 
     const FReferenceSkeleton* TestSkeleton = Driver ? &Driver->GetRefSkeleton() : nullptr;
     TestTrue(TEXT("test mesh has at least one bone"), TestSkeleton && TestSkeleton->GetNum() >= 1);
@@ -8247,8 +8169,7 @@ bool FMtoUWorldUnloadTerminationTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("connected actor reports the live session"),
         Actor && Actor->GetConnectionState() == EMtoUConnectionState::Connected);
 
-    // One streamed reference-pose frame proves the session owns a live
-    // Live Link subject, not merely a negotiated socket.
+    // Verify that the negotiated session commits a streamed reference pose.
     const int32 BoneCount = TestSkeleton ? TestSkeleton->GetNum() : 0;
     const FRow Row{0, 9, MayaWorlds(TestSkeleton->GetRefBonePose(), ReferenceParents(*TestSkeleton)), {0.0f}};
     const TArray<uint8> RefPoseFrame = LivePacket(*Source, Row);
@@ -8283,13 +8204,14 @@ bool FMtoUWorldUnloadTerminationTest::RunTest(const FString& Parameters)
     UnrelatedWorld->DestroyWorld(false);
     TestTrue(TEXT("an unrelated editor world cleanup keeps the live session"),
         !IsSocketClosed(Primary));
-    TestTrue(TEXT("the unrelated cleanup leaves the subject in place"),
+    TestTrue(TEXT("the unrelated cleanup keeps the pose display active"),
         ObserveDisplayedPose(*Source, TEXT("character"), KeptFrame));
 
     // The real unload boundary: destroying the Editor world that owns the
     // Binding Actor routes through FWorldDelegates::OnWorldCleanup into the
     // shared idempotent termination boundary. Actor::Destroyed() never runs
     // on the DestroyWorld/CleanupWorld path.
+    const uint64 UnloadedSession = Source->GetPanelSessionView().PrimarySessionId;
     World->DestroyWorld(false);
     TestTrue(TEXT("the world unload ends the live session on the wire"),
         IsSocketClosed(Primary));
@@ -8298,12 +8220,10 @@ bool FMtoUWorldUnloadTerminationTest::RunTest(const FString& Parameters)
         Source->Update();
         TickPoseWorld(World);
         FObservedPose StaleFrame;
-        return (Source->GetSourceStatus().ToString().Contains(TEXT("Listening on"))
-            || Source->GetSourceStatus().ToString().Contains(TEXT("RESTART_"))
-            || Source->GetSourceStatus().ToString().Contains(TEXT("SUBJECT_CHANGED")))
+        return Source->IsSessionReleasedForTest(UnloadedSession, TEXT("SUBJECT_CHANGED"))
             && !ObserveDisplayedPose(*Source, TEXT("character"), StaleFrame);
     });
-    TestTrue(TEXT("the world unload leaves no active subject"), bUnloadCleanup);
+    TestTrue(TEXT("the world unload leaves no active pose display"), bUnloadCleanup);
     TestTrue(TEXT("the unloaded actor shows the true disconnected state"),
         Actor && Actor->GetConnectionState() == EMtoUConnectionState::Error
             && Actor->GetConnectionDetail().Contains(TEXT("SUBJECT_CHANGED")));
@@ -8518,7 +8438,7 @@ bool FMtoUCharacterPartsWorkflowTest::RunTest(const FString& Parameters)
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
     // This workflow negotiates without explicit pairing.
     const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
-    TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
+    TestTrue(TEXT("source reaches listening state"), WaitForListener(Source));
 
     FSocket* Client = ConnectGreetedLoopback(*SocketSubsystem, Port);
     TestNotNull(TEXT("character part client connects"), Client);
@@ -8670,13 +8590,13 @@ bool FMtoUCharacterPartsWorkflowTest::RunTest(const FString& Parameters)
             *FString::JoinBy(StaticData->PropertyNames, TEXT(", "),
                 [](const FName& Name) { return Name.ToString(); })));
     }
-    TestTrue(TEXT("one subject carries the composed curve set"),
+    TestTrue(TEXT("the displayed pose carries the composed curve set"),
         bSubjectPublished
         && StaticData
         && StaticData->PropertyNames == TArray<FName>({
             FName(TEXT("HeadOnly")), FName(TEXT("Shared"))}));
 
-    // Cached Playback publishes through the same subject, so a captured frame
+    // Cached Playback uses the same display, so a captured frame
     // and the return to live preview must drive every part as well.
     auto SendText = [&](const TCHAR* Text)
     {
@@ -8751,7 +8671,7 @@ bool FMtoUCharacterPartsWorkflowTest::RunTest(const FString& Parameters)
         PartComponents[0]->GetBoneTransform(FName(TEXT("ClothTip")), RTS_World).GetLocation().Equals(FVector(13, 16, 0), 0.1));
 
     DestroySocket(*SocketSubsystem, Client);
-    TestTrue(TEXT("animation disconnect releases the subject"), WaitForStatus(Source, TEXT("Listening on")));
+    TestTrue(TEXT("animation disconnect returns the source to listening"), WaitForRelease(*Source));
     USkeletalMesh* Generated = MakeTransientGeneratedPreview(Primary, *Actor);
     TestTrue(TEXT("Model test establishes garment readiness from Primary only"),
         FMtoUPreviewReadinessTestAccess::Begin(*Actor)
@@ -8802,15 +8722,17 @@ bool FMtoUCharacterPartsWorkflowTest::RunTest(const FString& Parameters)
             Actor->GetCharacterPartComponents().Num() == 1
             && Actor->GetCharacterPartComponents()[0]->GetSkeletalMeshAsset() == Head);
         TestTrue(TEXT("the source returns to listening after the part edit"),
-            WaitForStatus(Source, TEXT("Listening on")));
+            WaitForRelease(*Source, TEXT("RESTART_TIMEOUT")));
         // The transaction buffer records the edited level; discard it so the
         // next socket fixture still discovers exactly one placed actor.
         ResetMtoUEditHistory();
     }
 
     DestroySocket(*SocketSubsystem, Client);
-    TestTrue(TEXT("source returns to listening after the composed disconnect"),
-        WaitForStatus(Source, TEXT("Listening on")));
+    if (!PartsProperty)
+    {
+        TestTrue(TEXT("source returns to listening after the composed disconnect"), WaitForRelease(*Source));
+    }
     MtoUClearTarget(*Actor);
     MtoUSetActiveSource(PreviousSource);
     Source->StopListener();
@@ -8905,7 +8827,7 @@ bool FMtoUCharacterPartSourceMappingTest::RunTest(const FString& Parameters)
     CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
+    TestTrue(TEXT("source reaches listening state"), WaitForListener(Source));
 
     const FReferenceSkeleton& PrimarySkeleton = Primary->GetRefSkeleton();
     const FTransform ClothBind = PartSkeleton.GetRefBonePose()[1];
@@ -9042,7 +8964,7 @@ bool FMtoUCharacterPartSourceMappingTest::RunTest(const FString& Parameters)
     // parent would make the required target answer to two animations, so the
     // connection must be refused instead of publishing one of them.
     DestroySocket(*SocketSubsystem, Client);
-    TestTrue(TEXT("disconnect releases the subject"), WaitForStatus(Source, TEXT("Listening on")));
+    TestTrue(TEXT("disconnect returns the source to listening"), WaitForRelease(*Source));
     Client = ConnectGreetedLoopback(*SocketSubsystem, Port);
     const FString AmbiguousInit = FString::Printf(
         TEXT("{\"type\":\"init\",\"revision\":22," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[%s,[\"Cloth\",0,%s],[\"Cloth1\",0,%s],[\"Cloth1\",0,%s]],\"curves\":[]}"),
@@ -9056,17 +8978,26 @@ bool FMtoUCharacterPartSourceMappingTest::RunTest(const FString& Parameters)
         Client && FinishGreeting(*Client, *Source) && SendBytes(*Client, AmbiguousPacket.GetData(), AmbiguousPacket.Num()));
     TestTrue(TEXT("a second source for one required target is refused"), Client && ReceivePacket(
         *Client, Payload, [&]() { Source->Update(); }));
-    const FString AmbiguousReply = FromUtf8(Payload);
-    AddInfo(FString::Printf(TEXT("ambiguity reply: %s"), *AmbiguousReply));
+    const auto RefusalDetails = [&]()
+    {
+        TSharedPtr<FJsonObject> Reply;
+        FString Details;
+        TestTrue(TEXT("negotiation reports a skeleton mismatch"),
+            JsonObjectFromBytes(Payload, Reply)
+            && Reply->GetStringField(TEXT("type")) == TEXT("error")
+            && Reply->GetStringField(TEXT("code")) == TEXT("SKELETON_MISMATCH")
+            && Reply->TryGetStringField(TEXT("details"), Details));
+        return Details;
+    };
+    const FString AmbiguousReply = RefusalDetails();
     TestTrue(TEXT("the refusal names the target and its competing sources"),
-        AmbiguousReply.Contains(TEXT("\"type\":\"error\""))
-        && AmbiguousReply.Contains(TEXT("SKELETON_MISMATCH"))
-        && AmbiguousReply.Contains(TEXT("Mapping ambiguities"))
+        AmbiguousReply.Contains(TEXT("Mapping ambiguities"))
         && AmbiguousReply.Contains(TEXT("'Cloth1' below"))
-        && AmbiguousReply.Contains(TEXT("2 Maya bones")));
+        && AmbiguousReply.Contains(FString::Printf(TEXT("2 Maya bones: %s/Cloth1, %s/Cloth1"),
+            *RootBoneName.ToString(), *RootBoneName.ToString())));
     DestroySocket(*SocketSubsystem, Client);
     TestTrue(TEXT("the refused connection returns the source to listening"),
-        WaitForStatus(Source, TEXT("Listening on")));
+        WaitForRelease(*Source, TEXT("SKELETON_MISMATCH")));
 
     // Both Cloth and Cloth1 are now required. The two same-parent Maya Cloth
     // sources cannot split across them in capture order; no session may start.
@@ -9095,30 +9026,78 @@ bool FMtoUCharacterPartSourceMappingTest::RunTest(const FString& Parameters)
             TwoPartComposition.IsUsable()
             && TwoPartComposition.RequiredSkeleton.FindBoneIndex(TEXT("Cloth")) != INDEX_NONE
             && TwoPartComposition.RequiredSkeleton.FindBoneIndex(TEXT("Cloth1")) != INDEX_NONE);
-        Client = ConnectGreetedLoopback(*SocketSubsystem, Port);
-        const FString TwoTargetInit = FString::Printf(
-            TEXT("{\"type\":\"init\",\"revision\":23," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[%s,[\"Cloth\",0,%s],[\"Cloth\",0,%s]],\"curves\":[]}"),
-            *PrimaryBones, *ClothRawBind, *ClothRawBind);
-        const TArray<uint8> TwoTargetPacket = Packet(TwoTargetInit);
-        TestTrue(TEXT("two-target init is sent"),
-            Client && FinishGreeting(*Client, *Source) && SendBytes(*Client, TwoTargetPacket.GetData(), TwoTargetPacket.Num()));
-        Payload.Reset();
-        TestTrue(TEXT("two-target handshake replies"), Client && ReceivePacket(
-            *Client, Payload, [&]() { Source->Update(); }));
-        const FString CollisionReply = FromUtf8(Payload);
+        const auto ConnectWithBranches = [&](int32 Revision, const FString& Branches)
+        {
+            Client = ConnectGreetedLoopback(*SocketSubsystem, Port);
+            const TArray<uint8> Bytes = Packet(FString::Printf(
+                TEXT("{\"type\":\"init\",\"revision\":%d," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[%s,%s],\"curves\":[]}"),
+                Revision, *PrimaryBones, *Branches));
+            Payload.Reset();
+            TestTrue(TEXT("the two-part handshake replies"),
+                Client && FinishGreeting(*Client, *Source) && SendBytes(*Client, Bytes.GetData(), Bytes.Num())
+                && ReceivePacket(*Client, Payload, [&]() { Source->Update(); }));
+        };
+        const auto CheckRefusal = [&]()
+        {
+            Pump();
+            FObservedPose RejectedFrame;
+            TestFalse(TEXT("two-target refusal leaves no displayed pose"),
+                ObserveDisplayedPose(*Source, TEXT("character"), RejectedFrame));
+            DestroySocket(*SocketSubsystem, Client);
+            TestTrue(TEXT("two-target refusal resumes listening"), WaitForRelease(*Source, TEXT("SKELETON_MISMATCH")));
+        };
+        const FString Cloth = FString::Printf(TEXT("[\"Cloth\",0,%s]"), *ClothRawBind);
+        ConnectWithBranches(23, Cloth + TEXT(",") + Cloth);
+        const FString CollisionReply = RefusalDetails();
         TestTrue(TEXT("public handshake rejects indistinguishable sources rather than publishing either motion"),
-            CollisionReply.Contains(TEXT("\"type\":\"error\""))
-            && CollisionReply.Contains(TEXT("SKELETON_MISMATCH"))
-            && CollisionReply.Contains(TEXT("Mapping ambiguities"))
-            && CollisionReply.Contains(TEXT("'Cloth' below"))
-            && CollisionReply.Contains(TEXT("2 Maya bones")));
+            CollisionReply.Contains(TEXT("Mapping ambiguities"))
+            && CollisionReply.Contains(FString::Printf(
+                TEXT("'Cloth' below %s is claimed by 2 Maya bones: %s/Cloth, %s/Cloth"),
+                *RootBoneName.ToString(), *RootBoneName.ToString(), *RootBoneName.ToString())));
+        CheckRefusal();
+
+        ConnectWithBranches(24, Cloth);
+        const FString MissingReply = RefusalDetails();
+        TestTrue(TEXT("missing required branch identifies the owning part and actual target path"),
+            MissingReply.Contains(TEXT("Extra in Unreal"))
+            && MissingReply.Contains(FString::Printf(TEXT("Cloth1 (required by Head) [%s/Cloth1]"),
+                *RootBoneName.ToString()))
+            && !MissingReply.Contains(TEXT("Mapping ambiguities")));
+        CheckRefusal();
+
+        ConnectWithBranches(25, Cloth
+            + FString::Printf(TEXT(",[\"Cloth1\",0,%s]"), *ClothRawBind));
+        if (TestTrue(TEXT("repairing both sources permits a new session"),
+            Client && FromUtf8(Payload).Contains(TEXT("\"type\":\"ready\""))))
+        {
+            const TArray<FTransform> Locals{FTransform(FVector(9, 0, 0)), PrimarySkeleton.GetRefBonePose()[1],
+                FTransform(FVector(12, 8, 0)), FTransform(FVector(22, 8, 0))};
+            const TArray<uint8> FirstFrame = LivePacket(*Source,
+                FRow{0, 25, MayaWorlds(Locals, {INDEX_NONE, 0, 0, 0}), {}});
+            TestTrue(TEXT("first corrected pose is sent"), SendBytes(*Client, FirstFrame.GetData(), FirstFrame.Num()));
+            TestTrue(TEXT("both parts display their distinct first corrected poses"), PollUntil([&]()
+            {
+                Pump();
+                bool bCloth = false;
+                bool bCloth1 = false;
+                for (const auto& Component : Actor->GetCharacterPartComponents())
+                {
+                    if (Component && Component->PartMesh == ExactPart)
+                    {
+                        bCloth = Component->GetBoneTransform(FName(TEXT("Cloth")), RTS_World)
+                            .GetLocation().Equals(FVector(21, 8, 0), 0.1);
+                    }
+                    if (Component && Component->PartMesh == Part)
+                    {
+                        bCloth1 = Component->GetBoneTransform(FName(TEXT("Cloth1")), RTS_World)
+                            .GetLocation().Equals(FVector(31, 8, 0), 0.1);
+                    }
+                }
+                return bCloth && bCloth1;
+            }));
+        }
         DestroySocket(*SocketSubsystem, Client);
-        TestTrue(TEXT("two-target refusal resumes listening"), WaitForStatus(Source, TEXT("Listening on")));
-        Source->Update();
-        TickPoseWorld(World);
-        FObservedPose RejectedFrame;
-        TestFalse(TEXT("two-target refusal leaves no published subject"),
-            ObserveDisplayedPose(*Source, TEXT("character"), RejectedFrame));
+        TestTrue(TEXT("corrected session releases after disconnect"), WaitForRelease(*Source));
     }
 
     Source->StopListener();
@@ -9181,15 +9160,14 @@ bool FMtoUCharacterPartRenameProjectionTest::RunTest(const FString& Parameters)
         return false;
     }
     // Both parts skin a branch the Primary never had, so the composed character
-    // requires `Cloth11` and `Cloth2`: names only an importer rename of the
-    // duplicated Maya short names `Cloth1` and `Cloth` can reach.
+    // requires both a numeric and a hash rename of the duplicated short names.
     USkeleton* SharedSkeleton = DuplicateObject<USkeleton>(Primary->GetSkeleton(), Actor);
     Primary->SetSkeleton(SharedSkeleton);
     NarrowPart->SetSkeleton(SharedSkeleton);
     BroadPart->SetSkeleton(SharedSkeleton);
     const FReferenceSkeleton& PrimarySkeleton = Primary->GetRefSkeleton();
     const FName NarrowName(TEXT("Cloth11"));
-    const FName BroadName(TEXT("Cloth2"));
+    const FName BroadName(TEXT("Cloth_0123456789abcdef0123456789abcdef"));
     const FTransform BranchPose(FVector(0.0, 5.0, 0.0));
     const auto AddPartBranch = [&](USkeletalMesh& Part, FName BranchName)
     {
@@ -9247,7 +9225,7 @@ bool FMtoUCharacterPartRenameProjectionTest::RunTest(const FString& Parameters)
     }
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
+    TestTrue(TEXT("source reaches listening state"), WaitForListener(Source));
 
     // Maya carries both short names twice: once on an unused spare branch that
     // only makes them duplicates, and once below the mapped root. The two body
@@ -9323,7 +9301,7 @@ bool FMtoUCharacterPartRenameProjectionTest::RunTest(const FString& Parameters)
     AddInfo(TEXT("Rename-projection handshake: ") + ReadyReply);
     TestTrue(TEXT("both importer renames are negotiated in one session"),
         ReadyReply.Contains(TEXT("\"type\":\"ready\""))
-        && ReadyReply.Contains(TEXT("Cloth -> Cloth2"))
+        && ReadyReply.Contains(TEXT("Cloth -> ") + BroadName.ToString())
         && ReadyReply.Contains(TEXT("Cloth1 -> Cloth11")));
     if (!ReadyReply.Contains(TEXT("\"type\":\"ready\"")))
     {
@@ -9409,7 +9387,7 @@ bool FMtoUCharacterPartRenameProjectionTest::RunTest(const FString& Parameters)
     // The same character reconnects with the two body siblings captured in the
     // opposite order: the accepted mapping must not change.
     DestroySocket(*SocketSubsystem, Client);
-    TestTrue(TEXT("disconnect releases the subject"), WaitForStatus(Source, TEXT("Listening on")));
+    TestTrue(TEXT("disconnect returns the source to listening"), WaitForRelease(*Source));
     Client = ConnectGreetedLoopback(*SocketSubsystem, Port);
     TestNotNull(TEXT("reversed-order client connects"), Client);
     if (!Client)
@@ -9427,7 +9405,7 @@ bool FMtoUCharacterPartRenameProjectionTest::RunTest(const FString& Parameters)
     AddInfo(TEXT("Reversed-order handshake: ") + ReversedReply);
     TestTrue(TEXT("the reversed capture negotiates the same two renames"),
         ReversedReply.Contains(TEXT("\"type\":\"ready\""))
-        && ReversedReply.Contains(TEXT("Cloth -> Cloth2"))
+        && ReversedReply.Contains(TEXT("Cloth -> ") + BroadName.ToString())
         && ReversedReply.Contains(TEXT("Cloth1 -> Cloth11")));
     const TArray<uint8> ReversedFrameBytes = LivePacket(*Source, PoseAt(true, 10, 20));
     TestTrue(TEXT("the reversed-order frame is sent"),
@@ -9871,7 +9849,7 @@ bool FMtoUPreviewInputRestoreTest::RunTest(const FString& Parameters)
     // The Binding actors ask the active source to end the connection.
     const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
     TestTrue(TEXT("source reaches listening state"),
-        WaitForStatus(Source, TEXT("Listening on")));
+        WaitForListener(Source));
     const FString Init = FString::Printf(
         TEXT("{\"type\":\"init\",\"revision\":17," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[%s],\"curves\":[]}"),
         *ReferenceSkeletonBonesJson(Primary->GetRefSkeleton()));
@@ -9992,7 +9970,6 @@ bool FMtoURequiredBoneNegotiationTest::RunTest(const FString& Parameters)
     Maya.Bones = {{TEXT("root"), -1}, {TEXT("body"), 0}, {TEXT("unused"), 0},
         {TEXT("cloth"), 0}, {TEXT("tip"), 3}};
     FMtoUTargetDescription Target;
-    Target.bAllowUnusedSourceBones = true;
     Target.Bones = {{TEXT("root"), -1}, {TEXT("body"), 0}, {TEXT("cloth"), 0}, {TEXT("tip"), 2}};
     Target.BoneOwners = {TEXT("Body, Coat"), TEXT("Body"), TEXT("Coat (ancestor)"), TEXT("Coat")};
     auto Result = FMtoUConnectionNegotiator::Negotiate(Maya, Target);
@@ -10004,7 +9981,7 @@ bool FMtoURequiredBoneNegotiationTest::RunTest(const FString& Parameters)
     Result = FMtoUConnectionNegotiator::Negotiate(Missing, Target);
     TestFalse(TEXT("missing required branch rejects"), Result.bUsable);
     TestTrue(TEXT("missing and unreached dependencies name their owner"),
-        Result.ExtraBones.Contains(TEXT("cloth (required by Coat (ancestor))"))
+        Result.ExtraBones.Contains(TEXT("cloth (required by Coat (ancestor)) [root/cloth]"))
         && Result.UnreachedUnrealBones.Contains(TEXT("tip (required by Coat)")));
     auto WrongParent = Maya;
     WrongParent.Bones[4].ParentIndex = 1;
@@ -10033,7 +10010,6 @@ bool FMtoURequiredBoneSourceTest::RunTest(const FString& Parameters)
 {
     (void)Parameters;
     FMtoUTargetDescription JointTarget;
-    JointTarget.bAllowUnusedSourceBones = true;
     JointTarget.Bones = {{TEXT("root"), -1}, {TEXT("joint1"), 0}};
     JointTarget.BoneOwners = {TEXT("Body"), TEXT("Coat")};
 
@@ -10085,7 +10061,6 @@ bool FMtoURequiredBoneSourceTest::RunTest(const FString& Parameters)
         {},
     };
     FMtoUTargetDescription GroupTarget;
-    GroupTarget.bAllowUnusedSourceBones = true;
     GroupTarget.Bones = {{TEXT("root"), -1}, {TEXT("group"), 0}, {TEXT("joint"), 1}};
     GroupTarget.BoneOwners = {TEXT("Body"), TEXT("Body"), TEXT("Coat")};
     const FMtoUNegotiationOutcome AmbiguousJoint =
@@ -10105,7 +10080,6 @@ bool FMtoURequiredBoneSourceTest::RunTest(const FString& Parameters)
     // The same collision on the imported rename form: neither duplicate can be
     // preferred, so the suffix target is ambiguous as well.
     FMtoUTargetDescription RenamedGroupTarget;
-    RenamedGroupTarget.bAllowUnusedSourceBones = true;
     RenamedGroupTarget.Bones = {{TEXT("root"), -1}, {TEXT("group"), 0}, {TEXT("joint1"), 1}};
     const FMtoUNegotiationOutcome AmbiguousRename =
         FMtoUConnectionNegotiator::Negotiate(DuplicateShortName, RenamedGroupTarget);
@@ -10128,7 +10102,6 @@ bool FMtoURequiredBoneSourceTest::RunTest(const FString& Parameters)
         {},
     };
     FMtoUTargetDescription SplitTarget;
-    SplitTarget.bAllowUnusedSourceBones = true;
     SplitTarget.Bones = {
         {TEXT("root"), -1}, {TEXT("left"), 0}, {TEXT("joint"), 1},
         {TEXT("right"), 0}, {TEXT("joint"), 3}};
@@ -10163,7 +10136,6 @@ bool FMtoURequiredBoneSourceTest::RunTest(const FString& Parameters)
         {TEXT("joint"), 1}, {TEXT("body"), 0}, {TEXT("joint"), 3},
         {TEXT("joint1"), 3}};
     FMtoUTargetDescription ReservedTargets;
-    ReservedTargets.bAllowUnusedSourceBones = true;
     ReservedTargets.Bones = {{TEXT("root"), -1}, {TEXT("body"), 0},
         {TEXT("joint1"), 1}, {TEXT("joint2"), 1}};
     const FMtoUNegotiationOutcome RenameBeforeExactSibling =
@@ -10203,7 +10175,6 @@ bool FMtoURequiredBoneRenameOrderTest::RunTest(const FString& Parameters)
         {FName(TEXT("joint")), 4},
         {FName(TEXT("joint1")), 4}};
     FMtoUTargetDescription RenameChainTarget;
-    RenameChainTarget.bAllowUnusedSourceBones = true;
     RenameChainTarget.Bones = {
         {FName(TEXT("root")), INDEX_NONE},
         {FName(TEXT("body")), 0},
@@ -10244,7 +10215,6 @@ bool FMtoURequiredBoneRenameOrderTest::RunTest(const FString& Parameters)
         {FName(TEXT("joint")), 4},
         {FName(TEXT("joint")), 4}};
     FMtoUTargetDescription AmbiguousPairTarget;
-    AmbiguousPairTarget.bAllowUnusedSourceBones = true;
     AmbiguousPairTarget.Bones = {
         {FName(TEXT("root")), INDEX_NONE},
         {FName(TEXT("body")), 0},
@@ -10292,7 +10262,6 @@ bool FMtoURequiredBoneRenameOrderTest::RunTest(const FString& Parameters)
             Chain.Bones.Add({ChainSources[SourceIndex], 5});
         }
         FMtoUTargetDescription ChainTarget;
-        ChainTarget.bAllowUnusedSourceBones = true;
         ChainTarget.Bones = {
             {FName(TEXT("root")), INDEX_NONE},
             {FName(TEXT("body")), 0},
@@ -10654,7 +10623,7 @@ bool FMtoUCharacterPartCompatibilityTest::RunTest(const FString& Parameters)
     CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
+    TestTrue(TEXT("source reaches listening state"), WaitForListener(Source));
 
     // The Maya description matches the required Primary bones, so a part-only
     // extra bone cannot be the reason for any failure below.
@@ -10678,7 +10647,11 @@ bool FMtoUCharacterPartCompatibilityTest::RunTest(const FString& Parameters)
             OutReply = FromUtf8(Payload);
         }
         DestroySocket(*SocketSubsystem, Client);
-        return bOk && WaitForStatus(Source, TEXT("Listening on"));
+        TSharedPtr<FJsonObject> Response;
+        if (!bOk || !JsonObjectFromBytes(Payload, Response)) { return false; }
+        const FString Reason = Response->GetStringField(TEXT("type")) == TEXT("ready")
+            ? FString(TEXT("STREAM_INTERRUPTED")) : Response->GetStringField(TEXT("code"));
+        return WaitForRelease(*Source, *Reason);
     };
 
     FString Reply;
@@ -11315,7 +11288,7 @@ bool FMtoUMayaCharacterPartsHostTest::RunTest(const FString& Parameters)
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
     TestTrue(TEXT("source reaches listening state"),
-        WaitForStatus(Source, TEXT("Listening on")));
+        WaitForListener(Source));
 
     IFileManager::Get().MakeDirectory(*Evidence, true);
     const FString ResultPath = FPaths::Combine(Evidence, TEXT("character-parts-peer.json"));
@@ -11480,11 +11453,9 @@ bool FMtoUMayaCharacterPartsHostTest::RunTest(const FString& Parameters)
                 WorstPrimaryBone = BoneName.ToString();
             }
         }
-        // A part may keep its own reference pose and its own extra bones, so
-        // the displayed part is compared against what the stream dictates for
-        // the part's own hierarchy: the published local transform for a name
-        // the stream carries, and the part's own reference pose for every other
-        // bone, accumulated exactly like the Live Link pose node does.
+        // Accumulate local transforms in the part's own hierarchy. Use
+        // the streamed pose for matching names and the part's reference
+        // pose for extra bones.
         TMap<FName, FTransform> PublishedLocals;
         for (int32 Index = 0; Index < Animation->Transforms.Num(); ++Index)
         {
@@ -11687,7 +11658,7 @@ bool FMtoUMayaCharacterPartsHostTest::RunTest(const FString& Parameters)
     }, 300.0);
     TestTrue(TEXT("Maya applies the composed pose"), bPosed);
     // The driven BlendShapes travel with the next streamed frames; wait until
-    // the subject carries them before judging the composed character.
+    // the display applies them before judging the composed character.
     if (!DrivenMorphs.IsEmpty())
     {
         const bool bDriven = PollUntil([&]()
@@ -11721,9 +11692,8 @@ bool FMtoUMayaCharacterPartsHostTest::RunTest(const FString& Parameters)
     }
     const bool bRealtimeComposed = VerifyComposedPose(TEXT("realtime"));
 
-    // Real-time cost of the composed character on the Game Thread: retarget,
-    // Live Link publication and the animation evaluation of every displayed
-    // mesh, measured over the same scene and frame range for both configurations.
+    // Measure game-thread pose updates for every displayed mesh over the
+    // same scene and frame range for both configurations.
     FMtoUTimingSummary Realtime;
     for (int32 Frame = 0; Frame < RealtimeFrames; ++Frame)
     {
@@ -11929,15 +11899,16 @@ TArray<FMatrix> ReferenceWorlds(const FReferenceSkeleton& Skeleton)
 }
 
 /** The greeting the Maya client opens a connection with. */
-TArray<uint8> SequenceHelloPacket(const FString& Permit = FString())
+TArray<uint8> SequenceHelloPacket(const FString& Permit = FString(),
+    const TCHAR* Subject = TEXT("automation-subject"))
 {
     const FString RestartField = Permit.IsEmpty() ? FString()
         : FString::Printf(TEXT(",\"restart_token\":\"%s\""), *Permit);
     return Packet(FString::Printf(
-        TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_POSE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD ",\"maya_subject_id\":\"automation-subject\",\"host\":\"maya\",\"maya_version\":\"2024\","
+        TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_POSE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD ",\"maya_subject_id\":\"%s\",\"host\":\"maya\",\"maya_version\":\"2024\","
              "\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1.0,\"fps\":24.0},"
              "\"capabilities\":{\"sequence_follow\":true,\"cache\":true,\"model\":true}%s}"),
-        *RestartField));
+        Subject, *RestartField));
 }
 
 /**
@@ -11954,6 +11925,22 @@ struct FMtoUReplyReader
     // One read can carry several replies. Keep others in receive order
     // until a test explicitly consumes them.
     TMap<FString, TArray<TArray<uint8>>> Pending;
+
+    bool ClosedWithoutOtherReplies(FSocket& Socket, TFunctionRef<void()> Pump)
+    {
+        // Next may already have buffered an extra packet, even a partial one.
+        bool bExtraBytes = Decoder.HasBufferedBytes() || !OtherTypes.IsEmpty();
+        const bool bClosed = PollUntil([&]()
+        {
+            Pump();
+            uint8 Buffer[4096];
+            int32 Read = 0;
+            const bool bOpen = Socket.Recv(Buffer, UE_ARRAY_COUNT(Buffer), Read);
+            bExtraBytes |= Read > 0;
+            return !bOpen;
+        }, 5.0);
+        return bClosed && !bExtraBytes;
+    }
 
     bool Next(FSocket& Socket, const FString& ExpectedType, TArray<uint8>& OutPayload,
         TFunctionRef<void()> Pump, double TimeoutSeconds = 1.0)
@@ -12042,7 +12029,7 @@ bool FMtoUConnectionPairingTest::RunTest(const FString& Parameters)
     CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
+    TestTrue(TEXT("source reaches listening state"), WaitForListener(Source));
 
     const USkeletalMesh* TestMesh = Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset();
     const FReferenceSkeleton* TestSkeleton = TestMesh ? &TestMesh->GetRefSkeleton() : nullptr;
@@ -12096,13 +12083,19 @@ bool FMtoUConnectionPairingTest::RunTest(const FString& Parameters)
         DestroySocket(*SocketSubsystem, Unpaired);
     }
 
+    const uint64 UnpairedSession = Source->GetPanelSessionView().PrimarySessionId;
     // The user pairs the actor's Binding with one Maya object id.
     TestTrue(TEXT("the actor is paired with the Maya object"), PairTestTarget(Actor));
     TestEqual(TEXT("the pairing is visible through the public boundary"),
         MtoUGetPairedObject(*Actor), FString(TEXT("character")));
     TestTrue(TEXT("the paired actor is discoverable"), MtoUFindPairedActor(TEXT("character")) == Actor);
-    TestTrue(TEXT("the listener survives the preceding disconnect"),
-        WaitForStatus(Source, TEXT("Listening on")));
+    // Pairing can invalidate the unpaired subject before the worker sees EOF.
+    TestTrue(TEXT("the listener survives the preceding disconnect"), PollUntil([&]()
+    {
+        Source->Update();
+        return Source->IsSessionReleasedForTest(UnpairedSession, TEXT("SUBJECT_CHANGED"))
+            || Source->IsSessionReleasedForTest(UnpairedSession, TEXT("STREAM_INTERRUPTED"));
+    }));
 
     FSocket* Client = ConnectLoopback(*SocketSubsystem, Port);
     TestNotNull(TEXT("paired client connects"), Client);
@@ -12222,7 +12215,7 @@ bool FMtoUConnectionMixedVersionTest::RunTest(const FString& Parameters)
     // answer to the init, no NO_BINDING_ACTOR) and that the connection is then
     // closed, so the init was never read.
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
+    TestTrue(TEXT("source reaches listening state"), WaitForListener(Source));
 
     const auto Pump = [&]() { Source->Update(); };
     // A close is checked only after an actual framed JSON error. A peer that
@@ -12250,28 +12243,8 @@ bool FMtoUConnectionMixedVersionTest::RunTest(const FString& Parameters)
                     Refusal->GetStringField(TEXT("plugin_version")), LoadedPluginVersionName());
             }
         }
-        // Keep the same decoder while awaiting close, so trailing packets or
-        // partial replies cannot be lost at TCP read boundaries.
-        const bool bClosed = PollUntil([&]()
-        {
-            Pump();
-            uint8 Buffer[4096];
-            int32 Read = 0;
-            const bool bOpen = Client.Recv(Buffer, UE_ARRAY_COUNT(Buffer), Read);
-            if (bOpen && Read > 0)
-            {
-                Reader.Decoder.Append(Buffer, Read);
-            }
-            TArray<uint8> Trailing;
-            FString DecodeError;
-            while (Reader.Decoder.Pop(Trailing, DecodeError) == EMtoUDecodeResult::Message)
-            {
-                Reader.OtherTypes.Add(TEXT("trailing"));
-            }
-            return !bOpen;
-        }, 10.0);
-        TestTrue(TEXT("the refused connection is closed within the deadline"), bClosed);
-        TestEqual(TEXT("nothing follows the refusal"), Reader.OtherTypes.Num(), 0);
+        TestTrue(TEXT("the refused connection closes without other replies"),
+            Reader.ClosedWithoutOtherReplies(Client, Pump));
     };
     const auto ExpectRefusal = [&](const TArray<uint8>& Message, const FString& ExpectedCode)
     {
@@ -12518,7 +12491,7 @@ struct FMtoUControlBudgetFixture
         }
         Source = MakeShared<FMtoULiveLinkSource>(Port);
         return Test.TestTrue(TEXT("source reaches listening state"),
-            WaitForStatus(Source.ToSharedRef(), TEXT("Listening on")));
+            WaitForListener(Source.ToSharedRef()));
     }
 
     void Close()
@@ -12598,7 +12571,7 @@ bool FMtoUControlBudgetEndedSessionsTest::RunTest(const FString& Parameters)
         TestTrue(*(Label + TEXT(" ends")), PollUntil([&]()
         {
             Source.Update();
-            return Source.GetSourceStatus().ToString().Contains(TEXT("Listening on"));
+            return Source.IsSessionReleasedForTest(EndedSessionId, TEXT("STREAM_INTERRUPTED"));
         }));
         for (int32 Reply = 0; Reply < StalePerCycle; ++Reply)
         {
@@ -13013,7 +12986,7 @@ bool FMtoUUndefinedTypeSocketTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("the second actor is paired"), PairTestTarget(Prop, TEXT("secondary")));
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
+    TestTrue(TEXT("source reaches listening state"), WaitForListener(Source));
     const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
     FMtoUSequenceTestHooks Hooks;
     MtoUSetSequenceHooks(Hooks.Hooks);
@@ -13022,12 +12995,13 @@ bool FMtoUUndefinedTypeSocketTest::RunTest(const FString& Parameters)
     const FString Bones = Mesh ? ReferenceSkeletonBonesJson(Mesh->GetRefSkeleton()) : FString();
     TestFalse(TEXT("the test mesh has bones"), Bones.IsEmpty());
     const auto Pump = [&]() { Source->Update(); TickPoseWorld(World); };
-    const auto WaitListening = [&]()
+    const auto WaitForInvalidMessageDisconnect = [&]()
     {
+        const uint64 SessionId = Source->GetPanelSessionView().PrimarySessionId;
         return PollUntil([&]()
         {
             Pump();
-            return Source->GetSourceStatus().ToString().StartsWith(TEXT("Listening on"));
+            return Source->IsSessionReleasedForTest(SessionId, TEXT("INVALID_MESSAGE"));
         }, 5.0);
     };
     const auto InitPacket = [&](const TCHAR* ObjectId, const TCHAR* SetObjects)
@@ -13146,7 +13120,7 @@ bool FMtoUUndefinedTypeSocketTest::RunTest(const FString& Parameters)
                 return !Client->Recv(Buffer, UE_ARRAY_COUNT(Buffer), Read);
             }, 5.0));
         DestroySocket(*SocketSubsystem, Client);
-        TestTrue(*FString::Printf(TEXT("%s: the listener survives"), Label), WaitListening());
+        TestTrue(*FString::Printf(TEXT("%s: the listener survives"), Label), WaitForInvalidMessageDisconnect());
     };
     for (const FRetired& Message : Retired)
     {
@@ -13264,7 +13238,7 @@ bool FMtoUSequenceObjectSetTest::RunTest(const FString& Parameters)
         MtoUPairTarget(*Prop, TEXT("third"), PairError));
 
     TSharedRef<FMtoULiveLinkSource> Source = MakeShared<FMtoULiveLinkSource>(Port);
-    TestTrue(TEXT("source reaches listening state"), WaitForStatus(Source, TEXT("Listening on")));
+    TestTrue(TEXT("source reaches listening state"), WaitForListener(Source));
     const TSharedPtr<FMtoULiveLinkSource> PreviousSource = MtoUSetActiveSource(Source);
     FMtoUSequenceTestHooks Hooks;
     bool bSameFrame = true;
@@ -13292,7 +13266,7 @@ bool FMtoUSequenceObjectSetTest::RunTest(const FString& Parameters)
             ObjectId, *Bones));
     };
     int32 SessionId = 0;
-    const auto Connect = [&](FMtoUReplyReader& Reader, TFunctionRef<void()> Pump) -> FSocket*
+    const auto Connect = [&](FMtoUReplyReader& Reader, TFunctionRef<void()> Pump, bool bExpectReady = true) -> FSocket*
     {
         FSocket* Client = ConnectLoopback(*SocketSubsystem, Port);
         if (!Client)
@@ -13314,9 +13288,41 @@ bool FMtoUSequenceObjectSetTest::RunTest(const FString& Parameters)
                 Ack->GetArrayField(TEXT("targets")).Num(), 2);
             SessionId = static_cast<int32>(Ack->GetNumberField(TEXT("session_id")));
         }
-        TArray<uint8> Inits = InitPacket(TEXT("character"));
-        Inits.Append(InitPacket(TEXT("secondary")));
-        TestTrue(TEXT("both init packets are sent after the greeting"), SendBytes(*Client, Inits.GetData(), Inits.Num()));
+        const TArray<uint8> Primary = InitPacket(TEXT("character"));
+        if (!TestTrue(TEXT("the primary negotiates first"), SendBytes(*Client, Primary.GetData(), Primary.Num())
+                && Reader.Next(*Client, TEXT("ready"), Payload, Pump)))
+        {
+            DestroySocket(*SocketSubsystem, Client);
+            return nullptr;
+        }
+        const auto CheckReady = [&](const TCHAR* ObjectId, AMtoULiveLinkActor* ExpectedActor)
+        {
+            TSharedPtr<FJsonObject> Ready;
+            const FString Target = FMtoUSessionIsolationTestAccess::TargetInstance(*Source, ExpectedActor);
+            TestTrue(FString::Printf(TEXT("%s ready identifies its actual target and snapshot"), ObjectId),
+                !Target.IsEmpty() && JsonObjectFromBytes(Payload, Ready)
+                && Ready->GetStringField(TEXT("object_id")) == ObjectId
+                && Ready->GetStringField(TEXT("target_instance_id")) == Target
+                && Ready->GetStringField(TEXT("workflow")) == TEXT("animation")
+                && Ready->GetNumberField(TEXT("revision")) == 9
+                && Ready->GetNumberField(TEXT("session_id")) == SessionId
+                && Ready->GetNumberField(TEXT("set_revision")) == 1
+                && Ready->GetNumberField(TEXT("space_revision")) == 1);
+        };
+        CheckReady(TEXT("character"), Hero);
+        TestTrue(TEXT("the set pins two distinct targets"),
+            FMtoUSessionIsolationTestAccess::TargetInstance(*Source, Hero)
+            != FMtoUSessionIsolationTestAccess::TargetInstance(*Source, Prop));
+        TestTrue(TEXT("the primary alone cannot take over either display"),
+            !Hero->IsPoseDisplayActive() && !Prop->IsPoseDisplayActive()
+            && !Source->GetTimeControlView().bConnected);
+        const TArray<uint8> Secondary = InitPacket(TEXT("secondary"));
+        TestTrue(TEXT("the secondary init follows the first ready"),
+            SendBytes(*Client, Secondary.GetData(), Secondary.Num()));
+        if (bExpectReady && TestTrue(TEXT("the secondary negotiates"), Reader.Next(*Client, TEXT("ready"), Payload, Pump)))
+        {
+            CheckReady(TEXT("secondary"), Prop);
+        }
         return Client;
     };
     const auto SubjectCurve = [&](const TCHAR* Subject) -> float
@@ -13338,11 +13344,10 @@ bool FMtoUSequenceObjectSetTest::RunTest(const FString& Parameters)
     {
         Prop->SetActorLocation(Anchor.GetLocation() + FVector(120.0, 0.0, 0.0));
         FMtoUReplyReader Reader;
-        FSocket* Client = Connect(Reader, Pump);
+        FSocket* Client = Connect(Reader, Pump, false);
         TestNotNull(TEXT("the first client connects"), Client);
         if (Client)
         {
-            TestTrue(TEXT("the primary negotiates"), Reader.Next(*Client, TEXT("ready"), Payload, Pump));
             TestTrue(TEXT("the misplaced second object ends the set"),
                 Reader.Next(*Client, TEXT("error"), Payload, Pump));
             TSharedPtr<FJsonObject> Error;
@@ -13351,11 +13356,19 @@ bool FMtoUSequenceObjectSetTest::RunTest(const FString& Parameters)
                 TestEqual(TEXT("the refusal names the common anchor"),
                     Error->GetStringField(TEXT("code")), FString(TEXT("ANCHOR_MISMATCH")));
             }
+            TestTrue(TEXT("the failed secondary closes the connection without another Ready"),
+                Reader.ClosedWithoutOtherReplies(*Client, Pump));
             DestroySocket(*SocketSubsystem, Client);
         }
+        TestTrue(TEXT("the failed set releases both targets and its control slots"), PollUntil([&]()
+        {
+            Pump();
+            return Source->IsSessionReleasedForTest(SessionId, TEXT("ANCHOR_MISMATCH"))
+                && !Hero->IsPoseDisplayActive() && !Prop->IsPoseDisplayActive()
+                && Hero->GetSkeletalMeshComponent()->GetSkeletalMeshAsset() == HeroMesh
+                && Prop->GetSkeletalMeshComponent()->GetSkeletalMeshAsset() == PropMesh;
+        }, 5.0));
         Prop->SetActorTransform(Anchor);
-        TestTrue(TEXT("the listener survives the refusal"),
-            PollUntil([&]() { Source->Update(); return Source->GetSourceStatus().ToString().StartsWith(TEXT("Listening on")); }, 5.0));
     }
 
     // ---- both objects negotiate and stream in one frame -------------------
@@ -13370,17 +13383,6 @@ bool FMtoUSequenceObjectSetTest::RunTest(const FString& Parameters)
         GEngine->DestroyWorldContext(World);
         return false;
     }
-    TArray<FString> ReadyObjects;
-    for (int32 Index = 0; Index < 2; ++Index)
-    {
-        TSharedPtr<FJsonObject> Ready;
-        if (Reader.Next(*Client, TEXT("ready"), Payload, Pump) && JsonObjectFromBytes(Payload, Ready))
-        {
-            ReadyObjects.Add(Ready->GetStringField(TEXT("object_id")));
-        }
-    }
-    TestEqual(TEXT("one ready per object, primary first"),
-        ReadyObjects, TArray<FString>({TEXT("character"), TEXT("secondary")}));
     const auto Evaluates = [](const AMtoULiveLinkActor* BoundActor)
     {
         return BoundActor && BoundActor->IsPoseDisplayActive();
@@ -13397,7 +13399,7 @@ bool FMtoUSequenceObjectSetTest::RunTest(const FString& Parameters)
         return FMath::IsNearlyEqual(SubjectCurve(TEXT("character")), 0.25f, 1.0e-3f)
             && FMath::IsNearlyEqual(SubjectCurve(TEXT("secondary")), 0.75f, 1.0e-3f);
     }, 5.0);
-    TestTrue(TEXT("one frame reaches both subjects with their own Morph values"), bBothStreamed);
+    TestTrue(TEXT("one frame reaches both objects with their own Morph values"), bBothStreamed);
 
     const TArray<uint8> CacheEnter = Packet(TEXT("{\"type\":\"cache_enter\"}"));
     SendBytes(*Client, CacheEnter.GetData(), CacheEnter.Num());
@@ -13472,7 +13474,7 @@ bool FMtoUSequenceObjectSetTest::RunTest(const FString& Parameters)
             Pump();
             return Hooks.Frames == TArray<double>{2.0};
         }, 5.0));
-    TestTrue(TEXT("each subject holds its own group value"),
+    TestTrue(TEXT("each object holds its own group value"),
         FMath::IsNearlyEqual(SubjectCurve(TEXT("character")), 0.1f, 1.0e-3f)
         && FMath::IsNearlyEqual(SubjectCurve(TEXT("secondary")), 0.9f, 1.0e-3f));
 
@@ -13583,12 +13585,12 @@ bool FMtoUSequenceObjectSetTest::RunTest(const FString& Parameters)
         MtoUGetTimeControlView().bConnected && !MtoUGetTimeControlView().bFollowing);
     TestTrue(TEXT("delayed samples for the removed set are sent"), Send(Late) && Send(LateOrdinary));
     Pump();
-    TestTrue(TEXT("the second subject left the stream"), SubjectCurve(TEXT("secondary")) < 0.0f);
+    TestTrue(TEXT("the second object left the stream"), SubjectCurve(TEXT("secondary")) < 0.0f);
     TestTrue(TEXT("the second actor reports its removal"),
         Prop->GetConnectionState() == EMtoUConnectionState::RemovedFromSet);
-    TestFalse(TEXT("the removed actor stops evaluating any subject"),
+    TestFalse(TEXT("the removed actor no longer displays a pose"),
         Prop->IsPoseDisplayActive() || Evaluates(Prop));
-    TestTrue(TEXT("the primary keeps evaluating its subject"), Evaluates(Hero));
+    TestTrue(TEXT("the primary keeps its pose display"), Evaluates(Hero));
     // A duplicate removal cannot advance the set revision.
     const TArray<uint8> RemoveAgain = Packet(FString::Printf(
         TEXT("{\"type\":\"remove_object\",\"session_id\":%d,\"object_id\":\"secondary\","
@@ -13632,10 +13634,6 @@ bool FMtoUSequenceObjectSetTest::RunTest(const FString& Parameters)
     TestNotNull(TEXT("the set connects again"), Second);
     if (Second)
     {
-        for (int32 Index = 0; Index < 2; ++Index)
-        {
-            TestTrue(TEXT("each object is ready again"), SecondReader.Next(*Second, TEXT("ready"), Payload, Pump));
-        }
         TestTrue(TEXT("the negotiated pairing is unchanged"), MtoUFindPairedActor(TEXT("secondary")) == Prop);
         const int32 ReleasesBefore = Hooks.EndCalls;
         const TArray<uint8> Restart = SequenceControlPacket(SessionId, 0, true);
@@ -13691,11 +13689,13 @@ public:
     {
         Source.RequestSessionEndOnGameThread(SessionId, EMtoUSessionEndReason::SubjectChanged);
     }
-    static void QueueHello(FMtoULiveLinkSource& Source, uint64 SessionId)
+    static void QueueHello(FMtoULiveLinkSource& Source, uint64 SessionId, const FString& Permit = {})
     {
         FMtoUPendingHello Hello;
         Hello.SessionId = SessionId;
-        Hello.Message.Host = TEXT("late maya");
+        Hello.Message.Host = TEXT("maya");
+        Hello.Message.MayaSubjectId = TEXT("automation-subject");
+        Hello.Message.RestartToken = Permit;
         if (!Source.TryAdmitIncomingControl())
         {
             return;
@@ -13844,7 +13844,7 @@ struct FMtoUSessionEndFixture
         }
         MtoUSetSequenceHooks(Hooks.Hooks);
         if (!Test.TestTrue(TEXT("source reaches listening state"),
-            WaitForStatus(Source.ToSharedRef(), TEXT("Listening on"))))
+            WaitForListener(Source.ToSharedRef())))
         {
             return false;
         }
@@ -15349,14 +15349,16 @@ bool FMtoUSessionEndDisconnectTest::RunTest(const FString& Parameters)
 
     // A second end of the same session changes nothing: no state text, no
     // hook, no packet.
-    const FString StatusBefore = F.Source->GetSourceStatus().ToString();
+    const uint64 RevisionBefore = F.Source->GetPanelSessionView().DiagnosticRevision;
     FMtoUSessionEndTestAccess::EndAgain(*F.Source, SessionId);
     FMtoUSessionEndTestAccess::QueueDisconnect(*F.Source, SessionId);
     F.Pump();
     TestEqual(TEXT("a second end restores nothing again"), F.Hooks.EndCalls, 1);
     TestEqual(TEXT("a second end takes nothing over"), F.Hooks.BeginCalls, 1);
-    TestEqual(TEXT("a second end leaves the source status"),
-        F.Source->GetSourceStatus().ToString(), StatusBefore);
+    TestEqual(TEXT("a second end leaves the source diagnostics unchanged"),
+        F.Source->GetPanelSessionView().DiagnosticRevision, RevisionBefore);
+    TestTrue(TEXT("the original disconnect remains visible"),
+        F.Source->IsSessionReleasedForTest(SessionId, TEXT("STREAM_INTERRUPTED")));
     TestEqual(TEXT("a second end queues no reply"),
         FMtoUControlBudgetTestAccess::OutgoingQueued(*F.Source), 0);
 
@@ -15555,8 +15557,16 @@ bool FMtoUSessionEndSourceRemovedTest::RunTest(const FString& Parameters)
         Closing.Actor->GetConnectionState() == EMtoUConnectionState::Error
         && Closing.Actor->GetConnectionDetail().Contains(TEXT("SUBJECT_CHANGED"))
         && Closing.Actor->GetLinkSessionState() == EMtoULinkSessionState::Ended);
-    TestTrue(TEXT("the source retains the observed subject stop"),
-        Closing.Source->GetSourceStatus().ToString().Contains(TEXT("SUBJECT_CHANGED")));
+    const FMtoUPanelSessionView Closed = Closing.Source->GetPanelSessionView();
+    // The listener records its shutdown while the restart operation reports
+    // losing the subject to the actor.
+    TestTrue(TEXT("the listener reports shutdown for the connected session"),
+        Closed.ListenerState == EMtoUListenerState::Stopped
+        && Closed.PrimarySessionId == static_cast<uint64>(ClosingMaya.SessionId)
+        && Closed.LastEndReason.SessionId == Closed.PrimarySessionId
+        && Closed.LastEndReason.Code == TEXT("SOURCE_STOPPED"));
+    TestEqual(TEXT("the source retains the observed subject stop"),
+        FMtoURestartTestAccess::Operation(*Closing.Source).Code, FString(TEXT("SUBJECT_CHANGED")));
     return true;
 }
 
@@ -15593,6 +15603,94 @@ bool FMtoUSessionEndGreetingPhaseTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("there is still no release to perform"), F.Hooks.EndCalls, 0);
     return true;
 }
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUGreetingContractTest,
+    "MtoULiveLink.Source.GreetingContract",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUGreetingContractTest::RunTest(const FString&)
+{
+    FMtoUSessionEndFixture F;
+    ON_SCOPE_EXIT { F.Close(); };
+    if (!F.Open(*this)) { return false; }
+
+    const auto Ended = [&](uint64 Id, const TCHAR* Code)
+    {
+        return F.Source->IsSessionReleasedForTest(Id, Code) && !F.HasDisplay();
+    };
+    const auto Refused = [&](FMtoUSessionEndMaya& Maya, uint64 Id, const TCHAR* Code, const TCHAR* Reason)
+    {
+        bool bDisplayed = F.HasDisplay();
+        const auto Pump = [&]() { F.Pump(); bDisplayed |= F.HasDisplay(); };
+        TArray<uint8> Payload;
+        TSharedPtr<FJsonObject> Error;
+        return TestTrue(TEXT("a specific handshake error is returned"),
+                Maya.Reader.Next(*Maya.Socket, TEXT("error"), Payload, Pump, 5.0)
+                && JsonObjectFromBytes(Payload, Error) && Error->GetStringField(TEXT("code")) == Code
+                && Error->GetStringField(TEXT("message")).Contains(Reason))
+            && TestTrue(TEXT("only the error precedes EOF"), Maya.Reader.ClosedWithoutOtherReplies(*Maya.Socket, Pump))
+            && TestFalse(TEXT("no display was taken over during refusal"), bDisplayed)
+            && TestTrue(TEXT("the rejected session ends and releases its controls"), Ended(Id, Code));
+    };
+
+    // Leave the greeting queued on the game thread until the worker has seen init.
+    FMtoUSessionEndMaya Early(F);
+    if (!Early.SendGreeting(*this)
+        || !TestTrue(TEXT("hello occupies one incoming slot before acknowledgement"),
+            PollUntil([&]() { return F.Source->GetQueuedControlMessageCount() == 1; }))) { return false; }
+    const uint64 EarlyId = FMtoURestartTestAccess::WorkerSession(*F.Source);
+    if (!TestTrue(TEXT("valid init before hello_ack disconnects the ungreeted peer"),
+            EarlyId != 0 && Early.Send(F.InitPacket())
+            && PollUntil([&]() { return FMtoURestartTestAccess::WorkerSession(*F.Source) == 0; }))
+        || !Refused(Early, EarlyId, TEXT("INVALID_MESSAGE"), TEXT("hello_ack"))) { return false; }
+
+    // A second hello with a foreign version and missing fields still reports the version first.
+    AddExpectedMessagePlain(TEXT("Maya: plugin unknown, protocol 9."), ELogVerbosity::Warning,
+        EAutomationExpectedMessageFlags::Contains, 1);
+    FMtoUSessionEndMaya Legacy(F);
+    if (!Legacy.Connect(*this, false)
+        || !TestTrue(TEXT("the incomplete legacy greeting is sent"),
+            Legacy.Send(Packet(TEXT("{\"type\":\"hello\",\"version\":9}"))))
+        || !Refused(Legacy, Legacy.SessionId, TEXT("PROTOCOL_VERSION_MISMATCH"), TEXT("protocol version")))
+    {
+        return false;
+    }
+
+    for (const TCHAR* Subject : {TEXT("automation-subject"), TEXT("other-subject")})
+    {
+        AddInfo(FString::Printf(TEXT("Second hello from %s"), Subject));
+        FMtoUSessionEndMaya Maya(F);
+        if (!Maya.Connect(*this, false)) { return false; }
+        TestTrue(TEXT("listening while greeted is not a completed disconnect"),
+            F.Source->GetPanelSessionView().ListenerState == EMtoUListenerState::Listening
+            && FMtoUSessionEndTestAccess::Greeting(*F.Source) == Maya.SessionId
+            && !Ended(Maya.SessionId, TEXT("INVALID_MESSAGE")));
+        if (!TestTrue(TEXT("greeting has not taken over the actor"), !F.HasDisplay())
+            || !TestTrue(TEXT("the second hello is sent before init"), Maya.Send(SequenceHelloPacket({}, Subject)))
+            || !Refused(Maya, Maya.SessionId, TEXT("INVALID_MESSAGE"), TEXT("Only one hello"))) { return false; }
+
+        FMtoUSessionEndMaya Next(F);
+        if (!Next.Connect(*this, true) || !TestTrue(TEXT("a new session streams while the listener stays up"),
+                Next.SessionId > Maya.SessionId && F.Source->GetPanelSessionView().ListenerState == EMtoUListenerState::Listening
+                && !Ended(Next.SessionId, TEXT("STREAM_INTERRUPTED")))
+            || !Next.DisplayPose(*this, 0, Next.SessionId, Next.SessionId + 4.0)) { return false; }
+        Next.Drop();
+        // Withhold game-thread cleanup. The worker can report the reason and listen again
+        // while the old display and negotiated session still belong to the editor.
+        if (!TestTrue(TEXT("the worker recorded the disconnect before cleanup"), PollUntil([&]()
+        {
+            return FMtoURestartTestAccess::WorkerSession(*F.Source) == 0
+                && F.Source->GetPanelSessionView().LastEndReason.SessionId == static_cast<uint64>(Next.SessionId);
+        }))) { return false; }
+        TestTrue(TEXT("listener and end reason alone cannot prove release"),
+            F.Source->GetPanelSessionView().ListenerState == EMtoUListenerState::Listening
+            && FMtoUSessionIsolationTestAccess::Session(*F.Source) == static_cast<uint64>(Next.SessionId)
+            && F.HasDisplay() && !Ended(Next.SessionId, TEXT("STREAM_INTERRUPTED")));
+        if (!TestTrue(TEXT("the streaming session ends with its own reason and releases the target"),
+            PollUntil([&]() { F.Pump(); return Ended(Next.SessionId, TEXT("STREAM_INTERRUPTED")); }))) { return false; }
+    }
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoURealtimeMetricsWireTest,
     "MtoULiveLink.Source.RealtimeMetricsWire",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -15937,6 +16035,8 @@ bool FMtoUSessionEndLateMessagesTest::RunTest(const FString& Parameters)
 
         TestTrue(TEXT("Maya requests following before receiving the end"),
             Maya.Send(SequenceControlPacket(Maya.SessionId, 0, true)));
+        // A drained queue alone would miss a transient overflow during the burst.
+        F.Source->ResetControlQueuePeaks();
         // The editor keeps answering as well: more replies than the queue holds.
         for (int32 Reply = 0; Reply < 2 * FMtoUProtocol::MaxControlQueue + 1; ++Reply)
         {
@@ -15946,8 +16046,13 @@ bool FMtoUSessionEndLateMessagesTest::RunTest(const FString& Parameters)
         TestEqual(TEXT("the late sequence control never started following"), F.Hooks.BeginCalls, 0);
         TestEqual(TEXT("the ended session queues no reply"),
             FMtoUControlBudgetTestAccess::OutgoingQueued(*F.Source), 0);
-        TestFalse(TEXT("the ended session reports no overflow"),
-            F.Source->GetSourceStatus().ToString().Contains(TEXT("overflow")));
+        TestEqual(TEXT("no late reply ever takes a slot"),
+            FMtoUControlBudgetTestAccess::PeakOutgoing(*F.Source), 0);
+        const FMtoUPanelSessionView Refresh = F.Source->GetPanelSessionView();
+        TestTrue(TEXT("late replies preserve the refresh stop without reporting an overflow"),
+            Refresh.LastEndReason.SessionId == FirstSession
+            && Refresh.LastEndReason.Code == TEXT("PREVIEW_REFRESH_STOPPED")
+            && Refresh.LastDiagnostic.Code != TEXT("RESOURCE_LIMIT"));
         TArray<uint8> Reply;
         TestFalse(TEXT("nothing answers the late messages"),
             Maya.Reader.Next(*Maya.Socket, TEXT("sequence_state"), Reply, [&F]() { F.Pump(); }, 0.2));
@@ -16074,12 +16179,14 @@ bool FMtoUControlBudgetDisconnectedRepliesTest::RunTest(const FString& Parameter
         TestTrue(TEXT("the greeting is answered"), Reader.Next(*Client, TEXT("hello_ack"), Payload, Pump));
         DestroySocket(*Fixture.SocketSubsystem, Client);
     }
+    const uint64 ClosedSession = Source.GetPanelSessionView().PrimarySessionId;
     TestTrue(TEXT("the connection ends"), PollUntil([&]()
     {
         Source.Update();
-        return Source.GetSourceStatus().ToString().Contains(TEXT("Listening on"));
+        return Source.IsSessionReleasedForTest(ClosedSession, TEXT("STREAM_INTERRUPTED"));
     }, 5.0));
 
+    Source.ResetControlQueuePeaks();
     // No client takes the queue, so the 17th reply used to set the overflow
     // status and queue a refusal of its own.
     constexpr int32 Replies = 3 * FMtoUProtocol::MaxControlQueue;
@@ -16088,9 +16195,11 @@ bool FMtoUControlBudgetDisconnectedRepliesTest::RunTest(const FString& Parameter
         FMtoUControlBudgetTestAccess::SendControl(Source, Reply);
     }
     Source.Update();
-    const FString Status = Source.GetSourceStatus().ToString();
-    TestFalse(TEXT("no overflow is reported while nobody is connected"),
-        Status.Contains(TEXT("Outgoing control queue overflow.")));
+    TestEqual(TEXT("no disconnected reply ever takes a slot"),
+        FMtoUControlBudgetTestAccess::PeakOutgoing(Source), 0);
+    TestTrue(TEXT("late replies preserve the disconnect without reporting an overflow"),
+        Source.GetPanelSessionView().LastDiagnostic.Code == TEXT("STREAM_INTERRUPTED")
+        && Source.IsSessionReleasedForTest(ClosedSession, TEXT("STREAM_INTERRUPTED")));
     TestEqual(TEXT("the replies of the ended session took no slot"),
         FMtoUControlBudgetTestAccess::OutgoingQueued(Source), 0);
 
@@ -16156,7 +16265,8 @@ bool FMtoURestartDeadlineTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("timeout revokes permission"), Expired.Token.IsEmpty());
     F.Pump();
     TestTrue(TEXT("surviving actor retains the reason"), F.Actor->GetConnectionDetail().Contains(TEXT("RESTART_TIMEOUT")));
-    TestTrue(TEXT("Source retains the reason"), F.Source->GetSourceStatus().ToString().Contains(TEXT("RESTART_TIMEOUT")));
+    TestTrue(TEXT("Source retains the reason"),
+        F.Source->IsSessionReleasedForTest(Maya.SessionId, TEXT("RESTART_TIMEOUT")));
     Maya.Drop();
     FMtoUSessionEndMaya Manual(F);
     TestTrue(TEXT("a new explicit client can enter after recovery"), Manual.Connect(*this, true));
@@ -16175,49 +16285,54 @@ bool FMtoURestartPermitTest::RunTest(const FString& Parameters)
     if (!F.Open(*this)) { return false; }
     FMtoUSessionEndMaya Maya(F);
     if (!Maya.Connect(*this, true)) { return false; }
+    const FString OriginalTarget = FMtoUSessionIsolationTestAccess::TargetInstance(*F.Source, F.Actor);
     FMtoURestartTestAccess::Clock(*F.Source, 200.0);
     MtoURequestStreamingSessionEnd(*F.Actor);
-    F.Pump();
-    const TArray<uint8> Prepared = Packet(FString::Printf(
-        TEXT("{\"type\":\"restart_prepared\",\"session_id\":%d,\"source_revision\":3}"), Maya.SessionId));
-    TestTrue(TEXT("latest captured snapshot is prepared"), SendBytes(*Maya.Socket, Prepared.GetData(), Prepared.Num()));
-    TArray<uint8> Payload;
     FString Permit;
-    TestTrue(TEXT("permission follows resource recovery"), PollUntil([&]()
-    {
-        F.Pump();
-        const FMtoURestartOperation Op = FMtoURestartTestAccess::Operation(*F.Source);
-        Permit = Op.Token;
-        return Op.Phase == FMtoURestartOperation::EPhase::Permitted && !Permit.IsEmpty();
-    }, 2.0));
-    TestTrue(TEXT("old coordination TCP closes after permitting"), Maya.PeerClosed());
-    TestFalse(TEXT("old subject was released before new TCP"), F.Actor->IsPoseDisplayActive());
+    if (!Maya.FinishCoordination(*this, 3, Permit)) { return false; }
+    TestFalse(TEXT("old pose display was released before new TCP"), F.Actor->IsPoseDisplayActive());
     Maya.Drop();
     FMtoUSessionEndMaya Next(F);
     Next.Socket = ConnectLoopback(*F.Sockets, F.Port);
-    const TArray<uint8> Hello = Packet(FString::Printf(TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_POSE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD
-        ",\"host\":\"maya\",\"maya_version\":\"2024\",\"maya_subject_id\":\"automation-subject\",\"restart_token\":\"%s\","
-        "\"scene\":{\"linear_unit\":\"cm\",\"unit_scale_cm\":1,\"fps\":24},"
-        "\"capabilities\":{\"sequence_follow\":true,\"cache\":true,\"model\":true}}"), *Permit));
-    TestTrue(TEXT("one automatic hello is sent"), Next.Socket && SendBytes(*Next.Socket, Hello.GetData(), Hello.Num()));
-    TestTrue(TEXT("same instances accept the one permit"), Next.Socket && Next.Reader.Next(*Next.Socket,
-        TEXT("hello_ack"), Payload, [&]() { F.Pump(); }, 2.0));
-    TSharedPtr<FJsonObject> Ack;
-    if (JsonObjectFromBytes(Payload, Ack)) { Next.SessionId = static_cast<int32>(Ack->GetNumberField(TEXT("session_id"))); }
+    if (!TestTrue(TEXT("the worker admits the new TCP before its greeting"), Next.Socket && PollUntil([&]()
+    {
+        F.Pump();
+        return FMtoURestartTestAccess::WorkerSession(*F.Source) > static_cast<uint64>(Maya.SessionId);
+    }))) { return false; }
+
+    // Even with the current token and subject, a greeting from the old TCP must be ignored.
+    FMtoUSessionEndTestAccess::QueueHello(*F.Source, Maya.SessionId, Permit);
+    TestEqual(TEXT("the delayed greeting occupies a control slot"), F.Source->GetQueuedControlMessageCount(), 1);
+    F.Pump();
+    const auto Pending = FMtoURestartTestAccess::Operation(*F.Source);
+    TestTrue(TEXT("the delayed greeting cannot spend the permit or change targets"),
+        Pending.Phase == FMtoURestartOperation::EPhase::Permitted && Pending.Token == Permit
+        && FMtoUSessionEndTestAccess::Greeting(*F.Source) == 0
+        && F.Source->GetQueuedControlMessageCount() == 0
+        && !OriginalTarget.IsEmpty() && FMtoUSessionIsolationTestAccess::TargetInstance(*F.Source, F.Actor) == OriginalTarget);
+    const TArray<uint8> Hello = SequenceHelloPacket(Permit);
+    if (!TestTrue(TEXT("one automatic hello is sent"), Next.Send(Hello)) || !Next.ReceiveGreeting(*this)) { return false; }
     TestTrue(TEXT("new TCP has a new session"), Next.SessionId != Maya.SessionId);
     TestTrue(TEXT("permit was consumed before init"), FMtoURestartTestAccess::Operation(*F.Source).Token.IsEmpty());
-    TestTrue(TEXT("full negotiation becomes Ready"), Next.Negotiate(*this));
+    TSharedPtr<FJsonObject> Ready;
+    if (!TestTrue(TEXT("the replacement negotiates the original actor on its own session"),
+        Next.Send(F.InitPacket()) && Next.ReadReply(TEXT("ready"), Ready)
+        && Ready->GetStringField(TEXT("target_instance_id")) == OriginalTarget
+        && Ready->GetNumberField(TEXT("session_id")) == Next.SessionId)
+        || !Next.DisplayPose(*this, 0, 4.0, 8.0)) { return false; }
     TestTrue(TEXT("Ready completes the bounded intent"), PollUntil([&]()
     { return FMtoURestartTestAccess::Operation(*F.Source).Phase == FMtoURestartOperation::EPhase::Ready; }));
     Next.Drop();
     TestTrue(TEXT("the completed automatic transport releases admission"), PollUntil([&]()
-    { F.Pump(); return !F.Source->GetTimeControlView().bConnected; }, 2.0));
+    {
+        F.Pump();
+        return F.Source->IsSessionReleasedForTest(Next.SessionId, TEXT("STREAM_INTERRUPTED"))
+            && !F.HasDisplay();
+    }, 2.0));
     FMtoUSessionEndMaya Replay(F);
-    Replay.Socket = ConnectLoopback(*F.Sockets, F.Port);
-    TestTrue(TEXT("spent token can be delivered"), Replay.Socket && SendBytes(*Replay.Socket, Hello.GetData(), Hello.Num()));
-    TestTrue(TEXT("spent permit is refused"), Replay.Socket && Replay.Reader.Next(*Replay.Socket,
-        TEXT("error"), Payload, [&]() { F.Pump(); }, 2.0));
-    TestTrue(TEXT("refusal identifies the subject contract"), FromUtf8(Payload).Contains(TEXT("SUBJECT_CHANGED")));
+    TSharedPtr<FJsonObject> Error;
+    TestTrue(TEXT("spent permit is refused"), Replay.SendGreeting(*this, Permit)
+        && Replay.ReadReply(TEXT("error"), Error) && Error->GetStringField(TEXT("code")) == TEXT("SUBJECT_CHANGED"));
     TestTrue(TEXT("spent-token transport closes"), Replay.PeerClosed());
     return true;
 }
@@ -16626,7 +16741,7 @@ bool FMtoURestartRefreshDuringPermitCloseTest::RunTest(const FString& Parameters
     TestFalse(TEXT("a revoked handoff never acknowledges the replacement hello"),
         Automatic.Reader.OtherTypes.Contains(TEXT("hello_ack")));
     if (bRefused) { TestTrue(TEXT("the rejected replacement TCP closes"), Automatic.PeerClosed()); }
-    TestFalse(TEXT("Refresh leaves no Live Link subject"), F.Actor->IsPoseDisplayActive());
+    TestFalse(TEXT("Refresh leaves no active pose display"), F.Actor->IsPoseDisplayActive());
     Automatic.Drop();
     TestTrue(TEXT("the listener has no TCP before manual connection"), PollUntil([&]()
     {
@@ -16770,7 +16885,7 @@ bool FMtoURestartStopBeforeGreetingTest::RunTest(const FString& Parameters)
         const auto Stopped = FMtoURestartTestAccess::Operation(*F.Source);
         TestTrue(TEXT("the subject change consumes no reusable permission"),
             Stopped.Phase == FMtoURestartOperation::EPhase::Stopped && Stopped.Token.IsEmpty());
-        TestFalse(TEXT("the replacement Binding never receives a Live Link subject"),
+        TestFalse(TEXT("the replacement Binding never activates its pose display"),
             F.Actor->IsPoseDisplayActive());
     }
     return true;
@@ -17123,6 +17238,7 @@ bool FMtoURestartTransportDeadlineTest::RunTest(const FString& Parameters)
                     }, 2.0));
             }
         }
+        const uint64 TimedSession = FMtoURestartTestAccess::WorkerSession(*F.Source);
         FMtoURestartTestAccess::Clock(*F.Source, 1032);
         if (Next.Socket)
         {
@@ -17152,6 +17268,15 @@ bool FMtoURestartTransportDeadlineTest::RunTest(const FString& Parameters)
         TestTrue(TEXT("the permit cannot survive expiry"), Stopped.Token.IsEmpty());
         F.Pump();
         TestFalse(TEXT("late game-thread work cannot reopen the stream"), F.Source->GetTimeControlView().bConnected);
+        if (Scenario == 1 || Scenario == 2)
+        {
+            if (!TestTrue(TEXT("the timed-out greeting or partial set returns its controls and actors"),
+                TimedSession > static_cast<uint64>(Maya.SessionId)
+                && F.Source->IsSessionReleasedForTest(TimedSession, TEXT("RESTART_TIMEOUT"))
+                && !F.HasDisplay())) { return false; }
+            FMtoUSessionEndMaya Manual(F);
+            if (!Manual.Connect(*this, true) || !Manual.DisplayPose(*this, 0)) { return false; }
+        }
     }
     return true;
 }
@@ -17209,8 +17334,8 @@ bool FMtoURestartSourceInstanceTest::RunTest(const FString& Parameters)
     F.Source->StopListener();
     F.Source = MakeShared<FMtoULiveLinkSource>(0);
     MtoUSetActiveSource(F.Source);
-    TestTrue(TEXT("the replacement Source listens independently"), WaitForStatus(F.Source.ToSharedRef(), TEXT("Listening on")));
-    F.Port = static_cast<uint16>(ListeningPort(F.Source.ToSharedRef()));
+    TestTrue(TEXT("the replacement Source listens independently"), WaitForListener(F.Source.ToSharedRef()));
+    F.Port = F.Source->GetPanelSessionView().Port;
     FMtoUSessionEndMaya Replay(F);
     Replay.Socket = ConnectLoopback(*F.Sockets, F.Port);
     const TArray<uint8> Hello = Packet(FString::Printf(TEXT("{\"type\":\"hello\"," MTOU_SPACE_CONTRACT_FIELD "," MTOU_POSE_CONTRACT_FIELD "," MTOU_PROTOCOL_VERSION_FIELD
@@ -17492,10 +17617,12 @@ bool FMtoUPanelEndPreviewTest::RunTest(const FString& Parameters)
             MtoUGetPanelSessionView().LastEndReason.Code, FString(TEXT("USER_STOPPED")));
     }
 
-    for (const bool bNegotiate : {false, true})
+    AMtoULiveLinkActor* Secondary = F.Place();
+    if (!TestTrue(TEXT("a second target is paired"), PairTestTarget(Secondary, TEXT("secondary")))) { return false; }
+    for (const TCHAR* Set : {TEXT(""), TEXT("[\"character\",\"secondary\"]"), TEXT("[\"character\"]")})
     {
         FMtoUSessionEndMaya Maya(F);
-        if (!Maya.Connect(*this, bNegotiate)) { return false; }
+        if (!Maya.Connect(*this, false) || (*Set && !Maya.Negotiate(*this, Set))) { return false; }
         TestTrue(TEXT("end accepts a validating or fully negotiated connection"), MtoURequestEndPreview(Error, Code));
         TestTrue(TEXT("acceptance clears output errors"), Error.IsEmpty() && Code.IsEmpty());
         const FMtoUPanelSessionView Ended = MtoUGetPanelSessionView();
@@ -17509,7 +17636,12 @@ bool FMtoUPanelEndPreviewTest::RunTest(const FString& Parameters)
                 WireState->GetStringField(TEXT("code")), FString(TEXT("RESTART_CANCELLED")));
         }
         TestTrue(TEXT("the ended connection closes"), Maya.PeerClosed());
-        TestTrue(TEXT("the ended session releases its actors"), F.WaitSessionOver());
+        TestTrue(TEXT("the stopped session releases its actors and controls"), PollUntil([&]()
+        {
+            F.Pump();
+            return F.Source->IsSessionReleasedForTest(Maya.SessionId, TEXT("USER_STOPPED"))
+                && !F.HasDisplay();
+        }));
         TestEqual(TEXT("close does not overwrite the local reason"),
             MtoUGetPanelSessionView().LastEndReason.Code, FString(TEXT("USER_STOPPED")));
     }

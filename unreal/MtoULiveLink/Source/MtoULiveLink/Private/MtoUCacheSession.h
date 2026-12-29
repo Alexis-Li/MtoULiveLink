@@ -141,7 +141,6 @@ public:
     int32 GetAppliedFrameCount() const { return ScheduleSlots - SegmentStartSlot; }
     int32 GetLastAppliedIndex() const { return LastAppliedIndex; }
     int32 GetActiveUploadId() const { return ActiveUploadId; }
-    int32 GetActivePlayId() const { return ActivePlayId; }
     int32 GetLoopRound() const { return LoopRound; }
     bool IsLoopEnabled() const { return bLoopEnabled; }
     FMtoUCachePlaybackView GetView() const;

@@ -311,8 +311,10 @@ def validate_ready_identities(replies, set_objects):
             raise ValueError("target identities require ready replies")
         object_id = reply["object_id"]
         target_id = reply["target_instance_id"]
-        if object_id not in objects or object_id in seen_objects:
-            raise ValueError("ready contains a duplicate or unknown object identity")
+        if object_id not in objects:
+            raise ValueError("ready contains an unknown object_id for this set")
+        if object_id in seen_objects:
+            raise ValueError("ready contains a duplicate object_id")
         if target_id in seen_targets:
             raise ValueError("ready contains a duplicate target_instance_id")
         seen_objects.add(object_id)
@@ -590,6 +592,9 @@ def validate_reply(reply):
     required = {
         "extension": {"capability": str, "name": str, "payload": dict},
         "ready": {
+            "session_id": (int, float),
+            "set_revision": (int, float),
+            "space_revision": (int, float),
             "target_instance_id": str,
             "object_id": str,
             "revision": (int, float),
@@ -703,8 +708,8 @@ def validate_reply(reply):
         if name not in reply:
             continue
         value = reply[name]
-        if name == "space_revision" and reply_type == "ready":
-            _positive_int(value, "space_revision")
+        if reply_type == "ready" and name in ("session_id", "set_revision", "space_revision"):
+            _positive_int(value, name)
             continue
         if isinstance(value, bool) or not float(value).is_integer():
             raise ValueError(
