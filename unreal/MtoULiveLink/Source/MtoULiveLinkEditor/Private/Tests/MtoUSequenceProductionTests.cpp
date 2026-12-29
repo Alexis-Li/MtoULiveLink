@@ -1353,7 +1353,7 @@ private:
         });
     }
 
-    void AddStart(bool bFromMaya)
+    void AddStart(bool bFromMaya, bool bExitCache = false)
     {
         AddMayaTime(OracleFrames[0]);
         AddSceneCheck(true);
@@ -1375,13 +1375,13 @@ private:
         }
         else
         {
-            Add(TEXT("start from the Unreal panel"), 30.0, [this]()
+            Add(TEXT("start from the Unreal panel"), 30.0, [this, bExitCache]()
             {
                 FString Error, Code;
-                return MtoURequestSequenceFollow(true, Error, Code) || Fail(Code + TEXT(" ") + Error);
+                return MtoURequestSequenceFollow(true, Error, Code, bExitCache) || Fail(Code + TEXT(" ") + Error);
             });
         }
-        Add(TEXT("Maya owns time and the displayed pose is following"), 120.0, [this, LastError = FString()]() mutable
+        Add(TEXT("Maya owns time and the displayed pose is following"), 120.0, [this, bExitCache, LastError = FString()]() mutable
         {
             const auto State = MtoUGetTimeControlView();
             if (!State.bFollowing && !State.ErrorCode.IsEmpty() && !State.bTransitioning
@@ -1399,6 +1399,14 @@ private:
             Test->TestFalse(TEXT("cache cannot start while following"), MayaControlEnabled(TEXT("cached")));
             Test->TestEqual(TEXT("both sides show the same mode revision"),
                 MayaStatus()->GetIntegerField(TEXT("mode_revision")), State.ModeRevision);
+            if (bExitCache)
+            {
+                Test->TestEqual(TEXT("cache exit keeps the session"), int32(MtoUGetPanelSessionView().PrimarySessionId), EntrySession);
+                Test->TestTrue(TEXT("first follow sample after cache exit uses the requested Maya time"),
+                    Samples.IsValidIndex(BeforeSwitch) && FMath::IsNearlyEqual(
+                        Samples[BeforeSwitch]->AsObject()->GetNumberField(TEXT("maya_frame")), OracleFrames[0], 0.0001));
+                Test->TestTrue(TEXT("cache released before follow"), Actor->GetCachePlaybackView().State == EMtoUCacheState::Idle);
+            }
             EntrySession = int32(MtoUGetPanelSessionView().PrimarySessionId);
             return true;
         });
@@ -1482,7 +1490,12 @@ private:
             }
             if (Preview.IsEmpty())
             {
-                return !Status->GetBoolField(TEXT("camera_pending"));
+                // The driver's click acknowledgement can still carry the pre-click snapshot.
+                // An automatic import must have received this edit before we skip Apply.
+                FString Digest;
+                return !Status->GetBoolField(TEXT("camera_pending"))
+                    && Status->TryGetStringField(TEXT("shots_digest"), Digest)
+                    && !Digest.IsEmpty() && Digest != LastDigest;
             }
             if (ImportCount > 0 || !MayaControlEnabled(TEXT("camera_apply")))
             {
@@ -3652,27 +3665,36 @@ private:
             }
             return MayaAcked(Id);
         });
-        Add(TEXT("complete upload keeps both start actions unavailable"), 600.0, [this]()
+        Add(TEXT("both hosts offer explicit exit after upload acknowledgement"), 600.0, [this]()
         {
-            if (Actor->GetCachePlaybackView().State != EMtoUCacheState::Ready)
+            if (Actor->GetCachePlaybackView().State != EMtoUCacheState::Ready
+                || !MtoUGetTimeControlView().bCanSwitchFromCache || !MayaControlEnabled(TEXT("sequence_start")))
             {
                 return false;
             }
             FString Code, Error;
-            Test->TestFalse(TEXT("Maya withholds sequence entry"), MayaControlEnabled(TEXT("sequence_start")));
-            Test->TestFalse(TEXT("Unreal cannot start during Cached Playback"), MtoURequestSequenceFollow(true, Error, Code));
+            Test->TestFalse(TEXT("Unreal cannot start without explicit cache exit"), MtoURequestSequenceFollow(true, Error, Code));
             Test->TestTrue(TEXT("a cache refusal identifies the owner"),
                 Code == TEXT("CACHE_NOT_CLEARED") || Code == TEXT("MODE_CONFLICT"));
             Test->TestTrue(TEXT("the cache stays playable"), Actor->GetCachePlaybackView().CanPlay());
+            BeforeSwitch = Samples.Num();
             return Released();
         });
+    }
+
+    void AddManualCacheExit()
+    {
         AddButton(TEXT("mode"), TEXT("realtime"));
         Add(TEXT("clear confirmation returns the clock"), 90.0, [this]()
         {
+            if (const auto Seq = SequencerWeak.Pin())
+            {
+                PausedRoot = Seq->GetGlobalTime().Time;
+            }
             return Actor->GetCachePlaybackView().State == EMtoUCacheState::Idle && MayaFollowing(false)
                 && MayaControlEnabled(TEXT("sequence_start"));
         });
-        AddRealtimeOracles(TEXT("cache cleared"));
+        AddRealtimeOracles(TEXT("cache cleared"), true);
     }
 
     void AddInterrupt(bool bPlay)
@@ -3781,6 +3803,7 @@ private:
             });
         }
         AddReturnedToRealtime();
+        AddSceneCheck(false);
         AddMayaTime(OracleFrames.Last());
         Add(TEXT("the remaining primary shows the new sample on its own"), 60.0, [this]()
         {
@@ -4145,9 +4168,14 @@ private:
         else if (Name == TEXT("time_control") && !HasSecondary())
         {
             AddCache();
-            AddStart(false);
-            AddSeek(OracleFrames.Last());
-            AddStop(false);
+            AddManualCacheExit();
+            for (bool bFromMaya : {true, false})
+            {
+                AddCache();
+                AddStart(bFromMaya, true);
+                AddSeek(OracleFrames.Last());
+                AddStop(!bFromMaya);
+            }
         }
         else if (Name == TEXT("disconnect"))
         {
@@ -4400,6 +4428,7 @@ private:
     FString LastSecondaryStatus;
     int32 OnceId = -1, RefusalPhase = 0, DialogsBefore = 0;
     int32 SnapshotId = -1, QuitId = -1, EntrySession = 0;
+    int32 BeforeSwitch = 0;
     int32 RealtimeOracleIndex = 0;
     uint64 GenerationBeforeDrag = 0, EngineFrameBeforeDrag = 0;
     FFrameTime PausedRoot;

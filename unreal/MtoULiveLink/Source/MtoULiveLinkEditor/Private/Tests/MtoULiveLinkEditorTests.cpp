@@ -5313,7 +5313,7 @@ bool FMtoUDetailsRefreshClickTest::RunTest(const FString& Parameters)
             && Actor->GetConnectionState() == EMtoUConnectionState::Connected);
     // The peer enables expressions but sends no curves for the five Driver Morphs.
     const FString ConnectedStatus = TEXT("已连接\n连接期间 UE 在后台保持更新\n")
-        TEXT("表情未完全匹配：已匹配 0 个，仅 Maya 有 0 个，仅 UE 有 5 个。请复制完整诊断核对名称。");
+        TEXT("表情未完全匹配：已匹配 0 个。\n仅 Maya 有 0 个，仅 UE 有 5 个。\n请复制完整诊断核对名称。");
     TestEqual(TEXT("a negotiated session reads as connected"),
         FMtoULiveLinkActorDetails::MakeStatusView(Actor).Connection.ToString(),
         ConnectedStatus);

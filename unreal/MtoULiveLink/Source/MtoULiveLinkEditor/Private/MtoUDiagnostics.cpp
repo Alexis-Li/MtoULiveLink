@@ -393,7 +393,7 @@ static FText ExpressionFeedback(const FMtoUSessionObjectSummary& Object)
         return FText::GetEmpty();
     }
     return FText::Format(LOCTEXT("ExpressionDifferences",
-        "表情未完全匹配：已匹配 {0} 个，仅 Maya 有 {1} 个，仅 UE 有 {2} 个。请复制完整诊断核对名称。"),
+        "表情未完全匹配：已匹配 {0} 个。\n仅 Maya 有 {1} 个，仅 UE 有 {2} 个。\n请复制完整诊断核对名称。"),
         FText::AsNumber(Coverage.AcceptedCount), FText::AsNumber(Coverage.MayaOnly.Num()),
         FText::AsNumber(Coverage.UnrealOnly.Num()));
 }
