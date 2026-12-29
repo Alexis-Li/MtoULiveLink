@@ -135,80 +135,40 @@ bool FMtoUSequenceCameraSampler::CaptureCamera(
     const UCineCameraComponent* Cine = Cast<UCineCameraComponent>(&Camera);
 
     Out = FMtoUCameraSample();
-    Out.Name = Camera.GetName();
-    Out.ComponentName = Camera.GetName();
-    Out.Path = Camera.GetPathName();
     Out.bCineCamera = Cine != nullptr;
-    if (const AActor* Owner = Camera.GetOwner())
-    {
-        Out.ActorName = Owner->GetActorNameOrLabel();
-        Out.Name = Owner->GetActorNameOrLabel();
-    }
+    const AActor* Owner = Camera.GetOwner();
+    Out.Name = Owner ? Owner->GetActorNameOrLabel() : Camera.GetName();
 
     // The view transform is what renders, so it is what Maya has to reproduce.
     Out.LocationCm = ViewInfo.Location;
-    Out.Rotation = ViewInfo.Rotation;
     Out.Right = ViewInfo.Rotation.RotateVector(FVector::RightVector);
     Out.Up = ViewInfo.Rotation.RotateVector(FVector::UpVector);
     Out.Forward = ViewInfo.Rotation.RotateVector(FVector::ForwardVector);
-    Out.ComponentLocationCm = Camera.GetComponentLocation();
-    Out.bViewTransformDiffers = !Out.ComponentLocationCm.Equals(Out.LocationCm, 0.1);
-    Out.ProjectionMode = ViewInfo.ProjectionMode == ECameraProjectionMode::Orthographic
-        ? FString(TEXT("orthographic"))
-        : FString(TEXT("perspective"));
 
-    Out.AspectAxisConstraint = AxisConstraintName(
-        ViewInfo.AspectRatioAxisConstraint.Get(EAspectRatioAxisConstraint::AspectRatio_MaintainXFOV));
     Out.bConstrainAspectRatio = ViewInfo.bConstrainAspectRatio != 0;
     Out.RenderedAspectRatio = Out.bConstrainAspectRatio
         ? ViewInfo.AspectRatio
         : static_cast<double>(OutputResolution.X) / static_cast<double>(OutputResolution.Y);
 
     Out.NearClipCm = ViewInfo.GetFinalPerspectiveNearClipPlane();
-    Out.NearClipSource = ViewInfo.PerspectiveNearClipPlane > 0.0f
-        ? FString(TEXT("view_info"))
-        : FString(TEXT("engine_default"));
-    Out.OffCenterProjectionOffset = ViewInfo.OffCenterProjectionOffset;
-    Out.Overscan = ViewInfo.GetOverscan();
-    Out.OverscanResolutionFraction = ViewInfo.OverscanResolutionFraction;
-    Out.PostProcessBlendWeight = Camera.PostProcessBlendWeight;
 
     if (Cine)
     {
         Out.FocalLengthMm = Cine->CurrentFocalLength;
         Out.FStop = Cine->CurrentAperture;
-        Out.HorizontalFovDeg = Cine->GetHorizontalFieldOfView();
-        Out.VerticalFovDeg = Cine->GetVerticalFieldOfView();
 
         Out.SensorWidthMm = Cine->Filmback.SensorWidth;
         Out.SensorHeightMm = Cine->Filmback.SensorHeight;
-        Out.SensorAspectRatio = Cine->Filmback.SensorAspectRatio;
         Out.SensorHorizontalOffsetMm = Cine->Filmback.SensorHorizontalOffset;
         Out.SensorVerticalOffsetMm = Cine->Filmback.SensorVerticalOffset;
 
         Out.FocusMethod = FocusMethodName(Cine->FocusSettings.FocusMethod);
-        Out.ManualFocusDistanceCm = Cine->FocusSettings.ManualFocusDistance;
         Out.bDepthOfField = Cine->FocusSettings.FocusMethod != ECameraFocusMethod::Disable;
 
         Out.SqueezeFactor = Cine->LensSettings.SqueezeFactor;
-        Out.MinFocalMm = Cine->LensSettings.MinFocalLength;
-        Out.MaxFocalMm = Cine->LensSettings.MaxFocalLength;
-        Out.MinFStop = Cine->LensSettings.MinFStop;
-        Out.MaxFStop = Cine->LensSettings.MaxFStop;
-        Out.MinimumFocusDistanceCm = Cine->LensSettings.MinimumFocusDistance;
 
         Out.CropAspectRatio = Cine->CropSettings.AspectRatio;
         Out.bCropEnabled = Cine->CropSettings.AspectRatio > 0.0f;
-
-        Out.CustomNearClipCm = Cine->CustomNearClippingPlane;
-        Out.bOverrideCustomNearClip = Cine->bOverride_CustomNearClippingPlane;
-    }
-    else
-    {
-        Out.FocalLengthMm = 0.0;
-        Out.HorizontalFovDeg = ViewInfo.FOV;
-        Out.VerticalFovDeg = ViewInfo.FOV;
-        Out.bDepthOfField = ViewInfo.PostProcessSettings.bOverride_DepthOfFieldFstop != 0;
     }
 
     const FPostProcessSettings& PostProcess = ViewInfo.PostProcessSettings;
@@ -220,23 +180,6 @@ bool FMtoUSequenceCameraSampler::CaptureCamera(
     // substitutes its documented default instead of guessing a number here.
     Out.bHasFarClip = false;
     Out.FarClipCm = 0.0;
-
-    Out.bOverrideFocalDistance = PostProcess.bOverride_DepthOfFieldFocalDistance != 0;
-    Out.DofFocalDistanceCm = PostProcess.DepthOfFieldFocalDistance;
-    Out.bOverrideFStop = PostProcess.bOverride_DepthOfFieldFstop != 0;
-    Out.DofFStop = PostProcess.DepthOfFieldFstop;
-    Out.bOverrideSensorWidth = PostProcess.bOverride_DepthOfFieldSensorWidth != 0;
-    Out.DofSensorWidthMm = PostProcess.DepthOfFieldSensorWidth;
-    Out.bOverrideSqueezeFactor = PostProcess.bOverride_DepthOfFieldSqueezeFactor != 0;
-    Out.DofSqueezeFactor = PostProcess.DepthOfFieldSqueezeFactor;
-    Out.bOverrideMinFStop = PostProcess.bOverride_DepthOfFieldMinFstop != 0;
-    Out.DofMinFStop = PostProcess.DepthOfFieldMinFstop;
-    Out.bOverrideBladeCount = PostProcess.bOverride_DepthOfFieldBladeCount != 0;
-    Out.DofBladeCount = PostProcess.DepthOfFieldBladeCount;
-    Out.bOverrideDepthBlurRadius = PostProcess.bOverride_DepthOfFieldDepthBlurRadius != 0;
-    Out.DofDepthBlurRadius = PostProcess.DepthOfFieldDepthBlurRadius;
-    Out.bOverrideDepthBlurAmount = PostProcess.bOverride_DepthOfFieldDepthBlurAmount != 0;
-    Out.DofDepthBlurAmount = PostProcess.DepthOfFieldDepthBlurAmount;
     return true;
 }
 

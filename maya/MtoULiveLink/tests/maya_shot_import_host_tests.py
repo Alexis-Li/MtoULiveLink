@@ -929,6 +929,71 @@ class ShotImportHostTests:
                     "manifest": json.dumps(original), "code": "", "message": ""}
         return panel, session, selection, response
 
+    def test_connected_update_rolls_back_partial_keys_and_keeps_imports_after_retry(self):
+        directory = self._shot_directory()
+        _fbx_fixture(directory / shot_package.SCENE_FBX)
+        panel, session, selection, response = self._connected_camera_case()
+        user = _user_scene()
+        panel.import_shot_package(_write(directory, _manifest(with_scene=True)))
+        self.assertTrue(panel.snapshot()["camera_import"]["has_imported_scene"])
+        panel.toggle_imported_scene()
+        self.assertFalse(cmds.getAttr(_LAYER + ".visibility"))
+
+        def protected():
+            return (
+                camera_import.imported_camera_identity(),
+                _uuid(_LAYER), cmds.getAttr(_LAYER + ".visibility"),
+                {_uuid(node) for node in cmds.listConnections(_LAYER + ".mtouSceneNodes")},
+                _owned_geometry_matrices(), _uuid(user), _frames(user + ".tx"), _values(user + ".tx"),
+            )
+
+        original = protected()
+        edited = json.loads(response["manifest"])
+        edited["frames"][1]["camera"]["focal_length_mm"] = 70.0
+        body = _write(directory, edited).read_text(encoding="utf-8")
+        panel._receive_sequence(session, dict(selection, shots_digest=edited["source"]["shots_digest"],
+                                              digest_width=1920, digest_height=1080))
+        focal = _shape(_MASTER) + ".focalLength"
+        before = _values(focal)
+        written = []
+        write = camera_import._write_camera
+
+        def fail_after_master(*args):
+            write(*args)
+            written.append(cmds.getAttr(focal, time=0))
+            raise RuntimeError("injected after writing master keys")
+
+        panel.update_camera()
+        with mock.patch.object(camera_import, "_write_camera", side_effect=fail_after_master):
+            panel._receive_sequence(session, dict(response, manifest=body))
+        self.assertEqual([70.0], written)
+        self.assertEqual("SHOT_IMPORT_APPLY_FAILED", panel.snapshot()["diagnostic"]["code"])
+        self.assertEqual(before, _values(focal))
+        self.assertEqual(original, protected())
+        self.assertTrue(panel.snapshot()["sequence"]["camera_update_available"])
+
+        panel.update_camera()
+        panel._receive_sequence(session, dict(response, request_id=2, manifest=body))
+        self.assertFalse(panel.snapshot()["sequence"]["camera_update_available"])
+        self.assertEqual(70.0, cmds.getAttr(focal, time=0))
+        self.assertEqual(original, protected())
+        updated = _values(focal)
+        for revision, action, enabled in (
+            (1, panel.start_sequence, True), (2, panel.stop_sequence, False)
+        ):
+            action()
+            self.assertTrue(panel.snapshot()["sequence"]["pending"])
+            panel._receive_sequence(session, {
+                "type": "sequence_state", "session_id": 71, "mode_revision": revision,
+                "enabled": enabled, "code": "", "message": "",
+            })
+            self.assertEqual(enabled, panel.snapshot()["sequence"]["enabled"])
+            self.assertEqual(updated, _values(focal))
+            self.assertEqual(original, protected())
+        panel.close()
+        self.assertEqual(updated, _values(focal))
+        self.assertEqual(original, protected())
+
     def test_connected_update_keeps_user_settings_changed_while_waiting(self):
         panel, session, selection, response = self._connected_camera_case()
         panel.update_camera()
