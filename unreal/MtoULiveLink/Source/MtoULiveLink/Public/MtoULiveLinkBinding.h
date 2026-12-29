@@ -12,8 +12,8 @@ class UStaticMesh;
 
 /**
  * One additional character part of a Binding: a Skeletal Mesh displayed beside
- * the Primary Driver under the same character, streaming session, and Live Link
- * subject. An enabled part must share the Primary's Skeleton; its positive skin
+ * the Primary Driver using the same character pose. An enabled part must
+ * share the Primary's Skeleton. Its positive skin
  * influences across every LOD and their ancestors must map by name and parent
  * path with a compatible reference pose. Bones outside that set are ignored, so
  * an unrelated exported branch never blocks the part. A disabled part takes

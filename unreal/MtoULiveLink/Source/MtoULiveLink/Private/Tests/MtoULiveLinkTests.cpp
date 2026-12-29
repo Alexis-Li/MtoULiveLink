@@ -8666,7 +8666,7 @@ bool FMtoUCharacterPartsWorkflowTest::RunTest(const FString& Parameters)
             *FString::JoinBy(StaticData->PropertyNames, TEXT(", "),
                 [](const FName& Name) { return Name.ToString(); })));
     }
-    TestTrue(TEXT("one subject carries the composed curve set"),
+    TestTrue(TEXT("the displayed pose carries the composed curve set"),
         bSubjectPublished
         && StaticData
         && StaticData->PropertyNames == TArray<FName>({
@@ -8747,7 +8747,7 @@ bool FMtoUCharacterPartsWorkflowTest::RunTest(const FString& Parameters)
         PartComponents[0]->GetBoneTransform(FName(TEXT("ClothTip")), RTS_World).GetLocation().Equals(FVector(13, 16, 0), 0.1));
 
     DestroySocket(*SocketSubsystem, Client);
-    TestTrue(TEXT("animation disconnect releases the subject"), WaitForStatus(Source, TEXT("Listening on")));
+    TestTrue(TEXT("animation disconnect returns the source to listening"), WaitForStatus(Source, TEXT("Listening on")));
     USkeletalMesh* Generated = MakeTransientGeneratedPreview(Primary, *Actor);
     TestTrue(TEXT("Model test establishes garment readiness from Primary only"),
         FMtoUPreviewReadinessTestAccess::Begin(*Actor)
@@ -9038,7 +9038,7 @@ bool FMtoUCharacterPartSourceMappingTest::RunTest(const FString& Parameters)
     // parent would make the required target answer to two animations, so the
     // connection must be refused instead of publishing one of them.
     DestroySocket(*SocketSubsystem, Client);
-    TestTrue(TEXT("disconnect releases the subject"), WaitForStatus(Source, TEXT("Listening on")));
+    TestTrue(TEXT("disconnect returns the source to listening"), WaitForStatus(Source, TEXT("Listening on")));
     Client = ConnectGreetedLoopback(*SocketSubsystem, Port);
     const FString AmbiguousInit = FString::Printf(
         TEXT("{\"type\":\"init\",\"revision\":22," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[%s,[\"Cloth\",0,%s],[\"Cloth1\",0,%s],[\"Cloth1\",0,%s]],\"curves\":[]}"),
@@ -9113,7 +9113,7 @@ bool FMtoUCharacterPartSourceMappingTest::RunTest(const FString& Parameters)
         Source->Update();
         TickPoseWorld(World);
         FObservedPose RejectedFrame;
-        TestFalse(TEXT("two-target refusal leaves no published subject"),
+        TestFalse(TEXT("two-target refusal leaves no displayed pose"),
             ObserveDisplayedPose(*Source, TEXT("character"), RejectedFrame));
     }
 
@@ -9405,7 +9405,7 @@ bool FMtoUCharacterPartRenameProjectionTest::RunTest(const FString& Parameters)
     // The same character reconnects with the two body siblings captured in the
     // opposite order: the accepted mapping must not change.
     DestroySocket(*SocketSubsystem, Client);
-    TestTrue(TEXT("disconnect releases the subject"), WaitForStatus(Source, TEXT("Listening on")));
+    TestTrue(TEXT("disconnect returns the source to listening"), WaitForStatus(Source, TEXT("Listening on")));
     Client = ConnectGreetedLoopback(*SocketSubsystem, Port);
     TestNotNull(TEXT("reversed-order client connects"), Client);
     if (!Client)
@@ -13393,7 +13393,7 @@ bool FMtoUSequenceObjectSetTest::RunTest(const FString& Parameters)
         return FMath::IsNearlyEqual(SubjectCurve(TEXT("character")), 0.25f, 1.0e-3f)
             && FMath::IsNearlyEqual(SubjectCurve(TEXT("secondary")), 0.75f, 1.0e-3f);
     }, 5.0);
-    TestTrue(TEXT("one frame reaches both subjects with their own Morph values"), bBothStreamed);
+    TestTrue(TEXT("one frame reaches both objects with their own Morph values"), bBothStreamed);
 
     const TArray<uint8> CacheEnter = Packet(TEXT("{\"type\":\"cache_enter\"}"));
     SendBytes(*Client, CacheEnter.GetData(), CacheEnter.Num());
@@ -13468,7 +13468,7 @@ bool FMtoUSequenceObjectSetTest::RunTest(const FString& Parameters)
             Pump();
             return Hooks.Frames == TArray<double>{2.0};
         }, 5.0));
-    TestTrue(TEXT("each subject holds its own group value"),
+    TestTrue(TEXT("each object holds its own group value"),
         FMath::IsNearlyEqual(SubjectCurve(TEXT("character")), 0.1f, 1.0e-3f)
         && FMath::IsNearlyEqual(SubjectCurve(TEXT("secondary")), 0.9f, 1.0e-3f));
 
@@ -13579,12 +13579,12 @@ bool FMtoUSequenceObjectSetTest::RunTest(const FString& Parameters)
         MtoUGetTimeControlView().bConnected && !MtoUGetTimeControlView().bFollowing);
     TestTrue(TEXT("delayed samples for the removed set are sent"), Send(Late) && Send(LateOrdinary));
     Pump();
-    TestTrue(TEXT("the second subject left the stream"), SubjectCurve(TEXT("secondary")) < 0.0f);
+    TestTrue(TEXT("the second object left the stream"), SubjectCurve(TEXT("secondary")) < 0.0f);
     TestTrue(TEXT("the second actor reports its removal"),
         Prop->GetConnectionState() == EMtoUConnectionState::RemovedFromSet);
-    TestFalse(TEXT("the removed actor stops evaluating any subject"),
+    TestFalse(TEXT("the removed actor no longer displays a pose"),
         Prop->IsPoseDisplayActive() || Evaluates(Prop));
-    TestTrue(TEXT("the primary keeps evaluating its subject"), Evaluates(Hero));
+    TestTrue(TEXT("the primary keeps its pose display"), Evaluates(Hero));
     // A duplicate removal cannot advance the set revision.
     const TArray<uint8> RemoveAgain = Packet(FString::Printf(
         TEXT("{\"type\":\"remove_object\",\"session_id\":%d,\"object_id\":\"secondary\","
@@ -16187,7 +16187,7 @@ bool FMtoURestartPermitTest::RunTest(const FString& Parameters)
         return Op.Phase == FMtoURestartOperation::EPhase::Permitted && !Permit.IsEmpty();
     }, 2.0));
     TestTrue(TEXT("old coordination TCP closes after permitting"), Maya.PeerClosed());
-    TestFalse(TEXT("old subject was released before new TCP"), F.Actor->IsPoseDisplayActive());
+    TestFalse(TEXT("old pose display was released before new TCP"), F.Actor->IsPoseDisplayActive());
     Maya.Drop();
     FMtoUSessionEndMaya Next(F);
     Next.Socket = ConnectLoopback(*F.Sockets, F.Port);
@@ -16766,7 +16766,7 @@ bool FMtoURestartStopBeforeGreetingTest::RunTest(const FString& Parameters)
         const auto Stopped = FMtoURestartTestAccess::Operation(*F.Source);
         TestTrue(TEXT("the subject change consumes no reusable permission"),
             Stopped.Phase == FMtoURestartOperation::EPhase::Stopped && Stopped.Token.IsEmpty());
-        TestFalse(TEXT("the replacement Binding never receives a active pose display"),
+        TestFalse(TEXT("the replacement Binding never activates its pose display"),
             F.Actor->IsPoseDisplayActive());
     }
     return true;
