@@ -3,12 +3,15 @@
 // Licensed under the GPL with additional terms; see NOTICE.
 #include "MtoULiveLinkProtocol.h"
 
+#include "Misc/EngineVersion.h"
+#include "MtoUCharacterComposition.h"
+#include "MtoUPoseMath.h"
+#include "MtoUPoseWire.h"
 
 #include "Containers/StringConv.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "Policies/CondensedJsonPrintPolicy.h"
-#include "Roles/LiveLinkAnimationTypes.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
@@ -27,7 +30,8 @@ bool TryInverse(const FMatrix& Matrix, FMatrix& Inverse)
         && !Inverse.ContainsNaN();
 }
 
-bool ParseObject(const TArray<uint8>& Payload, TSharedPtr<FJsonObject>& OutObject, FString& OutError)
+bool ParseObject(TConstArrayView<uint8> Payload, TSharedPtr<FJsonObject>& OutObject, FString& OutError,
+    FJsonSerializer::EFlags Flags = FJsonSerializer::EFlags::None)
 {
     if (Payload.IsEmpty())
     {
@@ -45,7 +49,7 @@ bool ParseObject(const TArray<uint8>& Payload, TSharedPtr<FJsonObject>& OutObjec
     }
     const FString Text = FString::ConstructFromPtrSize(Converted.Get(), Converted.Length());
     const TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(Text);
-    if (!FJsonSerializer::Deserialize(Reader, OutObject) || !OutObject.IsValid())
+    if (!FJsonSerializer::Deserialize(Reader, OutObject, Flags) || !OutObject.IsValid())
     {
         OutError = TEXT("Payload must be a JSON object.");
         return false;
@@ -78,6 +82,11 @@ bool GetStringField(
     TSharedPtr<FJsonValue> Value;
     return GetTypedField(Object, Name, EJson::String, Value, OutError)
         && Value->TryGetString(OutValue);
+}
+
+bool MatchesMessageType(const FString& Type, const TCHAR* Name)
+{
+    return FStringView(Type).Equals(FStringView(Name), ESearchCase::CaseSensitive);
 }
 
 bool GetArrayField(
@@ -128,8 +137,6 @@ bool GetNumber(const TSharedPtr<FJsonValue>& Value, double& OutValue)
     return Value.IsValid() && Value->Type == EJson::Number && Value->TryGetNumber(OutValue);
 }
 
-// v10 identity helpers. A linkage message that cannot name its identity is
-// structurally invalid, because no later message could be matched to it.
 bool GetIdentityInt(
     const TSharedPtr<FJsonObject>& Object,
     const TCHAR* Name,
@@ -147,17 +154,19 @@ bool GetIdentityInt(
     return true;
 }
 
-bool GetOptionalIdentityInt(
-    const TSharedPtr<FJsonObject>& Object,
-    const TCHAR* Name,
-    int32& OutValue,
-    FString& OutError)
+// Preserve the JSON token so that Maya and Unreal reject fractional or exponent notation alike.
+bool GetIntegerToken(const TSharedPtr<FJsonObject>& Object, const TCHAR* Name,
+    int32& OutValue, FString& OutError)
 {
-    if (!Object->HasField(Name))
+    const TSharedPtr<FJsonValue> Value = Object->TryGetField(Name);
+    FString Token;
+    if (!GetExactInt(Value, OutValue) || !Value->TryGetString(Token)
+        || Token.Contains(TEXT(".")) || Token.Contains(TEXT("e"), ESearchCase::IgnoreCase))
     {
-        return true;
+        OutError = FString::Printf(TEXT("Field '%s' must be an integer JSON number."), Name);
+        return false;
     }
-    return GetIdentityInt(Object, Name, OutValue, OutError);
+    return true;
 }
 
 bool GetOptionalString(
@@ -234,123 +243,78 @@ TArray<uint8> EncodeObject(const TSharedRef<FJsonObject>& Object)
     return Packet;
 }
 
-bool ParseFrameBody(
-    const TSharedPtr<FJsonObject>& Object,
-    const TCHAR* ExpectedType,
-    int32 ExpectedTransformCount,
-    int32 ExpectedCurveCount,
-    FMtoUFrameMessage& OutMessage,
-    FString& OutError,
-    bool* bOutCountMismatch = nullptr,
-    FString* OutErrorCode = nullptr)
+}
+
+bool ParseMtoURawBind(const TSharedPtr<FJsonValue>& Value, int32 BoneIndex,
+    FMtoURawBind& OutBind, FString& OutError)
 {
-    if (bOutCountMismatch)
+    OutBind = {};
+    if (!Value.IsValid() || Value->Type != EJson::Object)
     {
-        *bOutCountMismatch = false;
-    }
-    FString Type;
-    if (!GetStringField(Object, TEXT("type"), Type, OutError) || Type != ExpectedType)
-    {
-        OutError = FString::Printf(TEXT("Message type must be '%s'."), ExpectedType);
+        OutError = FString::Printf(TEXT("Bone %d bind must be an object."), BoneIndex);
         return false;
     }
-
-    // The frozen contract refuses a message whose version differs before any
-    // state changes, for every message family and not only the greeting and
-    // the object description, so a mixed pair never half-streams.
-    double VersionValue = 0.0;
-    if (Object->TryGetNumberField(TEXT("version"), VersionValue)
-        && static_cast<int32>(VersionValue) != FMtoUProtocol::Version)
+    const TSharedPtr<FJsonObject>& Bind = Value->AsObject();
+    const bool bSaved = Bind->HasField(TEXT("world"));
+    const bool bCaptured = Bind->HasField(TEXT("capture_world"));
+    const bool bCapturedParent = Bind->HasField(TEXT("capture_parent_world"));
+    if ((bSaved && (bCaptured || bCapturedParent)) || (!bSaved && !(bCaptured && bCapturedParent)))
     {
         OutError = FString::Printf(
-            TEXT("Unsupported protocol version; expected %d."),
-            FMtoUProtocol::Version);
-        if (OutErrorCode)
-        {
-            *OutErrorCode = TEXT("PROTOCOL_VERSION_MISMATCH");
-        }
+            TEXT("Bone %d bind requires world or the pair capture_world and capture_parent_world."), BoneIndex);
         return false;
     }
 
-    const TArray<TSharedPtr<FJsonValue>>* TransformValues = nullptr;
-    const TArray<TSharedPtr<FJsonValue>>* CurveValues = nullptr;
-    if (!GetArrayField(Object, TEXT("transforms"), TransformValues, OutError)
-        || !GetArrayField(Object, TEXT("curves"), CurveValues, OutError))
+    const auto ParseMatrix = [&](const TCHAR* Field, FMatrix& OutMatrix) -> bool
     {
-        return false;
-    }
-
-    // Cached frames use the negotiated cardinalities before Reserve or any
-    // numeric conversion, so surplus localhost input never gains a parsed
-    // transform/curve allocation. Real-time frames retain their existing
-    // post-parse validation by passing INDEX_NONE.
-    if (ExpectedTransformCount != INDEX_NONE
-        && TransformValues->Num() != ExpectedTransformCount)
-    {
-        OutError = FString::Printf(
-            TEXT("Transform count mismatch: expected %d, got %d."),
-            ExpectedTransformCount,
-            TransformValues->Num());
-        if (bOutCountMismatch)
+        const TArray<TSharedPtr<FJsonValue>>* Entries = nullptr;
+        if (!GetArrayField(Bind, Field, Entries, OutError) || Entries->Num() != 16)
         {
-            *bOutCountMismatch = true;
-        }
-        return false;
-    }
-    if (ExpectedCurveCount != INDEX_NONE && CurveValues->Num() != ExpectedCurveCount)
-    {
-        OutError = FString::Printf(
-            TEXT("Curve count mismatch: expected %d, got %d."),
-            ExpectedCurveCount,
-            CurveValues->Num());
-        if (bOutCountMismatch)
-        {
-            *bOutCountMismatch = true;
-        }
-        return false;
-    }
-
-    OutMessage.Transforms.Reserve(TransformValues->Num());
-    for (int32 Index = 0; Index < TransformValues->Num(); ++Index)
-    {
-        const TArray<TSharedPtr<FJsonValue>>* Values = nullptr;
-        if (!(*TransformValues)[Index].IsValid() || (*TransformValues)[Index]->Type != EJson::Array
-            || !(*TransformValues)[Index]->TryGetArray(Values) || Values->Num() != 10)
-        {
-            OutError = FString::Printf(TEXT("Transform %d must contain ten numbers."), Index);
+            OutError = FString::Printf(TEXT("Bone %d bind.%s must contain 16 numbers."), BoneIndex, Field);
             return false;
         }
-        double Numbers[10];
-        for (int32 NumberIndex = 0; NumberIndex < 10; ++NumberIndex)
+        for (int32 Index = 0; Index < 16; ++Index)
         {
-            if (!GetNumber((*Values)[NumberIndex], Numbers[NumberIndex]))
+            if (!GetNumber((*Entries)[Index], OutMatrix.M[Index / 4][Index % 4]))
             {
                 OutError = FString::Printf(
-                    TEXT("Transform %d value %d must have numeric JSON type."), Index, NumberIndex);
+                    TEXT("Bone %d bind.%s element %d must be a number."), BoneIndex, Field, Index);
                 return false;
             }
         }
-        OutMessage.Transforms.Add({
-            FVector(Numbers[0], Numbers[1], Numbers[2]),
-            FQuat(Numbers[3], Numbers[4], Numbers[5], Numbers[6]),
-            FVector(Numbers[7], Numbers[8], Numbers[9]),
-        });
-    }
-
-    OutMessage.Curves.Reserve(CurveValues->Num());
-    for (int32 Index = 0; Index < CurveValues->Num(); ++Index)
-    {
-        double Number = 0.0;
-        if (!GetNumber((*CurveValues)[Index], Number))
+        if (!MtoUPoseMath::IsFiniteAffine(OutMatrix))
         {
-            OutError = FString::Printf(TEXT("Curve %d must have numeric JSON type."), Index);
+            OutError = FString::Printf(TEXT("Bone %d bind.%s must be finite and affine."), BoneIndex, Field);
             return false;
         }
-        OutMessage.Curves.Add(Number);
-    }
-    return true;
-}
+        return true;
+    };
 
+    FMtoURawBind Raw;
+    if (bSaved)
+    {
+        if (!ParseMatrix(TEXT("world"), Raw.World))
+        {
+            return false;
+        }
+    }
+    else
+    {
+        FMatrix Parent;
+        if (!ParseMatrix(TEXT("capture_world"), Raw.World)
+            || !ParseMatrix(TEXT("capture_parent_world"), Parent))
+        {
+            return false;
+        }
+        if (BoneIndex == 0 && !Parent.Equals(FMatrix::Identity, 0.0))
+        {
+            OutError = TEXT("Root bind.capture_parent_world must be identity.");
+            return false;
+        }
+        Raw.CaptureParentWorld = Parent;
+    }
+    OutBind = MoveTemp(Raw);
+    return true;
 }
 
 void FMtoUFrameDecoder::Append(const uint8* Data, int32 Num)
@@ -377,9 +341,9 @@ EMtoUDecodeResult FMtoUFrameDecoder::Pop(TArray<uint8>& OutPayload, FString& Out
     }
     // Enforce the frozen message ceiling (protocol corpus limits.max_message_bytes)
     // at the length header, before any payload accumulation or int32 cast.
-    if (PayloadLength > static_cast<uint64>(FMtoUProtocol::MaxMessageBytes))
+    if (PayloadLength == 0 || PayloadLength > static_cast<uint64>(FMtoUProtocol::MaxMessageBytes))
     {
-        OutError = TEXT("Packet length exceeds the maximum message length.");
+        OutError = TEXT("Packet length is zero or exceeds the maximum message length.");
         return EMtoUDecodeResult::Error;
     }
     if (static_cast<uint64>(Buffer.Num()) < PayloadLength + 8)
@@ -422,7 +386,7 @@ bool FMtoUProtocol::ParseInit(
     }
 
     FString Type;
-    if (!GetStringField(Object, TEXT("type"), Type, OutError) || Type != TEXT("init"))
+    if (!GetStringField(Object, TEXT("type"), Type, OutError) || !MatchesMessageType(Type, TEXT("init")))
     {
         OutError = TEXT("Message type must be 'init'.");
         return false;
@@ -470,9 +434,9 @@ bool FMtoUProtocol::ParseInit(
         OutError = TEXT("Field 'revision' must be an integer JSON number.");
         return false;
     }
-    if (NegotiatedRevision < 0)
+    if (NegotiatedRevision < 1)
     {
-        OutError = TEXT("Field 'revision' must not be negative.");
+        OutError = TEXT("Field 'revision' must be positive.");
         return false;
     }
     OutMessage.Revision = NegotiatedRevision;
@@ -488,10 +452,7 @@ bool FMtoUProtocol::ParseInit(
     OutMessage.Workflow = Workflow;
     OutMessage.bBlendshapesEnabled = bBlendshapesEnabled;
 
-    // v10 identity: the explicitly paired object, its set revision and the
-    // common space both adapters agreed on. A message that cannot name them
-    // is structurally invalid, because a v10 group or mode message that later
-    // answers this negotiation could not be matched to it.
+    // Bind this snapshot to one object in the negotiated set and common space.
     if (!GetStringField(Object, TEXT("object_id"), OutMessage.ObjectId, OutError)
         || OutMessage.ObjectId.IsEmpty())
     {
@@ -608,7 +569,7 @@ bool FMtoUProtocol::ParseInit(
             || !(*BoneValues)[Index]->TryGetArray(Record) || Record->Num() != 3)
         {
             OutError = FString::Printf(
-                TEXT("Bone %d must be [name, parent_index, bind_local_transform]."), Index);
+                TEXT("Bone %d must be [name, parent_index, bind]."), Index);
             return false;
         }
 
@@ -638,46 +599,12 @@ bool FMtoUProtocol::ParseInit(
 
         OutMessage.Bones.Add({FName(*NameText), ParentIndex});
 
-        const TArray<TSharedPtr<FJsonValue>>* TransformValues = nullptr;
-        if (!(*Record)[2].IsValid() || (*Record)[2]->Type != EJson::Array
-            || !(*Record)[2]->TryGetArray(TransformValues) || TransformValues->Num() != 10)
+        FMtoURawBind Bind;
+        if (!ParseMtoURawBind((*Record)[2], Index, Bind, OutError))
         {
-            OutError = FString::Printf(
-                TEXT("Bone %d bind local transform must contain ten numbers."), Index);
             return false;
         }
-        double Numbers[10];
-        for (int32 NumberIndex = 0; NumberIndex < 10; ++NumberIndex)
-        {
-            if (!GetNumber((*TransformValues)[NumberIndex], Numbers[NumberIndex])
-                || !FMath::IsFinite(Numbers[NumberIndex]))
-            {
-                OutError = FString::Printf(
-                    TEXT("Bone %d bind local transform value %d must be finite."),
-                    Index,
-                    NumberIndex);
-                return false;
-            }
-        }
-        const FQuat Rotation(Numbers[3], Numbers[4], Numbers[5], Numbers[6]);
-        if (!Rotation.IsNormalized())
-        {
-            OutError = FString::Printf(
-                TEXT("Bone %d bind local quaternion must be normalized and non-zero."), Index);
-            return false;
-        }
-        const FTransform BindTransform(
-            Rotation,
-            FVector(Numbers[0], Numbers[1], Numbers[2]),
-            FVector(Numbers[7], Numbers[8], Numbers[9]));
-        FMatrix BindInverse;
-        if (!TryInverse(BindTransform.ToMatrixWithScale(), BindInverse))
-        {
-            OutError = FString::Printf(
-                TEXT("Bone %d bind local transform must be invertible."), Index);
-            return false;
-        }
-        OutMessage.SourceBindLocalPose.Add(BindTransform);
+        OutMessage.SourceBind.Add(MoveTemp(Bind));
     }
 
     TSet<FName> CurveNames;
@@ -707,89 +634,6 @@ bool FMtoUProtocol::ParseInit(
     return true;
 }
 
-bool FMtoUProtocol::ParseFrame(
-    const TArray<uint8>& Payload,
-    FMtoUFrameMessage& OutMessage,
-    FString& OutError,
-    FString* OutErrorCode)
-{
-    OutMessage = FMtoUFrameMessage();
-    OutError.Reset();
-    if (OutErrorCode)
-    {
-        *OutErrorCode = TEXT("INVALID_MESSAGE");
-    }
-    TSharedPtr<FJsonObject> Object;
-    if (!ParseObject(Payload, Object, OutError))
-    {
-        return false;
-    }
-    if (!ParseFrameBody(
-            Object, TEXT("frame"), INDEX_NONE, INDEX_NONE, OutMessage, OutError,
-            nullptr, OutErrorCode))
-    {
-        return false;
-    }
-    if (!Object->HasField(TEXT("objects")))
-    {
-        return true;
-    }
-    // The other objects of a two-object set, sampled at the same Maya
-    // time as the primary. A row names one object beside the primary, once.
-    const TArray<TSharedPtr<FJsonValue>>* RowValues = nullptr;
-    if (!GetArrayField(Object, TEXT("objects"), RowValues, OutError))
-    {
-        return false;
-    }
-    for (int32 Index = 0; Index < RowValues->Num(); ++Index)
-    {
-        const TSharedPtr<FJsonObject> Row = (*RowValues)[Index].IsValid()
-            ? (*RowValues)[Index]->AsObject()
-            : nullptr;
-        if (!Row.IsValid())
-        {
-            OutError = FString::Printf(TEXT("Frame object %d must be an object."), Index);
-            return false;
-        }
-        FMtoUFrameObject Parsed;
-        if (!GetStringField(Row, TEXT("object_id"), Parsed.ObjectId, OutError)
-            || Parsed.ObjectId.IsEmpty())
-        {
-            OutError = FString::Printf(
-                TEXT("Frame object %d requires a non-empty 'object_id'."), Index);
-            return false;
-        }
-        if (Parsed.ObjectId == FMtoUObjectIds::Character)
-        {
-            OutError = TEXT("A frame object row carries only an object beside the primary.");
-            return false;
-        }
-        for (const FMtoUFrameObject& Existing : OutMessage.Objects)
-        {
-            if (Existing.ObjectId == Parsed.ObjectId)
-            {
-                OutError = FString::Printf(
-                    TEXT("A frame names the duplicate object '%s'."), *Parsed.ObjectId);
-                return false;
-            }
-        }
-        // The row shares the frame body's value rules; its own type field is
-        // the frame's, so the body parser sees one.
-        Row->SetStringField(TEXT("type"), TEXT("frame"));
-        FMtoUFrameMessage Values;
-        if (!ParseFrameBody(Row, TEXT("frame"), INDEX_NONE, INDEX_NONE, Values, OutError,
-                nullptr, OutErrorCode))
-        {
-            OutError = FString::Printf(TEXT("Frame object '%s': %s"), *Parsed.ObjectId, *OutError);
-            return false;
-        }
-        Parsed.Transforms = MoveTemp(Values.Transforms);
-        Parsed.Curves = MoveTemp(Values.Curves);
-        OutMessage.Objects.Add(MoveTemp(Parsed));
-    }
-    return true;
-}
-
 bool FMtoUProtocol::ParseHello(
     const TArray<uint8>& Payload,
     FMtoUHelloMessage& OutMessage,
@@ -809,15 +653,13 @@ bool FMtoUProtocol::ParseHello(
     }
 
     FString Type;
-    if (!GetStringField(Object, TEXT("type"), Type, OutError) || Type != TEXT("hello"))
+    if (!GetStringField(Object, TEXT("type"), Type, OutError) || !MatchesMessageType(Type, TEXT("hello")))
     {
         OutError = TEXT("Message type must be 'hello'.");
         return false;
     }
 
-    // The greeting is answered before anything else is discovered, so a peer
-    // with a different protocol version never borrows a camera or mutes a
-    // writer.
+    // Refuse a version mismatch before discovering any target.
     if (!GetIdentityInt(Object, TEXT("version"), OutMessage.Version, OutError))
     {
         OutError = TEXT("Field 'version' must be an integer JSON number.");
@@ -839,6 +681,23 @@ bool FMtoUProtocol::ParseHello(
         {
             *OutErrorCode = TEXT("PROTOCOL_VERSION_MISMATCH");
         }
+        return false;
+    }
+
+    FString PoseContract;
+    if (!GetStringField(Object, TEXT("pose_contract"), PoseContract, OutError)
+        || !PoseContract.Equals(TEXT("world_matrix_v1"), ESearchCase::CaseSensitive))
+    {
+        OutError = TEXT("Field 'pose_contract' must be 'world_matrix_v1'; update both hosts together.");
+        GetOptionalString(Object, TEXT("plugin_version"), OutMessage.PluginVersion, OutError);
+        return false;
+    }
+
+    FString SpaceContract;
+    if (!GetStringField(Object, TEXT("space_contract"), SpaceContract, OutError)
+        || !SpaceContract.Equals(TEXT("character_space_v1"), ESearchCase::CaseSensitive))
+    {
+        OutError = TEXT("Field 'space_contract' must be 'character_space_v1'; update both hosts together.");
         return false;
     }
 
@@ -893,6 +752,14 @@ bool FMtoUProtocol::ParseHello(
         OutError = TEXT("Field 'capabilities' must be an object.");
         return false;
     }
+    for (const auto& Entry : Capabilities->Values)
+    {
+        if (!Entry.Value.IsValid() || Entry.Value->Type != EJson::Boolean)
+        {
+            OutError = FString::Printf(TEXT("Field 'capabilities.%s' must be a JSON boolean."), *Entry.Key);
+            return false;
+        }
+    }
     const auto ReadCapability = [&](const TCHAR* Name, bool& bOutValue) -> bool
     {
         if (!Capabilities->HasField(Name))
@@ -909,9 +776,10 @@ bool FMtoUProtocol::ParseHello(
         }
         return true;
     };
-    if (!ReadCapability(TEXT("linkage"), OutMessage.bLinkage)
+    if (!ReadCapability(TEXT("sequence_follow"), OutMessage.bSequenceFollow)
         || !ReadCapability(TEXT("cache"), OutMessage.bCache)
-        || !ReadCapability(TEXT("model"), OutMessage.bModel))
+        || !ReadCapability(TEXT("model"), OutMessage.bModel)
+        || !ReadCapability(TEXT("realtime_metrics"), OutMessage.bRealtimeMetrics))
     {
         return false;
     }
@@ -934,14 +802,10 @@ bool FMtoUProtocol::IsRestartStopCode(const FString& Code)
         TEXT("CACHE_REVISION_MISMATCH"),
         TEXT("CACHE_SEEK_FAILED"),
         TEXT("CACHE_SEEK_INVALID"),
-        TEXT("EVAL_STALE"),
         TEXT("INTERNAL_ERROR"),
         TEXT("INVALID_BINDING"),
         TEXT("INVALID_MESSAGE"),
-        TEXT("LINKAGE_APPLY_FAILED"),
-        TEXT("LINKAGE_NOT_ACTIVE"),
         TEXT("MODE_CONFLICT"),
-        TEXT("MOVING_SOCKET"),
         TEXT("MULTIPLE_BINDING_ACTORS"),
         TEXT("NO_BINDING_ACTOR"),
         TEXT("OBJECT_SET_UNSUPPORTED"),
@@ -949,19 +813,15 @@ bool FMtoUProtocol::IsRestartStopCode(const FString& Code)
         TEXT("PREVIEW_MORPH_MISMATCH"),
         TEXT("PREVIEW_NOT_READY"),
         TEXT("PROTOCOL_VERSION_MISMATCH"),
-        TEXT("RECOVERY_REFUSED"),
         TEXT("RESOURCE_LIMIT"),
         TEXT("RESTART_CANCELLED"),
         TEXT("RESTART_TIMEOUT"),
         TEXT("SECOND_CLIENT_REJECTED"),
         TEXT("SET_REVISION_STALE"),
-        TEXT("SHARED_WRITER"),
         TEXT("SKELETON_MISMATCH"),
-        TEXT("SPACE_REVISION_STALE"),
         TEXT("SUBJECT_CHANGED"),
         TEXT("TARGET_ALREADY_PAIRED"),
         TEXT("TARGET_UNKNOWN"),
-        TEXT("WRITER_NOT_ISOLATABLE")
     };
     return Codes.Contains(Code);
 }
@@ -977,7 +837,7 @@ bool ParseRestart(const TArray<uint8>& Payload, const TCHAR* ExpectedType,
     TSharedPtr<FJsonObject> Object;
     if (!ParseObject(Payload, Object, OutError)) { return false; }
     FString Type;
-    if (!GetStringField(Object, TEXT("type"), Type, OutError) || Type != ExpectedType)
+    if (!GetStringField(Object, TEXT("type"), Type, OutError) || !MatchesMessageType(Type, ExpectedType))
     {
         OutError = FString::Printf(TEXT("Message type must be '%s'."), ExpectedType);
         return false;
@@ -1087,361 +947,91 @@ TArray<uint8> FMtoUProtocol::EncodeRestartState(int32 SessionId, const FString& 
     return EncodeObject(Object);
 }
 
-bool FMtoUProtocol::ParseMode(
-    const TArray<uint8>& Payload,
-    FMtoUModeMessage& OutMessage,
-    FString& OutError,
-    FString* OutErrorCode)
+bool FMtoUProtocol::IsSequenceMessageType(const FString& Type)
 {
-    OutMessage = FMtoUModeMessage();
-    OutError.Reset();
-    if (OutErrorCode)
-    {
-        *OutErrorCode = TEXT("INVALID_MESSAGE");
-    }
-    TSharedPtr<FJsonObject> Object;
-    if (!ParseObject(Payload, Object, OutError))
-    {
-        return false;
-    }
-    FString Type;
-    if (!GetStringField(Object, TEXT("type"), Type, OutError) || Type != TEXT("mode"))
-    {
-        OutError = TEXT("Message type must be 'mode'.");
-        return false;
-    }
-    if (!GetIdentityInt(Object, TEXT("session_id"), OutMessage.SessionId, OutError)
-        || !GetIdentityInt(Object, TEXT("mode_revision"), OutMessage.ModeRevision, OutError)
-        || !GetStringField(Object, TEXT("mode"), OutMessage.Mode, OutError)
-        || !GetStringField(Object, TEXT("control"), OutMessage.Control, OutError)
-        || !GetStringField(Object, TEXT("transition"), OutMessage.Transition, OutError))
-    {
-        return false;
-    }
-    if (OutMessage.SessionId < 1 || OutMessage.ModeRevision < 1)
-    {
-        OutError = TEXT("Fields 'session_id' and 'mode_revision' must be positive integers.");
-        return false;
-    }
-    if (OutMessage.Mode != TEXT("realtime") && OutMessage.Mode != TEXT("linkage"))
-    {
-        OutError = TEXT("Field 'mode' must be 'realtime' or 'linkage'.");
-        return false;
-    }
-    if (OutMessage.Control != TEXT("maya") && OutMessage.Control != TEXT("unreal"))
-    {
-        OutError = TEXT("Field 'control' must be 'maya' or 'unreal'.");
-        return false;
-    }
-    if (OutMessage.Transition != TEXT("ready") && OutMessage.Transition != TEXT("failed"))
-    {
-        OutError = TEXT("Field 'transition' must be 'ready' or 'failed'.");
-        return false;
-    }
-    // A mode has exactly one controller: linkage is Unreal's and realtime is
-    // Maya's. A statement that pairs them otherwise contradicts itself, and
-    // a linkage statement is `ready`: Maya reports a failed transition as
-    // realtime.
-    const bool bLinkage = OutMessage.Mode == TEXT("linkage");
-    if (OutMessage.Control != (bLinkage ? TEXT("unreal") : TEXT("maya")))
-    {
-        OutError = FString::Printf(
-            TEXT("Field 'control' must be '%s' when mode is '%s'."),
-            bLinkage ? TEXT("unreal") : TEXT("maya"), *OutMessage.Mode);
-        return false;
-    }
-    if (bLinkage && OutMessage.Transition != TEXT("ready"))
-    {
-        OutError = TEXT("Field 'transition' must be 'ready' when mode is 'linkage'.");
-        return false;
-    }
-    // detail is diagnostic text; an absent one names no failure, but a
-    // transition that failed must name its reason.
-    if (Object->HasField(TEXT("detail")))
-    {
-        if (!GetStringField(Object, TEXT("detail"), OutMessage.Detail, OutError))
-        {
-            return false;
-        }
-    }
-    if (OutMessage.Transition == TEXT("failed") && OutMessage.Detail.IsEmpty())
-    {
-        OutError = TEXT("Field 'detail' must name the reason a transition failed.");
-        return false;
-    }
-    return true;
+    return MatchesMessageType(Type, TEXT("sequence_control"))
+        || MatchesMessageType(Type, TEXT("camera_reference"))
+        || MatchesMessageType(Type, TEXT("camera_request"));
 }
 
-bool FMtoUProtocol::ParseLeaveLinkage(
-    const TArray<uint8>& Payload,
-    FMtoULeaveLinkageMessage& OutMessage,
-    FString& OutError,
-    FString* OutErrorCode)
+bool FMtoUProtocol::ParseSequenceMessage(const TArray<uint8>& Payload, const FString& Type,
+    FMtoUSequenceMessage& OutMessage, FString& OutError)
 {
-    OutMessage = FMtoULeaveLinkageMessage();
+    OutMessage = {};
     OutError.Reset();
-    if (OutErrorCode)
-    {
-        *OutErrorCode = TEXT("INVALID_MESSAGE");
-    }
     TSharedPtr<FJsonObject> Object;
-    if (!ParseObject(Payload, Object, OutError))
+    FString ActualType;
+    if (!ParseObject(Payload, Object, OutError, FJsonSerializer::EFlags::StoreNumbersAsStrings)
+        || !GetStringField(Object, TEXT("type"), ActualType, OutError)
+        || !IsSequenceMessageType(Type) || !MatchesMessageType(ActualType, *Type)
+        || !GetIntegerToken(Object, TEXT("session_id"), OutMessage.SessionId, OutError)
+        || OutMessage.SessionId <= 0)
     {
+        OutError = TEXT("Sequence messages require a valid type and positive session_id.");
         return false;
     }
-    FString Type;
-    if (!GetStringField(Object, TEXT("type"), Type, OutError) || Type != TEXT("leave_linkage"))
+    if (MatchesMessageType(Type, TEXT("camera_reference")))
     {
-        OutError = TEXT("Message type must be 'leave_linkage'.");
-        return false;
-    }
-    if (!GetIdentityInt(Object, TEXT("session_id"), OutMessage.SessionId, OutError)
-        || !GetIdentityInt(Object, TEXT("mode_revision"), OutMessage.ModeRevision, OutError)
-        || !GetStringField(Object, TEXT("target"), OutMessage.Target, OutError))
-    {
-        return false;
-    }
-    if (OutMessage.SessionId < 1 || OutMessage.ModeRevision < 1)
-    {
-        OutError = TEXT("Fields 'session_id' and 'mode_revision' must be positive integers.");
-        return false;
-    }
-    if (OutMessage.Target != TEXT("realtime") && OutMessage.Target != TEXT("end"))
-    {
-        OutError = TEXT("Field 'target' must be 'realtime' or 'end'.");
-        return false;
-    }
-    if (Object->HasField(TEXT("detail"))
-        && !GetStringField(Object, TEXT("detail"), OutMessage.Detail, OutError))
-    {
-        return false;
-    }
-    return true;
-}
-
-bool FMtoUProtocol::ParseGroup(
-    const TArray<uint8>& Payload,
-    int64 EncodedBytes,
-    FMtoUPoseGroupMessage& OutMessage,
-    FString& OutError,
-    FString* OutErrorCode)
-{
-    OutMessage = FMtoUPoseGroupMessage();
-    OutError.Reset();
-    if (OutErrorCode)
-    {
-        *OutErrorCode = TEXT("INVALID_MESSAGE");
-    }
-    // The group budget meters the complete message, not one object at a time,
-    // and is checked before the group gains any staged ownership.
-    if (EncodedBytes > MaxLinkageGroupBytes)
-    {
-        OutError = FString::Printf(
-            TEXT("Linkage group of %lld bytes exceeds the frozen %lld byte budget."),
-            EncodedBytes,
-            MaxLinkageGroupBytes);
-        if (OutErrorCode)
-        {
-            *OutErrorCode = TEXT("RESOURCE_LIMIT");
-        }
-        return false;
-    }
-    TSharedPtr<FJsonObject> Object;
-    if (!ParseObject(Payload, Object, OutError))
-    {
-        return false;
-    }
-    FString Type;
-    if (!GetStringField(Object, TEXT("type"), Type, OutError) || Type != TEXT("group"))
-    {
-        OutError = TEXT("Message type must be 'group'.");
-        return false;
-    }
-    if (!GetIdentityInt(Object, TEXT("session_id"), OutMessage.SessionId, OutError)
-        || !GetIdentityInt(Object, TEXT("set_revision"), OutMessage.SetRevision, OutError)
-        || !GetIdentityInt(Object, TEXT("mode_revision"), OutMessage.ModeRevision, OutError)
-        || !GetIdentityInt(Object, TEXT("space_revision"), OutMessage.SpaceRevision, OutError)
-        || !GetStringField(Object, TEXT("eval_id"), OutMessage.EvalId, OutError)
-        || !GetIdentityInt(Object, TEXT("transport_serial"), OutMessage.TransportSerial, OutError)
-        || !GetIdentityInt(Object, TEXT("sample_serial"), OutMessage.SampleSerial, OutError))
-    {
-        return false;
-    }
-    // The first revision of every identity is 1, so a value below it can never
-    // name the current session, set, space or mode. The refusal keeps the
-    // frozen code instead of collapsing into a shape error, because the shape
-    // is fine and only the named identity is stale.
-    if (OutMessage.SessionId < 1)
-    {
-        OutError = TEXT("A group must name a positive session id.");
-        return false;
-    }
-    if (OutMessage.SetRevision < 1)
-    {
-        OutError = TEXT("A group named an older object set: the set revision is below the first set.");
-        if (OutErrorCode)
-        {
-            *OutErrorCode = TEXT("SET_REVISION_STALE");
-        }
-        return false;
-    }
-    if (OutMessage.SpaceRevision < 1)
-    {
-        OutError = TEXT("A group named an older common space: the space revision is below the first space.");
-        if (OutErrorCode)
-        {
-            *OutErrorCode = TEXT("SPACE_REVISION_STALE");
-        }
-        return false;
-    }
-    if (OutMessage.ModeRevision < 1)
-    {
-        OutError = TEXT("A group named an older mode: the mode revision is below the first mode.");
-        if (OutErrorCode)
-        {
-            *OutErrorCode = TEXT("MODE_CONFLICT");
-        }
-        return false;
-    }
-    if (OutMessage.EvalId.IsEmpty() || OutMessage.TransportSerial < 0
-        || OutMessage.SampleSerial < 0)
-    {
-        OutError = TEXT("Field 'eval_id' must be non-empty and the serials must not be negative.");
-        return false;
-    }
-
-    const TArray<TSharedPtr<FJsonValue>>* ObjectValues = nullptr;
-    if (!GetArrayField(Object, TEXT("objects"), ObjectValues, OutError)
-        || ObjectValues->IsEmpty())
-    {
-        OutError = TEXT("Field 'objects' must be a non-empty array.");
-        return false;
-    }
-    OutMessage.Objects.Reserve(ObjectValues->Num());
-    for (int32 Index = 0; Index < ObjectValues->Num(); ++Index)
-    {
-        FMtoUPoseGroup Row;
-        const TSharedPtr<FJsonObject> RowObject = (*ObjectValues)[Index]->AsObject();
-        if (!RowObject.IsValid())
-        {
-            OutError = FString::Printf(TEXT("Group object %d must be an object."), Index);
-            return false;
-        }
-        if (!GetStringField(RowObject, TEXT("object_id"), Row.ObjectId, OutError)
-            || Row.ObjectId.IsEmpty())
-        {
-            OutError = FString::Printf(
-                TEXT("Group object %d requires a non-empty 'object_id'."), Index);
-            return false;
-        }
-        const TArray<TSharedPtr<FJsonValue>>* TransformValues = nullptr;
-        const TArray<TSharedPtr<FJsonValue>>* CurveValues = nullptr;
-        if (!GetArrayField(RowObject, TEXT("transforms"), TransformValues, OutError)
-            || !GetArrayField(RowObject, TEXT("curves"), CurveValues, OutError))
+        OutMessage.Kind = FMtoUSequenceMessage::EKind::CameraReference;
+        FMtoUCameraReference& Reference = OutMessage.Reference;
+        if (!GetStringField(Object, TEXT("sequence_path"), Reference.SequencePath, OutError)
+            || !GetIntegerToken(Object, TEXT("width"), Reference.Width, OutError)
+            || !GetIntegerToken(Object, TEXT("height"), Reference.Height, OutError)
+            || !GetStringField(Object, TEXT("shots_digest"), Reference.ShotsDigest, OutError))
         {
             return false;
         }
-        Row.Transforms.Reserve(TransformValues->Num());
-        for (int32 TransformIndex = 0; TransformIndex < TransformValues->Num(); ++TransformIndex)
+        if (Reference.SequencePath.IsEmpty() && Reference.Width == 0 && Reference.Height == 0
+            && Reference.ShotsDigest.IsEmpty())
         {
-            const TArray<TSharedPtr<FJsonValue>>* Values = nullptr;
-            if (!(*TransformValues)[TransformIndex].IsValid()
-                || (*TransformValues)[TransformIndex]->Type != EJson::Array
-                || !(*TransformValues)[TransformIndex]->TryGetArray(Values)
-                || Values->Num() != 10)
+            return true;
+        }
+        if (Reference.SequencePath.IsEmpty() || Reference.Width <= 0 || Reference.Height <= 0
+            || Reference.ShotsDigest.Len() != 64)
+        {
+            OutError = TEXT("A camera reference must be empty or include its path, resolution and digest.");
+            return false;
+        }
+        for (TCHAR Digit : Reference.ShotsDigest)
+        {
+            if (!(Digit >= '0' && Digit <= '9') && !(Digit >= 'a' && Digit <= 'f'))
             {
-                OutError = FString::Printf(
-                    TEXT("Group object %d transform %d must contain ten numbers."),
-                    Index,
-                    TransformIndex);
+                OutError = TEXT("shots_digest must be a lowercase hexadecimal digest.");
                 return false;
             }
-            double Numbers[10];
-            for (int32 NumberIndex = 0; NumberIndex < 10; ++NumberIndex)
-            {
-                if (!GetNumber((*Values)[NumberIndex], Numbers[NumberIndex])
-                    || !FMath::IsFinite(Numbers[NumberIndex]))
-                {
-                    OutError = FString::Printf(
-                        TEXT("Group object %d transform %d value %d must be finite."),
-                        Index,
-                        TransformIndex,
-                        NumberIndex);
-                    return false;
-                }
-            }
-            const FQuat Rotation(Numbers[3], Numbers[4], Numbers[5], Numbers[6]);
-            if (!Rotation.IsNormalized())
-            {
-                OutError = FString::Printf(
-                    TEXT("Group object %d transform %d quaternion must be normalized."),
-                    Index,
-                    TransformIndex);
-                return false;
-            }
-            Row.Transforms.Add(FTransform(
-                Rotation,
-                FVector(Numbers[0], Numbers[1], Numbers[2]),
-                FVector(Numbers[7], Numbers[8], Numbers[9])));
         }
-        Row.Curves.Reserve(CurveValues->Num());
-        for (int32 CurveIndex = 0; CurveIndex < CurveValues->Num(); ++CurveIndex)
+        return true;
+    }
+    if (!GetIntegerToken(Object, TEXT("selection_revision"), OutMessage.SelectionRevision, OutError)
+        || OutMessage.SelectionRevision <= 0)
+    {
+        OutError = TEXT("selection_revision must be a positive integer.");
+        return false;
+    }
+    if (MatchesMessageType(Type, TEXT("camera_request")))
+    {
+        OutMessage.Kind = FMtoUSequenceMessage::EKind::CameraRequest;
+        if (!GetIntegerToken(Object, TEXT("request_id"), OutMessage.RequestId, OutError)
+            || OutMessage.RequestId <= 0
+            || !GetStringField(Object, TEXT("sequence_path"), OutMessage.SequencePath, OutError)
+            || OutMessage.SequencePath.IsEmpty())
         {
-            double Number = 0.0;
-            if (!GetNumber((*CurveValues)[CurveIndex], Number) || !FMath::IsFinite(Number))
-            {
-                OutError = FString::Printf(
-                    TEXT("Group object %d curve %d must be a finite number."),
-                    Index,
-                    CurveIndex);
-                return false;
-            }
-            Row.Curves.Add(Number);
-        }
-        OutMessage.Objects.Add(MoveTemp(Row));
-    }
-
-    if (!GetOptionalObject(Object, TEXT("camera"), OutMessage.Camera, OutError)
-        || !OutMessage.Camera.IsValid())
-    {
-        OutError = TEXT("Field 'camera' must be an object.");
-        return false;
-    }
-    if (!GetOptionalObject(Object, TEXT("time"), OutMessage.Time, OutError)
-        || !OutMessage.Time.IsValid())
-    {
-        OutError = TEXT("Field 'time' must be an object.");
-        return false;
-    }
-    TSharedPtr<FJsonValue> FrameValue;
-    if (!GetTypedField(OutMessage.Time, TEXT("ue_display_frame"), EJson::Number, FrameValue, OutError)
-        || !FrameValue->TryGetNumber(OutMessage.UeDisplayFrame)
-        || !FMath::IsFinite(OutMessage.UeDisplayFrame))
-    {
-        OutError = TEXT("Field 'time.ue_display_frame' must be a finite number.");
-        return false;
-    }
-    TSharedPtr<FJsonValue> MayaFrameValue;
-    if (OutMessage.Time->HasField(TEXT("maya_frame")))
-    {
-        if (!GetTypedField(OutMessage.Time, TEXT("maya_frame"), EJson::Number, MayaFrameValue, OutError)
-            || !MayaFrameValue->TryGetNumber(OutMessage.MayaFrame)
-            || !FMath::IsFinite(OutMessage.MayaFrame))
-        {
-            OutError = TEXT("Field 'time.maya_frame' must be a finite number.");
+            OutError = TEXT("Camera requests require a positive request_id and a non-empty sequence_path.");
             return false;
         }
+        return true;
     }
-    else
+    TSharedPtr<FJsonValue> Enabled;
+    if (!GetIntegerToken(Object, TEXT("mode_revision"), OutMessage.ModeRevision, OutError)
+        || OutMessage.ModeRevision < 0
+        || !GetTypedField(Object, TEXT("enabled"), EJson::Boolean, Enabled, OutError)
+        || !Enabled->TryGetBool(OutMessage.bEnabled)
+        || !GetNumber(Object->TryGetField(TEXT("scene_fps")), OutMessage.SceneFps)
+        || !FMath::IsFinite(OutMessage.SceneFps)
+        || OutMessage.SceneFps < MinCacheFps || OutMessage.SceneFps > MaxCacheFps)
     {
-        OutMessage.MayaFrame = OutMessage.UeDisplayFrame;
-    }
-    // Every row of the group reports the same applied time, because the whole
-    // group answers one target.
-    for (FMtoUPoseGroup& Row : OutMessage.Objects)
-    {
-        Row.UeDisplayFrame = OutMessage.UeDisplayFrame;
-        Row.MayaFrame = OutMessage.MayaFrame;
+        OutError = TEXT("sequence_control requires non-negative mode_revision, boolean enabled and scene_fps in [1,60].");
+        return false;
     }
     return true;
 }
@@ -1464,7 +1054,7 @@ bool FMtoUProtocol::ParseRemoveObject(
         return false;
     }
     FString Type;
-    if (!GetStringField(Object, TEXT("type"), Type, OutError) || Type != TEXT("remove_object"))
+    if (!GetStringField(Object, TEXT("type"), Type, OutError) || !MatchesMessageType(Type, TEXT("remove_object")))
     {
         OutError = TEXT("Message type must be 'remove_object'.");
         return false;
@@ -1483,6 +1073,24 @@ bool FMtoUProtocol::ParseRemoveObject(
     if (Object->HasField(TEXT("detail"))
         && !GetStringField(Object, TEXT("detail"), OutMessage.Detail, OutError))
     {
+        return false;
+    }
+    return true;
+}
+
+bool FMtoURemoveObjectMessage::Validate(int32 CurrentSession, int32 CurrentRevision,
+    const TArray<FString>& Objects, FString& OutCode, FString& OutError) const
+{
+    if (SessionId != CurrentSession || ObjectId != FMtoUObjectIds::Secondary || !Objects.Contains(ObjectId))
+    {
+        OutCode = TEXT("INVALID_MESSAGE");
+        OutError = FString::Printf(TEXT("Cannot remove '%s'. Only the current secondary object is removable."), *ObjectId);
+        return false;
+    }
+    if (CurrentRevision == MAX_int32 || SetRevision != CurrentRevision + 1)
+    {
+        OutCode = TEXT("SET_REVISION_STALE");
+        OutError = TEXT("remove_object must name the next set revision.");
         return false;
     }
     return true;
@@ -1521,7 +1129,7 @@ bool FMtoUProtocol::PeekType(
             OutError = Reader->GetErrorMessage();
             return false;
         }
-        if (Reader->GetIdentifier() == TEXT("type"))
+        if (MatchesMessageType(Reader->GetIdentifier(), TEXT("type")))
         {
             if (Notation != EJsonNotation::String)
             {
@@ -1556,14 +1164,18 @@ bool FMtoUProtocol::IsDefinedMessageType(const FString& Type)
     // list, not a prefix: a retired type is absent from it and so is any type
     // the protocol never had.
     static const TCHAR* const Defined[] = {
-        TEXT("hello"), TEXT("init"), TEXT("frame"),
+        TEXT("hello"), TEXT("init"), TEXT("extension"), TEXT("error"),
         TEXT("restart_request"), TEXT("restart_prepared"), TEXT("restart_cancel"),
-        TEXT("cache_enter"), TEXT("cache_begin"), TEXT("cache_frame"),
+        TEXT("cache_enter"), TEXT("cache_begin"),
         TEXT("cache_end"), TEXT("cache_clear"),
-        TEXT("mode"), TEXT("group"), TEXT("leave_linkage"), TEXT("remove_object")};
+        TEXT("remove_object")};
+    if (IsSequenceMessageType(Type))
+    {
+        return true;
+    }
     for (const TCHAR* Name : Defined)
     {
-        if (Type == Name)
+        if (MatchesMessageType(Type, Name))
         {
             return true;
         }
@@ -1571,14 +1183,109 @@ bool FMtoUProtocol::IsDefinedMessageType(const FString& Type)
     return false;
 }
 
+bool FMtoUProtocol::ParseExtension(const TArray<uint8>& Payload, FString& OutCapability, FString& OutError)
+{
+    TSharedPtr<FJsonObject> Object;
+    FString Type, Name;
+    TSharedPtr<FJsonObject> Body;
+    if (!ParseObject(Payload, Object, OutError)
+        || !GetStringField(Object, TEXT("type"), Type, OutError) || !MatchesMessageType(Type, TEXT("extension"))
+        || !GetStringField(Object, TEXT("capability"), OutCapability, OutError)
+        || OutCapability.IsEmpty()
+        || !GetStringField(Object, TEXT("name"), Name, OutError) || Name.IsEmpty()
+        || !GetOptionalObject(Object, TEXT("payload"), Body, OutError) || !Body.IsValid())
+    {
+        OutError = TEXT("Extension requires non-empty capability and name strings and an object payload.");
+        return false;
+    }
+    return true;
+}
+
+bool FMtoUProtocol::ParseCapabilityDiagnostic(const TArray<uint8>& Payload,
+    FString& OutMessage, FString& OutDetails, FString& OutError)
+{
+    TSharedPtr<FJsonObject> Object;
+    FString Type, Code;
+    FString Kind = TEXT("failure");
+    if (!ParseObject(Payload, Object, OutError)
+        || !GetStringField(Object, TEXT("type"), Type, OutError) || !MatchesMessageType(Type, TEXT("error"))
+        || !GetStringField(Object, TEXT("code"), Code, OutError) || Code != TEXT("CAPABILITY_NOT_NEGOTIATED")
+        || !GetOptionalString(Object, TEXT("kind"), Kind, OutError) || !MatchesMessageType(Kind, TEXT("failure"))
+        || !GetStringField(Object, TEXT("message"), OutMessage, OutError)
+        || !GetStringField(Object, TEXT("details"), OutDetails, OutError)
+        || Object->HasField(TEXT("upload_id")) || Object->HasField(TEXT("play_id"))
+        || Object->HasField(TEXT("protocol_version")) || Object->HasField(TEXT("plugin_version")))
+    {
+        OutError = TEXT("Unexpected error message from Maya.");
+        return false;
+    }
+    return true;
+}
+
+namespace
+{
+bool ValidateCacheBeginShape(const TArray<uint8>& Payload, FString& OutError)
+{
+    TSharedPtr<FJsonObject> Object;
+    FString Type;
+    if (!ParseObject(Payload, Object, OutError)
+        || !GetStringField(Object, TEXT("type"), Type, OutError)
+        || !MatchesMessageType(Type, TEXT("cache_begin")))
+    {
+        return false;
+    }
+
+    TSharedPtr<FJsonValue> Value;
+    int32 UploadId;
+    if (!GetTypedField(Object, TEXT("upload_id"), EJson::Number, Value, OutError)
+        || !GetExactInt(Value, UploadId))
+    {
+        OutError = TEXT("Field 'upload_id' must be an integer JSON number.");
+        return false;
+    }
+
+    // Read the full shape before refusing an unsupported capability. Once
+    // cache is negotiated, ParseCacheBegin owns the recoverable metadata codes.
+    static const TCHAR* const MetadataFields[] = {
+        TEXT("revision"), TEXT("fps"), TEXT("start_frame"), TEXT("end_frame"),
+        TEXT("frame_count"), TEXT("payload_size")};
+    for (const TCHAR* Field : MetadataFields)
+    {
+        if (!GetTypedField(Object, Field, EJson::Number, Value, OutError))
+        {
+            return false;
+        }
+    }
+    return !Object->HasField(TEXT("version"))
+        || GetTypedField(Object, TEXT("version"), EJson::Number, Value, OutError);
+}
+}
+
+bool FMtoUProtocol::ValidateOptionalControlShape(const TArray<uint8>& Payload,
+    const FString& Type, FString& OutError)
+{
+    if (MatchesMessageType(Type, TEXT("cache_enter"))) { return ParseCacheEnter(Payload, OutError); }
+    if (MatchesMessageType(Type, TEXT("cache_end"))) { return ParseCacheEnd(Payload, OutError); }
+    if (MatchesMessageType(Type, TEXT("cache_clear")))
+    {
+        int32 ClearId;
+        return ParseCacheClear(Payload, ClearId, OutError);
+    }
+    if (MatchesMessageType(Type, TEXT("cache_begin")))
+    {
+        return ValidateCacheBeginShape(Payload, OutError);
+    }
+    if (IsSequenceMessageType(Type))
+    {
+        FMtoUSequenceMessage Message;
+        return ParseSequenceMessage(Payload, Type, Message, OutError);
+    }
+    return false;
+}
+
 FString FMtoUProtocol::UndefinedTypeError(const FString& Type)
 {
     return FString::Printf(TEXT("Message type '%s' is not defined by the protocol."), *Type);
-}
-
-const TCHAR* FMtoUProtocol::ErrorKindName(ESendErrorKind Kind)
-{
-    return Kind == ESendErrorKind::Scheduling ? TEXT("scheduling") : TEXT("failure");
 }
 
 bool FMtoUProtocol::ParseCacheBegin(
@@ -1604,7 +1311,7 @@ bool FMtoUProtocol::ParseCacheBegin(
     }
 
     FString Type;
-    if (!GetStringField(Object, TEXT("type"), Type, OutError) || Type != TEXT("cache_begin"))
+    if (!GetStringField(Object, TEXT("type"), Type, OutError) || !MatchesMessageType(Type, TEXT("cache_begin")))
     {
         return Fail(TEXT("INVALID_MESSAGE"), TEXT("Message type must be 'cache_begin'."));
     }
@@ -1734,70 +1441,6 @@ bool FMtoUProtocol::ParseCacheBegin(
     return true;
 }
 
-bool FMtoUProtocol::ParseCacheFrame(
-    const TArray<uint8>& Payload,
-    int32 ExpectedTransformCount,
-    int32 ExpectedCurveCount,
-    int32& OutIndex,
-    FMtoUFrameMessage& OutMessage,
-    FString& OutError,
-    FString* OutErrorCode)
-{
-    OutIndex = INDEX_NONE;
-    OutMessage = FMtoUFrameMessage();
-    OutError.Reset();
-    if (OutErrorCode)
-    {
-        *OutErrorCode = TEXT("INVALID_MESSAGE");
-    }
-    TSharedPtr<FJsonObject> Object;
-    if (!ParseObject(Payload, Object, OutError))
-    {
-        return false;
-    }
-
-    FString Type;
-    if (!GetStringField(Object, TEXT("type"), Type, OutError) || Type != TEXT("cache_frame"))
-    {
-        OutError = TEXT("Message type must be 'cache_frame'.");
-        return false;
-    }
-
-    TSharedPtr<FJsonValue> IndexValue;
-    if (!GetTypedField(Object, TEXT("index"), EJson::Number, IndexValue, OutError)
-        || !GetExactInt(IndexValue, OutIndex))
-    {
-        OutError = TEXT("Field 'index' must be an integer JSON number.");
-        return false;
-    }
-    if (OutIndex < 0)
-    {
-        OutError = TEXT("Field 'index' must not be negative.");
-        if (OutErrorCode)
-        {
-            *OutErrorCode = TEXT("CACHE_FRAME_INDEX_INVALID");
-        }
-        return false;
-    }
-    bool bCountMismatch = false;
-    if (!ParseFrameBody(
-            Object,
-            TEXT("cache_frame"),
-            ExpectedTransformCount,
-            ExpectedCurveCount,
-            OutMessage,
-            OutError,
-            &bCountMismatch))
-    {
-        if (bCountMismatch && OutErrorCode)
-        {
-            *OutErrorCode = TEXT("CACHE_FRAME_CONTENTS_INVALID");
-        }
-        return false;
-    }
-    return true;
-}
-
 bool FMtoUProtocol::ParseCacheEnd(const TArray<uint8>& Payload, FString& OutError)
 {
     TSharedPtr<FJsonObject> Object;
@@ -1806,7 +1449,7 @@ bool FMtoUProtocol::ParseCacheEnd(const TArray<uint8>& Payload, FString& OutErro
         return false;
     }
     FString Type;
-    if (!GetStringField(Object, TEXT("type"), Type, OutError) || Type != TEXT("cache_end"))
+    if (!GetStringField(Object, TEXT("type"), Type, OutError) || !MatchesMessageType(Type, TEXT("cache_end")))
     {
         OutError = TEXT("Message type must be 'cache_end'.");
         return false;
@@ -1822,7 +1465,7 @@ bool ParseCacheTypeOnly(const TArray<uint8>& Payload, const TCHAR* ExpectedType,
         return false;
     }
     FString Type;
-    if (!GetStringField(Object, TEXT("type"), Type, OutError) || Type != ExpectedType)
+    if (!GetStringField(Object, TEXT("type"), Type, OutError) || !MatchesMessageType(Type, ExpectedType))
     {
         OutError = FString::Printf(TEXT("Message type must be '%s'."), ExpectedType);
         return false;
@@ -1846,7 +1489,7 @@ bool FMtoUProtocol::ParseCacheClear(
         return false;
     }
     FString Type;
-    if (!GetStringField(Object, TEXT("type"), Type, OutError) || Type != TEXT("cache_clear"))
+    if (!GetStringField(Object, TEXT("type"), Type, OutError) || !MatchesMessageType(Type, TEXT("cache_clear")))
     {
         OutError = TEXT("Message type must be 'cache_clear'.");
         return false;
@@ -1858,134 +1501,6 @@ bool FMtoUProtocol::ParseCacheClear(
         OutError = TEXT("Field 'clear_id' must be a positive int32 JSON number.");
         return false;
     }
-    return true;
-}
-
-namespace
-{
-bool ValidateFrameValues(
-    const TArray<FMtoUTransform>& Transforms,
-    const TArray<double>& Curves,
-    int32 ExpectedTransformCount,
-    int32 ExpectedCurveCount,
-    const FString& Label,
-    FString& OutError,
-    bool& bOutStructuralError)
-{
-    bOutStructuralError = true;
-    if (Transforms.Num() != ExpectedTransformCount)
-    {
-        OutError = FString::Printf(
-            TEXT("%sTransform count mismatch: expected %d, got %d."),
-            *Label,
-            ExpectedTransformCount,
-            Transforms.Num());
-        return false;
-    }
-    if (Curves.Num() != ExpectedCurveCount)
-    {
-        OutError = FString::Printf(
-            TEXT("%sCurve count mismatch: expected %d, got %d."),
-            *Label,
-            ExpectedCurveCount,
-            Curves.Num());
-        return false;
-    }
-
-    for (int32 Index = 0; Index < Transforms.Num(); ++Index)
-    {
-        const FMtoUTransform& Transform = Transforms[Index];
-        const double Values[] = {
-            Transform.Translation.X, Transform.Translation.Y, Transform.Translation.Z,
-            Transform.Rotation.X, Transform.Rotation.Y, Transform.Rotation.Z, Transform.Rotation.W,
-            Transform.Scale.X, Transform.Scale.Y, Transform.Scale.Z,
-        };
-        for (int32 ValueIndex = 0; ValueIndex < UE_ARRAY_COUNT(Values); ++ValueIndex)
-        {
-            if (!FMath::IsFinite(Values[ValueIndex]))
-            {
-                bOutStructuralError = false;
-                OutError = FString::Printf(
-                    TEXT("%sNon-finite bone %d transform value %d."), *Label, Index, ValueIndex);
-                return false;
-            }
-        }
-        if (!Transform.Rotation.IsNormalized())
-        {
-            OutError = FString::Printf(
-                TEXT("%sBone %d quaternion must be normalized and non-zero."), *Label, Index);
-            return false;
-        }
-    }
-
-    for (int32 Index = 0; Index < Curves.Num(); ++Index)
-    {
-        if (!FMath::IsFinite(Curves[Index]))
-        {
-            bOutStructuralError = false;
-            OutError = FString::Printf(TEXT("%sNon-finite curve %d."), *Label, Index);
-            return false;
-        }
-        if (FMath::Abs(Curves[Index]) > TNumericLimits<float>::Max())
-        {
-            bOutStructuralError = false;
-            OutError = FString::Printf(
-                TEXT("%sCurve %d cannot be represented as a finite Live Link float."), *Label, Index);
-            return false;
-        }
-    }
-    bOutStructuralError = false;
-    return true;
-}
-}
-
-bool FMtoUProtocol::ValidateFrame(
-    const FMtoUFrameMessage& Frame,
-    int32 ExpectedTransformCount,
-    int32 ExpectedCurveCount,
-    FString& OutError,
-    bool& bOutStructuralError,
-    const TMap<FString, FIntPoint>* ExpectedObjects)
-{
-    OutError.Reset();
-    if (!ValidateFrameValues(Frame.Transforms, Frame.Curves, ExpectedTransformCount,
-            ExpectedCurveCount, FString(), OutError, bOutStructuralError))
-    {
-        return false;
-    }
-    // A frame of another set is dropped, not a broken stream: Maya sends the
-    // set it had, and a removal in flight changes the set under it.
-    static const TMap<FString, FIntPoint> NoObjects;
-    const TMap<FString, FIntPoint>& Expected = ExpectedObjects ? *ExpectedObjects : NoObjects;
-    for (const FMtoUFrameObject& Row : Frame.Objects)
-    {
-        if (!Expected.Contains(Row.ObjectId))
-        {
-            bOutStructuralError = false;
-            OutError = FString::Printf(
-                TEXT("The frame names object '%s', which is not part of the current set."),
-                *Row.ObjectId);
-            return false;
-        }
-    }
-    for (const TPair<FString, FIntPoint>& Object : Expected)
-    {
-        const FMtoUFrameObject* Row = Frame.Objects.FindByPredicate(
-            [&Object](const FMtoUFrameObject& Candidate) { return Candidate.ObjectId == Object.Key; });
-        if (!Row)
-        {
-            bOutStructuralError = false;
-            OutError = FString::Printf(
-                TEXT("The frame lacks object '%s' of the current set."), *Object.Key);
-            return false;
-        }
-        if (!ValidateFrameValues(Row->Transforms, Row->Curves, Object.Value.X, Object.Value.Y,
-                FString::Printf(TEXT("Object '%s': "), *Row->ObjectId), OutError, bOutStructuralError))
-        {
-            return false;
-        }
-    }
-    bOutStructuralError = false;
     return true;
 }
 
@@ -2017,8 +1532,7 @@ TArray<uint8> FMtoUProtocol::EncodeReady(
     Object->SetStringField(TEXT("type"), TEXT("ready"));
     Object->SetStringField(TEXT("target_instance_id"), TargetInstanceId);
     Object->SetNumberField(TEXT("revision"), NegotiatedRevision);
-    // v10 echoes the negotiated identity so a peer can refuse a reply that
-    // belongs to another session, object set or common space.
+    // Echo the identity so Maya can reject a reply for a different session, set or space.
     if (SessionId != INDEX_NONE)
     {
         Object->SetNumberField(TEXT("session_id"), SessionId);
@@ -2050,30 +1564,76 @@ TArray<uint8> FMtoUProtocol::EncodeReady(
     return EncodeObject(Object);
 }
 
+namespace
+{
+const TCHAR* CharacterSpaceName(EMtoUCharacterSpace Mode)
+{
+    switch (Mode)
+    {
+    case EMtoUCharacterSpace::LevelWorld:
+        return TEXT("level_world");
+    case EMtoUCharacterSpace::BindingOrigin:
+        return TEXT("binding_origin");
+    }
+    checkNoEntry();
+    return TEXT("");
+}
+
+TSharedRef<FJsonObject> MakeAnchorObject(const FTransform& Placement)
+{
+    const auto VectorValues = [](const FVector& Value) -> TArray<TSharedPtr<FJsonValue>>
+    {
+        return {MakeShared<FJsonValueNumber>(Value.X),
+            MakeShared<FJsonValueNumber>(Value.Y), MakeShared<FJsonValueNumber>(Value.Z)};
+    };
+    const TSharedRef<FJsonObject> Anchor = MakeShared<FJsonObject>();
+    Anchor->SetArrayField(TEXT("location_cm"), VectorValues(Placement.GetLocation()));
+    const FRotator Rotation = Placement.Rotator();
+    const TSharedRef<FJsonObject> Degrees = MakeShared<FJsonObject>();
+    Degrees->SetNumberField(TEXT("roll"), Rotation.Roll);
+    Degrees->SetNumberField(TEXT("pitch"), Rotation.Pitch);
+    Degrees->SetNumberField(TEXT("yaw"), Rotation.Yaw);
+    Anchor->SetObjectField(TEXT("rotation_deg"), Degrees);
+    Anchor->SetArrayField(TEXT("scale"), VectorValues(Placement.GetScale3D()));
+    return Anchor;
+}
+}
+
 TArray<uint8> FMtoUProtocol::EncodeHelloAck(
     int32 SessionId,
-    bool bLinkage,
+    bool bSequenceFollow,
     bool bCache,
     bool bModel,
     const TArray<FMtoUHelloTarget>& Targets,
-    int32 SpaceRevision,
-    const TSharedPtr<FJsonObject>& Anchor,
-    const FString& SourceInstanceId)
+    const FMtoUCharacterSpace& CharacterSpace,
+    const FString& SourceInstanceId,
+    bool bRealtimeMetrics)
 {
     const TSharedRef<FJsonObject> Object = MakeShared<FJsonObject>();
     Object->SetStringField(TEXT("type"), TEXT("hello_ack"));
+    Object->SetStringField(TEXT("pose_contract"), TEXT("world_matrix_v1"));
     Object->SetStringField(TEXT("source_instance_id"), SourceInstanceId);
     Object->SetNumberField(TEXT("version"), FMtoUProtocol::Version);
     Object->SetNumberField(TEXT("session_id"), SessionId);
 
+    Object->SetStringField(TEXT("ue_host_version"), FEngineVersion::Current().ToString());
+    if (!PluginVersionName().IsEmpty())
+    {
+        Object->SetStringField(TEXT("ue_plugin_version"), PluginVersionName());
+    }
+
     const TSharedRef<FJsonObject> Capabilities = MakeShared<FJsonObject>();
-    Capabilities->SetBoolField(TEXT("linkage"), bLinkage);
+    Capabilities->SetBoolField(TEXT("sequence_follow"), bSequenceFollow);
     Capabilities->SetBoolField(TEXT("cache"), bCache);
     Capabilities->SetBoolField(TEXT("model"), bModel);
+    if (bRealtimeMetrics)
+    {
+        Capabilities->SetBoolField(TEXT("realtime_metrics"), true);
+    }
     Object->SetObjectField(TEXT("capabilities"), Capabilities);
 
     // The targets are the explicitly paired targets, primary first; the list
-    // stays empty until the user pairs one, so nothing names a takeover early.
+    // stays empty until the user pairs one.
     TArray<TSharedPtr<FJsonValue>> TargetValues;
     for (const FMtoUHelloTarget& Target : Targets)
     {
@@ -2087,11 +1647,25 @@ TArray<uint8> FMtoUProtocol::EncodeHelloAck(
     Object->SetArrayField(TEXT("targets"), TargetValues);
 
     const TSharedRef<FJsonObject> Space = MakeShared<FJsonObject>();
-    Space->SetNumberField(TEXT("space_revision"), SpaceRevision);
-    Space->SetObjectField(TEXT("anchor"), Anchor.IsValid()
-        ? Anchor.ToSharedRef()
-        : MakeShared<FJsonObject>());
+    Space->SetStringField(TEXT("mode"), CharacterSpaceName(CharacterSpace.Mode));
+    Space->SetNumberField(TEXT("space_revision"), CharacterSpace.Revision);
+    Space->SetObjectField(TEXT("anchor"), MakeAnchorObject(CharacterSpace.Anchor));
     Object->SetObjectField(TEXT("space"), Space);
+    return EncodeObject(Object);
+}
+
+TArray<uint8> FMtoUProtocol::EncodeRealtimeMetrics(
+    int32 SessionId, int32 SetRevision, int32 EditorFPS, TOptional<double> ApplyMs)
+{
+    const TSharedRef<FJsonObject> Object = MakeShared<FJsonObject>();
+    Object->SetStringField(TEXT("type"), TEXT("realtime_metrics"));
+    Object->SetNumberField(TEXT("session_id"), SessionId);
+    Object->SetNumberField(TEXT("set_revision"), SetRevision);
+    Object->SetNumberField(TEXT("editor_fps"), EditorFPS);
+    if (ApplyMs.IsSet())
+    {
+        Object->SetNumberField(TEXT("apply_ms"), ApplyMs.GetValue());
+    }
     return EncodeObject(Object);
 }
 
@@ -2099,7 +1673,6 @@ TArray<uint8> FMtoUProtocol::EncodeObjectRemoved(
     int32 SessionId,
     const FString& ObjectId,
     int32 SetRevision,
-    bool bRestored,
     const FString& Detail)
 {
     const TSharedRef<FJsonObject> Object = MakeShared<FJsonObject>();
@@ -2107,138 +1680,80 @@ TArray<uint8> FMtoUProtocol::EncodeObjectRemoved(
     Object->SetNumberField(TEXT("session_id"), SessionId);
     Object->SetStringField(TEXT("object_id"), ObjectId);
     Object->SetNumberField(TEXT("set_revision"), SetRevision);
-    Object->SetBoolField(TEXT("restored"), bRestored);
     Object->SetStringField(TEXT("detail"), Detail);
     return EncodeObject(Object);
 }
 
-TArray<uint8> FMtoUProtocol::EncodeModeState(
-    int32 SessionId,
-    int32 ModeRevision,
-    const FString& Mode,
-    const FString& Control,
-    const FString& Detail,
-    const TSharedPtr<FJsonObject>& Anchor)
+TArray<uint8> FMtoUProtocol::EncodeSequencePrompt(int32 SessionId, int32 SelectionRevision, int32 ModeRevision)
 {
     const TSharedRef<FJsonObject> Object = MakeShared<FJsonObject>();
-    Object->SetStringField(TEXT("type"), TEXT("mode_state"));
+    Object->SetStringField(TEXT("type"), TEXT("sequence_prompt"));
     Object->SetNumberField(TEXT("session_id"), SessionId);
+    Object->SetNumberField(TEXT("selection_revision"), SelectionRevision);
     Object->SetNumberField(TEXT("mode_revision"), ModeRevision);
-    Object->SetStringField(TEXT("mode"), Mode);
-    Object->SetStringField(TEXT("control"), Control);
-    Object->SetStringField(TEXT("detail"), Detail);
-    if (Anchor.IsValid())
-    {
-        Object->SetObjectField(TEXT("anchor"), Anchor);
-    }
     return EncodeObject(Object);
 }
 
-TSharedRef<FJsonObject> FMtoUProtocol::MakeAnchorObject(const FTransform& Placement)
-{
-    const FTransform Rigid(Placement.GetRotation(), Placement.GetLocation());
-    const FRotator Rotation = Rigid.Rotator();
-    const TSharedRef<FJsonObject> Anchor = MakeShared<FJsonObject>();
-    Anchor->SetArrayField(TEXT("location_cm"), {
-        MakeShared<FJsonValueNumber>(Rigid.GetLocation().X),
-        MakeShared<FJsonValueNumber>(Rigid.GetLocation().Y),
-        MakeShared<FJsonValueNumber>(Rigid.GetLocation().Z)});
-    const TSharedRef<FJsonObject> Degrees = MakeShared<FJsonObject>();
-    Degrees->SetNumberField(TEXT("roll"), Rotation.Roll);
-    Degrees->SetNumberField(TEXT("pitch"), Rotation.Pitch);
-    Degrees->SetNumberField(TEXT("yaw"), Rotation.Yaw);
-    Anchor->SetObjectField(TEXT("rotation_deg"), Degrees);
-    return Anchor;
-}
-
-TArray<uint8> FMtoUProtocol::EncodeCameraTime(
-    int32 SessionId,
-    int32 SetRevision,
-    int32 ModeRevision,
-    int32 SpaceRevision,
-    const FMtoUCameraTimeTarget& Target)
+TArray<uint8> FMtoUProtocol::EncodeSequenceState(int32 SessionId, int32 ModeRevision,
+    bool bEnabled, const FString& Code, const FString& Message)
 {
     const TSharedRef<FJsonObject> Object = MakeShared<FJsonObject>();
-    Object->SetStringField(TEXT("type"), TEXT("camera_time"));
+    Object->SetStringField(TEXT("type"), TEXT("sequence_state"));
     Object->SetNumberField(TEXT("session_id"), SessionId);
-    Object->SetNumberField(TEXT("set_revision"), SetRevision);
     Object->SetNumberField(TEXT("mode_revision"), ModeRevision);
-    Object->SetNumberField(TEXT("space_revision"), SpaceRevision);
-    Object->SetStringField(TEXT("eval_id"), Target.EvalId);
-    Object->SetNumberField(TEXT("eval_serial"), Target.EvalSerial);
-    Object->SetNumberField(TEXT("transport_serial"), Target.TransportSerial);
-    Object->SetNumberField(TEXT("frame_serial"), Target.FrameSerial);
-
-    const TSharedRef<FJsonObject> Time = MakeShared<FJsonObject>();
-    Time->SetNumberField(TEXT("display_frame"), Target.DisplayFrame);
-    Time->SetNumberField(TEXT("source_frame"), Target.DisplayFrame);
-    Time->SetNumberField(TEXT("seconds"), Target.Seconds);
-    Time->SetNumberField(TEXT("tick"), Target.DisplayFrame);
-    {
-        const TSharedRef<FJsonObject> DisplayRate = MakeShared<FJsonObject>();
-        DisplayRate->SetNumberField(TEXT("numerator"), Target.DisplayRateNumerator);
-        DisplayRate->SetNumberField(TEXT("denominator"), Target.DisplayRateDenominator);
-        Time->SetObjectField(TEXT("display_rate"), DisplayRate);
-        const TSharedRef<FJsonObject> TickResolution = MakeShared<FJsonObject>();
-        TickResolution->SetNumberField(TEXT("numerator"), Target.TickNumerator);
-        TickResolution->SetNumberField(TEXT("denominator"), Target.TickDenominator);
-        Time->SetObjectField(TEXT("tick_resolution"), TickResolution);
-        const TSharedRef<FJsonObject> PlaybackRange = MakeShared<FJsonObject>();
-        PlaybackRange->SetNumberField(TEXT("start"), Target.PlaybackRangeStart);
-        PlaybackRange->SetNumberField(TEXT("end"), Target.PlaybackRangeEnd);
-        Time->SetObjectField(TEXT("playback_range"), PlaybackRange);
-    }
-    Object->SetObjectField(TEXT("time"), Time);
-    Object->SetObjectField(TEXT("camera"), Target.Camera.IsValid()
-        ? Target.Camera.ToSharedRef()
-        : MakeShared<FJsonObject>());
-    Object->SetObjectField(TEXT("gate"), Target.Gate.IsValid()
-        ? Target.Gate.ToSharedRef()
-        : MakeShared<FJsonObject>());
-    if (!Target.CutStage.IsEmpty() || !Target.CutName.IsEmpty())
-    {
-        const TSharedRef<FJsonObject> Cut = MakeShared<FJsonObject>();
-        Cut->SetStringField(TEXT("stage"), Target.CutStage);
-        Cut->SetStringField(TEXT("name"), Target.CutName);
-        Object->SetObjectField(TEXT("cut"), Cut);
-    }
+    Object->SetBoolField(TEXT("enabled"), bEnabled);
+    Object->SetStringField(TEXT("code"), Code);
+    Object->SetStringField(TEXT("message"), Message);
     return EncodeObject(Object);
 }
 
-TArray<uint8> FMtoUProtocol::EncodeApplied(
-    int32 SessionId,
-    int32 ModeRevision,
-    const FString& EvalId,
-    int32 SampleSerial,
-    bool bApplied,
-    double AppliedDisplayFrame,
-    double LagSeconds,
-    const TArray<FMtoUAppliedComponent>& Components,
-    const FString& Reason)
+TArray<uint8> FMtoUProtocol::EncodeSequenceScene(int32 SessionId, int32 SelectionRevision,
+    const FMtoUSequenceScene& Scene)
 {
     const TSharedRef<FJsonObject> Object = MakeShared<FJsonObject>();
-    Object->SetStringField(TEXT("type"), TEXT("applied"));
+    Object->SetStringField(TEXT("type"), TEXT("sequence_scene"));
     Object->SetNumberField(TEXT("session_id"), SessionId);
-    Object->SetNumberField(TEXT("mode_revision"), ModeRevision);
-    Object->SetStringField(TEXT("eval_id"), EvalId);
-    Object->SetNumberField(TEXT("sample_serial"), SampleSerial);
-    Object->SetBoolField(TEXT("applied"), bApplied);
-    Object->SetNumberField(TEXT("applied_display_frame"), AppliedDisplayFrame);
-    Object->SetNumberField(TEXT("lag_seconds"), LagSeconds);
-    TArray<TSharedPtr<FJsonValue>> ComponentValues;
-    ComponentValues.Reserve(Components.Num());
-    for (const FMtoUAppliedComponent& Component : Components)
+    Object->SetNumberField(TEXT("selection_revision"), SelectionRevision);
+    Object->SetStringField(TEXT("level"), Scene.Level);
+    TArray<TSharedPtr<FJsonValue>> Sublevels;
+    for (const FString& Name : Scene.Sublevels)
     {
-        const TSharedRef<FJsonObject> Row = MakeShared<FJsonObject>();
-        Row->SetStringField(TEXT("object_id"), Component.ObjectId);
-        Row->SetNumberField(TEXT("bones"), Component.BoneCount);
-        Row->SetNumberField(TEXT("morphs"), Component.MorphCount);
-        Row->SetNumberField(TEXT("parts"), Component.PartCount);
-        ComponentValues.Add(MakeShared<FJsonValueObject>(Row));
+        Sublevels.Add(MakeShared<FJsonValueString>(Name));
     }
-    Object->SetArrayField(TEXT("components"), ComponentValues);
-    // A failed application must name its reason; an applied one reports none.
-    Object->SetStringField(TEXT("reason"), Reason);
+    Object->SetArrayField(TEXT("sublevels"), Sublevels);
+    Object->SetStringField(TEXT("sequence_name"), Scene.SequenceName);
+    Object->SetStringField(TEXT("sequence_path"), Scene.SequencePath);
+    Object->SetStringField(TEXT("target"), Scene.Target);
+    Object->SetStringField(TEXT("shots_digest"), Scene.ShotsDigest);
+    Object->SetNumberField(TEXT("digest_width"), Scene.DigestSize.X);
+    Object->SetNumberField(TEXT("digest_height"), Scene.DigestSize.Y);
+    return EncodeObject(Object);
+}
+
+TArray<uint8> FMtoUProtocol::EncodeCameraPackage(const FMtoUSequenceMessage& Request,
+    const FString& Manifest, const FString& Code, const FString& Message)
+{
+    const TSharedRef<FJsonObject> Object = MakeShared<FJsonObject>();
+    Object->SetStringField(TEXT("type"), TEXT("camera_package"));
+    Object->SetNumberField(TEXT("session_id"), Request.SessionId);
+    Object->SetNumberField(TEXT("selection_revision"), Request.SelectionRevision);
+    Object->SetNumberField(TEXT("request_id"), Request.RequestId);
+    Object->SetStringField(TEXT("sequence_path"), Request.SequencePath);
+    Object->SetStringField(TEXT("code"), Code);
+    Object->SetStringField(TEXT("message"), Message);
+    Object->SetStringField(TEXT("manifest"), Manifest);
+    // Count the escaped outer UTF-8 payload, excluding the framing header.
+    if (Manifest.Len() <= MaxMessageBytes)
+    {
+        TArray<uint8> Packet = EncodeObject(Object);
+        if (Packet.Num() - 8 <= MaxMessageBytes)
+        {
+            return Packet;
+        }
+    }
+    Object->SetStringField(TEXT("manifest"), FString());
+    Object->SetStringField(TEXT("code"), TEXT("CAMERA_PACKAGE_TOO_LARGE"));
+    Object->SetStringField(TEXT("message"), TEXT("The camera package exceeds the 32 MiB message limit."));
     return EncodeObject(Object);
 }
 
@@ -2272,29 +1787,29 @@ TArray<uint8> FMtoUProtocol::EncodeCacheProgress(int32 PlayId, int32 AppliedFram
 }
 
 TArray<uint8> FMtoUProtocol::EncodeCachePaused(
-    int32 PlayId, int32 AppliedFrames, int32 SourceFrame)
+    int32 PlayId, int32 AppliedFrames, TOptional<int32> SourceFrame)
 {
     const TSharedRef<FJsonObject> Object = MakeShared<FJsonObject>();
     Object->SetStringField(TEXT("type"), TEXT("cache_paused"));
     Object->SetNumberField(TEXT("play_id"), PlayId);
     Object->SetNumberField(TEXT("applied_frames"), AppliedFrames);
-    if (SourceFrame != INDEX_NONE)
+    if (SourceFrame.IsSet())
     {
-        Object->SetNumberField(TEXT("source_frame"), SourceFrame);
+        Object->SetNumberField(TEXT("source_frame"), SourceFrame.GetValue());
     }
     return EncodeObject(Object);
 }
 
 TArray<uint8> FMtoUProtocol::EncodeCacheResumed(
-    int32 PlayId, int32 AppliedFrames, int32 SourceFrame)
+    int32 PlayId, int32 AppliedFrames, TOptional<int32> SourceFrame)
 {
     const TSharedRef<FJsonObject> Object = MakeShared<FJsonObject>();
     Object->SetStringField(TEXT("type"), TEXT("cache_resumed"));
     Object->SetNumberField(TEXT("play_id"), PlayId);
     Object->SetNumberField(TEXT("applied_frames"), AppliedFrames);
-    if (SourceFrame != INDEX_NONE)
+    if (SourceFrame.IsSet())
     {
-        Object->SetNumberField(TEXT("source_frame"), SourceFrame);
+        Object->SetNumberField(TEXT("source_frame"), SourceFrame.GetValue());
     }
     return EncodeObject(Object);
 }
@@ -2372,17 +1887,14 @@ TArray<uint8> FMtoUProtocol::EncodeError(
     const FString& Message,
     const FString& Details,
     int32 UploadId,
-    int32 PlayId,
-    ESendErrorKind Kind,
-    const FString& EvalId,
-    int32 SampleSerial)
+    int32 PlayId)
 {
     const TSharedRef<FJsonObject> Object = MakeShared<FJsonObject>();
     Object->SetStringField(TEXT("type"), TEXT("error"));
     Object->SetStringField(TEXT("code"), Code);
     Object->SetStringField(TEXT("message"), Message);
     Object->SetStringField(TEXT("details"), Details.IsEmpty() ? Message : Details);
-    Object->SetStringField(TEXT("kind"), ErrorKindName(Kind));
+    Object->SetStringField(TEXT("kind"), TEXT("failure"));
     // A refused protocol version names this side's release, so Maya can show
     // both. The plugin version is left out when the descriptor was not read,
     // never replaced by a constant.
@@ -2393,13 +1905,6 @@ TArray<uint8> FMtoUProtocol::EncodeError(
         {
             Object->SetStringField(TEXT("plugin_version"), GPluginVersionName);
         }
-    }
-    // An error that refuses a parsed group repeats the group's identity; Maya
-    // frees the issued slot only when both name the sample it issued.
-    if (!EvalId.IsEmpty() && SampleSerial != INDEX_NONE)
-    {
-        Object->SetStringField(TEXT("eval_id"), EvalId);
-        Object->SetNumberField(TEXT("sample_serial"), SampleSerial);
     }
     // Cache-operation errors echo the owning identity so Maya can discard
     // late errors from older uploads or play attempts.
@@ -2414,175 +1919,160 @@ TArray<uint8> FMtoUProtocol::EncodeError(
     return EncodeObject(Object);
 }
 
-FLiveLinkStaticDataStruct FMtoUProtocol::MakeStaticData(
-    const FMtoUInitMessage& Init,
-    const TArray<FName>& AcceptedCurveNames)
+namespace
 {
-    FLiveLinkStaticDataStruct StaticData(FLiveLinkSkeletonStaticData::StaticStruct());
-    FLiveLinkSkeletonStaticData* Skeleton = StaticData.Cast<FLiveLinkSkeletonStaticData>();
-    Skeleton->BoneNames.Reserve(Init.Bones.Num());
-    Skeleton->BoneParents.Reserve(Init.Bones.Num());
-    for (const FMtoUDescriptionBone& Bone : Init.Bones)
+constexpr double StructuralRootTranslationToleranceCm = 0.01;
+constexpr double StructuralRootRotationToleranceDeg = 0.01;
+constexpr double StructuralRootRelativeScaleTolerance = 1.0e-4;
+constexpr double StructuralRootShearTolerance = 1.0e-4;
+
+bool DescribeBindCorrection(const FMatrix& Correction, FTransform& OutTransform)
+{
+    FMatrix CheckedInverse;
+    if (!TryInverse(Correction, CheckedInverse) || Correction.Determinant() <= 0.0)
     {
-        Skeleton->BoneNames.Add(Bone.Name);
-        Skeleton->BoneParents.Add(Bone.ParentIndex);
+        return false;
     }
-    Skeleton->PropertyNames = AcceptedCurveNames;
-    return StaticData;
+    FMatrix Rotation = Correction;
+    const FVector Scale = Rotation.ExtractScaling(0.0);
+    if (Scale.ContainsNaN() || Scale.GetMin() <= UE_DOUBLE_SMALL_NUMBER)
+    {
+        return false;
+    }
+    const FVector X = Rotation.GetScaledAxis(EAxis::X);
+    const FVector Y = Rotation.GetScaledAxis(EAxis::Y);
+    const FVector Z = Rotation.GetScaledAxis(EAxis::Z);
+    if (FMath::Abs(X | Y) > StructuralRootShearTolerance
+        || FMath::Abs(X | Z) > StructuralRootShearTolerance
+        || FMath::Abs(Y | Z) > StructuralRootShearTolerance)
+    {
+        return false;
+    }
+    OutTransform = FTransform(FQuat(Rotation).GetNormalized(), Correction.GetOrigin(), Scale);
+    return OutTransform.IsValid();
 }
 
-FLiveLinkFrameDataStruct FMtoUProtocol::MakeFrameData(
-    const FMtoUFrameMessage& Frame,
-    const TArray<int32>& AcceptedCurveIndices)
+bool BindCorrectionsAgree(const FTransform& A, const FTransform& B)
 {
-    FLiveLinkFrameDataStruct FrameData(FLiveLinkAnimationFrameData::StaticStruct());
-    FLiveLinkAnimationFrameData* Animation = FrameData.Cast<FLiveLinkAnimationFrameData>();
-    Animation->Transforms.Reserve(Frame.Transforms.Num());
-    for (const FMtoUTransform& Transform : Frame.Transforms)
+    if (FVector::Distance(A.GetLocation(), B.GetLocation()) > StructuralRootTranslationToleranceCm
+        || FMath::RadiansToDegrees(A.GetRotation().AngularDistance(B.GetRotation()))
+            > StructuralRootRotationToleranceDeg)
     {
-        Animation->Transforms.Add(FTransform(Transform.Rotation, Transform.Translation, Transform.Scale));
+        return false;
     }
-    Animation->PropertyValues.Reserve(AcceptedCurveIndices.Num());
-    for (const int32 Index : AcceptedCurveIndices)
+    const FVector ScaleA = A.GetScale3D();
+    const FVector ScaleB = B.GetScale3D();
+    for (int32 Axis = 0; Axis < 3; ++Axis)
     {
-        if (Frame.Curves.IsValidIndex(Index))
+        if (FMath::Abs(ScaleA[Axis] - ScaleB[Axis])
+            > StructuralRootRelativeScaleTolerance * FMath::Max(ScaleA[Axis], ScaleB[Axis]))
         {
-            Animation->PropertyValues.Add(static_cast<float>(Frame.Curves[Index]));
+            return false;
         }
     }
-    Animation->WorldTime = FLiveLinkWorldTime();
-    return FrameData;
-}
-
-bool FMtoUProtocol::MakeRetargetedFrameData(
-    const FMtoUFrameMessage& Frame,
-    const TArray<int32>& AcceptedCurveIndices,
-    const TArray<FTransform>& SourceBindLocalPose,
-    const TArray<FTransform>& TargetRefLocalPose,
-    const TArray<int32>& BoneParents,
-    FLiveLinkFrameDataStruct& OutFrameData,
-    FString& OutError)
-{
-    OutFrameData = FLiveLinkFrameDataStruct();
-    OutError.Reset();
-    const int32 BoneCount = Frame.Transforms.Num();
-    check(SourceBindLocalPose.Num() == BoneCount);
-    check(TargetRefLocalPose.Num() == BoneCount);
-    check(BoneParents.Num() == BoneCount);
-
-    TArray<FMatrix> SourceBindComponentPose;
-    TArray<FMatrix> SourceCurrentComponentPose;
-    TArray<FMatrix> TargetRefComponentPose;
-    TArray<FMatrix> TargetCurrentComponentPose;
-    SourceBindComponentPose.SetNumUninitialized(BoneCount);
-    SourceCurrentComponentPose.SetNumUninitialized(BoneCount);
-    TargetRefComponentPose.SetNumUninitialized(BoneCount);
-    TargetCurrentComponentPose.SetNumUninitialized(BoneCount);
-
-    for (int32 Index = 0; Index < BoneCount; ++Index)
-    {
-        const int32 ParentIndex = BoneParents[Index];
-        check(ParentIndex == INDEX_NONE || ParentIndex < Index);
-        const FMtoUTransform& SourceCurrent = Frame.Transforms[Index];
-        const FMatrix SourceCurrentLocal = FTransform(
-            SourceCurrent.Rotation,
-            SourceCurrent.Translation,
-            SourceCurrent.Scale).ToMatrixWithScale();
-        const FMatrix SourceBindLocal = SourceBindLocalPose[Index].ToMatrixWithScale();
-        const FMatrix TargetRefLocal = TargetRefLocalPose[Index].ToMatrixWithScale();
-        // A component pose is a product of local transforms, so it is
-        // invertible exactly when every local transform on its ancestor chain
-        // is invertible, and every retargeted local decomposes from a
-        // non-singular matrix. Inverse() silently substitutes identity for
-        // singular input, so one zero-scale bone would corrupt every descendant
-        // without a trace; fail closed before publishing anything.
-        FMatrix CheckedInverse;
-        if (!TryInverse(SourceCurrentLocal, CheckedInverse))
-        {
-            OutError = FString::Printf(
-                TEXT("Bone %d source current transform is not invertible."), Index);
-            return false;
-        }
-        if (!TryInverse(SourceBindLocal, CheckedInverse))
-        {
-            OutError = FString::Printf(
-                TEXT("Bone %d source bind transform is not invertible."), Index);
-            return false;
-        }
-        if (!TryInverse(TargetRefLocal, CheckedInverse))
-        {
-            OutError = FString::Printf(
-                TEXT("Bone %d target reference transform is not invertible."), Index);
-            return false;
-        }
-
-        if (ParentIndex == INDEX_NONE)
-        {
-            SourceCurrentComponentPose[Index] = SourceCurrentLocal;
-            SourceBindComponentPose[Index] = SourceBindLocal;
-            TargetRefComponentPose[Index] = TargetRefLocal;
-        }
-        else
-        {
-            SourceCurrentComponentPose[Index] =
-                SourceCurrentLocal * SourceCurrentComponentPose[ParentIndex];
-            SourceBindComponentPose[Index] =
-                SourceBindLocal * SourceBindComponentPose[ParentIndex];
-            TargetRefComponentPose[Index] =
-                TargetRefLocal * TargetRefComponentPose[ParentIndex];
-        }
-
-        // Unreal matrices use row-vector composition. This maps the saved source
-        // bind component transform onto the target reference component transform,
-        // then applies the evaluated source component motion.
-        FMatrix SourceBindInverse;
-        if (!TryInverse(SourceBindComponentPose[Index], SourceBindInverse))
-        {
-            OutError = FString::Printf(
-                TEXT("Bone %d source bind component transform is not invertible."), Index);
-            return false;
-        }
-        TargetCurrentComponentPose[Index] = TargetRefComponentPose[Index]
-            * SourceBindInverse * SourceCurrentComponentPose[Index];
-    }
-
-    FMtoUFrameMessage RetargetedFrame;
-    RetargetedFrame.Transforms.Reserve(BoneCount);
-    RetargetedFrame.Curves = Frame.Curves;
-    for (int32 Index = 0; Index < BoneCount; ++Index)
-    {
-        const int32 ParentIndex = BoneParents[Index];
-        FMatrix ParentInverse = FMatrix::Identity;
-        if (ParentIndex != INDEX_NONE
-            && !TryInverse(TargetCurrentComponentPose[ParentIndex], ParentInverse))
-        {
-            OutError = FString::Printf(
-                TEXT("Bone %d target current parent %d is not invertible."), Index, ParentIndex);
-            return false;
-        }
-        const FMatrix TargetCurrentLocal = TargetCurrentComponentPose[Index] * ParentInverse;
-        FMatrix RotationMatrix = TargetCurrentLocal;
-        FVector Scale = RotationMatrix.ExtractScaling(0.0);
-        if (TargetCurrentLocal.ContainsNaN() || Scale.ContainsNaN()
-            || Scale.X == 0.0 || Scale.Y == 0.0 || Scale.Z == 0.0)
-        {
-            OutError = FString::Printf(
-                TEXT("Bone %d target current local transform cannot be decomposed."), Index);
-            return false;
-        }
-        if (TargetCurrentLocal.Determinant() < 0.0)
-        {
-            Scale.X *= -1.0;
-            RotationMatrix.SetAxis(0, -RotationMatrix.GetScaledAxis(EAxis::X));
-        }
-        // FTransform(Matrix) uses an absolute scale threshold and collapses
-        // valid tiny axes to zero. Normalize axes before constructing rotation.
-        FQuat Rotation(RotationMatrix);
-        Rotation.Normalize();
-        const FTransform Transform(Rotation, TargetCurrentLocal.GetOrigin(), Scale);
-        RetargetedFrame.Transforms.Add({
-            Transform.GetTranslation(), Transform.GetRotation(), Transform.GetScale3D()});
-    }
-    OutFrameData = MakeFrameData(RetargetedFrame, AcceptedCurveIndices);
     return true;
+}
+}
+
+namespace
+{
+TOptional<FMatrix> FindStructuralRootCorrectionFromComponents(
+    TConstArrayView<FMatrix> SourceBindComponentPose,
+    TConstArrayView<FMatrix> SourceBindInverses,
+    const FTransform& TargetRefRoot,
+    TConstArrayView<FMtoUWeightedBoneReference> WeightedReferences,
+    TFunctionRef<bool(FMtoUStructuralRootImportEvidence&)> ReadImportEvidence)
+{
+    if (WeightedReferences.Num() < 2)
+    {
+        return {};
+    }
+    const FMtoUWeightedBoneReference* First = &WeightedReferences[0];
+    bool bDistinctBones = false;
+    for (const FMtoUWeightedBoneReference& Reference : WeightedReferences)
+    {
+        if (Reference.BoneIndex <= 0 || !SourceBindComponentPose.IsValidIndex(Reference.BoneIndex))
+        {
+            return {};
+        }
+        bDistinctBones |= Reference.BoneIndex != First->BoneIndex;
+        if (Reference.BoneIndex < First->BoneIndex)
+        {
+            First = &Reference;
+        }
+    }
+    if (!bDistinctBones)
+    {
+        return {};
+    }
+
+    FTransform CommonTransform;
+    const FMatrix CommonCorrection = First->ComponentPose * SourceBindInverses[First->BoneIndex];
+    if (!DescribeBindCorrection(CommonCorrection, CommonTransform))
+    {
+        return {};
+    }
+    FTransform RootTransform;
+    if (!DescribeBindCorrection(TargetRefRoot.ToMatrixWithScale() * SourceBindInverses[0], RootTransform)
+        || BindCorrectionsAgree(RootTransform, CommonTransform))
+    {
+        return {};
+    }
+
+    // A shared bone may have several reference poses, one from each mesh
+    // that weights it. Every one must corroborate the same correction.
+    for (const FMtoUWeightedBoneReference& Reference : WeightedReferences)
+    {
+        FTransform Transform;
+        if (!DescribeBindCorrection(Reference.ComponentPose * SourceBindInverses[Reference.BoneIndex], Transform)
+            || !BindCorrectionsAgree(Transform, CommonTransform))
+        {
+            return {};
+        }
+    }
+
+    // The weighted bones support a candidate pose. Only the original import
+    // can show whether the unweighted root was actually saved in that pose.
+    FMtoUStructuralRootImportEvidence Import;
+    FTransform ProposedRoot;
+    FTransform DefaultRoot;
+    FTransform AnimationStart;
+    if (!DescribeBindCorrection(CommonCorrection * SourceBindComponentPose[0], ProposedRoot)
+        || !ReadImportEvidence(Import) || Import.SavedBindPoses.IsEmpty()
+        || !DescribeBindCorrection(Import.DefaultPose, DefaultRoot)
+        || !DescribeBindCorrection(Import.AnimationStart, AnimationStart)
+        || !BindCorrectionsAgree(DefaultRoot, AnimationStart)
+        || !BindCorrectionsAgree(DefaultRoot, TargetRefRoot)
+        || !BindCorrectionsAgree(AnimationStart, TargetRefRoot))
+    {
+        return {};
+    }
+    FTransform FirstSavedRoot;
+    if (!DescribeBindCorrection(Import.SavedBindPoses[0], FirstSavedRoot))
+    {
+        return {};
+    }
+    for (const FMatrix& SavedBind : Import.SavedBindPoses)
+    {
+        FTransform SavedRoot;
+        if (!DescribeBindCorrection(SavedBind, SavedRoot)
+            || !BindCorrectionsAgree(SavedRoot, FirstSavedRoot)
+            || !BindCorrectionsAgree(SavedRoot, ProposedRoot)
+            || BindCorrectionsAgree(SavedRoot, DefaultRoot)
+            || BindCorrectionsAgree(SavedRoot, AnimationStart))
+        {
+            return {};
+        }
+    }
+    return CommonCorrection;
+}
+}
+
+TOptional<FMatrix> MtoUFindPoseStructuralRootCorrection(
+    const FMtoUSourcePoseBinding& Source, const FTransform& TargetRefRoot,
+    TConstArrayView<FMtoUWeightedBoneReference> WeightedReferences,
+    TFunctionRef<bool(FMtoUStructuralRootImportEvidence&)> ReadImportEvidence)
+{
+    return FindStructuralRootCorrectionFromComponents(Source.GetBindComponents(),
+        Source.GetBindComponentInverses(), TargetRefRoot, WeightedReferences, ReadImportEvidence);
 }

@@ -1,40 +1,12 @@
 # ruff: noqa: E402
-"""Opt-in window lifecycle and exit check in real Maya GUI sessions.
+"""Opt-in window lifecycle, panel visuals and scene settings in real Maya 2024.
 
-Run with a host Python (not mayapy):
-
-    python maya_gui_window_check.py --maya <Maya2024>/bin/maya.exe
-        --app-dir-template <initialized MAYA_APP_DIR> --evidence <scratch dir>
-
-``--app-dir-template`` is a Maya preference directory a person has already
-started Maya with once and whose first-start dialogs they answered; the check
-never answers them. Every scenario copies it, so neither the person's daily
-preferences nor the template change, and starts its own Maya GUI process with
-``TEMP`` inside the evidence directory, where Maya writes a crash log.
-
-The package comes from ``tools/package.py`` like the install check;
-the panel is opened from the extracted copy. Windows close with the
-``WM_CLOSE`` message their title-bar button sends, and buttons are clicked
-through Qt, so Maya runs its own close and click handling.
-
-1. ``exit_after_all_closed``: the panel was closed before Maya quits.
-2. ``exit_objects_open``: the panel and the 对象配对 window are open when Maya
-   quits.
-3. ``objects_close_cycles``: the 对象配对 window is opened from the panel twice
-   (one window) and closed from its title bar 20 times.
-4. ``objects_owned_paths``: three rounds of the 对象配对 window's own close
-   button, closing the panel (which closes it), switching workflow (which
-   keeps it), a new scene and opening a scene with it open; then Maya quits
-   with it open.
-
-Maya quits through ``cmds.quit`` or, with ``--quit title-bar``, by closing
-its main window as a person does. A scenario passes when every expectation
-held, Maya ran the quit, exited with code 0 within the timeout, wrote no
-crash log and its Script Editor history has no Python traceback or line
-naming ``mtou_livelink``. Inside Maya the same
-file runs one scenario, chosen by ``MTOU_WINDOW_STEP``, and keeps
-``<scenario>.json`` current after every stage, so a crash leaves the stage
-it happened in.
+Run with host Python and pass an initialized Maya 2024 preference template
+and the verified sampler stage from build_maya_sampler.py.
+Each lifecycle scenario opens the packaged panel in a fresh preference copy.
+The optional visual scenario records four pages and the complete diagnostics.
+The optional scene settings scenario reuses one isolated preference copy in
+two successive Maya processes. The template is never changed.
 """
 
 import json
@@ -45,19 +17,14 @@ import sys
 import time
 from pathlib import Path
 
-MAIN = "MtoULiveLinkWindow"
-OBJECTS = "MtoULiveLinkObjectsWindow"
-STEPS = ("exit_after_all_closed", "exit_objects_open", "objects_close_cycles",
-         "objects_owned_paths")
+LIFECYCLE_STEPS = ("exit_after_all_closed", "exit_diagnostics_open",
+                   "diagnostics_close_cycles", "owner_paths", "shot_package")
+SETTINGS_STEPS = ("scene_settings_write", "scene_settings_restore")
+STEPS = (*LIFECYCLE_STEPS, "panel_visuals", "scene_settings")
 CLOSE_CYCLES = 20
 OWNED_ROUNDS = 3
-WAIT_SECONDS = 15.0
+WAIT_SECONDS = 20.0
 WM_CLOSE = 0x0010
-# An open panel holds the timeUnitChanged scriptJob and the before-new and
-# before-open OpenMaya callbacks. Its after-open scriptJobs exist only for a
-# message whose callback Maya refused, which Maya 2022 and later never do.
-PANEL_SCRIPT_JOBS = 1
-SCENE_REPLACE_CALLBACKS = 2
 
 
 # ------------------------------------------------------------------ in Maya
@@ -66,19 +33,36 @@ def _in_maya():
 
     import maya.cmds as cmds
     import maya.utils
-    from PySide2 import QtCore
 
     step = os.environ["MTOU_WINDOW_STEP"]
     evidence = Path(os.environ["MTOU_WINDOW_EVIDENCE"])
     sys.path.insert(0, str(Path(os.environ["MTOU_WINDOW_RELEASE"]) / "scripts"))
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import maya_gui_controls as gui
+    from maya_gui_panel_scenarios import panel_visuals, scene_settings
+
+    # Its own socket and port, reserved before the packaged component reads PORT.
+    listener = None
+    if step == "panel_visuals":
+        import socket
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        os.environ["MTOU_LIVELINK_PORT"] = str(listener.getsockname()[1])
+
+    callbacks = gui.CallbackCensus.install()
     import MtoULiveLink
-    from mtou_livelink import controller as panel
+    from mtou_livelink.qt_compat import QtCore, QtWidgets, isValid, maya_main_window
 
     result = {"step": step, "pid": os.getpid(), "maya_version": cmds.about(version=True),
+              "app_dir": Path(os.environ["MAYA_APP_DIR"]).name,
               "api": cmds.about(apiVersion=True), "cut": cmds.about(cutIdentifier=True),
               "entry_file": MtoULiveLink.__file__, "stage": "start", "stages": [],
               "snapshots": [], "errors": [], "quit_requested": False}
     path = evidence / (step + ".json")
+    owned_jobs = set()
+    panel = None
+    controller = None
 
     def write():
         path.write_text(json.dumps(result, ensure_ascii=False, indent=1, default=str),
@@ -89,168 +73,396 @@ def _in_maya():
         result["stages"].append(name)
         write()
 
-    def widget(name, find):
-        from PySide2.QtWidgets import QWidget
-        from shiboken2 import wrapInstance
-
-        from maya import OpenMayaUI as omui
-        pointer = getattr(omui.MQtUtil, find)(name)
-        return wrapInstance(int(pointer), QWidget) if pointer else None
-
-    def windows():
-        names = cmds.lsUI(windows=True) or []
-        return {name: names.count(name) for name in (MAIN,)}
-
-    def panel_jobs():
-        """Script jobs that call the panel; Maya keeps adding its own."""
-        return [job for job in cmds.scriptJob(listJobs=True) or [] if "Controller" in job]
-
     def snapshot(label):
-        controller = panel.CONTROLLER
-        if not result.get("all_jobs_sample"):
-            result["all_jobs_sample"] = cmds.scriptJob(listJobs=True) or []
-        entry = {"label": label, "windows": windows(), "script_jobs": len(panel_jobs()),
-                 "scene_replace_callbacks":
-                     len(controller._scene_replace_callbacks) if controller else 0}
+        callback_ids = list(callbacks.live)
+        entry = {
+            "label": label,
+            "windows": {name: len(gui.windows(name, visible_only=False))
+                        for name in (gui.MAIN, gui.DIAGNOSTICS)},
+            "script_jobs": sum(cmds.scriptJob(exists=job) for job in owned_jobs),
+            "callback_ids": callback_ids,
+            "scene_callbacks": list(controller._scene_replace_callbacks) if controller else [],
+            "exit_callback": controller._maya_exit_callback if controller else None,
+            "nodes": sorted(cmds.ls("MtoU_*", long=True) or []),
+        }
         result["snapshots"].append(entry)
         write()
         return entry
 
-    def expect(label, condition, detail=""):
-        if not condition:
-            result["errors"].append("{0}: {1}".format(label, detail or "expectation failed"))
-            write()
-
     def wait(label, predicate):
-        """Yielded to the runner, which returns to Maya's event loop meanwhile."""
+        """Return to the Qt event loop until a visible or Maya-side change is ready."""
         return label, predicate
 
-    # ------------------------------------------------------------ actions
     def open_panel():
+        nonlocal panel, controller
         stage("open panel")
-        MtoULiveLink.run()
-        yield wait("panel open", lambda: cmds.window(MAIN, exists=True))
+        panel = MtoULiveLink.run()
+        controller = panel.controller
+        owned_jobs.update(controller._script_jobs)
+        yield wait("panel open", lambda: gui.windows(gui.MAIN) == [panel])
+        saved = snapshot("one running panel")
+        assert MtoULiveLink.run() is panel and MtoULiveLink.main() is panel
+        again = snapshot("repeated run and main")
+        for field in ("windows", "script_jobs", "callback_ids"):
+            assert again[field] == saved[field], (field, saved, again)
+        assert saved["script_jobs"] == 3, saved
+        assert len(saved["scene_callbacks"]) == 9, saved
+        assert saved["exit_callback"] in saved["callback_ids"], saved
+        assert set(saved["scene_callbacks"]).issubset(saved["callback_ids"]), saved
 
-    def close_natively(name):
-        import ctypes
-        stage("title-bar close " + name)
-        hwnd = int(widget(name, "findWindow").window().winId())
-        if not ctypes.windll.user32.PostMessageW(hwnd, WM_CLOSE, 0, 0):
-            raise RuntimeError("WM_CLOSE was not posted to " + name)
-        yield wait(name + " closed", lambda: not cmds.window(name, exists=True))
+    def close_natively(widget, object_name):
+        stage("title-bar close " + object_name)
+        post_close(widget)
+        yield wait(object_name + " destroyed", lambda:
+                   not isValid(widget) and not gui.windows(object_name, visible_only=False))
 
     def until_idle(label):
-        """Wait for Maya's idle queue, where its scene-change script jobs run."""
         done = []
         cmds.evalDeferred(lambda: done.append(True), lowestPriority=True)
         yield wait(label + " settled", lambda: bool(done))
 
-    def click_workflow(attribute):
-        stage("workflow " + attribute)
-        widget(getattr(panel.CONTROLLER, attribute), "findControl").click()
-        yield wait("workflow switched", lambda: True)
+    def open_diagnostics():
+        stage("open complete diagnostics")
+        gui.page(panel, gui.DIAGNOSTIC_PAGE)
+        gui.click(panel, "diagnosticsButton")
+        yield wait("one diagnostic window", lambda: len(gui.windows(gui.DIAGNOSTICS)) == 1)
+        details, = gui.windows(gui.DIAGNOSTICS)
+        gui.click(panel, "diagnosticsButton")
+        assert gui.windows(gui.DIAGNOSTICS, visible_only=False) == [details]
+        return details
 
-    def objects_windows():
-        return (cmds.lsUI(windows=True) or []).count(OBJECTS)
+    def close_panel(persistent_nodes=()):
+        details = gui.windows(gui.DIAGNOSTICS, visible_only=False)
+        yield from close_natively(panel, gui.MAIN)
+        yield wait("owned diagnostics destroyed", lambda:
+                   not any(isValid(window) for window in details)
+                   and not gui.windows(gui.DIAGNOSTICS, visible_only=False))
+        entry = snapshot("all windows closed")
+        assert controller.closed and not any(entry["windows"].values()), entry
+        assert not entry["script_jobs"] and not entry["callback_ids"], entry
+        assert entry["nodes"] == list(persistent_nodes), entry
 
-    def open_objects():
-        stage("open objects window")
-        button = widget(panel.CONTROLLER._objects_window_button, "findControl")
-        button.click()
-        yield wait("objects window open", lambda: cmds.window(OBJECTS, exists=True))
-        button.click()  # a second click reuses the window
-        yield wait("objects reuse", lambda: True)
-        expect("one objects window", objects_windows() == 1, str(objects_windows()))
-
-    def check_panel_usable(label):
-        controller = panel.CONTROLLER
-        expect(label + " panel open", cmds.window(MAIN, exists=True))
-        expect(label + " panel button", bool(
-            widget(controller._objects_window_button, "findControl")))
-
-    # ---------------------------------------------------------- scenarios
     def exit_after_all_closed():
         yield from open_panel()
-        check_panel_usable("before close")
-        yield from close_natively(MAIN)
-        expect("no tool window", windows() == {MAIN: 0}, str(windows()))
-        expect("panel script jobs released", snapshot("all closed")["script_jobs"] == 0)
+        yield from open_diagnostics()
+        yield from close_panel()
 
-    def exit_objects_open():
+    def exit_diagnostics_open():
         yield from open_panel()
-        yield from open_objects()
+        yield from open_diagnostics()
 
-    def objects_close_cycles():
+    def diagnostics_close_cycles():
         yield from open_panel()
+        baseline = snapshot("diagnostics cycles baseline")
         for cycle in range(CLOSE_CYCLES):
-            label = "objects cycle {0}".format(cycle + 1)
-            yield from open_objects()
-            yield from close_natively(OBJECTS)
-            check_panel_usable(label)
-            entry = snapshot(label)
-            expect(label + " state", objects_windows() == 0
-                   and panel.CONTROLLER._objects_window is None
-                   and entry["script_jobs"] == PANEL_SCRIPT_JOBS
-                   and entry["scene_replace_callbacks"] == SCENE_REPLACE_CALLBACKS,
-                   "objects windows {0}, {1}".format(objects_windows(), entry))
+            details = yield from open_diagnostics()
+            yield from close_natively(details, gui.DIAGNOSTICS)
+            entry = snapshot("diagnostics cycle " + str(cycle + 1))
+            for field in ("windows", "script_jobs", "callback_ids", "nodes"):
+                assert entry[field] == baseline[field], (field, entry, baseline)
+        yield from close_panel()
 
-    def objects_owned_paths():
+    def owner_paths():
         scene = evidence / (step + "-scene.ma")
         cmds.file(rename=str(scene))
         cmds.file(save=True, type="mayaAscii", force=True)
         yield from open_panel()
-        for round_index in range(OWNED_ROUNDS):
-            label = "objects round {0}".format(round_index + 1)
-            yield from open_objects()
-            stage("objects close button")
-            widget(panel.CONTROLLER._objects_window._close_button, "findControl").click()
-            yield wait("objects window closed by its button",
-                       lambda: not cmds.window(OBJECTS, exists=True))
-            yield from open_objects()
-            yield from close_natively(MAIN)  # the panel closes its child window
-            expect(label + " panel close", objects_windows() == 0 and windows()[MAIN] == 0,
-                   str(objects_windows()))
+        for cycle in range(OWNED_ROUNDS):
+            yield from open_diagnostics()
+            yield from close_panel()
             yield from open_panel()
-            yield from open_objects()
-            yield from click_workflow("_model_workflow_button")
-            expect(label + " workflow keeps the objects window", objects_windows() == 1
-                   and panel.CONTROLLER._objects_window is not None, str(objects_windows()))
-            yield from click_workflow("_animation_workflow_button")
-            yield from open_objects()
-            stage("new scene")
-            cmds.file(new=True, force=True)
-            yield from until_idle("new scene")
-            expect(label + " new scene keeps one objects window", objects_windows() <= 1)
-            yield from open_objects()
-            stage("open scene")
-            cmds.file(str(scene), open=True, force=True)
-            yield from until_idle("open scene")
-            expect(label + " open scene keeps one objects window", objects_windows() <= 1)
-            entry = snapshot(label)
-            expect(label + " state", entry["windows"][MAIN] == 1
-                   and entry["script_jobs"] == PANEL_SCRIPT_JOBS
-                   and entry["scene_replace_callbacks"] == SCENE_REPLACE_CALLBACKS, str(entry))
-        yield from open_objects()
+            details = yield from open_diagnostics()
+            gui.page(panel, gui.CONNECTION)
+            assert gui.control(panel, "setSecondaryButton").isVisible()
+            gui.click(panel, "workflowModel")
+            gui.click(panel, "workflowAnimation")
+            assert gui.windows(gui.DIAGNOSTICS) == [details]
+            for label, replace in (("new scene", lambda: cmds.file(new=True, force=True)),
+                                   ("open scene", lambda: cmds.file(str(scene), open=True,
+                                                                    force=True))):
+                stage(label)
+                replace()
+                yield from until_idle(label)
+                assert gui.windows(gui.MAIN) == [panel]
+                assert len(gui.windows(gui.DIAGNOSTICS, visible_only=False)) <= 1
+                assert not panel.controller.objects_state()["secondary"]
+                yield from open_diagnostics()
+            entry = snapshot("scene replacement round " + str(cycle + 1))
+            assert entry["script_jobs"] == 3 and len(entry["callback_ids"]) == 10, entry
 
-    # ------------------------------------------------------------- runner
-    scenario = {"exit_after_all_closed": exit_after_all_closed,
-                "exit_objects_open": exit_objects_open,
-                "objects_close_cycles": objects_close_cycles,
-                "objects_owned_paths": objects_owned_paths}[step]()
+    def shot_package():
+        from test_mtou_shot_package import corpus_inputs
+
+        package = evidence / "fixture-shot-package"
+        package.mkdir()
+        manifest = package / "shot_package.json"
+        data = json.loads(corpus_inputs()["scene-included"]["json"])
+        data["scene"].update(object_count=1, triangle_count=12)
+        manifest.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        cmds.currentUnit(linear="cm", time="film")
+        cmds.currentTime(13)
+        cmds.loadPlugin("fbxmaya", quiet=True)
+        mesh = cmds.polyCube(name="GuiPackageFixtureMesh", constructionHistory=False)[0]
+        cmds.select(mesh, replace=True)
+        cmds.file(str(package / "scene.fbx"), exportSelected=True, force=True, type="FBX export")
+        cmds.delete(mesh)
+        cmds.setAttr("defaultResolution.width", 640)
+        cmds.setAttr("defaultResolution.height", 480)
+
+        def drive_dialog(name, run, act):
+            observed = []
+
+            def answer():
+                widget = QtWidgets.QApplication.activeModalWidget()
+                try:
+                    assert widget is not None and widget.objectName() == name, name
+                    act(widget)
+                    observed.append(True)
+                except Exception as error:
+                    observed.append(error)
+                    if widget is not None:
+                        widget.reject()
+
+            QtCore.QTimer.singleShot(0, answer)
+            run()
+            assert observed == [True], observed
+
+        def pick(path, folder=False):
+            button = gui.control(panel, "importCameraButton")
+            assert button.isVisible() and button.isEnabled()
+            action_name = "choose_camera_folder" if folder else "choose_camera_manifest"
+            menu = button.menu()
+            action, = [item for item in menu.actions() if item.objectName() == action_name]
+
+            def choose(dialog):
+                mode = QtWidgets.QFileDialog.Directory if folder else QtWidgets.QFileDialog.ExistingFile
+                assert dialog.fileMode() == mode
+                dialog.setDirectory(str(path.parent))
+                dialog.selectFile(path.name)
+                dialog.accept()
+                assert not dialog.isVisible(), path
+
+            observed = []
+
+            def select_package_action():
+                try:
+                    assert menu.isVisible()
+                    menu.close()
+                    drive_dialog("cameraPackagePicker", action.trigger, choose)
+                    observed.append(True)
+                except Exception as error:
+                    menu.close()
+                    observed.append(error)
+
+            QtCore.QTimer.singleShot(0, select_package_action)
+            gui.click(panel, "importCameraButton")
+            assert observed == [True], observed
+
+        def confirm_removal(accept):
+            def choose(dialog):
+                role = (QtWidgets.QMessageBox.DestructiveRole if accept
+                        else QtWidgets.QMessageBox.RejectRole)
+                chosen, = [button for button in dialog.buttons() if dialog.buttonRole(button) == role]
+                assert (dialog.defaultButton() is chosen) == (not accept)
+                chosen.click()
+
+            drive_dialog("removeImportedSceneDialog",
+                         lambda: gui.click(panel, "removeImportedSceneButton"), choose)
+
+        group = "|MtoU_Cameras"
+        layer = "MtoU_Scene_Layer"
+        yield from open_panel()
+        gui.page(panel, gui.CAMERA)
+        baseline = snapshot("before offline import")
+        assert not gui.control(panel, "removeImportedSceneButton").isVisible()
+
+        stage("import scene package through manifest chooser")
+        pick(manifest)
+        imported = snapshot("after offline import")
+        for field in ("callback_ids", "script_jobs"):
+            assert imported[field] == baseline[field], imported
+        camera = controller.snapshot()["camera_import"]
+        assert controller.snapshot()["connection"] == "idle"
+        assert camera["camera_count"] == len(data["shots"]) + 1, camera
+        assert camera["has_imported_scene"] and camera["scene_visible"], camera
+        assert cmds.objExists(group + "|MtoU_MasterCamera") and cmds.objExists("|" + mesh)
+        assert cmds.getAttr(layer + ".visibility")
+        assert cmds.currentTime(query=True) == 13
+        report_field = gui.control(panel, "cameraImportResult")
+        report = report_field.toPlainText()
+        assert "24 → 23.976" in report and "640 × 480 → 1920 × 1080" in report, report
+        yield wait("complete import report fits its text", lambda:
+                        report_field.height() >= report_field.document().size().height())
+        assert "最大画框偏差" in report and "画面近似项" in report, report
+        result["camera_import"] = camera
+        result["camera_image"] = gui.save_image(panel, evidence / "camera-import.png")
+
+        stage("hide the imported scene from the camera page")
+        gui.click(panel, "toggleImportedSceneButton")
+        assert not cmds.getAttr(layer + ".visibility"), controller.snapshot()["diagnostic"]
+        assert gui.control(panel, "toggleImportedSceneButton").text() == "显示导入场景"
+        confirm_removal(False)
+        assert cmds.objExists(layer) and cmds.objExists("|" + mesh)
+        scene = evidence / "saved-package-scene.ma"
+        cmds.file(rename=str(scene))
+        cmds.file(save=True, type="mayaAscii", force=True)
+
+        yield from close_panel(imported["nodes"])
+        assert cmds.objExists(group) and cmds.objExists(layer) and cmds.objExists("|" + mesh)
+        yield from open_panel()
+        gui.page(panel, gui.CAMERA)
+        report_field = gui.control(panel, "cameraImportResult")
+        assert controller.snapshot()["camera_import"]["sequence_name"] == camera["sequence_name"]
+        assert not controller.snapshot()["camera_import"]["scene_visible"]
+
+        stage("replace scene and restore saved import")
+        cmds.file(new=True, force=True)
+        yield from until_idle("new scene")
+        assert not controller.snapshot()["camera_import"]["has_imported_scene"]
+        assert not gui.control(panel, "removeImportedSceneButton").isVisible()
+        cmds.file(str(scene), open=True, force=True)
+        yield from until_idle("open saved scene")
+        assert controller.snapshot()["camera_import"]["sequence_name"] == camera["sequence_name"]
+        assert not cmds.getAttr(layer + ".visibility")
+        gui.click(panel, "toggleImportedSceneButton")
+        assert cmds.getAttr(layer + ".visibility"), controller.snapshot()["diagnostic"]
+        confirm_removal(True)
+        assert not cmds.objExists(layer) and not cmds.objExists("|" + mesh), controller.snapshot()["diagnostic"]
+        assert cmds.objExists(group)
+        assert not gui.control(panel, "removeImportedSceneButton").isVisible()
+
+        stage("undo and redo removal from the camera page")
+        cmds.undo()
+        yield from until_idle("undo removal")
+        assert cmds.objExists(layer) and cmds.objExists("|" + mesh)
+        assert controller.snapshot()["camera_import"] == camera
+        for button in ("toggleImportedSceneButton", "removeImportedSceneButton"):
+            assert gui.control(panel, button).isVisible() and gui.control(panel, button).isEnabled()
+        assert gui.control(panel, "toggleImportedSceneButton").text() == "隐藏导入场景"
+        assert "已移除" not in report_field.toPlainText()
+        cmds.redo()
+        yield from until_idle("redo removal")
+        assert not cmds.objExists(layer) and not cmds.objExists("|" + mesh)
+        assert controller.snapshot()["camera_import"]["camera_count"] == camera["camera_count"]
+        for button in ("toggleImportedSceneButton", "removeImportedSceneButton"):
+            assert not gui.control(panel, button).isVisible()
+
+        stage("change restored scene visibility after undoing removal")
+        cmds.undo()
+        yield from until_idle("restore scene again")
+        gui.click(panel, "toggleImportedSceneButton")
+        assert not cmds.getAttr(layer + ".visibility")
+        assert gui.control(panel, "toggleImportedSceneButton").text() == "显示导入场景"
+        assert "已移除" not in report_field.toPlainText()
+        cmds.undo()
+        yield from until_idle("undo scene visibility")
+        assert cmds.getAttr(layer + ".visibility")
+        assert gui.control(panel, "toggleImportedSceneButton").text() == "隐藏导入场景"
+        cmds.redo()
+        yield from until_idle("redo scene visibility")
+        assert not cmds.getAttr(layer + ".visibility")
+        assert gui.control(panel, "toggleImportedSceneButton").text() == "显示导入场景"
+        confirm_removal(True)
+
+        stage("reimport scene package through folder chooser with a framing warning")
+        point = data["frames"][0]["checkpoints"][0]["ndc"]
+        point["x"] += 0.1 if point["x"] <= 0 else -0.1
+        manifest.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        pick(package, folder=True)
+        assert cmds.objExists(layer) and cmds.objExists("|" + mesh)
+        warning = controller.snapshot()["diagnostic"]
+        assert warning["operation"] == "camera_import" and warning["outcome"] == "warning", warning
+        report = gui.control(panel, "cameraImportResult")
+        assert report.property("tone") == "amber" and "超过 2 px" in report.toPlainText()
+        yield wait("warning report fits its text", lambda: report.height() >= report.document().size().height())
+        result["camera_warning"] = warning
+        result["camera_warning_image"] = gui.save_image(panel, evidence / "camera-import-warning.png")
+        assert cmds.objExists(group) and cmds.objExists(layer) and cmds.objExists("|" + mesh)
+
+        stage("undo and redo a camera-only import through native Maya history")
+        cmds.file(new=True, force=True)
+        yield from until_idle("new scene for the camera-only package")
+        cmds.currentUnit(linear="cm", time="film")
+        camera_manifest = corpus_inputs()["two-shots-with-a-returning-cut"]["json"]
+        manifest.write_text(camera_manifest, encoding="utf-8")
+        pick(manifest)
+        cameras_only = controller.snapshot()["camera_import"]
+        assert cameras_only["camera_count"] == 3 and not cameras_only["has_imported_scene"]
+        camera_range = gui.control(panel, "cameraRange")
+        assert camera_range.isVisible() and camera_range.text().startswith("3 台相机")
+        cmds.undo()
+        yield from until_idle("undo camera-only import")
+        assert not cmds.objExists(group)
+        assert not controller.snapshot()["camera_import"]["sequence_name"]
+        assert controller.snapshot()["camera_import"]["camera_count"] == 0
+        assert not camera_range.isVisible() and not report_field.isVisible()
+        cmds.redo()
+        yield from until_idle("redo camera-only import")
+        assert cmds.objExists(group)
+        assert controller.snapshot()["camera_import"] == cameras_only
+        assert camera_range.isVisible() and camera_range.text().startswith("3 台相机")
+
+        stage("refresh the camera count when Maya restores a deleted shot")
+        shot = group + "|Shot_01"
+        cmds.delete(shot)
+        cmds.undo()
+        yield from until_idle("undo shot deletion")
+        assert cmds.objExists(shot) and controller.snapshot()["camera_import"]["camera_count"] == 3
+        cmds.redo()
+        yield from until_idle("redo shot deletion")
+        assert not cmds.objExists(shot)
+        assert controller.snapshot()["camera_import"]["camera_count"] == 2
+        assert camera_range.text().startswith("2 台相机")
+        yield from close_panel(snapshot("camera-only persistent nodes")["nodes"])
+
+    def visual_scenario():
+        # Let Maya finish its startup callbacks before measuring the undo queue.
+        yield from until_idle("Maya startup")
+
+        def capture_header(name, header):
+            result["header_images"][name] = gui.save_image(header, evidence / ("header-" + name + ".png"))
+
+        result.update(header_cycles=0, header_images={})
+        for _ in range(2):
+            yield from open_panel()
+            stage("repeat header time authority transitions")
+            for _ in range(10):
+                gui.exercise_header(panel, capture_header if not result["header_images"] else None)
+                result["header_cycles"] += 1
+                yield wait("header repainted", panel.isVisible)
+            yield from close_panel()
+        yield from open_panel()
+        yield from panel_visuals(panel, listener, evidence, result, stage, wait)
+        yield from close_panel()
+
+    def settings_scenario():
+        yield from open_panel()
+        yield from scene_settings(evidence, step, result, stage, wait, until_idle,
+                                  open_panel, close_panel, lambda: panel)
+        yield from close_panel()
+
+    scenario = {
+        "exit_after_all_closed": exit_after_all_closed,
+        "exit_diagnostics_open": exit_diagnostics_open,
+        "diagnostics_close_cycles": diagnostics_close_cycles,
+        "owner_paths": owner_paths,
+        "shot_package": shot_package,
+        "panel_visuals": visual_scenario,
+        **dict.fromkeys(SETTINGS_STEPS, settings_scenario),
+    }[step]()
 
     def quit_maya():
         snapshot("before quit")
         result["quit_requested"] = True
         stage("quit")
+        cmds.file(modified=False)  # the disposable scenario never saves on exit
         if os.environ.get("MTOU_WINDOW_QUIT") == "title-bar":
-            import ctypes
-
-            main = widget("MayaWindow", "findWindow")
-            if main is not None and ctypes.windll.user32.PostMessageW(
-                    int(main.winId()), WM_CLOSE, 0, 0):
+            try:
+                post_close(maya_main_window())
                 return
-            result["errors"].append("WM_CLOSE was not posted to MayaWindow")
-            write()
+            except RuntimeError as exc:
+                result["errors"].append(str(exc))
+                write()
         cmds.quit(force=True)
 
     def advance(pending=None, deadline=None):
@@ -258,51 +470,33 @@ def _in_maya():
             if pending is not None:
                 label, predicate = pending
                 if not predicate():
-                    if time.time() > deadline:
+                    if time.monotonic() > deadline:
                         raise RuntimeError("timed out waiting for " + label)
                     QtCore.QTimer.singleShot(50, lambda: advance(pending, deadline))
                     return
             pending = next(scenario)
-            # Return to Maya's event loop before checking, as a user's next
-            # click would.
             QtCore.QTimer.singleShot(
-                50, lambda: advance(pending, time.time() + WAIT_SECONDS))
+                0, lambda: advance(pending, time.monotonic() + WAIT_SECONDS))
         except StopIteration:
             quit_maya()
         except Exception:
-            result["errors"].append(traceback.format_exc()[-1500:])
-            diagnose()
+            result["errors"].append(traceback.format_exc())
             quit_maya()
 
-    def diagnose():
-        """What the panel saw when a step failed, and a direct open attempt."""
-        controller = panel.CONTROLLER
-        report = {"windows": windows(), "all_windows": cmds.lsUI(windows=True) or []}
-        try:
-            button = widget(controller._objects_window_button, "findControl")
-            report["button"] = {"name": controller._objects_window_button,
-                                "found": button is not None,
-                                "enabled": bool(button and button.isEnabled()),
-                                "visible": bool(button and button.isVisible())}
-            report["held"] = repr(controller._objects_window)
-            controller.open_objects_window()
-            report["direct_open_exists"] = cmds.window(OBJECTS, exists=True)
-        except Exception:
-            report["direct_open_error"] = traceback.format_exc()[-1500:]
-        result["diagnosis"] = report
-        write()
-
     def when_ready():
-        # Errors raised inside a clicked control only reach the Script
-        # Editor. Recording starts here, after Maya has echoed the startup
-        # command's result.
         cmds.scriptEditorInfo(historyFilename=str(evidence / (step + "-script-editor.txt")),
                               writeHistory=True)
         stage("ready")
         advance()
 
-    # Let Maya finish building its UI, as the install check does.
-    maya.utils.executeDeferred(lambda: QtCore.QTimer.singleShot(3000, when_ready))
+    maya.utils.executeDeferred(when_ready)
+
+
+def post_close(widget):
+    import ctypes
+
+    if not ctypes.windll.user32.PostMessageW(int(widget.winId()), WM_CLOSE, 0, 0):
+        raise RuntimeError("WM_CLOSE was not posted to " + widget.objectName())
 
 
 # ------------------------------------------------------------- host driver
@@ -343,10 +537,15 @@ def crash_files(*folders):
     return sorted(found)
 
 
-def run_step(maya, template, evidence, release, step, timeout, quit_mode="command"):
-    app_dir = evidence / ("mayaapp-" + step)
+def run_step(maya, template, evidence, release, step, timeout, quit_mode):
+    app_name = "scene-settings" if step in SETTINGS_STEPS else step
+    app_dir = evidence / ("mayaapp-" + app_name)
     temp = evidence / ("temp-" + step)
-    shutil.copytree(str(template), str(app_dir))
+    if step == SETTINGS_STEPS[-1]:
+        if not app_dir.is_dir():
+            raise RuntimeError("the first scene settings process left no preference directory")
+    else:
+        shutil.copytree(template, app_dir)
     temp.mkdir()
     env = dict(os.environ)
     env.update({"MAYA_APP_DIR": str(app_dir), "TEMP": str(temp), "TMP": str(temp),
@@ -386,6 +585,7 @@ def main(argv):
 
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--maya", required=True)
+    parser.add_argument("--maya-native-stage", required=True, type=Path)
     parser.add_argument("--app-dir-template", required=True)
     parser.add_argument("--evidence", required=True)
     parser.add_argument("--step", action="append", choices=STEPS,
@@ -399,14 +599,26 @@ def main(argv):
     summary = {"template_prefs": check_template(template), "quit": args.quit, "steps": {}}
     evidence = Path(args.evidence).resolve()
     if evidence.exists():
-        shutil.rmtree(evidence)
+        parser.error("--evidence must be a new folder: " + str(evidence))
     evidence.mkdir(parents=True)
-    archive = _build_package(evidence)
+    archive = _build_package(evidence, args.maya_native_stage.resolve())
     release = _extract(archive, evidence / "release" / "MtoULiveLink")
     summary["archive"] = archive.name
-    for step in args.step or STEPS:
-        summary["steps"][step] = run_step(
-            args.maya, template, evidence, release, step, args.timeout, args.quit)
+    for scenario in args.step or LIFECYCLE_STEPS:
+        steps = SETTINGS_STEPS if scenario == "scene_settings" else (scenario,)
+        for step in steps:
+            summary["steps"][step] = run_step(
+                args.maya, template, evidence, release, step, args.timeout, args.quit)
+            if not summary["steps"][step]["passed"]:
+                break
+        if scenario == "scene_settings" and all(
+                summary["steps"].get(step, {}).get("passed") for step in steps):
+            write_process, restore_process = (summary["steps"][step]["maya"] for step in steps)
+            if (write_process["pid"] == restore_process["pid"]
+                    or write_process["app_dir"] != restore_process["app_dir"]):
+                restore_process["errors"].append(
+                    "scene settings must use two Maya processes with one shared preference copy")
+                summary["steps"][steps[-1]]["passed"] = False
     summary["passed"] = all(outcome["passed"] for outcome in summary["steps"].values())
     (evidence / "summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")

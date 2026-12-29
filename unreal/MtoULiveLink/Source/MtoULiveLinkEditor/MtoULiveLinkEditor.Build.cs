@@ -11,14 +11,14 @@ public class MtoULiveLinkEditor : ModuleRules
         PublicDependencyModuleNames.AddRange(new[] { "Core", "CoreUObject", "Json", "MtoULiveLink" });
         PrivateDependencyModuleNames.AddRange(new[]
         {
-            "ApplicationCore", "AssetRegistry", "CinematicCamera", "DynamicMesh", "EditorFramework", "Engine", "GeometryCore", "GeometryFramework",
-            "GeometryScriptingCore", "ImageCore", "Json", "LevelSequence", "LevelSequenceEditor", "LiveLinkAnimationCore", "LiveLinkInterface", "MeshDescription",
-            "MovieScene", "MovieSceneTracks", "PropertyEditor", "RenderCore", "Sequencer", "SkeletalMeshDescription", "Slate", "SlateCore", "Sockets",
-            "StaticMeshDescription", "UMG", "UnrealEd"
+            "ApplicationCore", "AssetRegistry", "CinematicCamera", "DesktopPlatform", "DynamicMesh", "EditorFramework", "Engine", "GeometryCore", "GeometryFramework",
+            "GeometryScriptingCore", "ImageCore", "InputCore", "Json", "Landscape", "LevelEditor", "LevelSequence", "LevelSequenceEditor", "MainFrame", "MeshDescription",
+            "MovieScene", "MovieSceneTracks", "Projects", "PropertyEditor", "RenderCore", "Sequencer", "SkeletalMeshDescription", "Slate", "SlateCore", "Sockets",
+            "StaticMeshDescription", "ToolMenus", "TypedElementFramework", "TypedElementRuntime", "UMG", "UniversalObjectLocator", "UnrealEd", "WorkspaceMenuStructure"
         });
-        // Editor-private bridge for the Refresh-during-session integration
-        // test: the Runtime source lives in its Private dir, so only this
-        // Editor module's tests may include it, never production headers.
+        // Editor automation drives an isolated Runtime source for integration tests.
+        // Editor production code uses the Runtime public headers.
         PrivateIncludePaths.Add(ModuleDirectory + "/../MtoULiveLink/Private");
+        AddEngineThirdPartyPrivateStaticDependencies(Target, "OpenSSL", "FBX");
     }
 }

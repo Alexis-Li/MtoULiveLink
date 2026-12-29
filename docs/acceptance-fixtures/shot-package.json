@@ -1,0 +1,13 @@
+{
+  "evidence": "<scratch>/shot-package-roundtrip",
+  "mode": "generated",
+  "level": "<ProductionLevel>",
+  "sequences": ["<ProductionRootSequence>", "<ProductionAlternateSequence>"],
+  "scene_actor_labels": ["<VisibleProductionGeometryActor>"],
+  "visual_frames": [],
+  "maya": {
+    "exe": "<Maya2024>/bin/mayapy.exe",
+    "driver": "<checkout>/maya/MtoULiveLink/tests/maya_shot_package_roundtrip.py",
+    "scripts": "<checkout>/maya/MtoULiveLink/scripts"
+  }
+}

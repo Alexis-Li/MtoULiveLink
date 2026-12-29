@@ -1,12 +1,12 @@
 # ruff: noqa: E402
 """Object-set tests: a primary character and one independent object (no Maya host).
 
-Covers the set negotiation of the sender worker, the realtime frame of a
-two-object set, the in-connection removal of the second object, the linkage
-group of the whole set and the panel's pairing window and set limits.
+Covers two-object negotiation, whole realtime poses with and without Sequence
+following, in-connection removal and the panel's object limits.
 """
 
 import contextlib
+import io
 import pathlib
 import select
 import sys
@@ -18,21 +18,21 @@ SCRIPTS = pathlib.Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+from character_space_fixture import level_world
+from pose_fixture import sample, world_matrix
+from mtou_livelink import pose_wire, timeline
 from mtou_livelink import config as mtou_config
 from mtou_livelink import controller as mtou_controller
-from mtou_livelink import link_host as mtou_link_host
-from mtou_livelink import linkage as mtou_linkage
 from mtou_livelink import mayaapi as mtou_mayaapi
 from mtou_livelink import protocol as mtou_protocol
 from mtou_livelink import scene as mtou_scene
 from mtou_livelink import session as mtou_session
 from mtou_livelink import timecontrol as mtou_timecontrol
-from mtou_livelink.ui import objects_window as mtou_objects_window
 
 CHARACTER = mtou_config.CHARACTER_OBJECT_ID
 SECONDARY = mtou_config.SECONDARY_OBJECT_ID
-IDENTITY = [0, 0, 0, 0, 0, 0, 1, 1, 1, 1]
-BIND = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0)
+IDENTITY = {"world": world_matrix()}
+BIND = (world_matrix(), None)
 
 
 def snapshot(revision, root, bones, curves, outfit="Clothes01"):
@@ -53,16 +53,12 @@ class FakeScene(object):
     def snapshot(self):
         return self._snapshot
 
-    def sample(self, previous=None, timings=None):
+    def sample_world(self, previous=None, timings=None):
         self.samples += 1
-        transforms = tuple(
-            (self.value, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0)
-            for unused in self._snapshot.bones)
-        curves = tuple(self.value for unused in self._snapshot.curve_names)
-        if (previous is not None and previous.revision == self.revision
-                and previous.transforms == transforms and previous.curves == curves):
-            return previous
-        return mtou_scene.CharacterFrame(self.revision, transforms, curves)
+        matrices = (world_matrix(self.value),) * len(self._snapshot.bones)
+        curves = (self.value,) * len(self._snapshot.curve_names)
+        frame = sample(self.revision, matrices, curves)
+        return previous if previous == frame else frame
 
     def close(self):
         self.closed = True
@@ -91,7 +87,7 @@ def ready(object_id, revision=1, set_revision=1, session_id=4242, **extra):
 
 
 GREETING = {
-    "type": "hello_ack", "source_instance_id": "ue-source", "version": mtou_config.PROTOCOL_VERSION, "session_id": 4242,
+    "type": "hello_ack", "pose_contract": "world_matrix_v1", "source_instance_id": "ue-source", "version": mtou_config.PROTOCOL_VERSION, "session_id": 4242,
     "capabilities": dict(mtou_protocol.DEFAULT_CAPABILITIES),
     "targets": [
         {"object_id": CHARACTER, "kind": "binding_actor",
@@ -99,13 +95,11 @@ GREETING = {
         {"object_id": SECONDARY, "kind": "binding_actor",
          "binding_path": "/Game/Level.Level:PersistentLevel.Sword", "generation": "2"},
     ],
-    "space": {"space_revision": 1,
-              "anchor": {"translation": [0, 0, 0], "rotation": [0, 0, 0, 1],
-                         "scale": [1, 1, 1]}},
+    "space": level_world(),
 }
 
 
-def run_worker(init_messages, replies):
+def run_worker(init_messages, replies, on_send=None):
     """Run one sender worker against scripted Unreal replies; return its status."""
     worker = mtou_session.SenderWorker(
         init_messages, mtou_protocol.make_hello_message("2024", "cm", 1.0, 24.0, maya_subject_id="maya-subject"))
@@ -125,6 +119,8 @@ def run_worker(init_messages, replies):
             return chunk
 
         def send(self, packet):
+            if on_send is not None:
+                on_send(bytes(packet))
             return len(packet)
 
         def close(self):
@@ -139,7 +135,6 @@ def run_worker(init_messages, replies):
         return ([], [], [])
 
     with mock.patch.object(worker, "_connect", return_value=HandshakeSocket()), \
-            mock.patch.object(worker, "_send_initial", return_value=True), \
             mock.patch.object(select, "select", side_effect=selectable):
         worker.run()
     return worker, (observed[0] if observed else worker.status())
@@ -175,24 +170,18 @@ class ProtocolShapeTests(unittest.TestCase):
                 [["root", -1, IDENTITY]], [], 1, mtou_config.WORKFLOW_MODEL,
                 object_id=CHARACTER, set_objects=[CHARACTER, SECONDARY])
 
-    def test_two_object_frame_carries_the_second_object_beside_the_primary(self):
-        message = mtou_protocol.make_frame_message(
-            [IDENTITY], [0.5],
-            [{"object_id": SECONDARY, "transforms": [IDENTITY], "curves": [0.25]}])
-        self.assertEqual([IDENTITY], message["transforms"])
-        self.assertEqual(SECONDARY, message["objects"][0]["object_id"])
-        with self.assertRaisesRegex(ValueError, "beside the primary"):
-            mtou_protocol.make_frame_message(
-                [IDENTITY], [0.5],
-                [{"object_id": CHARACTER, "transforms": [IDENTITY], "curves": [0.5]}])
-        # A one-object set keeps the v9 frame shape.
-        self.assertNotIn("objects", mtou_protocol.make_frame_message([IDENTITY], [0.5]))
+    def test_realtime_frame_declares_one_or_two_complete_rows(self):
+        primary = pose_wire.PoseObject.from_sample(0, sample(1, (world_matrix(),), (0.5,)))
+        secondary = pose_wire.PoseObject.from_sample(1, sample(2, (world_matrix(),), (0.25,)))
+        for objects in ((primary,), (primary, secondary)):
+            packet = pose_wire.encode_pose_packet(pose_wire.REALTIME, 1, 1, 1, 0, 24, objects)
+            self.assertEqual(objects, pose_wire.decode_pose_payload(packet[8:]).objects)
 
-    def test_group_refuses_a_duplicated_object(self):
-        row = {"object_id": CHARACTER, "transforms": [IDENTITY], "curves": [0.0]}
-        with self.assertRaisesRegex(ValueError, "duplicate"):
-            mtou_protocol.make_group_message(
-                1, 1, 1, 1, "eval", 1, 1, [row, dict(row)], {}, {})
+    def test_sequence_pose_refuses_a_duplicated_slot(self):
+        row = pose_wire.PoseObject.from_sample(0, sample(1, (world_matrix(),), (0.5,)))
+        with self.assertRaisesRegex(ValueError, "identity"):
+            pose_wire.encode_pose_packet(
+                pose_wire.REALTIME, 1, 1, 1, 0, 24, (row, row), {"mode_revision": 1})
 
     def test_only_the_second_object_can_be_removed_inside_a_connection(self):
         message = mtou_protocol.make_remove_object_message(4242, SECONDARY, 2, "done")
@@ -205,10 +194,31 @@ class ProtocolShapeTests(unittest.TestCase):
 
 class SetNegotiationTests(unittest.TestCase):
     def test_the_connection_streams_only_after_every_object_is_ready(self):
+        greeting = dict(GREETING, space=level_world(7))
+        sent = io.BytesIO()
         worker, status = run_worker(
-            init_pair(), [GREETING, ready(CHARACTER), ready(SECONDARY)])
+            init_pair(), [greeting, ready(CHARACTER, space_revision=7),
+                          ready(SECONDARY, space_revision=7)], sent.write)
         self.assertEqual("ready", status[0])
         self.assertEqual(2, len(worker.hello_reply()["targets"]))
+        self.assertEqual(7, worker.space_revision)
+        sent.seek(0)
+        outgoing = types.SimpleNamespace(recv=sent.read)
+        self.assertEqual("hello", mtou_protocol.recv_message(outgoing)["type"])
+        for object_id in (CHARACTER, SECONDARY):
+            packet = mtou_protocol.recv_message(outgoing)
+            self.assertEqual((object_id, 7), (packet["object_id"], packet["space_revision"]))
+
+    def test_a_ready_with_the_wrong_space_revision_ends_the_whole_set(self):
+        greeting = dict(GREETING, space=level_world(7))
+        for first, second in ((1, 7), (7, 1)):
+            with self.subTest(first=first, second=second):
+                _, status = run_worker(
+                    init_pair(), [greeting, ready(CHARACTER, space_revision=first),
+                                  ready(SECONDARY, space_revision=second)])
+                self.assertEqual("error", status[0])
+                self.assertEqual("INVALID_MESSAGE", status[3]["code"])
+                self.assertIn("space_revision", status[3]["details"])
 
     def test_a_refused_second_object_ends_the_whole_set(self):
         error = {"type": "error", "code": "ANCHOR_MISMATCH",
@@ -294,11 +304,14 @@ class FakeWorker(object):
                 None)
 
     def submit(self, message):
-        self.frames.append(message)
+        self.frames.append(pose_wire.decode_pose_payload(message[8:]))
         return True
 
     def submit_control(self, message, *, discard_latest=False):
         self.controls.append(message)
+
+    session_id = 4242
+    space_revision = 1
 
     def hello_reply(self):
         return dict(GREETING)
@@ -312,6 +325,9 @@ class FakeWorker(object):
     def end_ordered(self, discard_pending=True):
         pass
 
+    def discard_pending_realtime(self):
+        pass
+
     def forget_target(self, object_id):
         pass
 
@@ -321,6 +337,7 @@ class StreamingSetTests(unittest.TestCase):
         self.fake_om = _FakeOpenMaya()
         self.workers = []
         stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(timeline.MayaTimeline, "sample_time", return_value=(1.0, 24.0)))
         stack.enter_context(mock.patch.object(mtou_session, "om", self.fake_om))
         stack.enter_context(mock.patch.object(mtou_session, "cmds", mock.MagicMock()))
         stack.enter_context(mock.patch.object(
@@ -361,13 +378,9 @@ class StreamingSetTests(unittest.TestCase):
         session._sample_and_submit(force=True)
         self.assertEqual("ready", events[0].kind)
         frame = worker.frames[-1]
-        self.assertEqual(1.0, frame["transforms"][0][0])
-        self.assertEqual([0.0 + 1.0], frame["curves"])
-        row = frame["objects"][0]
-        self.assertEqual(SECONDARY, row["object_id"])
-        # Each object streams its own values: no name crosses objects.
-        self.assertEqual(2.0, row["transforms"][1][0])
-        self.assertEqual([2.0], row["curves"])
+        self.assertEqual([0, 1], [row.slot for row in frame.objects])
+        self.assertEqual(((world_matrix(1.0),) * 2, (1.0,)), pose_wire.pose_values(frame.objects[0]))
+        self.assertEqual(((world_matrix(2.0),) * 2, (2.0,)), pose_wire.pose_values(frame.objects[1]))
         self.assertEqual(1, self.primary.samples)
         self.assertEqual(1, self.secondary.samples)
 
@@ -391,8 +404,8 @@ class StreamingSetTests(unittest.TestCase):
         self.secondary.value = 3.0
         tick()
         self.assertEqual(2, len(worker.frames))
-        self.assertEqual(worker.frames[0]["transforms"], worker.frames[1]["transforms"])
-        self.assertEqual([3.0], worker.frames[1]["objects"][0]["curves"])
+        self.assertEqual(worker.frames[0].objects[0], worker.frames[1].objects[0])
+        self.assertEqual((3.0,), pose_wire.pose_values(worker.frames[1].objects[1])[1])
 
     def test_removal_closes_the_old_set_until_unreal_confirms(self):
         session, worker, unused = self.start()
@@ -412,171 +425,123 @@ class StreamingSetTests(unittest.TestCase):
 
         removed = session.adopt_removal({
             "type": "object_removed", "session_id": 4242, "object_id": SECONDARY,
-            "set_revision": 2, "restored": True, "detail": "restored"})
+            "set_revision": 2, "detail": ""})
         self.assertIs(self.secondary, removed)
         self.assertFalse(session.removal_pending)
         self.assertEqual(2, session.set_revision)
         self.assertEqual((CHARACTER,), session.set_objects)
         # The primary continues at once, in the one-object frame shape.
-        self.assertNotIn("objects", worker.frames[-1])
+        self.assertEqual([0], [row.slot for row in worker.frames[-1].objects])
         self.assertEqual(frames + 1, len(worker.frames))
+
+    def test_a_removal_requested_while_sampling_discards_the_old_set(self):
+        session, worker, unused = self.start()
+
+        def sample_then_remove(previous=None, timings=None):
+            session.request_secondary_removal(4242)
+            return sample(1, (world_matrix(), world_matrix()), (1.0,))
+
+        with mock.patch.object(self.secondary, "sample_world", side_effect=sample_then_remove):
+            session._sample_and_submit(force=True)
+        self.assertTrue(session.removal_pending)
+        self.assertEqual([], worker.frames)
+        session.adopt_removal({"type": "object_removed", "session_id": 4242,
+                               "object_id": SECONDARY, "set_revision": 2})
+        self.assertEqual([0], [row.slot for row in worker.frames[-1].objects])
 
     def test_an_unreal_started_removal_is_adopted_too(self):
         session, worker, unused = self.start()
         removed = session.adopt_removal({
             "type": "object_removed", "session_id": 4242, "object_id": SECONDARY,
-            "set_revision": 2, "restored": True, "detail": "removed in Unreal"})
+            "set_revision": 2, "detail": "removed in Unreal"})
         self.assertIs(self.secondary, removed)
         self.assertEqual((CHARACTER,), session.set_objects)
         # A repeated confirmation of the set this session already has is noted.
         self.assertIsNone(session.adopt_removal({
             "type": "object_removed", "session_id": 4242, "object_id": SECONDARY,
-            "set_revision": 2, "restored": True, "detail": ""}))
+            "set_revision": 2, "detail": ""}))
         with self.assertRaises(mtou_session.StreamingSessionError):
             session.adopt_removal({"type": "object_removed", "object_id": CHARACTER,
                                    "set_revision": 3})
 
 
-class SetHost(object):
-    """A linkage host whose sample reports which objects it read."""
+    def test_sequence_sends_time_rate_and_secondary_changes_without_idle_duplicates(self):
+        session, worker, unused = self.start()
+        session._sample_and_submit(force=True)
+        clock = mock.Mock(return_value=(-3.5, 24.0))
+        session._timeline.sample_time = clock
+        session._sample_and_submit(immediate=True)
+        clock.assert_not_called()
+        self.assertEqual(1, len(worker.frames))
 
-    def __init__(self):
-        self.sampled = []
-        self.on_sample = None
+        session.set_sequence_revision(3)
+        self.assertEqual(2, len(worker.frames))
+        session._sample_and_submit(immediate=True)
+        self.assertEqual(2, len(worker.frames))
+        clock.return_value = -3.25, 24.0
+        session._sample_and_submit(immediate=True)
+        clock.return_value = -3.25, 23.976
+        session.change_rate(23.976)
+        self.secondary.value = 3.0
+        session._sample_and_submit(immediate=True)
+        self.assertEqual([(-3.5, 24), (-3.25, 24), (-3.25, 23.976), (-3.25, 23.976)],
+                         [(item.maya_frame, item.scene_fps) for item in worker.frames[1:]])
+        for item in worker.frames[1:]:
+            self.assertEqual({"mode_revision": 3}, item.metadata)
+            self.assertEqual([0, 1], [row.slot for row in item.objects])
+        self.assertEqual((3.0,), pose_wire.pose_values(worker.frames[-1].objects[1])[1])
+        session.set_sequence_revision(None)
+        self.assertEqual({}, worker.frames[-1].metadata)
+        clock.return_value = 8.0, 24.0
+        session._sample_and_submit(immediate=True)
+        self.assertEqual(6, len(worker.frames))
 
-    def capture_state(self):
-        return {"time": 1.0}
+    def test_sequence_exit_republishes_once_when_either_object_recovers_its_last_pose(self):
+        for scene in (self.primary, self.secondary):
+            with self.subTest(root=scene.snapshot().root), \
+                    mock.patch.object(mtou_session.time, "time", return_value=1.0) as now:
+                session, worker, events = self.start()
+                session._timeline.sample_time.return_value = (1.0, 24.0)
+                session.set_sequence_revision(3)
+                previous, = worker.frames
+                self.assertEqual({"mode_revision": 3}, previous.metadata)
+                with mock.patch.object(scene, "sample_world", side_effect=FloatingPointError(
+                        "Non-finite world matrix for bone 0")):
+                    session.set_sequence_revision(None)
+                    self.assertEqual("pose_rejected", events[-1].kind)
+                    self.assertTrue(session.is_ready)
+                    self.assertEqual([previous], worker.frames)
 
-    def restore_state(self, state):
-        return []
+                tick = self.fake_om.timers[-1]
+                now.return_value = 1.001
+                tick()
+                self.assertEqual([previous], worker.frames)
+                session._timeline.sample_time.return_value = (8.0, 24.0)
+                now.return_value = 1.05
+                tick()
+                self.assertEqual(2, len(worker.frames))
+                resumed = worker.frames[-1]
+                self.assertEqual(({}, 8.0, previous.objects),
+                                 (resumed.metadata, resumed.maya_frame, resumed.objects))
+                now.return_value = 1.10
+                tick()
+                self.assertEqual(2, len(worker.frames))
 
-    def apply_target(self, time_payload, camera, gate):
-        return ({"maya_frame": 1.0, "ue_display_frame": time_payload["display_frame"]},
-                {"camera": "readback"})
-
-    def sample_group(self, object_ids):
-        self.sampled.append(list(object_ids))
-        if self.on_sample is not None:
-            self.on_sample()
-        return [{"object_id": object_id, "transforms": [IDENTITY], "curves": []}
-                for object_id in object_ids]
-
-
-class SetLinkageSession(object):
-    def __init__(self):
-        self.messages = []
-        self.time_control = mtou_timecontrol.TimeControl()
-
-    def submit_linkage(self, message):
-        self.messages.append(message)
-
-
-def camera_time(eval_id="seq@1/cam#a", eval_serial=1, set_revision=1, mode_revision=1):
-    return {
-        "type": "camera_time", "session_id": 4242, "set_revision": set_revision,
-        "mode_revision": mode_revision, "space_revision": 1, "eval_id": eval_id,
-        "eval_serial": eval_serial, "transport_serial": eval_serial,
-        "frame_serial": eval_serial,
-        "time": {"display_frame": 10.0, "source_frame": 10, "seconds": 0.0, "tick": 0,
-                 "display_rate": {"numerator": 24, "denominator": 1},
-                 "tick_resolution": {"numerator": 24000, "denominator": 1},
-                 "playback_range": {"start": 0, "end": 100}},
-        "camera": {"focal_length": 35.0}, "gate": {"width": 1920, "height": 1080},
-    }
-
-
-class LinkageSetTests(unittest.TestCase):
-    def build(self):
-        host = SetHost()
-        stream = SetLinkageSession()
-        linkage = mtou_linkage.LinkageSession(
-            host, stream, object_ids=[CHARACTER, SECONDARY], clock=lambda: 10.0)
-        linkage.set_session_id(4242)
-        linkage.enter(1)
-        return linkage, host, stream
-
-    def groups(self, stream):
-        return [message for message in stream.messages if message["type"] == "group"]
-
-    def test_one_group_answers_a_target_for_the_whole_set(self):
-        linkage, host, stream = self.build()
-        linkage.offer_target(camera_time())
-        self.assertEqual(1, linkage.pump())
-        self.assertEqual([[CHARACTER, SECONDARY]], host.sampled)
-        group = self.groups(stream)[-1]
-        self.assertEqual([CHARACTER, SECONDARY],
-                         [row["object_id"] for row in group["objects"]])
-        self.assertEqual(1, group["set_revision"])
-
-    def test_no_group_is_sent_while_the_second_object_is_removed(self):
-        linkage, host, stream = self.build()
-        linkage.begin_set_removal()
-        linkage.offer_target(camera_time())
-        self.assertEqual(0, linkage.pump())
-        self.assertEqual([], host.sampled)
-        self.assertTrue(linkage.status().removing)
-        # Unreal confirms the new set and issues the target again.
-        self.assertTrue(linkage.adopt_set(2, [CHARACTER]))
-        self.assertFalse(linkage.status().removing)
-        linkage.offer_target(camera_time(eval_serial=2, set_revision=2))
-        self.assertEqual(1, linkage.pump())
-        group = self.groups(stream)[-1]
-        self.assertEqual(2, group["set_revision"])
-        self.assertEqual([CHARACTER], [row["object_id"] for row in group["objects"]])
-
-    def test_a_set_change_while_sampling_answers_the_target_with_the_new_set(self):
-        linkage, host, stream = self.build()
-        linkage.offer_target(camera_time())
-        host.on_sample = lambda: (linkage.begin_set_removal(),
-                                  linkage.adopt_set(2, [CHARACTER]))
-        self.assertEqual(0, linkage.pump())
-        self.assertEqual([], self.groups(stream))
-        host.on_sample = None
-        self.assertEqual(1, linkage.pump())
-        self.assertEqual([CHARACTER], [row["object_id"]
-                                       for row in self.groups(stream)[-1]["objects"]])
-
-    def test_adopting_the_new_set_releases_the_answer_of_the_old_set(self):
-        linkage, host, stream = self.build()
-        linkage.offer_target(camera_time())
-        linkage.pump()
-        self.assertEqual(1, linkage.status().issued)
-        linkage.adopt_set(2, [CHARACTER])
-        self.assertEqual(0, linkage.status().issued)
-        self.assertEqual((CHARACTER,), linkage.object_ids())
-        # An older confirmation never rolls the set back.
-        self.assertFalse(linkage.adopt_set(1, [CHARACTER, SECONDARY]))
-
-    def test_a_target_of_the_closed_set_is_stale_noise(self):
-        linkage, host, stream = self.build()
-        linkage.adopt_set(2, [CHARACTER])
-        with self.assertRaises(mtou_linkage.LinkageError) as caught:
-            linkage.offer_target(camera_time(set_revision=1))
-        self.assertEqual("SET_REVISION_STALE", caught.exception.code)
-        self.assertTrue(caught.exception.stale)
-        with self.assertRaises(mtou_linkage.LinkageError) as caught:
-            linkage.offer_target(camera_time(set_revision=3))
-        self.assertFalse(caught.exception.stale)
-
-
-class HostSamplingTests(unittest.TestCase):
-    def test_each_object_is_read_from_its_own_scene(self):
-        primary = primary_scene()
-        secondary = secondary_scene()
-        host = mtou_link_host.MayaLinkageHost(
-            primary, [CHARACTER, SECONDARY], 24.0,
-            scenes={CHARACTER: primary, SECONDARY: secondary})
-        rows = host.sample_group([CHARACTER, SECONDARY])
-        self.assertEqual([CHARACTER, SECONDARY], [row["object_id"] for row in rows])
-        self.assertEqual(1.0, rows[0]["transforms"][0][0])
-        self.assertEqual(2.0, rows[1]["transforms"][0][0])
-        with self.assertRaisesRegex(ValueError, "prop"):
-            host.sample_group(["prop"])
-
-    def test_the_primary_scene_is_the_default(self):
-        primary = primary_scene()
-        host = mtou_link_host.MayaLinkageHost(primary, [CHARACTER], 24.0)
-        self.assertEqual(CHARACTER, host.sample_group([CHARACTER])[0]["object_id"])
+    def test_camera_import_suppresses_intermediate_frames_and_resumes_even_after_failure(self):
+        session, worker, unused = self.start()
+        session.set_sequence_revision(6)
+        self.assertEqual(1, len(worker.frames))
+        with self.assertRaisesRegex(ValueError, "aborted"):
+            with session.importing_camera():
+                self.secondary.value = 2.5
+                session._on_time_changed()
+                session._sample_and_submit(force=True)
+                session.change_rate(30)
+                self.assertEqual(1, len(worker.frames))
+                self.secondary.value = 2.0
+                raise ValueError("aborted")
+        self.assertEqual(2, len(worker.frames))
+        self.assertEqual(worker.frames[0], worker.frames[1])
 
 
 class PanelSession(object):
@@ -637,34 +602,20 @@ class PanelObjectTests(unittest.TestCase):
 
     def setUp(self):
         self.cmds = mock.MagicMock()
-        self.cmds.control.return_value = True
-        self.cmds.currentUnit.return_value = "film"
-        windows = set()
-
-        def window(*args, **kwargs):
-            name = args[0] if args else None
-            if kwargs.get("exists"):
-                return name in windows
-            windows.add(name)
-            return name
-
-        self.cmds.window.side_effect = window
-        self.cmds.deleteUI.side_effect = lambda name, *a, **k: windows.discard(name)
+        self.cmds.currentUnit.side_effect = lambda **kwargs: "cm" if kwargs.get("linear") else "film"
         stack = contextlib.ExitStack()
         for module in (mtou_controller, mtou_mayaapi, mtou_scene):
             if hasattr(module, "cmds"):
                 stack.enter_context(mock.patch.object(module, "cmds", self.cmds))
         stack.enter_context(mock.patch.object(mtou_controller, "require_maya", lambda: None))
-        stack.enter_context(mock.patch.object(
-            mtou_objects_window, "apply_panel_theme", lambda *a, **k: ([], {})))
         self.deferred = []
         stack.enter_context(mock.patch.object(
             mtou_controller.Controller, "_defer_ui",
             lambda controller, action: self.deferred.append(action)))
         self.errors = []
         stack.enter_context(mock.patch.object(
-            mtou_controller.Controller, "_show_error",
-            lambda controller, diagnostic, session=False: self.errors.append(diagnostic)))
+            mtou_controller.Controller, "_notify_diagnostic",
+            lambda controller, diagnostic, warning=False: self.errors.append(diagnostic)))
         stack.enter_context(mock.patch.object(
             mtou_controller.Controller, "_on_cached_playback_view", lambda *a: None))
         self.addCleanup(stack.close)
@@ -684,7 +635,7 @@ class PanelObjectTests(unittest.TestCase):
         self.select("|Hero|root|spine")
         self.controller.set_secondary_object()
         self.assertIsNone(self.controller._secondary_scene)
-        self.assertEqual("ROLE_SETUP_FAILED", self.errors[-1]["code"])
+        self.assertEqual("SECONDARY_ROOT_OVERLAP", self.errors[-1]["code"])
         self.assertTrue(mtou_controller.roots_overlap("|A|root", "|A|root|b"))
         self.assertFalse(mtou_controller.roots_overlap("|A|root", "|A|root2"))
 
@@ -702,7 +653,7 @@ class PanelObjectTests(unittest.TestCase):
 
     def test_connecting_the_model_workflow_with_a_second_object_is_refused(self):
         self.controller._secondary_scene = secondary_scene()
-        self.controller._workflow = mtou_config.WORKFLOW_MODEL
+        self.controller.set_workflow(mtou_config.WORKFLOW_MODEL)
         with mock.patch.object(mtou_controller.StreamingSession, "start") as start:
             self.controller.connect()
         start.assert_not_called()
@@ -710,7 +661,7 @@ class PanelObjectTests(unittest.TestCase):
 
     def test_cached_playback_is_unavailable_for_a_two_object_set(self):
         self.controller._session = PanelSession(secondary_scene())
-        self.controller._on_mode_changed(mtou_config.CACHED_MODE)
+        self.controller.set_mode(mtou_config.CACHED_MODE)
         self.assertEqual(mtou_config.REALTIME_MODE, self.controller._mode)
         self.assertEqual("OBJECT_SET_UNSUPPORTED", self.errors[-1]["code"])
 
@@ -719,24 +670,15 @@ class PanelObjectTests(unittest.TestCase):
         session = PanelSession(secondary)
         self.controller._session = session
         self.controller._secondary_scene = secondary
-        linkage = mock.Mock()
-        linkage.recovery_records.return_value = ()
-        linkage.status.return_value = None
-        linkage.convergence_overdue.return_value = False
-        linkage.takeover_held.return_value = False
-        self.controller._linkage = linkage
         self.controller.remove_secondary_object()
-        self.assertEqual([(4242, "removed in the Maya pairing window")], session.requests)
-        linkage.begin_set_removal.assert_called_once_with()
+        self.assertEqual([(4242, "removed in the Maya connection page")], session.requests)
         self.assertEqual("正在移除副对象，等待 Unreal 确认",
                          self.controller.objects_state()["state"])
-        self.assertFalse(self.controller.objects_window_controls()["remove"][0])
+        self.assertFalse(self.controller.object_actions()["remove"][0])
 
         reply = {"type": "object_removed", "session_id": 4242, "object_id": SECONDARY,
-                 "set_revision": 2, "restored": True, "detail": "restored"}
+                 "set_revision": 2, "detail": ""}
         self.assertTrue(self.route(session, reply))
-        # The linkage adopts the new set on the sender thread at once.
-        linkage.adopt_set.assert_called_once_with(2, [CHARACTER])
         with mock.patch.object(mtou_controller, "CachedPlayback"):
             self.flush()
         self.assertEqual([reply], session.adopted)
@@ -765,7 +707,7 @@ class PanelObjectTests(unittest.TestCase):
         self.controller._secondary_scene = secondary
         session = PanelSession(secondary)
         reply = {"type": "object_removed", "session_id": 4242, "object_id": SECONDARY,
-                 "set_revision": 2, "restored": True, "detail": "restored"}
+                 "set_revision": 2, "detail": ""}
 
         self.connect_delivering(session, reply)
         with mock.patch.object(mtou_controller, "CachedPlayback"):
@@ -788,7 +730,7 @@ class PanelObjectTests(unittest.TestCase):
 
         old_handler({"type": "object_removed", "session_id": 4242,
                      "object_id": SECONDARY, "set_revision": 2,
-                     "restored": True, "detail": "restored"})
+                     "detail": ""})
         with mock.patch.object(mtou_controller, "CachedPlayback"):
             self.flush()
 
@@ -804,38 +746,34 @@ class PanelObjectTests(unittest.TestCase):
         self.assertIsNone(self.controller._secondary_scene)
         self.assertTrue(secondary.closed)
 
-    def test_a_removal_that_could_not_restore_is_reported(self):
+    def test_a_removal_for_another_session_does_not_touch_the_current_set(self):
         secondary = secondary_scene()
         session = PanelSession(secondary)
         self.controller._session = session
         self.controller._secondary_scene = secondary
-        self.route(session, {
-            "type": "object_removed", "session_id": 4242, "object_id": SECONDARY,
-            "set_revision": 2, "restored": False,
-            "detail": "the muted writer 'transform:Sword' no longer exists"})
-        with mock.patch.object(mtou_controller, "CachedPlayback"):
-            self.flush()
-        self.assertIn("未能完整恢复", self.controller._object_set_detail)
-        self.assertIn("transform:Sword", self.controller._object_set_detail)
+        self.route(session, {"type": "object_removed", "session_id": 4241,
+                             "object_id": SECONDARY, "set_revision": 2, "detail": ""})
+        self.flush()
+        self.assertEqual([], session.adopted)
+        self.assertIs(secondary, self.controller._secondary_scene)
 
-    def test_the_pairing_window_is_reused_and_closing_it_keeps_the_set(self):
-        first = self.controller.open_objects_window()
-        second = self.controller.open_objects_window()
-        self.assertIs(first, second)
+    def test_snapshot_subscriptions_survive_page_changes_and_keep_the_set(self):
+        received = []
+        unsubscribe = self.controller.subscribe(received.append)
         self.controller._secondary_scene = secondary_scene()
-        self.controller.close_objects_window()
-        self.assertIsNone(self.controller._objects_window)
-        self.assertIsNotNone(self.controller._secondary_scene)
-        third = self.controller.open_objects_window()
-        self.assertIsNot(first, third)
-        # Maya closing the window itself only forgets it.
-        third._on_closed()
-        self.assertIsNone(self.controller._objects_window)
+        self.controller._publish()
+        self.assertEqual("|Sword|root", received[-1]["secondary"])
+        self.assertTrue(received[-1]["actions"]["remove_secondary"][0])
+        unsubscribe()
+        self.controller._publish()
+        self.assertEqual(1, len(received))
+        self.assertEqual("|Sword|root", self.controller.snapshot()["secondary"])
 
     def test_diagnostics_name_the_set_without_scene_paths(self):
         self.controller._secondary_scene = secondary_scene()
         self.controller._session = PanelSession(self.controller._secondary_scene)
-        text = self.controller._objects_diagnostic_text()
+        from mtou_livelink.diagnostics import object_set_diagnostic_text
+        text = object_set_diagnostic_text(self.controller.objects_state())
         self.assertIn("character、secondary", text)
         self.assertIn("set：1", text)
         self.assertNotIn("|Sword|root", text)
@@ -847,7 +785,7 @@ class PanelObjectTests(unittest.TestCase):
         self.assertEqual("|Sword|root", state["secondary"])
         self.assertIn("无 Display 控制器", state["secondary_detail"])
         self.assertIn("连接后", state["state"])
-        self.controller._workflow = mtou_config.WORKFLOW_MODEL
+        self.controller.set_workflow(mtou_config.WORKFLOW_MODEL)
         self.assertIn("模型工作流只支持单个角色",
                       self.controller.objects_state()["state"])
 

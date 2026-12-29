@@ -54,6 +54,10 @@ def milliseconds(samples):
 
 def run_case(cmds, scene, session_module, protocol, case, sample_count):
     worker = session_module.SenderWorker(None)
+    worker._hello_reply = {"session_id": 1}
+    worker._space = protocol.character_space(protocol.BINDING_ORIGIN_SPACE, 1, {
+        "location_cm": [0, 0, 0], "rotation_deg": dict.fromkeys(("roll", "pitch", "yaw"), 0),
+        "scale": [1, 1, 1]})
     worker._set_status("ready", "Loopback")
     session = session_module.StreamingSession(scene, 24.0, None, playback_state=lambda: False)
     session._worker = worker
@@ -73,8 +77,10 @@ def run_case(cmds, scene, session_module, protocol, case, sample_count):
                 payload = protocol.recv_exact(sock, size)
                 if payload == barrier_payload:
                     break
+                if not payload.startswith(b"M2UP"):
+                    raise ValueError("loopback received a non-pose payload")
                 received += 1
-        except (OSError, EOFError) as error:
+        except (OSError, EOFError, ValueError) as error:
             errors.append(error)
         finally:
             barrier.set()

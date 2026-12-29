@@ -6,12 +6,15 @@ Automation test. Uses a disposable skinned scene, the real controller, capture,
 upload, cache files and transport, records every cached-playback outcome Unreal
 sent, and leaves through the real cached/realtime boundary. No production scene
 or preferences are saved.
+Set MTOU_MAYA_SCRIPTS to the packaged scripts directory when testing a release.
 """
 import argparse
 import hashlib
 import importlib.util
 import json
+import os
 import socket
+import sys
 import time
 import traceback
 from pathlib import Path
@@ -22,10 +25,7 @@ FIRST_FRAME = 1
 LAST_FRAME = 24
 VALUE_PER_FRAME = 10
 
-import pathlib
-import sys
-
-SCRIPTS = pathlib.Path(__file__).resolve().parents[1] / "scripts"
+SCRIPTS = Path(os.environ.get("MTOU_MAYA_SCRIPTS", Path(__file__).resolve().parents[1] / "scripts")).resolve()
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
@@ -53,7 +53,7 @@ def main():
     try:
         import maya.cmds as cmds
         fixture = json.loads(Path(args.fixture).read_text(encoding="utf-8-sig"))
-        script = Path(__file__).resolve().parents[1] / "scripts" / "MtoULiveLink.py"
+        script = SCRIPTS / "MtoULiveLink.py"
         spec = importlib.util.spec_from_file_location("MtoUInteractiveHost", str(script))
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
@@ -84,7 +84,7 @@ def main():
 
         class HeadlessController(mtou_controller.Controller):
             # Presentation only: retain the real lifecycle and error transition.
-            def _show_error(self, diagnostic):
+            def _notify_diagnostic(self, diagnostic, warning=False):
                 result.setdefault("diagnostics", []).append(diagnostic)
 
         controller = HeadlessController()
@@ -92,19 +92,11 @@ def main():
         # Every user-visible status the cached workflow publishes, so the
         # Unreal side can verify Maya's own wording per interactive state.
         presentation = []
-        set_text = controller._set_text
-        set_connected = controller._set_connected
 
-        def record_set_text(control, text):
-            presentation.append(text)
-            return set_text(control, text)
+        def record_presentation(snapshot):
+            presentation.extend((snapshot["status"], snapshot["cache_status"]))
 
-        def record_set_connected(connected, status):
-            presentation.append(status)
-            return set_connected(connected, status)
-
-        controller._set_text = record_set_text
-        controller._set_connected = record_set_connected
+        controller.subscribe(record_presentation)
 
         def pump_until(predicate, label, timeout=120):
             deadline = time.time() + timeout
@@ -140,7 +132,7 @@ def main():
             controller.connect()
             pump_until(lambda: controller._cached_playback is not None
                        and not controller._cached_playback._closed, "ready")
-            controller._on_mode_changed(mtou_config.CACHED_MODE)
+            controller.set_mode(mtou_config.CACHED_MODE)
             return controller._cached_playback
 
         def record_outcomes(cached, name):
@@ -199,7 +191,7 @@ def main():
         # interactive control the Unreal test drives.
         first = connect()
         record_outcomes(first, "A")
-        controller._capture_cached_playback()
+        controller.capture_cache()
         # The outcome record is latched: Unreal drives the interactive sequence
         # as soon as its own view is Ready, so a transient view state is not a
         # reliable rendezvous here.
@@ -228,7 +220,7 @@ def main():
         result["outcome_types"] = [outcome.get("type") for outcome in result["outcomes"]]
         # Leaving cached playback clears Unreal's cache and resumes live
         # frames, while the completed local cache stays for a later upload.
-        controller._on_mode_changed(mtou_config.REALTIME_MODE)
+        controller.set_mode(mtou_config.REALTIME_MODE)
         pump_until(lambda: first.view.state == first.REALTIME, "A leave")
         result["cache_retained_after_leave"] = cache_path.exists()
         announce("a_left")
@@ -240,7 +232,7 @@ def main():
         replay_diagnostics = len(result.get("diagnostics", []))
         second = connect()
         record_outcomes(second, "B")
-        controller._capture_cached_playback()
+        controller.capture_cache()
         pump_until(lambda: seen("cache_ready", session="B"), "B upload ready")
         result["sessions"].append({
             "name": "B",
@@ -255,7 +247,7 @@ def main():
         pump_until(lambda: seen("cache_complete", session="B")
                    or seen("cache_stopped", session="B"), "B playback outcome")
         second_path = Path(second._cache._frames_path)
-        controller._on_mode_changed(mtou_config.REALTIME_MODE)
+        controller.set_mode(mtou_config.REALTIME_MODE)
         pump_until(lambda: second.view.state == second.REALTIME, "B leave")
         announce("b_left")
         controller.close()

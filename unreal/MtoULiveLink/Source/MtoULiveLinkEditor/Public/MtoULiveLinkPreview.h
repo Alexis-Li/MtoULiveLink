@@ -21,6 +21,8 @@ using FMtoUPreviewStageCallback = TFunction<void(EMtoUPreviewBuildStage)>;
 class MTOULIVELINKEDITOR_API FMtoUPreviewPreparation
 {
 public:
+    // A request made during display evaluation returns the current readiness
+    // and builds once the previous writers are back. OnStage is synchronous.
     static FMtoUPreviewReadiness RefreshActor(
         AMtoULiveLinkActor& Actor,
         const FMtoUPreviewStageCallback& OnStage = {});

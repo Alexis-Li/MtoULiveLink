@@ -6,28 +6,32 @@
 #include "Containers/Queue.h"
 #include "Containers/RingBuffer.h"
 #include "HAL/Runnable.h"
-#include "ILiveLinkSource.h"
+#include "Containers/Ticker.h"
+#include "MtoUPoseDisplay.h"
+#include "MtoUPoseWire.h"
 #include "MtoUCacheCommandQueue.h"
 #include "MtoURestartOperation.h"
 #include "MtoUCacheSession.h"
 #include "MtoULiveLinkActor.h"
-#include "MtoULinkageSession.h"
+#include "MtoUPairing.h"
 #include "MtoULiveLinkProtocol.h"
-#include "MtoURealtimeMetrics.h"
+#include "MtoUPanelState.h"
 
 class AMtoULiveLinkActor;
 class UWorld;
 class FRunnableThread;
-class ILiveLinkClient;
 class FSocket;
+struct FReferenceSkeleton;
+struct FMtoUAppliedDisplayGroup;
 
 /**
- * Makes `Source` the one the Binding actors and the linkage boundary reach and
+ * Makes `Source` the one the Binding actors and the editor reach and
  * returns the previous one. Exported so the Editor module's automation can
  * make the source it builds the active one for the length of a test.
  */
 MTOULIVELINK_API TSharedPtr<class FMtoULiveLinkSource> MtoUSetActiveSource(
     TSharedPtr<class FMtoULiveLinkSource> Source);
+MTOULIVELINK_API TWeakPtr<FMtoULiveLinkSource> MtoUGetActiveSource();
 
 /**
  * The one idempotent session-termination boundary shared by the Live Link
@@ -42,7 +46,7 @@ MTOULIVELINK_API TSharedPtr<class FMtoULiveLinkSource> MtoUSetActiveSource(
  * An explicit Preview refresh ends its actor's session through the same
  * boundary before replacing the display (Issue #39). Game Thread only.
  */
-enum class EMtoUSessionEndReason : uint8 { InputChanged, SubjectChanged, UserStop, Refresh, Failure };
+enum class EMtoUSessionEndReason : uint8 { InputChanged, SubjectChanged, UserStop, Refresh };
 void MtoURequestStreamingSessionEnd(const AMtoULiveLinkActor& Requester,
     EMtoUSessionEndReason Reason = EMtoUSessionEndReason::InputChanged);
 
@@ -64,26 +68,6 @@ MTOULIVELINK_API void MtoUSetDeferStreamingSessionEndCleanup(bool bDefer);
  */
 MTOULIVELINK_API void MtoUSetStreamingSessionEndProbe(
     TFunction<void(const AMtoULiveLinkActor& Requester)> Probe);
-
-/** Where a linkage group is when the apply probe sees it. */
-enum class EMtoULinkageApplyStage : uint8
-{
-    /** Published to the subjects; asked once per object before its subject is checked. */
-    Published,
-    /** Every display of every object staged it; the commit follows. */
-    Staged,
-};
-
-/**
- * Test-only probe of the set completion barrier on the game thread. At
- * `Published` a false return reports that object's subject as not holding the
- * group yet, which delays one object under natural ticking; at `Staged`
- * (ObjectId empty) the probe may break a display before the commit, and its
- * return value is ignored. Production builds never see this; automation must
- * always clear it.
- */
-MTOULIVELINK_API void MtoUSetLinkageApplyProbe(
-    TFunction<bool(EMtoULinkageApplyStage Stage, const FString& ObjectId, const FString& Generation)> Probe);
 #endif
 
 /**
@@ -101,21 +85,18 @@ struct FMtoUOutgoing
 {
     uint64 SessionId = 0;
     TArray<uint8> Packet;
-    int32 ExpectedBoneCount = 0;
-    int32 ExpectedCurveCount = 0;
-    // A ready for ReadyObjectId: the worker validates that object's frame
-    // rows with the counts above. bSetComplete marks the set's last ready,
-    // after which the worker accepts frames.
+    FMtoUPoseRowIdentity ReadyRow;
+    int32 SetRevision = 0;
+    int32 SpaceRevision = 0;
+    // Ready supplies a row of the set, with the last one opening pose intake.
     bool bReady = false;
-    FString ReadyObjectId;
     bool bSetComplete = false;
+    FMtoUDiagnosticRecord NegotiationWarning;
     // The object this reply removes from the set; once the packet reached the
     // socket, the worker no longer expects that object's frame rows.
     FString RemovedObjectId;
     bool bCloseAfter = false;
-    // Control messages (greeting, mode, camera/time, applied evidence and
-    // errors) count against the frozen per-direction
-    // control queue; streamed cache outcomes do not.
+    // Counts toward the bounded outgoing control queue.
     bool bControl = false;
 };
 
@@ -125,119 +106,61 @@ struct FMtoUPendingHello
     FMtoUHelloMessage Message;
 };
 
-/**
- * One queued linkage control message from the network worker. Only the member
- * named by `Kind` is filled; the small control payloads share one queue so the
- * frozen control-queue budget is enforced in exactly one place.
- */
-struct FMtoUPendingLinkageControl
-{
-    enum class EKind : uint8
-    {
-        Mode,
-        LeaveLinkage,
-        RemoveObject
-    };
-
-    uint64 IntakeOrder = 0;
-    EKind Kind = EKind::Mode;
-    FMtoUModeMessage Mode;
-    FMtoULeaveLinkageMessage LeaveLinkage;
-    FMtoURemoveObjectMessage RemoveObject;
-};
-
-struct FMtoUPendingPoseGroup
+/** Network controls and cache commands share one receive order. */
+struct FMtoUPendingControl
 {
     uint64 SessionId = 0;
-    FMtoUPoseGroupMessage Message;
+    uint64 IntakeOrder = 0;
+    bool bRemoveObject = false;
+    FMtoURemoveObjectMessage RemoveObject;
+    FMtoUSequenceMessage Sequence;
 };
 
-/** One object's share of a published linkage group. */
-struct FMtoUPendingObjectApplication
+struct FMtoUPendingFrame
 {
-    // The published (retargeted) local pose per target bone and the published
-    // value per accepted Morph curve: what this object's displays must hold.
-    TArray<FTransform> ExpectedTransforms;
-    TArray<float> ExpectedCurves;
-    // The published frame itself, kept so a committed group becomes the
-    // display a later failure or cancellation returns to.
-    FLiveLinkFrameDataStruct Frame;
+    uint64 SessionId = 0;
+    FMtoUPosePacket Packet;
+    TArray<uint8> Payload;
+    uint64 PrecedingControlOrder = 0;
 };
 
-/**
- * One published linkage group whose display is not confirmed yet. Every
- * object's subject receives the group under one generation; `applied` is
- * answered only once every subject holds that generation and every display
- * component of every object evaluated exactly its bones and Morph values.
- */
-struct FMtoUPendingApplication
+struct FMtoUMeshPoseBinding
 {
-    FString EvalId;
-    int32 SampleSerial = 0;
-    double DisplayFrame = 0.0;
-    int32 ModeRevision = 0;
-    int32 SetRevision = 0;
-    // The issue of the target this group answers; a cancelled issue of the
-    // same evaluation never confirms it.
-    int32 IssueSerial = 0;
-    FString Generation;
-    // One entry per object of the set, in the set's order.
-    TArray<FMtoUPendingObjectApplication> Objects;
-    double PublishedSeconds = 0.0;
-};
-
-/** One Additional Part the negotiated character must display. */
-struct FMtoUExpectedDisplayPart
-{
-    FGuid PartId;
     TWeakObjectPtr<USkeletalMesh> Mesh;
-    FString Name;
+    int32 LOD = INDEX_NONE;
+    TArray<FBoneIndexType> MeshBones;
+    TArray<int32> CompositionBones;
+    TArray<FTransform> RefLocals;
+    TArray<FName> CurveNames;
+    TArray<int32> CompositionCurves;
+
+    EMtoUPoseApplyResult BuildBoneProjection(const FReferenceSkeleton& Skeleton,
+        const TMap<FName, int32>& CompositionBoneByName, TConstArrayView<int32> CompositionParents, FString& OutReason);
+    void ProjectBones(TConstArrayView<FTransform> CompositionLocals, TArray<FTransform>& OutLocals) const;
 };
 
-/**
- * One negotiated object of the set: its Binding actor, its own skeleton
- * mapping and Morph set, and its own Live Link subject. Index 0 is always the
- * primary character; same-name bones and Morph Targets of two objects never
- * route to each other because each object publishes only its own subject.
- */
+/** A member of the negotiated set, with its own source and display mappings. */
 struct FMtoUSessionObject
 {
     FString ObjectId;
-    FLiveLinkSubjectKey SubjectKey;
+    FString Workflow;
     TWeakObjectPtr<AMtoULiveLinkActor> Actor;
     // The object was negotiated through an explicit pairing, not as the one
     // placed actor of the single-character workflow.
     bool bPairedAtNegotiation = false;
     EMtoUConnectionState NegotiatedState = EMtoUConnectionState::Connected;
+    FMtoUDiagnosticRecord NegotiationWarning;
     int32 ExpectedBoneCount = 0;
     int32 ExpectedCurveCount = 0;
     int32 NegotiatedRevision = 0;
-    TArray<FTransform> SourceBindLocalPose;
-    TArray<FTransform> TargetRefLocalPose;
-    TArray<int32> BoneParents;
-    TArray<int32> SourceBoneIndices;
-    TArray<int32> AcceptedCurveIndices;
+    FMtoUSourcePoseBinding SourceBinding;
+    FMtoUTargetPoseBinding CompositionBinding;
+    TOptional<FMatrix> StructuralRootCorrection;
+    TMap<FName, int32> CompositionBoneByName;
+    TArray<int32> SourceBoneByComposition;
     TArray<FName> AcceptedCurveNames;
-    // Target bone names in the order of the published transforms.
-    TArray<FName> TargetBoneNames;
-    // The displays the negotiated object consists of.
-    TWeakObjectPtr<USkeletalMesh> ExpectedPrimaryMesh;
-    TArray<FMtoUExpectedDisplayPart> ExpectedDisplayParts;
-    // The last frame every display of this object showed completely (a
-    // confirmed group or the last live frame) and its accepted Morph values.
-    FLiveLinkFrameDataStruct LastCompleteFrame;
-    TArray<float> LastCompleteCurves;
+    TArray<FMtoUMeshPoseBinding> MeshBindings;
 };
-
-/** One display component of one object of the set. */
-struct FMtoULinkageDisplay
-{
-    int32 ObjectIndex = INDEX_NONE;
-    USkeletalMeshComponent* Display = nullptr;
-};
-
-/** The Live Link subject name an object of the set publishes as. */
-MTOULIVELINK_API FName MtoUSubjectNameForObject(const FString& ObjectId);
 
 struct FMtoUPendingInit
 {
@@ -245,28 +168,15 @@ struct FMtoUPendingInit
     FMtoUInitMessage Message;
 };
 
-struct FMtoUPendingFrame
-{
-    uint64 SessionId = 0;
-    FMtoUFrameMessage Message;
-};
-
-class MTOULIVELINK_API FMtoULiveLinkSource final : public ILiveLinkSource,
-                                  public FRunnable,
+class MTOULIVELINK_API FMtoULiveLinkSource final : public FRunnable,
                                   public TSharedFromThis<FMtoULiveLinkSource>
 {
 public:
     explicit FMtoULiveLinkSource(uint16 InPort = 54321);
     virtual ~FMtoULiveLinkSource() override;
 
-    virtual void ReceiveClient(ILiveLinkClient* InClient, FGuid InSourceGuid) override;
-    virtual void InitializeSettings(ULiveLinkSourceSettings* Settings) override;
-    virtual void Update() override;
-    virtual bool IsSourceStillValid() const override;
-    virtual bool RequestSourceShutdown() override;
-    virtual FText GetSourceType() const override;
-    virtual FText GetSourceMachineName() const override;
-    virtual FText GetSourceStatus() const override;
+    void Update();
+    FText GetSourceStatus() const;
 
     virtual uint32 Run() override;
     virtual void Stop() override;
@@ -279,6 +189,8 @@ public:
      */
     void RequestStreamingSessionEnd(const AMtoULiveLinkActor& Requester,
         EMtoUSessionEndReason Reason = EMtoUSessionEndReason::InputChanged);
+    void NotifyCharacterSpaceChanged(const AMtoULiveLinkActor& Actor);
+    EMtoUCharacterSpace GetDisplayedCharacterSpace(const AMtoULiveLinkActor& Actor) const;
     FMtoUCachePlaybackView GetActorCachePlaybackView(const AMtoULiveLinkActor& Actor) const;
     bool StartActorCachedPlayback(const AMtoULiveLinkActor& Actor);
     bool StopActorCachedPlayback(const AMtoULiveLinkActor& Actor);
@@ -290,9 +202,12 @@ public:
     // cannot grow queued parsed-cache ownership beyond the frozen budget.
     int32 GetQueuedCacheFrameCount() const;
 
-    /** The one linkage boundary this source owns; Game Thread only. */
-    FMtoULinkageSession& GetLinkageSession() { return LinkageSession; }
-    /** Peak undelivered linkage control messages in each direction. */
+    void SetSequenceHooks(const FMtoUSequenceHooks& Hooks);
+    const FMtoUSequenceHooks& GetSequenceHooks() const { return SequenceHooks; }
+    bool RequestSequenceFollow(bool bEnabled, FString& OutError, FString& OutCode);
+    void StopSequenceFollow(const FString& Error, const FString& Code);
+    bool RequestRemoveObject(FString& OutError, FString& OutCode);
+    /** Peak undelivered control messages in each direction. */
     void GetControlQueuePeaks(int32& OutOutgoing, int32& OutIncoming) const
     {
         OutOutgoing = OutgoingControlPeak.Load();
@@ -301,25 +216,15 @@ public:
     void ResetControlQueuePeaks()
     {
         OutgoingControlPeak.Store(QueuedOutgoingControls.Load());
-        IncomingControlPeak.Store(QueuedLinkageControls.Load());
+        IncomingControlPeak.Store(CacheCommands.GetPendingControlCount());
     }
-    const FMtoULinkageSession& GetLinkageSession() const { return LinkageSession; }
-    /**
-     * Who drives time on this connection, merged from the cache session and
-     * the linkage session; Game Thread only.
-     */
     FMtoUTimeControlView GetTimeControlView() const;
+    FMtoUPanelSessionView GetPanelSessionView() const;
     TOptional<FMtoURealtimeMetrics> GetRealtimeMetrics(const AMtoULiveLinkActor& Actor) const;
-    void NoteRealtimeDisplayApplication(USkeletalMeshComponent& Display, uint64 Generation, double StartedSeconds);
-    // Editor entry processes received controls before validating the request.
-    bool RequestLinkageEnter(int32 ModeRevision, FString& OutError);
-    // The same entry, with the refusal's wire code (such as CACHE_NOT_CLEARED).
-    bool RequestLinkageEnter(int32 ModeRevision, FString& OutError, FString& OutCode);
-    /**
-     * The actor the connected session streams one object into, or null when
-     * the session did not negotiate that object. Takeover and publishing use
-     * this one identity.
-     */
+    TOptional<FMtoURealtimeMetrics> GetSessionRealtimeMetrics() const;
+    bool RequestEndPreview(FString& OutError, FString& OutErrorCode);
+    void RecordSequenceRefusal(const FString& Code, const FString& Error);
+    /** The actor actually negotiated for one object of the current session. */
     AMtoULiveLinkActor* FindNegotiatedActorOnGameThread(const FString& ObjectId) const;
     /**
      * A pairing changed: when it replaced or dropped a target of the connected
@@ -328,17 +233,7 @@ public:
     void NotePairingChangedOnGameThread();
 
 #if WITH_DEV_AUTOMATION_TESTS
-    // Automation gauges for the linkage state: undelivered control messages
-    // in each direction and the shape of the current view. Production never
-    // reads them; they exist so the behaviour tests need no wider
-    // production-type exports.
     int32 GetQueuedControlMessageCount() const;
-    // Maya exits the worker staged that the game thread has not yet
-    // reflected in the mirror; never negative.
-    int32 GetPendingLeaveCount() const;
-#endif
-
-#if WITH_DEV_AUTOMATION_TESTS
     // Automation-only gauges for the explicit-refresh critical window
     // (Issue #39): fully published queued cache commands and the transient cache
     // state, read without disturbing the session. Production never calls
@@ -348,14 +243,17 @@ public:
     // Coordinate a complete mixed-control batch without advancing Update.
     uint64 GetReceivedTimeControlOrder() const { return PublishedTimeControlOrder.Load(); }
     EMtoUCacheState GetCacheSessionState() const;
+    const FMtoUAppliedDisplayGroup* GetLastDisplayedSampleForTest(const FString& ObjectId) const;
 #endif
 
 private:
+    friend void MtoUNotifyEditorWorldCleanup(UWorld*, bool, bool);
 #if WITH_DEV_AUTOMATION_TESTS
     friend class FMtoUSessionIsolationTestAccess;
     friend class FMtoUControlBudgetTestAccess;
     friend class FMtoUSessionEndTestAccess;
     friend class FMtoURestartTestAccess;
+    friend class FMtoUPanelStateTestAccess;
     // Editor integration coverage for explicit refresh during a session.
     friend class FMtoURefreshEndsSessionTestAccess;
 #endif
@@ -365,22 +263,29 @@ private:
     void TickCacheOnGameThread();
     void HandleCacheCommandOnGameThread(const FMtoUCacheCommand& Command);
     // Merges one completely published receive prefix of the two bounded queues.
-    // Returns consumed leave messages, counted until Update mirrors their result.
-    int32 DrainTimeControlsOnGameThread();
-    // Linkage intake and pump. The greeting is answered before any object is
-    // negotiated; control messages and staged groups are applied on the game
-    // thread and only then reported back to Maya.
-    void DrainLinkageHellosOnGameThread();
-    void HandleLinkageControlOnGameThread(const FMtoUPendingLinkageControl& Control);
-    void IntakeLinkageGroupsOnGameThread();
-    // Resolves the published group, finishes a display restore, or publishes
-    // the next staged group; runs after the editor was asked for the target.
-    void CommitLinkageGroupOnGameThread();
-    // Removes the second object the linkage session confirmed a request for:
-    // the old set's work is cancelled, the object's writers and displays are
-    // restored, its subject leaves the stream and the new set is confirmed.
+    void DrainTimeControlsOnGameThread();
+    void DrainHellosOnGameThread();
+    void HandleControlOnGameThread(const FMtoUPendingControl& Control);
+    void RefreshSequenceScene();
+    void HandleSequenceMessage(const FMtoUSequenceMessage& Message);
+    void PublishSequenceState();
+    void ChangeSequenceState(bool bEnabled, const FString& Error = {}, const FString& Code = {});
+    void ResetSequence();
+    void FollowDisplayedFrame(const FMtoUDisplayGroup& Displayed, int32 ModeRevision);
+    bool ValidateCommonAnchor(FString& OutReason) const;
+    void TickDisplayOnGameThread();
+    void QueueLatestRealtimeOnGameThread();
+    bool ApplyCachePoseOnGameThread(TConstArrayView<uint8> Payload);
+    bool DecodePoseOnGameThread(TConstArrayView<uint8> Payload, const FMtoUPosePacket& Packet,
+        FMtoUDecodedPose& OutPose);
+    EMtoUPoseApplyResult PrepareDisplayPoses(const FMtoUPosePacket& Packet, const FMtoUDecodedPose& Decoded,
+        TConstArrayView<FMtoUDisplayTarget> Targets, TArray<FMtoUDisplayPose>& OutPoses,
+        FString& OutReason);
+    bool AdmitPoseOnGameThread(const FMtoUPosePacket& Packet);
+    void RejectPoseOnGameThread(const FMtoUPosePacket& Packet, const FMtoUPoseRejection& Rejection);
+    FMtoUDisplayGroup MakeDisplayGroup(const FMtoUPosePacket& Packet);
+    TArray<FMtoUDisplayObject> GetDisplayObjects() const;
     void RemoveSecondaryObjectOnGameThread(const FString& ObjectId, int32 SetRevision);
-    void SendLinkageControlPacketOnGameThread(TArray<uint8> Packet, bool bControl);
     // The two control budgets are shared between the worker and the game
     // thread, so every change is one atomic step. A slot is taken before its
     // message becomes visible to the consumer and returned exactly once by
@@ -397,76 +302,16 @@ private:
     // Intake direction (worker produces, game thread consumes). The worker is
     // the only producer, so a check made before the slot is taken can only
     // become more permissive: the consumer never adds.
-    bool CanAdmitLinkageControl() const;
-    void AdmitLinkageControl();
-    void ReleaseLinkageControl();
-    bool ApplyPoseGroupOnGameThread(
-        const FMtoUPoseGroupMessage& Group,
-        TArray<FMtoUAppliedComponent>& OutComponents,
-        FString& OutReason);
-    // The completion barrier of the published group: false while it waits,
-    // true once it decided; OutApplied tells which way. The caller owns the
-    // record and releases it once this decided.
-    bool ResolvePendingApplicationOnGameThread(
-        const FMtoUPendingApplication& Pending,
-        bool& bOutApplied,
-        TArray<FMtoUAppliedComponent>& OutComponents,
-        FString& OutReason);
-    // Every display every object of the set needs, ready to show a group;
-    // checked before a group is published so a missing part or object never
-    // shows half.
-    bool CollectLinkageDisplaysOnGameThread(
-        TArray<FMtoULinkageDisplay>& OutDisplays,
-        FString& OutReason) const;
-    // Evaluates every display against its object's subject without changing
-    // what it shows, and compares the result with the group: the whole group
-    // of every object is verified before any display commits it.
-    bool StageDisplaysOnGameThread(
-        const FMtoUPendingApplication& Pending,
-        const TArray<FMtoULinkageDisplay>& Displays,
-        TArray<FMtoUAppliedComponent>& OutComponents,
-        FString& OutMismatch);
-    // Compares what the committed displays hold with the group.
-    bool VerifyDisplaysOnGameThread(
-        const FMtoUPendingApplication& Pending,
-        const TArray<FMtoULinkageDisplay>& Displays,
-        TArray<FMtoUAppliedComponent>& OutComponents,
-        FString& OutMismatch) const;
-    bool MatchDisplayPose(
-        const FMtoUSessionObject& Object,
-        const FMtoUPendingObjectApplication& Pending,
-        const USkeletalMeshComponent& Display,
-        const TArray<FTransform>& Local,
-        TFunctionRef<float(const UMorphTarget&, FName)> MorphWeight,
-        FMtoUAppliedComponent& InOutComponent,
-        TSet<int32>& InOutDisplayedBones,
-        FString& OutMismatch) const;
-    bool CoversNegotiatedSkeleton(const FMtoUSessionObject& Object,
-        const TSet<int32>& DisplayedBones, FString& OutMismatch) const;
-    // The generation of the frame one object's Live Link subject holds now.
-    FString SubjectGenerationOnGameThread(int32 ObjectIndex) const;
-    // Retargets one object's sampled pose into a Live Link frame; false names
-    // the transform that cannot be inverted.
-    bool MakeObjectFrameOnGameThread(
-        const FMtoUSessionObject& Object,
-        const TArray<FMtoUTransform>& Transforms,
-        const TArray<double>& Curves,
-        FLiveLinkFrameDataStruct& OutFrame,
-        FString& OutError) const;
+    bool TryAdmitIncomingControl();
+    void ReleaseIncomingControl();
     // The one place a streaming session ends on the Game Thread, whatever
-    // ended it: the worker's disconnect, a requested end, a failed restore, the
-    // source being removed (`bListenerStopped`) or the editor closing. A
-    // session id can be held by only some owners (the greeting phase only by
-    // the linkage session), so each owner clears what it holds; when neither
-    // holds the id, nothing happens. The intake queues are never emptied here:
-    // their drains drop what belongs to an ended session and return its
-    // budget, which keeps a newer connection's greeting.
-    void EndStreamingSessionOnGameThread(uint64 SessionId, bool bListenerStopped = false);
+    // ended it. Stale queued controls are discarded by the regular drains
+    // so newer greetings and messages keep their order and budget.
+    void EndStreamingSessionOnGameThread(uint64 SessionId);
     // The end request for one worker session: the target the worker closes and
     // every later message, init and frame of it is refused. A session the
     // worker no longer holds is left alone.
-    void RequestSessionEndOnGameThread(uint64 SessionId,
-        EMtoUSessionEndReason Reason = EMtoUSessionEndReason::Failure);
+    bool RequestSessionEndOnGameThread(uint64 SessionId, EMtoUSessionEndReason Reason);
     // Returns true when the operation handled the request or the requester is
     // outside its protected subjects. An admitted stream can negotiate again.
     bool HandleProtectedRestartEndRequest(EMtoUSessionEndReason Reason, bool bPinnedParticipant);
@@ -474,32 +319,17 @@ private:
     void TickRestartOnGameThread();
     bool IsRestartBlocked(uint64 SessionId);
     void StopRestart(const FString& Code, const FString& Detail);
+    bool ExpireRestartLocked();
     bool ValidateSubjectsOnGameThread() const;
-    void CaptureSubjectsOnGameThread();
+    bool CaptureSubjectsOnGameThread(FMtoUDiagnosticRecord& OutReason);
     void ReflectRestartOnGameThread();
-    // Removes one object's subject (unless the Live Link client may already be
-    // gone) and hands its displays back to their own Binding state; the
-    // per-object part of the end contract, also used when only the second
-    // object leaves the set.
     void ReleaseSessionObjectOnGameThread(
-        FMtoUSessionObject& Object, EMtoUConnectionState ActorState, bool bRemoveSubject = true);
-    // A published group that will not be confirmed (cancelled, failed, mode
-    // left) gives the subject back the last complete frame; the displays
-    // follow once the subject holds it.
-    void RollBackPendingApplicationOnGameThread();
-    // False while the subject has not received the restored frame yet.
-    bool FinishDisplayRestoreOnGameThread();
-    // While linkage owns time, the displays change only through a commit: a
-    // display's own tick never consumes a group nobody verified yet.
-    void HoldLinkageDisplaysOnGameThread(bool bHold);
+        FMtoUSessionObject& Object, EMtoUConnectionState ActorState,
+        const FMtoUDiagnosticRecord& EndReason = FMtoUDiagnosticRecord());
     bool IsSessionActiveOnGameThread(uint64 SessionId) const;
-    void ApplyCacheTransitionOnGameThread(uint64 SessionId, const FMtoUCacheTransition& Transition);
-    // Publishes one live or cached frame of the whole set: every object is
-    // retargeted first and only then pushed, so a frame that cannot be
-    // retargeted for one object changes no display.
-    bool PublishFrameOnGameThread(const FMtoUFrameMessage& Frame, bool bMeasureRealtime = false);
-    void PublishLatestFrameOnGameThread();
-    void EnqueueReplyPacketOnGameThread(uint64 SessionId, TArray<uint8> Packet, bool bCloseAfter);
+    void ApplyCacheTransitionOnGameThread(uint64 SessionId, const FMtoUCacheTransition& Transition,
+        bool bLocalSeek = false);
+    void EnqueueControlReplyOnGameThread(uint64 SessionId, TArray<uint8> Packet);
     void EnqueueErrorOnGameThread(
         const FString& Code,
         const FString& Message,
@@ -513,6 +343,18 @@ private:
     // gate synchronously without waiting for the worker to close.
     bool IsSessionPublishableOnGameThread(uint64 SessionId) const;
     void SetStatus(const FString& InStatus);
+    void SetListenerState(EMtoUListenerState State, uint16 Port, const FString& Error = FString());
+    void BeginPanelSession(uint64 SessionId, bool bReconnecting);
+    void NotePanelMayaVersion(uint64 SessionId, const FString& Version);
+    void SetPanelNegotiationPhase(uint64 SessionId, EMtoUSessionPhase Phase);
+    void NotePanelConnected(uint64 SessionId, const FMtoUDiagnosticRecord& Warning);
+    void NotePanelObjectsChanged(uint64 SessionId);
+    void RecordDiagnostic(const FMtoUDiagnosticRecord& Record, bool bRejectedSecondary = false);
+    void RecordCacheSeekDiagnostic(const FMtoUDiagnosticRecord& Record);
+    void ClearCacheSeekDiagnostic(uint64 SessionId);
+    void ClearSequenceDiagnostic(uint64 SessionId);
+    void RecordSessionEnd(const FMtoUDiagnosticRecord& Record, bool bExplicit = true);
+    FMtoUDiagnosticRecord GetSessionEndReason(uint64 SessionId) const;
 
     struct FProtectedSubject
     {
@@ -552,6 +394,25 @@ private:
     TAtomic<bool> bStopRequested{false};
     TAtomic<bool> bSourceValid{true};
     TUniquePtr<FRunnableThread> Thread;
+    uint64 SessionCounter = 0; // Worker only, including across listener restarts.
+
+    // Leaf lock: never take RestartMutex or PendingMutex while holding it.
+    mutable FCriticalSection DiagnosticMutex;
+    EMtoUListenerState ListenerState = EMtoUListenerState::Starting;
+    uint16 BoundPort = 0;
+    FString ListenerErrorCode;
+    FString ListenerRawError;
+    EMtoUSessionPhase PanelPhase = EMtoUSessionPhase::Idle;
+    FString MayaPluginVersion;
+    bool bEverConnected = false;
+    uint64 DiagnosticRevision = 0;
+    uint64 LatestSessionId = 0; // Only attempts that own the primary socket.
+    FMtoUDiagnosticRecord LastDiagnostic;
+    FMtoUDiagnosticRecord CacheSeekDiagnostic;
+    FMtoUDiagnosticRecord LastConnectionRefusal;
+    FMtoUDiagnosticRecord LastEndReason;
+    uint64 LastEndReasonSessionId = 0;
+    bool bLastEndReasonExplicit = false;
 
     mutable FCriticalSection StatusMutex;
     FString Status;
@@ -564,53 +425,34 @@ private:
     FMtoURealtimeTiming RealtimeParseTiming; // Worker-owned, under PendingMutex.
     TQueue<uint64, EQueueMode::Spsc> DisconnectedSessions;
     TQueue<FMtoUOutgoing, EQueueMode::Spsc> OutgoingReplies;
-    // Linkage intake: the greeting, the control messages and the staged pose
-    // groups the worker parsed. The game thread drains every one of them, so
-    // the editor hooks and the published pose stay on one thread.
+    // An optional snapshot may be replaced. The worker drains controls first.
+    TOptional<FMtoUOutgoing> PendingRealtimeMetrics; // Under PendingMutex.
     TQueue<FMtoUPendingHello, EQueueMode::Spsc> PendingHellos;
-    TQueue<FMtoUPendingLinkageControl, EQueueMode::Spsc> PendingLinkageControls;
-    TQueue<FMtoUPendingPoseGroup, EQueueMode::Spsc> PendingPoseGroups;
-    // Undelivered linkage control messages in the intake direction; a peer
-    // that never lets the game thread drain is refused instead of backlogged.
-    TAtomic<int32> QueuedLinkageControls{0};
-    // Undelivered control messages in the reply direction, returned by the
-    // worker as it takes each reply: sent, or dropped because its session
-    // ended.
+    TQueue<FMtoUPendingControl, EQueueMode::Spsc> PendingControls;
+    // Under PendingMutex, together with the latest frame. A mismatched
+    // sample must never replace a valid one, even before the next tick.
+    int32 RealtimeModeRevision = 0;
     TAtomic<int32> QueuedOutgoingControls{0};
-    // Peaks of both control queues for the scheduling measurement.
+    // Peak occupancy of the inbound and outbound control queues.
     TAtomic<int32> OutgoingControlPeak{0};
     TAtomic<int32> IncomingControlPeak{0};
-    // Game-thread mirror of the linkage mode the worker reads to refuse work
-    // that contradicts the current time authority.
-    TAtomic<bool> bWorkerLinkageActive{false};
-    // True while an Unreal-started transition waits for Maya to confirm: the
-    // live frames Maya sent before it saw the transition are still arriving.
-    TAtomic<bool> bWorkerLinkageAwaitingPeer{false};
-    // Maya's leave_linkage messages the worker staged that the game thread has
-    // not yet reflected in the mirror: Maya resumes live frames right behind
-    // its exit, and those frames are dropped, not refused, until it applies.
-    TAtomic<int32> WorkerLinkageLeavesPending{0};
     FMtoUCacheCommandQueue CacheCommands;
     // One producer across both queues; publish only AFTER a complete enqueue.
     // The game thread never consumes beyond the published prefix. Sequence
     // gaps from cancelled uploads/sessions do not change the remaining order.
     uint64 NextTimeControlOrder = 0;
     TAtomic<uint64> PublishedTimeControlOrder{0};
-    // Editor entry can consume leaves before Update refreshes the worker mirror.
-    int32 LeavesTakenBeforeUpdate = 0;
-
-    ILiveLinkClient* Client = nullptr;
-    FGuid SourceGuid;
+    uint64 DrainedTimeControlOrder = 0;
+    FTSTicker::FDelegateHandle ControlTicker;
+    FMtoUPoseDisplay PoseDisplay;
+    uint64 DisplayEpoch = 0;
+    uint64 DisplayGeneration = 0;
     uint64 GameThreadSession = 0;
+    bool bRealtimeDisplayAllowed = false;
+    TOptional<int32> PendingCacheSeek;
+    FMtoUHelloMessage NegotiatedHello;
+    int32 RejectedCacheUploadId = 0;
 
-    struct FDisplayApplication
-    {
-        uint64 Generation = 0;
-        double StartedSeconds = 0.0;
-    };
-    TMap<TWeakObjectPtr<USkeletalMeshComponent>, FDisplayApplication> DisplayApplications;
-    uint64 FirstRealtimeGeneration = 0;
-    uint64 LastAppliedGeneration = 0;
     FMtoURealtimeTiming RealtimeRetargetTiming;
     FMtoURealtimeTiming RealtimeApplyTiming;
     TRingBuffer<double> RecentApplications;
@@ -618,7 +460,13 @@ private:
     uint64 EditorFrames = 0;
     uint64 LastEditorFrame = 0;
 
-    void ClearRealtimeApplications();
+    uint64 RealtimeMetricsSession = 0;
+    double NextRealtimeMetricsSeconds = 0.0;
+    bool bHaveRealtimeApplySample = false;
+
+    void ClearRealtimeApplications(TOptional<uint64> KeepFromOrder = {});
+    void ClearRealtimePeerMetrics();
+    void UpdateRealtimePeerMetrics(double Now);
     // The worker session an end request closed, until the worker's disconnect
     // reaches EndStreamingSessionOnGameThread. Later messages, inits and
     // frames of it fail closed even before the worker closes the socket.
@@ -629,27 +477,28 @@ private:
     // revision and the common space both adapters must match.
     TArray<FString> SetObjects;
     int32 NegotiatedSetRevision = 0;
-    int32 NegotiatedSpaceRevision = 1;
+    // Shared deadline for optional import evidence across both init objects.
+    double StructuralRootEvidenceDeadline = 0.0;
     // The objects negotiated so far, primary first; streaming starts once it
     // holds every object of SetObjects.
     TArray<FMtoUSessionObject> SessionObjects;
     TArray<TWeakObjectPtr<AMtoULiveLinkActor>> ParticipatingActors;
-    // The linkage group published and still awaiting its display evidence;
-    // one generation is in flight at a time.
-    TOptional<FMtoUPendingApplication> PendingApplication;
-    int32 LinkageGeneration = 0;
-    // The restored frames every subject must hold before the displays are
-    // evaluated again, and when they were pushed.
-    FString RestoreGeneration;
-    double RestoreSeconds = 0.0;
-    // Displays whose own tick linkage holds, given back when linkage ends.
-    TArray<TWeakObjectPtr<USkeletalMeshComponent>> HeldDisplays;
-
     // Game-thread-only transient cache owner scoped to GameThreadSession.
     FMtoUCacheSession CacheSession;
 
-    // Game-thread-only linkage owner: pairing, mode transitions, the
-    // desired/issued/applied target triple and the staged pose groups. The
-    // worker never touches it; it queues parsed messages for Update().
-    FMtoULinkageSession LinkageSession;
+    FMtoUCharacterSpace SessionSpace;
+    // Editor callbacks persist across sessions. Every remote identity,
+    // camera reference and selection belongs to exactly one Ready session.
+    FMtoUSequenceHooks SequenceHooks;
+    struct FSequenceState
+    {
+        int32 ModeRevision = 0;
+        bool bFollowing = false;
+        bool bPromptPending = false;
+        FString Error;
+        FString Code;
+        int32 SelectionRevision = 0;
+        FMtoUSequenceScene Scene;
+        FMtoUCameraReference Reference;
+    } Sequence;
 };

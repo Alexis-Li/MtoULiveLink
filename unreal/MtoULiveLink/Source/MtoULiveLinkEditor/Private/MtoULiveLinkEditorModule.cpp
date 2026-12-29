@@ -5,8 +5,11 @@
 #include "MtoULiveLinkFactories.h"
 #include "MtoULiveLinkPreview.h"
 #include "MtoULiveLinkActorDetails.h"
-#include "MtoULinkageEditor.h"
+#include "MtoUSequenceEditor.h"
 #include "MtoUBackgroundUpdates.h"
+#include "MtoUPanel.h"
+#include "MtoUShotExportWindow.h"
+#include "MtoUStructuralRootImport.h"
 
 #include "Editor.h"
 #include "IDetailCustomization.h"
@@ -14,6 +17,7 @@
 #include "PropertyEditorModule.h"
 #include "Subsystems/ImportSubsystem.h"
 #include "Subsystems/PlacementSubsystem.h"
+#include "ToolMenus.h"
 #include "UObject/UObjectIterator.h"
 
 #define LOCTEXT_NAMESPACE "MtoULiveLinkEditor"
@@ -53,12 +57,15 @@ public:
         MtoUSection->AddCategory("MtoU Runtime");
         MtoUSection->AddCategory("MtoU Character");
         MtoUSection->AddCategory("MtoU Preview Controls");
-        MtoUSection->AddCategory("MtoU Linkage");
+        MtoUSection->AddCategory("MtoU Pairing");
         MtoUSection->AddCategory("MtoU Advanced");
 
-        // The editor half of the v10 linkage boundary, once per editor session.
-        FMtoULinkageEditor::InstallHooks();
+        FMtoUSequenceEditor::InstallHooks();
+        MtoUStructuralRootImport::InstallReader();
         FMtoUBackgroundUpdates::Get().Start();
+        FMtoUPanel::Register();
+        ToolbarCallback = UToolMenus::RegisterStartupCallback(FSimpleMulticastDelegate::FDelegate::CreateRaw(
+            this, &FMtoULiveLinkEditorModule::RegisterToolbar));
 
         AssetReimportHandle = GEditor->GetEditorSubsystem<UImportSubsystem>()
             ->OnAssetReimport.AddRaw(this, &FMtoULiveLinkEditorModule::HandleAssetReimport);
@@ -66,6 +73,11 @@ public:
 
     virtual void ShutdownModule() override
     {
+        MtoUStructuralRootImport::UninstallReader();
+        MtoUShotExportWindow::Close();
+        UToolMenus::UnRegisterStartupCallback(ToolbarCallback);
+        UToolMenus::UnregisterOwner(this);
+        FMtoUPanel::Unregister();
         FMtoUBackgroundUpdates::Get().Stop();
         if (GEditor)
         {
@@ -96,8 +108,7 @@ public:
             PropertyEditor.RemoveSection(
                 AMtoULiveLinkActor::StaticClass()->GetFName(), "MtoU");
         }
-        // Detach the linkage hooks; an active takeover restores its writers first.
-        FMtoULinkageEditor::UninstallHooks();
+        FMtoUSequenceEditor::UninstallHooks();
         for (TObjectIterator<AMtoULiveLinkActor> It; It; ++It)
         {
             if (!It->HasAnyFlags(RF_ClassDefaultObject))
@@ -108,6 +119,12 @@ public:
     }
 
 private:
+    void RegisterToolbar()
+    {
+        FToolMenuOwnerScoped Owner(this);
+        MtoUShotExportWindow::RegisterSequencerToolbar();
+    }
+
     void HandleAssetReimport(UObject* Asset)
     {
         for (TObjectIterator<AMtoULiveLinkActor> It; It; ++It)
@@ -120,6 +137,7 @@ private:
     }
 
     FDelegateHandle AssetReimportHandle;
+    FDelegateHandle ToolbarCallback;
     TWeakObjectPtr<UMtoULiveLinkActorFactory> ActorFactory;
     bool bRegisteredWithEditor = false;
     bool bRegisteredWithPlacementSubsystem = false;

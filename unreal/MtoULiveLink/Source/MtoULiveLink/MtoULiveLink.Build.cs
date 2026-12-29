@@ -11,13 +11,17 @@ public class MtoULiveLink : ModuleRules
         PublicDependencyModuleNames.AddRange(new[] { "Core", "CoreUObject", "Engine", "Json" });
         PrivateDependencyModuleNames.AddRange(new[]
         {
-            "Json", "LiveLinkAnimationCore", "LiveLinkInterface", "Projects", "Sockets"
+            "Json", "Projects", "Sockets"
         });
         if (Target.bBuildEditor)
         {
             PrivateDependencyModuleNames.Add("UnrealEd");
-            // Automation constructs CPU skin-weight LOD fixtures.
-            PrivateDependencyModuleNames.AddRange(new[] { "RenderCore", "RHI" });
+            // Editor Automation builds skin-weight and Morph fixtures and reads rendered pixels.
+            PrivateDependencyModuleNames.AddRange(new[]
+            {
+                "AnimationCore", "ImageCore", "MeshDescription", "RenderCore", "Renderer", "RHI",
+                "SkeletalMeshDescription", "UMG"
+            });
         }
     }
 }

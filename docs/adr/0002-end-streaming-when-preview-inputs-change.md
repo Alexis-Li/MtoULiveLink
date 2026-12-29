@@ -5,8 +5,8 @@ its skeleton, reference pose, transferred weights, curve manifest and displayed
 surface. A change to the Driver Skeletal Mesh, Preview Static Mesh, their relevant
 imported data, or the captured Maya inputs ends the old session before a new
 complete negotiation can begin. The synchronous publication and sampling gates
-reject old live frames, cached commands and linkage groups while resources are
-restored; an accepted session never adopts the new inputs in place.
+reject old realtime samples and cache commands while resources are restored.
+An accepted session keeps its original inputs.
 
 For the same Maya character and Unreal target instances, an input change may
 automatically initiate that new negotiation. Maya's controller retains the user's
@@ -15,8 +15,8 @@ both hosts have prepared and the old writers and resources have been restored.
 Concurrent edits coalesce to the latest inputs within the same bounded operation.
 The operation's deadlines, identities, one-use permission and failure semantics
 are defined in the [protocol contract](../../protocol/README.md). This is a new
-Streaming session, not continuation of the old one. It clears the old cache and
-does not automatically resume linkage takeover.
+Streaming session. It clears the old cache and returns to Real-time Preview
+with Sequence follow off.
 
 Changing workflow or BS transmission, or changing the visible Maya outfit mesh
 set, follows this input-change boundary. A label-only or path-only change, a
@@ -40,7 +40,7 @@ to connect explicitly.
 Character composition is separate from the Preview revision. Adding, removing,
 enabling, disabling or replacing an Additional Part ends the old session at the
 same boundary and may automatically negotiate the new composition for unchanged
-subjects. Frames, cached commands and linkage groups from the old composition
+subjects. Samples and cache commands from the old composition
 cannot reach its new display components. The Primary Driver and Preview Static
 Mesh still own garment resolution, weight transfer and Preview Morph transfer,
 so an Additional Part change preserves an already generated garment Preview and

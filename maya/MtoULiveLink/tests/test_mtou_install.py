@@ -18,6 +18,7 @@ if str(SCRIPTS) not in sys.path:
 
 from mtou_livelink import config as mtou_config
 from mtou_livelink import install
+from native_bundle_fixture import sampler_bundle
 
 
 class InstallTests(unittest.TestCase):
@@ -37,6 +38,7 @@ class InstallTests(unittest.TestCase):
         shutil.copytree(SCRIPTS, root / "scripts",
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         shutil.copy2(COMPONENT / "install.mel", root / "install.mel")
+        sampler_bundle(root / "scripts" / install.PACKAGE_DIR, install, mtou_config.__version__)
         return root
 
     def plan(self, root):
@@ -95,6 +97,33 @@ class InstallTests(unittest.TestCase):
         install.apply_install(plan)
         self.assertFalse((self.modules / "MtoULiveLink").exists())
         self.assertIn(root.as_posix(), (self.modules / "MtoULiveLink.mod").read_text())
+
+    def test_failed_registration_restores_the_managed_copy_and_legacy_conflicts(self):
+        original = self.plan(self.component("中文/first"))
+        install.apply_install(original)
+        legacy = self.user_scripts / install.ENTRY_FILE
+        legacy.write_text("old entry", encoding="utf-8")
+        other_mod = self.modules / "Old.mod"
+        other_mod.write_text("+ MtoULiveLink 1.0.0 other\n", encoding="ascii")
+        before = {path.relative_to(self.app): path.read_bytes()
+                  for path in self.app.rglob("*") if path.is_file()}
+        replace = os.replace
+
+        def reject_registration(source, destination):
+            if pathlib.Path(destination) == pathlib.Path(original.mod_path):
+                raise PermissionError("registration blocked")
+            replace(source, destination)
+
+        for target in ("english/new", "中文/new"):
+            with self.subTest(target=target):
+                upgrade = self.plan(self.component(target))
+                with mock.patch.object(install.os, "replace", side_effect=reject_registration):
+                    with self.assertRaisesRegex(PermissionError, "registration blocked"):
+                        install.apply_install(upgrade)
+                after = {path.relative_to(self.app): path.read_bytes()
+                         for path in self.app.rglob("*") if path.is_file()}
+                self.assertEqual(before, after)
+                self.assertEqual([], list(self.app.rglob(".mtou-previous-*")))
 
     def test_folder_extracted_into_modules_uses_its_relative_name(self):
         self.modules.mkdir()
@@ -225,13 +254,77 @@ class InstallTests(unittest.TestCase):
         (scripts / "mtou_livelink" / "__pycache__").mkdir()
         (scripts / "mtou_livelink" / "__pycache__" / "config.cpython-37.pyc").write_bytes(b"x")
         self.assertEqual(digest, install.content_digest(str(scripts)))
-        with open(scripts / "mtou_livelink" / "linkage.py", "a", encoding="utf-8") as handle:
+        with open(scripts / "mtou_livelink" / "sequence.py", "a", encoding="utf-8") as handle:
             handle.write("\n")
         self.assertNotEqual(digest, install.content_digest(str(scripts)))
 
+    def test_sampler_copy_requires_matching_build_metadata_and_binary(self):
+        for fault in ("missing", "malformed", "version", "abi", "image", "checksum"):
+            with self.subTest(fault=fault):
+                root = self.component("bad-" + fault)
+                package = root / "scripts" / install.PACKAGE_DIR
+                native = package / install.SAMPLER_FILE
+                receipt = package / install.SAMPLER_BUILD_FILE
+                if fault == "missing":
+                    native.unlink()
+                elif fault == "malformed":
+                    receipt.write_text("[]", encoding="utf-8")
+                elif fault == "checksum":
+                    native.write_bytes(b"corrupted")
+                else:
+                    build = json.loads(receipt.read_text(encoding="utf-8"))
+                    if fault == "version":
+                        build["component_version"] = "99.0.0"
+                    elif fault == "abi":
+                        build["target"] = "cp311-win_amd64"
+                    else:
+                        import hashlib
+                        image = b"not a PE image"
+                        native.write_bytes(image)
+                        build["binary_sha256"] = hashlib.sha256(image).hexdigest()
+                    receipt.write_text(json.dumps(build), encoding="utf-8")
+                with self.assertRaisesRegex(install.InstallError, "Maya sampler"):
+                    self.plan(root)
+                self.assertFalse(self.modules.exists())
+
+    def test_a_loaded_managed_sampler_keeps_its_files_until_maya_restarts(self):
+        first = self.component("中文/first")
+        second = self.component("中文/second")
+        candidate = second / "scripts" / install.PACKAGE_DIR
+        sampler_bundle(candidate, install, mtou_config.__version__, marker=b"rebuild")
+        plan = self.plan(first)
+        install.apply_install(plan)
+        native = pathlib.Path(plan.scripts_dir) / install.PACKAGE_DIR / install.SAMPLER_FILE
+        installed = native.read_bytes()
+        mod = pathlib.Path(plan.mod_path)
+        mod_bytes = mod.read_bytes()
+        retire = self.plan(second)
+        self.addCleanup(native.parent.joinpath("still_here.txt").unlink, missing_ok=True)
+        keep = native.parent / "still_here.txt"
+        keep.write_text("unrelated content", encoding="utf-8")
+        legacy = self.user_scripts / install.ENTRY_FILE
+        legacy.write_text("legacy conflict", encoding="utf-8")
+        with mock.patch.object(install, "_native_is_loaded",
+                               side_effect=lambda p: pathlib.Path(p) == native):
+            with self.assertRaises(install.NativeInUseError):
+                self.plan(second)
+            with self.assertRaises(install.NativeInUseError):
+                install.apply_install(retire)
+            self.assertEqual("unrelated content", keep.read_text(encoding="utf-8"))
+            self.assertTrue(legacy.is_file())
+            self.assertEqual(installed, native.read_bytes())
+            self.assertEqual(mod_bytes, mod.read_bytes())
+            unchanged = self.plan(first)
+            install.apply_install(unchanged)
+            self.assertTrue(keep.is_file())
+        install.apply_install(self.plan(second))
+        self.assertEqual((candidate / install.SAMPLER_FILE).read_bytes(), native.read_bytes())
+        self.assertFalse(keep.exists())
+        self.assertFalse(legacy.exists())
+
     def test_package_missing_an_imported_module_is_refused_before_any_write(self):
         (self.user_scripts / "MtoULiveLink.py").write_text("old", encoding="utf-8")
-        for relative in ("mtou_livelink/linkage.py", "mtou_livelink/ui/style.py",
+        for relative in ("mtou_livelink/sequence.py", "mtou_livelink/ui/style.py",
                          "mtou_livelink/ui/__init__.py"):
             root = self.component("partial-" + relative.replace("/", "-") + "/MtoULiveLink")
             (root / "scripts" / relative).unlink()
@@ -287,6 +380,7 @@ class InstallTests(unittest.TestCase):
         fake = {"maya": maya, "maya.cmds": cmds, "maya.mel": maya.mel}
         with mock.patch.dict(sys.modules, fake), \
                 mock.patch.dict(os.environ, {"MAYA_MODULE_PATH": ""}), \
+                mock.patch.object(install, "_supports_current_host", return_value=True), \
                 mock.patch("builtins.print"):
             refused = install.install_from_maya(str(root))
             self.assertFalse(refused["installed"])
@@ -340,9 +434,12 @@ class InstallCheckEvaluationTests(unittest.TestCase):
             "upgrade": {
                 "loaded": new,
                 "module": {"MtoULiveLink": os.path.join("app", "modules", "MtoULiveLink")},
-                "run_again_same_controller": True, "main_same_controller": True,
-                "reopened_new_controller": True, "after_close": {"w": False},
-                "window_count": {"w": 1}},
+                "initial_window_from_shelf": True, "run_again_same_panel": True,
+                "main_same_panel": True, "reopened_new_panel": True,
+                "secondary_on_connection_page": True,
+                "detail_windows_open": {self.check.MAIN: True, self.check.DIAGNOSTICS: True},
+                "after_close": {self.check.MAIN: False, self.check.DIAGNOSTICS: False},
+                "window_count": {self.check.MAIN: 1, self.check.DIAGNOSTICS: 0}},
             "reinstall": {
                 "install": dict(installed, removed=[]), "tool_buttons_after": ["s"],
                 "modules_listing": ["MtoULiveLink", "MtoULiveLink.mod"], "loaded": new},
@@ -351,16 +448,16 @@ class InstallCheckEvaluationTests(unittest.TestCase):
                 "changed_package": {"installed": True, "restart_required": "e.py"},
                 "loaded": new, "imported_version_after": self.VERSION, "mod_text": mod},
             "broken_package": {
-                "install": None, "copy_linkage_kept": True, "mod_text": mod,
+                "install": None, "copy_sequence_kept": True, "mod_text": mod,
                 "tool_buttons_after": ["s"],
                 "dialogs": [{"message": "scripts/mtou_livelink/install.py"}]},
             "partial_package": {
-                "install": {"installed": False}, "copy_linkage_kept": True, "mod_text": mod,
-                "dialogs": [{"message": "scripts/mtou_livelink/linkage.py"}]},
+                "install": {"installed": False}, "copy_sequence_kept": True, "mod_text": mod,
+                "dialogs": [{"message": "scripts/mtou_livelink/sequence.py"}]},
             "missing_module": {"opened": False, "error_type": "ImportError",
-                               "error": "mtou_livelink.linkage is missing."},
+                               "error": "MtoU_LiveLink 安装不完整：找不到 mtou_livelink.sequence。"},
             "missing_package": {"opened": False, "error_type": "ImportError",
-                                "error": "mtou_livelink is missing."},
+                                "error": "MtoU_LiveLink 安装不完整：找不到 mtou_livelink。"},
             "rollback": {"loaded": old, "windows": panel},
             "clean_install": {
                 "install": dict(installed, shelf="added"), "tool_buttons_after": ["s"],
@@ -411,8 +508,11 @@ class InstallCheckEvaluationTests(unittest.TestCase):
                          self.evaluate("missing_module", results))
         results = self.results()
         results["missing_module"]["error"] = "mtou_livelink is missing."
-        self.assertEqual(["the report does not name mtou_livelink.linkage"],
+        self.assertEqual(["the report does not name mtou_livelink.sequence"],
                          self.evaluate("missing_module", results))
+        results["missing_package"]["error"] = "找不到 mtou_livelink.sequence。"
+        self.assertEqual(["the report does not name mtou_livelink"],
+                         self.evaluate("missing_package", results))
 
     def test_a_step_error_or_missing_result_fails(self):
         results = self.results()
@@ -435,22 +535,35 @@ class InstallCheckEvaluationTests(unittest.TestCase):
                 package = pathlib.Path(app_dir, "modules", "MtoULiveLink", "scripts",
                                        "mtou_livelink")
                 package.mkdir(parents=True)
-                (package / "linkage.py").write_text("", encoding="utf-8")
+                (package / "sequence.py").write_text("", encoding="utf-8")
                 pathlib.Path(app_dir, "modules", "MtoULiveLink.mod").write_text(
                     "", encoding="utf-8")
             (pathlib.Path(evidence) / (step + ".json")).write_text(
                 json.dumps(results[step]), encoding="utf-8")
             return 1
 
+        import importlib.util
+
+        build_tool = COMPONENT.parents[1] / "tools" / "build_maya_sampler.py"
+        spec = importlib.util.spec_from_file_location("_test_build_maya_sampler", build_tool)
+        build = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(build)
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
+            stage = root / "stage"
+            sampler_bundle(stage, install, self.VERSION, sources=build.build_inputs_sha256())
             old_entry = root / "old.py"
             old_entry.write_text('__version__ = "{0}"\n'.format(self.OLD), encoding="utf-8")
             evidence = root / "evidence"
+            prefs = root / "prefs-template" / "2024" / "prefs"
+            prefs.mkdir(parents=True)
+            (prefs / "userPrefs.mel").write_text("", encoding="utf-8")
             with mock.patch.object(self.check, "_run_maya", run_maya), \
                     mock.patch("builtins.print"):
                 code = self.check.main(["--maya", "maya", "--old-entry", str(old_entry),
-                                        "--evidence", str(evidence)])
+                                        "--evidence", str(evidence),
+                                        "--maya-native-stage", str(stage),
+                                        "--app-dir-template", str(root / "prefs-template")])
             summary = json.loads((evidence / "summary.json").read_text(encoding="utf-8"))
         return code, summary
 
@@ -474,7 +587,8 @@ class InstallCheckEvaluationTests(unittest.TestCase):
             with mock.patch.object(self.check, "_run_maya") as run_maya, \
                     mock.patch("sys.stderr"), self.assertRaises(SystemExit) as raised:
                 self.check.main(["--maya", "maya", "--old-entry", str(old_entry),
-                                 "--evidence", str(pathlib.Path(directory) / "evidence")])
+                                 "--evidence", str(pathlib.Path(directory) / "evidence"),
+                                 "--app-dir-template", directory])
         self.assertEqual(2, raised.exception.code)
         run_maya.assert_not_called()
 

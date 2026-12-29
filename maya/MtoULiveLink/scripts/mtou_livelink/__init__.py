@@ -5,7 +5,7 @@
 
 The entry module `MtoULiveLink.py` re-exports the product entry points;
 each module here owns one lifecycle: configuration, protocol, scene,
-timeline, session, cache, linkage and the panel controller.
+timeline, session, cache, sequence and the panel controller.
 """
 
 import os as _os

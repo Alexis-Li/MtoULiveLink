@@ -4,19 +4,20 @@
 Run with Maya's mayapy; --fixture and --result are supplied by the Unreal
 Automation test. Uses a disposable skinned scene, real controller, sender,
 cache files and transport. No production scene or preferences are saved.
+Set MTOU_MAYA_SCRIPTS to the packaged scripts directory when testing a release.
 """
 import argparse
 import hashlib
 import importlib.util
 import json
-import pathlib
+import os
 import socket
 import sys
 import time
 import traceback
 from pathlib import Path
 
-SCRIPTS = pathlib.Path(__file__).resolve().parents[1] / "scripts"
+SCRIPTS = Path(os.environ.get("MTOU_MAYA_SCRIPTS", Path(__file__).resolve().parents[1] / "scripts")).resolve()
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
@@ -44,7 +45,7 @@ def main():
     try:
         import maya.cmds as cmds
         fixture = json.loads(Path(args.fixture).read_text(encoding="utf-8-sig"))
-        script = Path(__file__).resolve().parents[1] / "scripts" / "MtoULiveLink.py"
+        script = SCRIPTS / "MtoULiveLink.py"
         spec = importlib.util.spec_from_file_location("MtoUReconnectHost", str(script))
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
@@ -73,7 +74,7 @@ def main():
 
         class HeadlessController(mtou_controller.Controller):
             # Presentation only: retain the real lifecycle and error transition.
-            def _show_error(self, diagnostic):
+            def _notify_diagnostic(self, diagnostic, warning=False):
                 result.setdefault("diagnostics", []).append(diagnostic)
 
         controller = HeadlessController()
@@ -104,7 +105,7 @@ def main():
             controller.connect()
             pump_until(lambda: controller._cached_playback is not None
                        and not controller._cached_playback._closed, "ready")
-            controller._on_mode_changed(mtou_config.CACHED_MODE)
+            controller.set_mode(mtou_config.CACHED_MODE)
             return controller._cached_playback
 
         def announce(phase):
@@ -113,7 +114,7 @@ def main():
                 json.dumps(result, indent=2, ensure_ascii=True), encoding="utf-8")
 
         first = connect()
-        controller._capture_cached_playback()
+        controller.capture_cache()
         pump_until(lambda: first.view.state == first.READY, "A upload ready")
         announce("a_ready")
         pump_until(lambda: first.view.state == first.COMPLETED, "A capture/play complete")
@@ -136,7 +137,7 @@ def main():
         assert Path(second._cache._frames_path) == cache_path
         # A different current animation makes an accidental recapture visible.
         cmds.setKeyframe(joints[0], attribute="translateX", time=4, value=999)
-        controller._upload_retained_cache()
+        controller.upload_cache()
         pump_until(lambda: second.view.state == second.READY, "B retained upload ready")
         announce("b_ready")
         pump_until(lambda: second.view.state == second.COMPLETED,
@@ -153,7 +154,7 @@ def main():
         cmds.setKeyframe(joints[0], attribute="translateX", time=-1, value=-10)
         cmds.setKeyframe(joints[0], attribute="translateX", time=0, value=0)
         controller._selected_capture_range = lambda: (-1, 1)
-        controller._capture_cached_playback()
+        controller.capture_cache()
         pump_until(lambda: second.view.state == second.READY, "C custom upload ready")
         assert second.view.cache_summary.capture_start == -1
         assert second.view.cache_summary.capture_end == 1

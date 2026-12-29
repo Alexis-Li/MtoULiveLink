@@ -5,7 +5,7 @@
 
 #include "CoreMinimal.h"
 #include "IDetailCustomization.h"
-#include "MtoULiveLinkActor.h"
+#include "MtoUPanelState.h"
 
 /** Details customization for the Binding actor. */
 class FMtoULiveLinkActorDetails final : public IDetailCustomization
@@ -13,37 +13,14 @@ class FMtoULiveLinkActorDetails final : public IDetailCustomization
 public:
     static TSharedRef<IDetailCustomization> MakeInstance();
 
-    /** Cache summary shown in Details, also used to verify source-frame display. */
+    /** Cache summary shared with the standalone panel, also used to verify source-frame display. */
     static FText FormatCacheSummary(const FMtoUCachePlaybackView& View);
 
     /**
-     * Cache state headline shown in Details, also used to verify that pause,
+     * Cache state headline shared with the standalone panel, also used to verify that pause,
      * seek, loop, stop, and completion stay distinguishable.
      */
     static FText FormatCacheState(const FMtoUCachePlaybackView& View);
-
-    /**
-     * Linkage row text with every run longer than 52 characters between spaces
-     * or '/' elided in the middle; the row's tooltip keeps the full text.
-     */
-    static FText CompactLinkageText(const FText& Text);
-
-    /** The 镜头联动 group's one status line: who controls time and whether Maya keeps up. */
-    static FText FormatLinkageStatus(
-        const struct FMtoULinkageView& View, const struct FMtoUTimeControlView& Time);
-
-    /** 进入联动 is available: the target is paired and Maya drives time, no transition waits. */
-    static bool CanEnterLinkage(
-        const struct FMtoULinkageView& View, const struct FMtoUTimeControlView& Time);
-
-    /** The lag row; empty while Maya keeps up, so the row is hidden. */
-    static FText FormatLinkageLag(const struct FMtoULinkageView& View);
-
-    /** The restore row; empty unless a restore left something behind. */
-    static FText FormatLinkageRecovery(const struct FMtoULinkageView& View);
-
-    /** Every linkage read-back the group leaves out, for 高级设置与诊断. */
-    static FText FormatLinkageDiagnostics(const struct FMtoULinkageView& View);
 
     /**
      * Acceptance renders open every MtoU group, so the check sees rows that
@@ -51,7 +28,7 @@ public:
      */
     static bool bExpandAllGroups;
 
-    /** Parse the exact integer accepted by the Details source-frame seek field. */
+    /** Parse the exact integer accepted by the source-frame seek field. */
     static bool ParseSeekSourceFrame(const FString& Input, int32& OutFrame);
 
     virtual void CustomizeDetails(IDetailLayoutBuilder& DetailBuilder) override;
@@ -73,8 +50,10 @@ public:
         FText Connection;
         FText Summary;
         FText Cause;
+        FText DiagnosticTooltip;
         FText Candidates;
         FText RawDiagnostics;
+        FString DiagnosticCode;
         ESeverity PreviewSeverity = ESeverity::Neutral;
         ESeverity ConnectionSeverity = ESeverity::Neutral;
         /** Both axes in one line; the panel renders the two lines separately. */
@@ -116,6 +95,12 @@ public:
             FString PreviewSummary;
             EMtoUConnectionState Connection = EMtoUConnectionState::Disconnected;
             FString ConnectionDetail;
+            FString ConnectionErrorCode;
+            uint64 SessionDiagnosticRevision = 0;
+            EMtoUSessionPhase SessionPhase = EMtoUSessionPhase::Idle;
+            FString SessionDiagnosticCode;
+            FString SessionEndCode;
+            bool bInSession = false;
             EMtoULinkSessionState Session = EMtoULinkSessionState::Idle;
             FString ModelDiagnostics;
             FString CharacterDiagnostics;

@@ -33,12 +33,12 @@ class RestartProtocolTests(unittest.TestCase):
     def test_builders_preserve_the_operation_identity_and_latest_snapshot_revision(self):
         request = protocol.make_restart_request_message(41, 7)
         prepared = protocol.make_restart_prepared_message(41, 8)
-        cancel = protocol.make_restart_cancel_message(41, "RECOVERY_REFUSED", "Camera restoration failed.")
+        cancel = protocol.make_restart_cancel_message(41, "INTERNAL_ERROR", "Cache recovery failed.")
         self.assertEqual("input_changed", request["reason"])
         self.assertEqual(41, prepared["session_id"])
         self.assertEqual(8, prepared["source_revision"])
-        self.assertEqual("RECOVERY_REFUSED", cancel["code"])
-        self.assertEqual("Camera restoration failed.", cancel["detail"])
+        self.assertEqual("INTERNAL_ERROR", cancel["code"])
+        self.assertEqual("Cache recovery failed.", cancel["detail"])
         for message in (request, prepared, cancel):
             self.assertEqual(message, protocol.validate_restart_message(message))
             self.assertTrue(protocol.encode_message(message))

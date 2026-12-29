@@ -6,6 +6,7 @@
 #include "Components/SkeletalMeshComponent.h"
 #include "GameFramework/Actor.h"
 #include "MtoUCachePlayback.h"
+#include "MtoUCharacterSpace.h"
 
 #include "MtoULiveLinkActor.generated.h"
 
@@ -14,6 +15,7 @@ class USkeletalMeshComponent;
 class USkeletalMesh;
 class UStaticMesh;
 class FMtoUPreviewPreparation;
+class FMtoUPoseDisplay;
 struct FMtoUCharacterComposition;
 
 UENUM()
@@ -177,17 +179,30 @@ public:
     virtual void OnConstruction(const FTransform& Transform) override;
     virtual void PostRegisterAllComponents() override;
     virtual void PostLoad() override;
+    virtual void PostLoadSubobjects(FObjectInstancingGraph* OuterInstanceGraph) override;
     virtual void PostDuplicate(bool bDuplicateForPIE) override;
+#if WITH_EDITOR
+    virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
+    virtual void PostEditUndo() override;
+    virtual void CollectSaveOverrides(FObjectCollectSaveOverridesContext SaveContext) override;
+#endif
+    virtual void Serialize(FArchive& Ar) override;
     virtual void Destroyed() override;
     virtual void BeginDestroy() override;
 
     void SetBinding(UMtoULiveLinkBinding* InBinding);
     /** The detail is the failure of an `Error`; the other states carry none. */
-    void SetConnectionState(EMtoUConnectionState InState, const FString& InDetail = FString());
+    void SetConnectionState(EMtoUConnectionState InState, const FString& InDetail = FString(),
+        const FString& InErrorCode = FString());
     USkeletalMeshComponent* GetSkeletalMeshComponent() const { return SkeletalMeshComponent; }
+    USceneComponent* GetCharacterDisplayRoot() const { return CharacterDisplayRoot; }
     UMtoULiveLinkBinding* GetBinding() const { return Binding; }
     EMtoUConnectionState GetConnectionState() const { return ConnectionState; }
     const FString& GetConnectionDetail() const { return ConnectionDetail; }
+    const FString& GetConnectionErrorCode() const { return ConnectionErrorCode; }
+    EMtoUCharacterSpace GetCharacterSpace() const { return CharacterSpace; }
+    /** The current set's mode when this actor is paired as its second object. */
+    EMtoUCharacterSpace GetDisplayedCharacterSpace() const;
 
     /** Whether this actor is idle, streaming, or past a session that ended. */
     EMtoULinkSessionState GetLinkSessionState() const { return LinkSessionState; }
@@ -205,13 +220,14 @@ public:
      * primary character's subject unless a session negotiated the actor as the
      * second object of its set.
      */
-    FName GetLiveLinkSubject() const { return LiveLinkSubjectName; }
 
     /**
      * The displays evaluate their subject only while a session negotiated this
      * actor as one object of its set; any other placed actor shows no stream.
      */
-    bool IsInLiveLinkSet() const { return bInLiveLinkSet; }
+
+    /** The Actor belongs to the editor World's current MtoU pose display. */
+    bool IsPoseDisplayActive() const { return PoseDisplayOwner != nullptr; }
 
     /** Current negotiated session's transient cache; never serialized on the actor. */
     FMtoUCachePlaybackView GetCachePlaybackView() const;
@@ -291,8 +307,13 @@ public:
 private:
     friend class FMtoULiveLinkSource;
     friend class FMtoUPreviewPreparation;
+    friend class FMtoUPoseDisplay;
+
+    FMtoUPoseDisplay* PoseDisplayOwner = nullptr;
+    bool bPreviewRefreshQueued = false;
 #if WITH_DEV_AUTOMATION_TESTS
     friend class FMtoUPreviewReadinessTestAccess;
+    friend class FMtoUPoseDisplayTestAccess;
 #endif
 
     /** Readiness transitions owned exclusively by the Binding actor. */
@@ -310,8 +331,6 @@ private:
     void ReapplyDisplayTarget();
     void ApplyGarmentVisibility();
     void RefreshComparisonPose();
-    void ApplyModelMorphCurves(
-        const TArray<FName>& CurveNames, const TArray<float>& CurveValues);
     void RebindInputNotifications();
     void UnbindInputNotifications();
     void HandleDriverMeshChanged();
@@ -332,21 +351,23 @@ private:
     void ApplyCharacterPartDisplay();
     void ReconcileCharacterPartComponents(const FMtoUCharacterComposition& Composition);
     void DestroyCharacterPartComponent(UMtoUCharacterPartComponent& Component);
-    void ConfigureLiveLinkInstance(USkeletalMeshComponent& Component);
-    /** Point every display at one object's subject and evaluate it; the source negotiates it. */
-    void SetLiveLinkSubject(FName Subject);
-    /** The actor left the set: its displays stop evaluating any subject. */
-    void ReleaseLiveLinkSubject();
-    /**
-     * While the actor is in the set, every display evaluates its subject
-     * again if something replaced its anim instance or stopped its Live Link
-     * evaluation (a Sequencer restoring the state a muted track saved before
-     * the takeover does both). Returns the displays it reconfigured.
-     */
-    int32 RestoreLiveLinkEvaluation();
-    void ApplyLiveLinkSubject(USkeletalMeshComponent* Component) const;
     void InheritPrimaryDisplaySettings(USkeletalMeshComponent& Component);
     void HandleCharacterPartMeshChanged();
+    void MigrateLegacyPlacement();
+    void SetDisplayCharacterSpace(EMtoUCharacterSpace Mode);
+    void NotifyCharacterSpaceChanged();
+
+    UPROPERTY()
+    TObjectPtr<USceneComponent> PlacementRoot;
+
+    UPROPERTY()
+    TObjectPtr<USceneComponent> CharacterDisplayRoot;
+
+    UPROPERTY(EditInstanceOnly, Category = "MtoU_LiveLink")
+    EMtoUCharacterSpace CharacterSpace = EMtoUCharacterSpace::LevelWorld;
+
+    EMtoUCharacterSpace DisplayCharacterSpace = EMtoUCharacterSpace::BindingOrigin;
+    bool bMigrateLegacyPlacement = false;
 
     UPROPERTY(VisibleAnywhere, Category = "MtoU_LiveLink")
     TObjectPtr<USkeletalMeshComponent> SkeletalMeshComponent;
@@ -389,6 +410,8 @@ private:
 
     UPROPERTY(VisibleAnywhere, Transient, Category = "MtoU_LiveLink")
     FString ConnectionDetail;
+
+    FString ConnectionErrorCode;
 
     /**
      * Session bookkeeping kept off the wire and off the saved actor, so a
@@ -441,9 +464,7 @@ private:
     TArray<FMtoUObservedPartMesh> ObservedPartMeshes;
 
     /** The subject the negotiated session publishes this actor's object as; never saved. */
-    FName LiveLinkSubjectName = FName(TEXT("MtoU_Character"));
     /** A session negotiated this actor as an object of its set; never saved. */
-    bool bInLiveLinkSet = false;
 
     TWeakObjectPtr<USkeletalMesh> ObservedDriverMesh;
     TWeakObjectPtr<UStaticMesh> ObservedPreviewMesh;

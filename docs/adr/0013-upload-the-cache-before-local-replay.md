@@ -15,16 +15,18 @@ integers. A reversed range fails before sampling. One-frame and negative-start
 ranges are valid, subject to the same 20,000-frame and 1 GiB limits. A
 one-frame playback may complete with zero measured elapsed time.
 
-Ready waits for an explicit Unreal Binding Actor action; Maya has no play,
-pause, seek, loop, or stop action. In Cached Playback, Unreal alone drives
+Ready waits for an explicit action in the Unreal MtoU panel. That panel owns
+the playback controls. In Cached Playback, Unreal alone drives
 playback on its monotonic clock at the captured scene rate. Local playback is
 organized in **playback segments**: one ordered run of buffered poses with its
 own timing baseline. Starting an attempt or seeking opens a segment, resuming
 rebuilds the segment's baseline past the paused interval, and a loop round
 continues the same schedule instead of restarting it.
 
-- It applies at most one source pose per game-thread update, advances evidence
-  only when Live Link accepts the pose, and never bursts overdue frames.
+- It applies at most one source pose per target-world update and advances
+  only after the actual display is confirmed by
+  [ADR 0016](0016-apply-complete-world-matrix-pose-groups.md). It never bursts
+  overdue frames.
 - **Pause** holds the current pose, the cache, and the schedule. No pose is
   due while held, so an arbitrarily long pause can never produce
   `CACHED_PLAYBACK_PERFORMANCE`. **Resume** shifts the segment's baseline by
@@ -52,9 +54,9 @@ rather than counted as lateness. Complete upload, bounded resources,
 stale-command isolation, and no silent frame dropping during sequential
 playback remain required.
 
-This clock ownership is scoped to Cached Playback. Camera linkage is a separate
-mode with its own time authority, and entering it requires the cache to be
-cleared first; mutually exclusive time control is decided in
+Unreal drives time only for Cached Playback. Maya can start Sequence follow
+after Unreal confirms the clear. The two operations share an exclusive
+time-control lease as described in
 [ADR 0014](0014-one-time-authority-and-staged-pose-groups.md).
 
 The protocol binds `init`, each upload, each UE play attempt, each
@@ -68,9 +70,10 @@ rejects reused clear IDs. Maya waits for that exact acknowledgement even when
 an earlier play notification has not yet reached it. New uploads reset only
 the active play identity, and a recapture, clear, or disconnect also drops the
 attempt's loop selection, positioned pose, and segment state; the session's
-increasing play-ID history remains. Encoded bytes and predicted parsed
-memory are preflighted against fixed bounds; validation and runtime cache errors
-discard only their attempt and keep the negotiated connection recoverable.
+increasing play-ID history remains. The bounded binary record storage
+in [ADR 0016](0016-apply-complete-world-matrix-pose-groups.md) supplies poses
+to this schedule. Validation and runtime cache errors discard only their
+attempt and keep the negotiated connection recoverable.
 Preparing a new capture clears and ends the old UE cache first; Maya waits for
 the matching `cache_cleared` acknowledgement before sampling and can cancel
 while waiting. Returning to
@@ -82,9 +85,8 @@ or `.uasset` is created.
 Upload/play/clear identity history belongs to one Streaming session: clearing a cache
 preserves that session's stale-ID rejection, while a new negotiated session
 starts fresh and accepts its own sequence from 1. Delayed commands and outcomes
-from an older session cannot advance the new one. See the
-[reconnect acceptance](../history/cached-playback-reconnect-acceptance.md)
-for the deterministic and real-host evidence.
+from an older session cannot advance the new one (deterministic and real-host
+reconnect evidence is preserved in Git history).
 
 The cache messages, identities and limits are part of the
 [wire protocol](../../protocol/README.md#cached-playback), whose

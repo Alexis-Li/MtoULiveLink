@@ -6,17 +6,19 @@ from contextlib import contextmanager
 import importlib.util
 import itertools
 import json
+import math
 from pathlib import Path
 import sys
 import tempfile
 import time
+import traceback
 import types
 import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "tools" / "background_updates_acceptance.py"
-DRIVER = ROOT / "maya" / "MtoULiveLink" / "tests" / "maya_gui_linkage_driver.py"
+DRIVER = ROOT / "maya" / "MtoULiveLink" / "tests" / "maya_gui_driver.py"
 SPEC = importlib.util.spec_from_file_location("background_updates_acceptance", TOOL)
 acceptance = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(acceptance)
@@ -60,7 +62,7 @@ def editor_driver():
 
     api.EditorLoadingAndSavingUtils.new_blank_map.side_effect = new_blank_map
     fixture = {"primary_mesh": "/Game/Body", "display_bones": {"/Game/Body": ["pelvis"]}}
-    command, published, displays = {}, {}, []
+    command, published, displays, measurements = {}, {}, [], {}
 
     def read(path):
         if str(path) == "run.json":
@@ -75,23 +77,27 @@ def editor_driver():
         if Path(path).name == "editor-state.json":
             published.clear()
             published.update(json.loads(json.dumps(value)))
+        elif Path(path).name == "motion.json":
+            measurements.update(value)
 
-    with mock.patch.dict(sys.modules, {"unreal": api}), mock.patch.dict(
-            acceptance.os.environ, {"MTOU_BACKGROUND_RUN": "run.json"}), mock.patch.object(
+    # Restoring os.environ in place loses empty variables in Windows child processes.
+    with mock.patch.dict(sys.modules, {"unreal": api}), mock.patch.object(
+            acceptance.os, "environ", dict(acceptance.os.environ, MTOU_BACKGROUND_RUN="run.json")
+    ), mock.patch.object(
             acceptance, "read_json", side_effect=read), mock.patch.object(
             acceptance, "write_json", side_effect=write):
         acceptance.editor_main()
         tick = api.register_slate_post_tick_callback.call_args[0][0]
         sequence = itertools.count(1)
 
-        def send(action):
-            command.update(id=next(sequence), action=action)
+        def send(action, **fields):
+            command.update(id=next(sequence), action=action, **fields)
             tick(0.01)
             return published
 
         yield types.SimpleNamespace(api=api, actors=actors, editor=editor, levels=levels,
                                     actor=actor, world=world, fixture=fixture, displays=displays,
-                                    tick=tick, send=send)
+                                    tick=tick, send=send, measurements=measurements)
 
 
 def run_pose_oracle(fixture, shown):
@@ -128,6 +134,40 @@ def motion_measurement(shown):
 
 
 class BackgroundAcceptanceTests(unittest.TestCase):
+    def test_editor_records_its_own_measurement_bounds(self):
+        with editor_driver() as driver, mock.patch.object(acceptance, "foreground_pid", return_value=42):
+            driver.send("begin", name="motion")
+            driver.tick(0.01)
+            driver.send("end")
+            data = driver.measurements
+            self.assertLessEqual(data["started_seconds"], data["samples"][0]["seconds"])
+            self.assertLess(data["samples"][-1]["seconds"], data["stopped_seconds"])
+
+    def test_producer_cadence_uses_full_editor_window_without_warmup_or_tail(self):
+        data = {"stage": "motion", "started_seconds": 10, "stopped_seconds": 18}
+        motion = {"stage": "motion", "started_seconds": 9, "stopped_seconds": 19, "samples": [
+            {"frame": frame, "seconds": seconds}
+            for frame, seconds in zip((300, 301, 302, 303, 300, 301), (9.1, 10, 13, 15, 18, 18.8))]}
+        self.assertEqual({"producer_samples": 3, "producer_hz": 3 / 8},
+                         acceptance.summarize_producer(motion, [300, 304], data))
+
+    def test_producer_rejects_missing_out_of_order_or_untimed_samples(self):
+        data = {"stage": "motion", "started_seconds": 10, "stopped_seconds": 18}
+        motion = {"stage": "motion", "started_seconds": 9, "stopped_seconds": 19}
+        for rows, error in (([], "No Maya producer"), ([(300, 9.1), (301, 18)], "No Maya producer"),
+                            ([(301, 12)], "sequence"), ([(300, 12), (302, 13)], "sequence"),
+                            ([(300, 12), (301, 13), (300, 14)], "sequence"),
+                            ([(300, 12), (301, 11)], "monotonic"), ([(300, 12), (301, 12)], "monotonic"),
+                            ([(300, math.nan)], "monotonic"), ([(300, 19.1)], "monotonic")):
+            with self.subTest(rows=rows), self.assertRaisesRegex(RuntimeError, error):
+                acceptance.summarize_producer(dict(motion, samples=[{"frame": frame, "seconds": seconds}
+                                                                   for frame, seconds in rows]), [300, 304], data)
+        motion["samples"] = [{"frame": 300, "seconds": 11}]
+        for overrides, error in (({"stopped_seconds": None}, "cover"), ({"started_seconds": 11}, "cover"),
+                                 ({"stopped_seconds": 17}, "cover"), ({"stage": "other"}, "stage")):
+            with self.subTest(overrides=overrides), self.assertRaisesRegex(RuntimeError, error):
+                acceptance.summarize_producer(dict(motion, **overrides), [300, 304], data)
+
     def test_preparation_acknowledges_every_measured_motion_frame(self):
         box = mock.Mock()
         box.send.side_effect = lambda action, frame: {"time_evaluated": {"frame": frame, "seconds": frame / 10}}
@@ -140,7 +180,8 @@ class BackgroundAcceptanceTests(unittest.TestCase):
             acceptance.prepare_motion(box, [300, 304])
 
     def test_performance_preferences_observe_persisted_changes_and_keep_full_file_hashes(self):
-        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(acceptance.os.environ, LOCALAPPDATA=directory):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+                acceptance.os, "environ", dict(acceptance.os.environ, LOCALAPPDATA=directory)):
             root = Path(directory) / "UnrealEngine/5.7/Saved/Config/WindowsEditor"
             root.mkdir(parents=True)
             path = root / "EditorSettings.ini"
@@ -363,6 +404,22 @@ class BackgroundAcceptanceTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(RuntimeError):
                 acceptance.check_connected_cadence(dict(reference, **change), reference, baseline, limits)
 
+    def test_engine_preset_keeps_the_same_ready_connection_without_restart(self):
+        ready = {"open": True, "ready": True, "session_id": 17}
+        result = {"connections": [ready], "connection_attempts": [{}]}
+        before = acceptance.ready_connection(result)
+        next_stage = dict(result, connections=[ready, dict(ready, stage="clear_live_link_preset_connected")])
+        acceptance.check_preset_connection(before, acceptance.ready_connection(next_stage))
+        for changed in (
+            dict(result, connections=[dict(ready, session_id=18)]),
+            dict(result, connections=[ready, {"open": False}, ready]),
+            dict(result, connection_attempts=[{}, {}]),
+        ):
+            with self.subTest(changed=changed), self.assertRaisesRegex(RuntimeError, "connection changed"):
+                acceptance.check_preset_connection(before, acceptance.ready_connection(changed))
+        with self.assertRaisesRegex(RuntimeError, "open ready connection"):
+            acceptance.ready_connection(dict(result, connections=[dict(ready, ready=False)]))
+
     def test_startup_driver_errors_fail_immediately(self):
         process = mock.Mock()
         process.poll.return_value = None
@@ -401,25 +458,126 @@ class BackgroundAcceptanceTests(unittest.TestCase):
 def driver_functions():
     tree = ast.parse(DRIVER.read_text(encoding="utf-8"))
     functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
-                 and node.name in ("connect_role", "run_command", "start")]
-    namespace = {"FIXTURE": {"root": "root"}, "CONTROLLER": mock.Mock(),
+                 and node.name in ("connect_role", "observing_swap", "open_scene", "record_connection",
+                                   "reopen_scene", "run_command", "start", "start_motion", "step_motion",
+                                   "stop_motion", "tick", "poll_command")]
+    controller = mock.Mock()
+    controller.objects_state.return_value = {"secondary": None}
+    namespace = {"FIXTURE": {"root": "root"}, "CONTROLLER": controller,
+                 "PANEL": mock.sentinel.panel, "gui": mock.Mock(),
                  "cmds": mock.Mock(), "RESULT": {}, "time": time,
+                 "ATTEMPT_LOCK": mock.MagicMock(), "ATTEMPTS": [],
+                 "QtCore": mock.Mock(), "MOTION_TIMER": [None], "MOTION_INTERVAL_MS": 100,
+                 "math": math, "traceback": traceback,
                  "select_secondary": mock.Mock()}
     exec(compile(ast.Module(body=functions, type_ignores=[]), str(DRIVER), "exec"), namespace)
     return namespace
 
 
 class MayaDriverCommandTests(unittest.TestCase):
+    def test_background_motion_evaluates_one_frame_per_main_thread_timer_turn(self):
+        state = driver_functions()
+        commands = state["cmds"]
+        timer = state["QtCore"].QTimer.return_value
+        state["time"] = types.SimpleNamespace(perf_counter=mock.Mock(
+            side_effect=[1, 1.1, 1.12, 1.2, 1.22, 1.3, 1.32, 1.4, 1.42, 1.5]))
+        state["run_command"]({"action": "motion_start", "name": "motion", "frames": [300, 303],
+                              "timeout_seconds": 15})
+        timer.setSingleShot.assert_called_once_with(True)
+        commands.currentTime.assert_not_called()
+        latest = None
+
+        def evaluate(frame=None, *, update=False, query=False):
+            nonlocal latest
+            if query:
+                return latest
+            self.assertTrue(update)
+            latest = frame
+
+        commands.currentTime.side_effect = evaluate
+        step, = timer.timeout.connect.call_args.args
+        for frame in (300, 301, 302, 300):
+            step()
+            self.assertEqual(frame, latest)
+            self.assertEqual([mock.call(frame, update=True), mock.call(query=True)],
+                             commands.currentTime.call_args_list[-2:])
+        self.assertEqual(8, commands.currentTime.call_count)
+        self.assertEqual(5, timer.start.call_count)
+        state["run_command"]({"action": "motion_stop"})
+        timer.stop.assert_called_once()
+        self.assertIsNone(state["MOTION_TIMER"][0])
+        self.assertEqual({"stage": "motion", "frames": [300, 303], "started_seconds": 1, "stopped_seconds": 1.5,
+                          "samples": [{"frame": frame, "seconds": seconds}
+                                      for frame, seconds in zip((300, 301, 302, 300), (1.12, 1.22, 1.32, 1.42))]},
+                         state["RESULT"]["motion"])
+
+    def test_background_motion_timeout_stops_timer_and_fails_driver(self):
+        state = driver_functions()
+        state["time"] = types.SimpleNamespace(perf_counter=mock.Mock(side_effect=[1, 8, 8.1]))
+        state["fail"] = mock.Mock()
+        state["run_command"]({"action": "motion_start", "name": "motion", "frames": [300, 303],
+                              "timeout_seconds": 7})
+        timer = state["QtCore"].QTimer.return_value
+        step, = timer.timeout.connect.call_args.args
+        step()
+        timer.stop.assert_called_once()
+        state["fail"].assert_called_once()
+        self.assertIn("timed out", state["fail"].call_args.args[0])
+        self.assertIsNone(state["MOTION_TIMER"][0])
+        state["cmds"].currentTime.assert_not_called()
+
     def test_existing_fixture_still_connects_and_disconnected_role_does_not(self):
         state = driver_functions()
         state["connect_role"]()
-        state["CONTROLLER"].connect.assert_called_once()
-        state["CONTROLLER"].reset_mock()
+        clicks = state["gui"].click
+        panel = state["PANEL"]
+        self.assertEqual([mock.call(panel, "setRoleButton"), mock.call(panel, "connectButton")],
+                         clicks.call_args_list)
+        clicks.reset_mock()
         state["FIXTURE"]["secondary"] = {"root": "secondary"}
         state["connect_role"](False)
-        state["CONTROLLER"].set_role.assert_called_once()
-        state["CONTROLLER"].set_secondary_object.assert_called_once()
-        state["CONTROLLER"].connect.assert_not_called()
+        self.assertEqual([mock.call(panel, "setRoleButton"),
+                          mock.call(panel, "setSecondaryButton")], clicks.call_args_list)
+
+    def test_connection_stop_reason_survives_a_new_role_or_scene(self):
+        state = driver_functions()
+        controller = state["CONTROLLER"]
+        controller._session = None
+        controller._session_id_of.return_value = None
+        controller._connection_stop_diagnostic = {
+            "code": "SUBJECT_CHANGED", "summary": "连接对象已变更，连接已停止"}
+        state["record_connection"](
+            {"connection": "idle", "status": "角色已设置", "diagnostic": {"operation": "role"}})
+        state["record_connection"]({"connection": "idle", "status": "", "diagnostic": {}})
+        stopped, = state["RESULT"]["connections"]
+        self.assertEqual("SUBJECT_CHANGED", stopped["code"])
+        self.assertEqual("连接对象已变更，连接已停止", stopped["status"])
+        self.assertFalse(stopped["open"])
+
+        controller._session = mock.sentinel.new_session
+        controller._session_id_of.return_value = 2
+        state["record_connection"](
+            {"connection": "connected", "status": "已连接", "diagnostic": {}})
+        new = state["RESULT"]["connections"][-1]
+        self.assertTrue(new["open"])
+        self.assertEqual(2, new["session_id"])
+        self.assertIsNone(new["code"])
+
+    def test_reopen_recreates_disposable_motion_before_connecting(self):
+        state = driver_functions()
+        calls = mock.Mock()
+        state["FIXTURE"].update(scene="fixture.ma", start_frame=42)
+        state.update(cmds=calls.cmds, key_test_motion=calls.key_test_motion,
+                     key_test_morphs=calls.key_test_morphs, connect_role=calls.connect_role)
+        state["reopen_scene"]()
+        self.assertEqual([
+            mock.call.cmds.file("fixture.ma", open=True, force=True, prompt=False,
+                                executeScriptNodes=False, ignoreVersion=True),
+            mock.call.key_test_motion(),
+            mock.call.key_test_morphs(),
+            mock.call.cmds.currentTime(42.0, update=True),
+            mock.call.connect_role(),
+        ], calls.mock_calls)
 
     def test_evaluated_time_ack_follows_synchronous_time_change(self):
         state = driver_functions()
@@ -434,24 +592,19 @@ class MayaDriverCommandTests(unittest.TestCase):
         state = driver_functions()
         state["run_command"]({"action": "fatal_protocol"})
         state["CONTROLLER"]._session._worker.submit_control.assert_called_once_with(
-            {"type": "frame", "transforms": None, "curves": []})
+            {"type": "invalid_pose_probe"})
 
     def test_start_disconnected_is_opt_in(self):
         for disconnected in (False, True):
             with self.subTest(disconnected=disconnected):
                 state = driver_functions()
                 state.update({name: mock.Mock() for name in (
-                    "write_result", "open_scene", "key_test_motion", "key_test_morphs",
-                    "install_callback_census", "install_session_census", "attach_panel_census",
-                    "connect_role", "fail", "tick")})
+                    "write_result", "open_scene",
+                    "DialogObserver", "QtWidgets", "QtCore", "launch_panel",
+                    "install_session_census", "connect_role", "fail", "tick")})
                 state["FIXTURE"]["start_disconnected"] = disconnected
                 state["TIMER"] = [None]
-                qt_core = types.ModuleType("PySide2.QtCore")
-                qt_core.QTimer = mock.Mock()
-                entry = types.ModuleType("MtoULiveLink")
-                entry.run = mock.Mock(return_value=state["CONTROLLER"])
-                with mock.patch.dict(sys.modules, {"MtoULiveLink": entry, "PySide2.QtCore": qt_core}):
-                    state["start"]()
+                state["start"]()
                 state["fail"].assert_not_called()
                 state["connect_role"].assert_called_once_with(connect=not disconnected)
 

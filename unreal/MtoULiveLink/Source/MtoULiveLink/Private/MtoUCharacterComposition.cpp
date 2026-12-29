@@ -20,6 +20,7 @@ namespace
 // character rig measured in any unit.
 constexpr double ReferencePoseRelativeTolerance = 1.e-3;
 constexpr double ReferencePoseRotationToleranceDegrees = 1.0;
+FMtoUStructuralRootEvidenceReader StructuralRootEvidenceReader = nullptr;
 
 FString ParentName(const FReferenceSkeleton& Skeleton, int32 Index)
 {
@@ -52,7 +53,7 @@ FString ResolvePartLabel(const FMtoUCharacterPartResolution& Part, int32 PartNum
         : FString::Printf(TEXT("Additional Part %d"), PartNumber);
 }
 
-bool DeformationBones(const USkeletalMesh& Mesh, TSet<int32>& Bones, FString& Problem)
+bool ReadDirectlyWeightedBones(const USkeletalMesh& Mesh, TSet<int32>& Bones, FString& Problem)
 {
     const FReferenceSkeleton& Skeleton = Mesh.GetRefSkeleton();
     const FSkeletalMeshRenderData* Data = Mesh.GetResourceForRendering();
@@ -90,10 +91,7 @@ bool DeformationBones(const USkeletalMesh& Mesh, TSet<int32>& Bones, FString& Pr
                         return false;
                     }
                     bWeighted = true;
-                    for (int32 Bone = Section.BoneMap[PaletteIndex]; Bone != INDEX_NONE; Bone = Skeleton.GetParentIndex(Bone))
-                    {
-                        Bones.Add(Bone);
-                    }
+                    Bones.Add(Section.BoneMap[PaletteIndex]);
                 }
                 if (!bWeighted)
                 {
@@ -109,9 +107,20 @@ bool DeformationBones(const USkeletalMesh& Mesh, TSet<int32>& Bones, FString& Pr
 
 bool MergeRequiredBones(FMtoUCharacterComposition& Composition, FMtoUCharacterPartResolution& Part)
 {
-    TSet<int32> Required;
-    if (!DeformationBones(*Part.Mesh, Required, Part.Problem)) { return false; }
+    if (!ReadDirectlyWeightedBones(*Part.Mesh, Part.DirectlyWeightedBones, Part.Problem))
+    {
+        return false;
+    }
     const FReferenceSkeleton& Skeleton = Part.Mesh->GetRefSkeleton();
+    TSet<int32> Required = Part.DirectlyWeightedBones;
+    for (const int32 Weighted : Part.DirectlyWeightedBones)
+    {
+        for (int32 Parent = Skeleton.GetParentIndex(Weighted); Parent != INDEX_NONE && !Required.Contains(Parent);
+             Parent = Skeleton.GetParentIndex(Parent))
+        {
+            Required.Add(Parent);
+        }
+    }
     TArray<FTransform> Poses;
     ComponentSpacePoses(Skeleton, Poses);
     TArray<FTransform> UnionPoses;
@@ -183,6 +192,105 @@ void FMtoUCharacterComposition::AppendMorphNames(TArray<FName>& InOut) const
             }
         }
     }
+}
+
+bool FMtoUCharacterComposition::CollectStructuralRootEvidence(const USkeletalMesh* GeneratedPreview,
+    TArray<FMtoUWeightedBoneReference>& OutEvidence) const
+{
+    OutEvidence.Reset();
+    if (!IsUsable())
+    {
+        return false;
+    }
+
+    const auto AppendMesh = [this, &OutEvidence](const USkeletalMesh& Mesh, const TSet<int32>& Weighted)
+    {
+        if (Weighted.IsEmpty() || Weighted.Contains(0))
+        {
+            return false;
+        }
+        const FReferenceSkeleton& Skeleton = Mesh.GetRefSkeleton();
+        if (Skeleton.GetNum() == 0 || Skeleton.GetBoneName(0) != RequiredSkeleton.GetBoneName(0)
+            || !Skeleton.GetRefBonePose()[0].ToMatrixWithScale().Equals(
+                RequiredSkeleton.GetRefBonePose()[0].ToMatrixWithScale(), 1.0e-5))
+        {
+            return false;
+        }
+        TArray<FMatrix> ComponentPoses;
+        ComponentPoses.SetNumUninitialized(Skeleton.GetNum());
+        for (int32 Index = 0; Index < Skeleton.GetNum(); ++Index)
+        {
+            const FMatrix Local = Skeleton.GetRefBonePose()[Index].ToMatrixWithScale();
+            const int32 Parent = Skeleton.GetParentIndex(Index);
+            ComponentPoses[Index] = Parent == INDEX_NONE ? Local : Local * ComponentPoses[Parent];
+            if (Weighted.Contains(Index))
+            {
+                const int32 MappedBone = RequiredSkeleton.FindBoneIndex(Skeleton.GetBoneName(Index));
+                if (MappedBone <= 0)
+                {
+                    return false;
+                }
+                OutEvidence.Add({MappedBone, ComponentPoses[Index]});
+            }
+        }
+        return true;
+    };
+
+    TArray<const FMtoUCharacterPartResolution*> EnabledParts;
+    for (const FMtoUCharacterPartResolution& Part : Parts)
+    {
+        if (Part.bEnabled)
+        {
+            EnabledParts.Add(&Part);
+        }
+    }
+    EnabledParts.Sort([](const FMtoUCharacterPartResolution& A, const FMtoUCharacterPartResolution& B)
+    {
+        return A.bPrimary != B.bPrimary ? A.bPrimary : A.PartId < B.PartId;
+    });
+    for (const FMtoUCharacterPartResolution* Part : EnabledParts)
+    {
+        if (!AppendMesh(*Part->Mesh, Part->DirectlyWeightedBones))
+        {
+            return false;
+        }
+    }
+    if (GeneratedPreview && GeneratedPreview != Parts[0].Mesh)
+    {
+        TSet<int32> PreviewWeights;
+        FString Problem;
+        return ReadDirectlyWeightedBones(*GeneratedPreview, PreviewWeights, Problem)
+            && AppendMesh(*GeneratedPreview, PreviewWeights);
+    }
+    return true;
+}
+
+FMtoUStructuralRootEvidenceReader MtoUSetStructuralRootEvidenceReader(FMtoUStructuralRootEvidenceReader Reader)
+{
+    check(IsInGameThread());
+    FMtoUStructuralRootEvidenceReader Previous = StructuralRootEvidenceReader;
+    StructuralRootEvidenceReader = Reader;
+    return Previous;
+}
+
+bool FMtoUCharacterComposition::ReadStructuralRootImportEvidence(
+    double Deadline, FMtoUStructuralRootImportEvidence& OutEvidence) const
+{
+    check(IsInGameThread());
+    if (!StructuralRootEvidenceReader || FPlatformTime::Seconds() >= Deadline)
+    {
+        return false;
+    }
+    TArray<const USkeletalMesh*> Meshes;
+    for (const FMtoUCharacterPartResolution& Part : Parts)
+    {
+        if (Part.bEnabled)
+        {
+            Meshes.AddUnique(Part.Mesh);
+        }
+    }
+    return StructuralRootEvidenceReader(Meshes, Deadline, OutEvidence)
+        && FPlatformTime::Seconds() < Deadline;
 }
 
 bool FMtoUCharacterComposition::HasPrimaryDriver(const UMtoULiveLinkBinding* Binding)

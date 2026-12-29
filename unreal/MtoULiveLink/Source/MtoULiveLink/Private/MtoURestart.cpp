@@ -7,28 +7,61 @@
 #include "Misc/ScopeLock.h"
 #include "UObject/UObjectIterator.h"
 
-void FMtoULiveLinkSource::CaptureSubjectsOnGameThread()
+namespace
+{
+bool IsPlacedEditorActor(const AMtoULiveLinkActor* Actor)
+{
+    return IsValid(Actor) && !Actor->IsTemplate() && Actor->GetWorld()
+        && Actor->GetWorld()->WorldType == EWorldType::Editor;
+}
+}
+
+bool FMtoULiveLinkSource::CaptureSubjectsOnGameThread(FMtoUDiagnosticRecord& OutReason)
 {
     ProtectedSubjects.Reset();
+    const auto Refuse = [&OutReason](const TCHAR* Code, const TCHAR* Message, const FString& Detail = FString())
+    {
+        OutReason.Code = Code;
+        OutReason.RawMessage = Message;
+        OutReason.RawDetails = Detail;
+        return false;
+    };
     for (const TCHAR* Id : {FMtoUObjectIds::Character, FMtoUObjectIds::Secondary})
     {
-        const FMtoULinkagePairing* Pairing = LinkageSession.FindPairing(Id);
+        const bool bPrimary = FCString::Strcmp(Id, FMtoUObjectIds::Character) == 0;
+        const FMtoUPairing* Pairing = MtoUFindPairing(Id);
         AMtoULiveLinkActor* Actor = Pairing ? Pairing->Actor.Get() : nullptr;
-        if (!Pairing && FString(Id) == FMtoUObjectIds::Character)
+        if (bPrimary && Pairing && !IsPlacedEditorActor(Actor))
         {
-            int32 Count = 0;
+            return Refuse(TEXT("PAIRING_REQUIRED"),
+                TEXT("Pair a placed Binding actor with the primary Maya object before connecting."),
+                Pairing->BindingPath);
+        }
+        if (bPrimary && !Pairing)
+        {
+            TArray<FString> Names;
             for (TObjectIterator<AMtoULiveLinkActor> It; It; ++It)
             {
-                if (!It->HasAnyFlags(RF_ClassDefaultObject) && IsValid(*It)
-                    && It->GetWorld() && It->GetWorld()->WorldType == EWorldType::Editor)
+                if (IsPlacedEditorActor(*It))
                 {
                     Actor = *It;
-                    ++Count;
+                    Names.Add(Actor->GetPathName());
                 }
             }
-            if (Count != 1) { Actor = nullptr; }
+            if (Names.IsEmpty())
+            {
+                return Refuse(TEXT("NO_BINDING_ACTOR"),
+                    TEXT("Place an MtoU_LiveLink binding actor in the Editor world before connecting. PIE is not supported."));
+            }
+            if (Names.Num() > 1)
+            {
+                Names.Sort();
+                return Refuse(TEXT("MULTIPLE_BINDING_ACTORS"),
+                    TEXT("Pair the primary Maya object with its Binding actor when the Editor world contains several actors."),
+                    FString::Printf(TEXT("Found %d actors:\n%s"), Names.Num(), *FString::Join(Names, TEXT("\n"))));
+            }
         }
-        if (Actor)
+        if (IsPlacedEditorActor(Actor))
         {
             FProtectedSubject& Subject = ProtectedSubjects.AddDefaulted_GetRef();
             Subject.ObjectId = Id;
@@ -39,6 +72,7 @@ void FMtoULiveLinkSource::CaptureSubjectsOnGameThread()
             Subject.InstanceId = FGuid::NewGuid().ToString(EGuidFormats::Digits);
         }
     }
+    return true;
 }
 
 bool FMtoULiveLinkSource::ValidateSubjectsOnGameThread() const
@@ -46,8 +80,8 @@ bool FMtoULiveLinkSource::ValidateSubjectsOnGameThread() const
     for (const FProtectedSubject& Subject : ProtectedSubjects)
     {
         const AMtoULiveLinkActor* Actor = Subject.Actor.Get();
-        const FMtoULinkagePairing* Pairing = LinkageSession.FindPairing(Subject.ObjectId);
-        if (!Actor || !Subject.World.IsValid() || Actor->GetWorld() != Subject.World.Get()
+        const FMtoUPairing* Pairing = MtoUFindPairing(Subject.ObjectId);
+        if (!IsPlacedEditorActor(Actor) || !Subject.World.IsValid() || Actor->GetWorld() != Subject.World.Get()
             || TWeakObjectPtr<UMtoULiveLinkBinding>(Actor->GetBinding()) != Subject.Binding
             || (Pairing ? Pairing->Generation : FString()) != Subject.PairingGeneration
             || (Pairing && Pairing->Actor.Get() != Actor))
@@ -61,8 +95,26 @@ bool FMtoULiveLinkSource::ValidateSubjectsOnGameThread() const
 void FMtoULiveLinkSource::StopRestart(const FString& Code, const FString& Detail)
 {
     FScopeLock Lock(&RestartMutex);
+    const bool bWasActive = Restart.IsActive();
     Restart.Stop(Code, Detail);
+    if (bWasActive)
+    {
+        RecordSessionEnd({Restart.ActiveSession, Restart.Code, Restart.Detail, {},
+            EMtoUDiagnosticSeverity::Error, TEXT("Disconnect")});
+    }
     bRestartStatusDirty = true;
+}
+
+bool FMtoULiveLinkSource::ExpireRestartLocked()
+{
+    if (!Restart.Expire(RestartNow()))
+    {
+        return false;
+    }
+    RecordSessionEnd({Restart.ActiveSession, Restart.Code, Restart.Detail, {},
+        EMtoUDiagnosticSeverity::Error, TEXT("Disconnect")});
+    bRestartStatusDirty = true;
+    return true;
 }
 
 void FMtoULiveLinkSource::ReflectRestartOnGameThread()
@@ -81,18 +133,20 @@ void FMtoULiveLinkSource::ReflectRestartOnGameThread()
         {
             if (AMtoULiveLinkActor* Actor = Object.Actor.Get())
             {
-                Actor->SetConnectionState(Object.NegotiatedState);
+                const FMtoUDiagnosticRecord& Warning = Object.NegotiationWarning;
+                const FString Detail = Warning.RawDetails.IsEmpty()
+                    ? Warning.RawMessage : Warning.RawMessage + TEXT("\n") + Warning.RawDetails;
+                Actor->SetConnectionState(Object.NegotiatedState, Detail, Warning.Code);
                 Actor->NoteSessionStreaming();
             }
         }
         return;
     }
     const bool bStopped = Copy.Phase == FMtoURestartOperation::EPhase::Stopped;
+    const FMtoUDiagnosticRecord EndReason = bStopped
+        ? GetSessionEndReason(Copy.ActiveSession) : FMtoUDiagnosticRecord();
     FString Detail = bStopped ? Copy.Code + TEXT(": ") + Copy.Detail
         : TEXT("Reconnecting after inputs changed...");
-    const FString Residual = LinkageSession.GetView().RecoveryResidual;
-    if (!Residual.IsEmpty() && !Detail.Contains(Residual))
-    { Detail += TEXT("\nRecovery residual: ") + Residual; }
     SetStatus(Detail);
     for (const FProtectedSubject& Subject : ProtectedSubjects)
     {
@@ -100,7 +154,8 @@ void FMtoULiveLinkSource::ReflectRestartOnGameThread()
         {
             Actor->SetConnectionState(bStopped
                 ? (Copy.Code == TEXT("RESTART_CANCELLED") ? EMtoUConnectionState::Disconnected : EMtoUConnectionState::Error)
-                : EMtoUConnectionState::Reconnecting, Detail);
+                : EMtoUConnectionState::Reconnecting, Detail,
+                bStopped && EndReason.Code.IsEmpty() ? Copy.Code : EndReason.Code);
         }
     }
 }
@@ -121,12 +176,10 @@ void FMtoULiveLinkSource::TickRestartOnGameThread()
         // Finish restoring the old stream before granting a new transport.
         // Timeout does not waive this cleanup, even if the worker closed it.
         EndStreamingSessionOnGameThread(Cleanup);
-        const FString Residual = LinkageSession.GetView().RecoveryResidual;
         FScopeLock Lock(&RestartMutex);
         if (Restart.OldSession == Cleanup)
         {
-            if (!Residual.IsEmpty()) { Restart.Stop(TEXT("RECOVERY_REFUSED"), Residual); }
-            else { Restart.bRecovered = true; }
+            Restart.bRecovered = true;
             bRestartStatusDirty = true;
         }
     }
@@ -141,7 +194,7 @@ void FMtoULiveLinkSource::TickRestartOnGameThread()
     }
     {
         FScopeLock Lock(&RestartMutex);
-        if (Restart.Expire(RestartNow())) { bRestartStatusDirty = true; }
+        ExpireRestartLocked();
         if (Restart.Phase == FMtoURestartOperation::EPhase::Ending
             && Restart.bRecovered && Restart.PreparedRevision > 0
             && (Restart.SourceRevision == 0 || Restart.SourceRevision == Restart.PreparedRevision))
@@ -158,7 +211,7 @@ void FMtoULiveLinkSource::TickRestartOnGameThread()
 bool FMtoULiveLinkSource::IsRestartBlocked(uint64 SessionId)
 {
     FScopeLock Lock(&RestartMutex);
-    if (Restart.Expire(RestartNow())) { bRestartStatusDirty = true; }
+    ExpireRestartLocked();
     return Restart.ActiveSession == SessionId
         && (Restart.Phase == FMtoURestartOperation::EPhase::Stopped
             || Restart.Phase == FMtoURestartOperation::EPhase::Ending);

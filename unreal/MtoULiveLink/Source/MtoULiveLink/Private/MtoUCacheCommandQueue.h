@@ -5,16 +5,9 @@
 
 #include "MtoUCacheSession.h"
 
-// Bounded producer/consumer intake for cache commands travelling from the
-// network worker to the Game Thread. A parsed cache frame only gains queued
-// ownership after the queue's frozen frame/byte admission budget accepts it,
-// so a stalled Game Thread can never grow queued parsed-frame memory without
-// limit. The primary throttle keeps the raw, never-parsed payload in the
-// worker and pauses the socket reader (TCP backpressure) without blocking it,
-// so disconnect stays observable; the in-queue wait is only reachable under a
-// control-message flood and is released by shutdown or a session-termination
-// request. Rejected, superseded, or cleared uploads are cancelled wholesale
-// by session and upload identity so they can never affect a newer attempt.
+// Cache intake in receive order. Frames use their own byte/slot limits;
+// cache commands and other queued controls share the incoming control limit.
+// The worker keeps at most one raw frame while TCP backpressure is active.
 class FMtoUCacheCommandQueue
 {
 public:
@@ -23,10 +16,14 @@ public:
     // holds the frozen frame/byte budget.
     bool CanAdmitFrame(int64 EncodedBytes) const;
 
-    // Producer side. Returns false when the command was aborted before it
-    // gained queued ownership; control commands are never held back by the
-    // frame budget.
-    bool Produce(FMtoUCacheCommand Command, const TFunctionRef<bool()> ShouldAbort);
+    // Never waits for capacity. When supplied, OutControlCount records the
+    // shared control count at successful admission (zero for frames).
+    bool TryEnqueue(FMtoUCacheCommand Command, int32* OutControlCount = nullptr);
+
+    // The other incoming queues reserve and return slots from the same limit.
+    int32 TryReserveControl();
+    void ReleaseControl();
+    int32 GetPendingControlCount() const;
 
     // Consumer (Game Thread) side. Returns false when nothing is queued.
     // The order limit is checked under the same lock as removal, so producer
@@ -52,6 +49,9 @@ private:
 
     mutable FCriticalSection Mutex;
     TArray<FMtoUCacheCommand> Pending;
+    bool HasFrameCapacity(int64 EncodedBytes) const;
+
     int32 PendingFrames = 0;
+    int32 PendingControls = 0;
     int64 PendingBytes = 0;
 };

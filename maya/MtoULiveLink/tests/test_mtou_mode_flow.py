@@ -1,5 +1,5 @@
 # ruff: noqa: E402
-"""Mode transitions through the real panel, session, sender loop, cache and linkage.
+"""Mode transitions through the real panel, session, sender loop, cache and Sequence following.
 
 Only Maya sampling, timers, controls and the socket are replaced: the sender
 thread's loop runs against a fake socket that plays a minimal Unreal, so these
@@ -22,16 +22,23 @@ SCRIPTS = pathlib.Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+from character_space_fixture import level_world
 from mtou_livelink import cache as mtou_cache
 from mtou_livelink import config as mtou_config
 from mtou_livelink import controller as mtou_controller
 from mtou_livelink import protocol as mtou_protocol
 from mtou_livelink import scene as mtou_scene
 from mtou_livelink import session as mtou_session
+from mtou_livelink import shot_package
+
+from pose_fixture import outgoing_type, read_outgoing, sample, world_matrix
+from mtou_livelink import timeline as mtou_timeline
+from mtou_livelink.shot_package import ShotPackageError
+from test_mtou_shot_package import corpus_inputs
 
 SESSION_ID = 4242
 REVISION = 7
-BIND = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]
+BIND = world_matrix()
 WAIT_SECONDS = 5.0
 ANSWER_SECONDS = 1.0
 
@@ -39,29 +46,38 @@ ANSWER_SECONDS = 1.0
 class FakeScene(object):
     """One sampleable character; Maya's scene is not involved."""
 
+    pose = sample(REVISION, (BIND,), (0.0,))
+
     def snapshot(self):
         return mtou_scene.CharacterSnapshot(
-            REVISION, "|root", "Clothes", [("root", -1)], ["Smile"], (), (), [BIND], 0)
+            REVISION, "|root", "Clothes", [("root", -1)], ["Smile"], (), (), [(BIND, None)], 0)
 
-    def sample(self, previous=None, timings=None):
-        return mtou_scene.CharacterFrame(REVISION, [list(BIND)], [0.0])
+    def sample_world(self, previous=None, timings=None):
+        return self.pose
+
+    def refresh_for_restart(self):
+        return self.snapshot()
 
     def close(self):
         pass
 
 
-class FakeHost(object):
-    """The Maya linkage host adapter, without Maya."""
+def sequence_scene(selection=1, path="/Game/Scene.Scene", **fields):
+    return dict({"type": "sequence_scene", "session_id": SESSION_ID, "selection_revision": selection,
+                 "level": "Main", "sublevels": ["Stage", "Props"], "sequence_path": path,
+                 "sequence_name": path.rsplit(".", 1)[-1], "target": "Hero", "shots_digest": "",
+                 "digest_width": 0, "digest_height": 0},
+                **fields)
 
-    def capture_state(self):
-        return {"time": 1.0}
 
-    def restore_state(self, state):
-        del state
-        return []
+def sequence_state(revision, enabled, code=""):
+    return {"type": "sequence_state", "session_id": SESSION_ID, "mode_revision": revision,
+            "enabled": enabled, "code": code, "message": "stopped" if code else ""}
 
-    def sample_group(self, object_ids):
-        return [{"object_id": object_ids[0], "transforms": [BIND], "curves": [0.0]}]
+
+def sequence_prompt(revision=0, selection=1):
+    return {"type": "sequence_prompt", "session_id": SESSION_ID,
+            "mode_revision": revision, "selection_revision": selection}
 
 
 class UnrealSocket(object):
@@ -79,20 +95,18 @@ class UnrealSocket(object):
         # While set, cache clears are recorded but not yet confirmed.
         self.held_clears = None
         self.hung_up = False
-        self.push({"type": "hello_ack", "source_instance_id": "ue-source", "version": mtou_config.PROTOCOL_VERSION,
+        self.push({"type": "hello_ack", "pose_contract": "world_matrix_v1", "source_instance_id": "ue-source", "version": mtou_config.PROTOCOL_VERSION,
                    "session_id": SESSION_ID,
                    "capabilities": dict(mtou_protocol.DEFAULT_CAPABILITIES),
                    "targets": [],
-                   "space": {"space_revision": 1,
-                             "anchor": {"translation": [0.0, 0.0, 0.0],
-                                        "rotation": [0.0, 0.0, 0.0, 1.0],
-                                        "scale": 1.0}}})
+                   "space": level_world()})
         self.push({"type": "ready", "target_instance_id": "hero-target", "session_id": SESSION_ID,
                    "object_id": mtou_config.CHARACTER_OBJECT_ID,
                    "set_revision": 1, "space_revision": 1, "revision": REVISION,
                    "missing_in_unreal": [], "missing_in_maya": [],
                    "bone_name_remaps": [], "workflow": "animation",
                    "target_morph_count": 1, "accepted_morph_count": 1})
+        self.push(sequence_scene())
 
     def push(self, message):
         with self._lock:
@@ -121,11 +135,11 @@ class UnrealSocket(object):
         size_sent = len(packet)
         while packet:
             size = struct.unpack(">Q", packet[:8])[0]
-            message = json.loads(packet[8:8 + size].decode("utf-8"))
+            message = read_outgoing(packet[8:8 + size])
             packet = packet[8 + size:]
             with self._lock:
                 self.sent.append(message)
-            if message.get("type") == "cache_clear":
+            if outgoing_type(message) == "cache_clear":
                 if self.held_clears is not None:
                     self.held_clears.append(message["clear_id"])
                 else:
@@ -144,7 +158,7 @@ class UnrealSocket(object):
 
     def types(self):
         with self._lock:
-            return [message["type"] for message in self.sent]
+            return [outgoing_type(message) for message in self.sent]
 
 
 class ConnectionHarness(unittest.TestCase):
@@ -177,16 +191,20 @@ class ConnectionHarness(unittest.TestCase):
                 return ([], [], [])
             return real_select(readers, writers, errors, timeout)
 
+        def connect(worker):
+            worker._socket = harness.socket
+            return harness.socket
+
         for patcher in (
-                mock.patch.object(mtou_session.SenderWorker, "_connect",
-                                  lambda worker: harness.socket),
+                mock.patch.object(mtou_timeline.MayaTimeline, "scene_rate", return_value=24.0),
+                mock.patch.object(mtou_timeline.MayaTimeline, "sample_time",
+                                  lambda timeline: (float(timeline.current_frame()), 24.0)),
+                mock.patch.object(mtou_session.SenderWorker, "_connect", connect),
                 mock.patch.object(mtou_session.SenderWorker, "_send_initial",
                                   lambda worker, sock: True),
                 mock.patch.object(select, "select", fake_select),
-                mock.patch.object(mtou_controller.Controller, "_linkage_host",
-                                  lambda controller, scene, ids, rate: FakeHost()),
-                mock.patch.object(mtou_controller.Controller, "_show_error",
-                                  lambda controller, diagnostic, session=False:
+                mock.patch.object(mtou_controller.Controller, "_notify_diagnostic",
+                                  lambda controller, diagnostic, warning=False:
                                   harness.errors.append(diagnostic))):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -210,7 +228,10 @@ class ConnectionHarness(unittest.TestCase):
         self.tick()
         self.wait_until(lambda: self.controller._cached_playback is not None,
                         "the panel to attach Cached Playback")
-        self.wait_until(lambda: "frame" in self.socket.types(), "the first live pose")
+        self.wait_until(lambda: "realtime_pose" in self.socket.types(), "the first live pose")
+        self.wait_until(lambda: self.view()["selection_revision"] == 1, "the UE selection")
+        self.assertEqual(["camera_reference", "realtime_pose"], self.socket.types()[-2:])
+        self.assertEqual(mtou_protocol.make_camera_reference(SESSION_ID), self.socket.sent[-2])
 
     def _stop(self):
         session = self.controller._session
@@ -221,8 +242,19 @@ class ConnectionHarness(unittest.TestCase):
     def _fake_cmds(self):
         fake = mock.MagicMock()
         fake.control.return_value = False
-        fake.currentUnit.return_value = "film"
+        fake.play.return_value = False
+        fake.currentUnit.side_effect = lambda **kwargs: "cm" if kwargs.get("linear") else "film"
         fake.about.return_value = False
+        frame = 1.0
+
+        def current_time(value=None, **options):
+            nonlocal frame
+            if options.get("query"):
+                return frame
+            frame = value
+            return frame
+
+        fake.currentTime.side_effect = current_time
         fake.evalDeferred.side_effect = self.deferred.append
         return fake
 
@@ -258,7 +290,7 @@ class ConnectionHarness(unittest.TestCase):
         self.flush()
 
     def fire_timers(self):
-        """Run every Maya timer the tool registered once (session, cache, pump)."""
+        """Run every Maya timer the tool registered once (session, cache)."""
         for callback in list(self.timers.values()):
             callback()
         self.flush()
@@ -266,7 +298,7 @@ class ConnectionHarness(unittest.TestCase):
     def wait_until(self, predicate, what):
         deadline = time.monotonic() + WAIT_SECONDS
         while time.monotonic() < deadline:
-            self.flush()
+            self.fire_timers()
             if predicate():
                 return
             time.sleep(0.002)
@@ -282,97 +314,587 @@ class ConnectionHarness(unittest.TestCase):
             lambda: self.sent_after(count)[:len(expected)] == list(expected), what)
         return count + len(expected)
 
+    def view(self):
+        return self.controller.snapshot()["sequence"]
+
     def answer_unreal_entry(self, mark):
-        """Unreal enters linkage; Maya's ``mode`` answer must follow at once."""
         started = time.monotonic()
-        self.socket.push(mode_state(1))
-        self.wait_for_sent(mark, ["mode"], "Maya's answer to the entry")
-        # Unreal waits 5 s for the answer before it falls back (D-2); Maya
-        # answers on its next main-thread pass, far inside that.
+        self.socket.push(sequence_prompt())
+        self.wait_for_sent(mark, ["sequence_control"], "Maya to answer the request")
         self.assertLess(time.monotonic() - started, ANSWER_SECONDS)
 
+    def enter_sequence(self):
+        mark = len(self.socket.types())
+        self.controller.start_sequence()
+        mark = self.wait_for_sent(mark, ["sequence_control"], "the start request")
+        revision = self.view()["mode_revision"] + 1
+        self.socket.push(sequence_state(revision, True))
+        self.wait_for_sent(mark, ["realtime_pose"], "a fresh Sequence pose")
+        self.assertEqual({"mode_revision": revision}, self.socket.sent[mark].metadata)
+
     def mode(self, mode):
-        self.controller._on_mode_changed(mode)
+        self.controller.set_mode(mode)
         self.flush()
 
-    def enter_linkage_enabled(self):
-        """What the panel's 进入联动 button shows now: (enabled, tooltip)."""
-        shown = {}
-        self.controller._enter_linkage_button = "enterLinkage"
-        with mock.patch.object(self.controller, "_set_enabled",
-                               lambda control, enabled: shown.update(
-                                   {(control, "enabled"): enabled})),                 mock.patch.object(self.controller, "_set_tooltip",
-                                  lambda control, tooltip: shown.update(
-                                      {(control, "tooltip"): tooltip})):
-            self.controller._update_linkage_controls()
-        return (shown[("enterLinkage", "enabled")], shown[("enterLinkage", "tooltip")])
+    def start_enabled(self):
+        return self.controller.actions()["start_sequence"]
 
 
-class FourClickTests(ConnectionHarness):
-    """D-1: 进入联动 → 返回实时 → 缓存播放 → 结束预览, then 实时."""
-
-    def test_end_preview_during_cached_playback_leaves_the_cache_in_control(self):
-        control = self.session.time_control
-        start = len(self.socket.types())
-
-        self.controller.enter_linkage()
-        mark = self.wait_for_sent(start, ["mode"], "the linkage entry")
-        self.controller.leave_linkage("realtime")
-        mark = self.wait_for_sent(mark, ["leave_linkage", "frame"], "the return to realtime")
+class SequenceFlowTests(ConnectionHarness):
+    def test_crossed_starts_reserve_time_once_without_stopping_live_sampling(self):
+        mark = len(self.socket.types())
+        self.controller.start_sequence()
+        self.socket.push(sequence_prompt())
+        self.assertTrue(self.view()["pending"])
+        self.assertFalse(self.controller.actions()["cached"][0])
+        self.assertFalse(self.session._sampling_paused)
         self.mode(mtou_config.CACHED_MODE)
-        mark = self.wait_for_sent(mark, ["cache_enter"], "the cached entry")
-        self.controller.leave_linkage("end")
-        mark = self.wait_for_sent(mark, ["leave_linkage"], "the end of the preview")
+        self.assertEqual("MODE_CONFLICT", self.errors[-1]["code"])
+        self.controller._scene.pose = sample(REVISION, (BIND,), (0.25,))
+        mark = self.wait_for_sent(mark, ["sequence_control", "realtime_pose"], "live sampling")
+        self.assertEqual(mtou_protocol.make_sequence_control(SESSION_ID, 1, 0, True, 24),
+                         self.socket.sent[mark - 2])
+        self.assertEqual({}, self.socket.sent[mark - 1].metadata)
+        self.socket.push(sequence_state(1, True))
+        mark = self.wait_for_sent(mark, ["realtime_pose"], "the current frame after start")
+        self.assertEqual(1, self.socket.types().count("sequence_control"))
+        self.assertEqual({"mode_revision": 1}, self.socket.sent[mark - 1].metadata)
+        self.assertEqual("maya", self.controller.snapshot()["authority"])
+        self.assertEqual(mtou_config.SEQUENCE_MODE, self.controller._mode)
+        self.assertFalse(self.controller.actions()["cached"][0])
+        self.controller.stop_sequence()
+        mark = self.wait_for_sent(mark, ["sequence_control"], "the stop request")
+        self.assertEqual(mtou_protocol.make_sequence_control(SESSION_ID, 1, 1, False, 24),
+                         self.socket.sent[mark - 1])
+        self.assertFalse(self.controller.actions()["cached"][0])
+        self.socket.push(sequence_state(2, False))
+        self.wait_for_sent(mark, ["realtime_pose"], "a fresh ordinary pose")
+        self.assertEqual({}, self.socket.sent[mark].metadata)
+        self.assertTrue(self.controller.actions()["cached"][0])
+        self.assertFalse(self.view()["pending"])
+        self.assertFalse(self.view()["enabled"])
 
-        # The cache still drives time: sampling stays paused, delivery ordered.
-        self.tick()
-        self.assertEqual(mtou_config.CACHED_MODE, control.state)
-        self.assertEqual(mtou_config.CACHED_MODE, self.controller._mode)
-        self.assertEqual([], self.sent_after(mark))
+    def test_unreal_interruption_ends_following_and_restart_ignores_late_replies(self):
+        start = len(self.socket.types())
+        self.answer_unreal_entry(start)
+        self.assertTrue(self.socket.sent[start]["enabled"])
+        self.socket.push(sequence_state(1, True))
+        mark = self.wait_for_sent(start + 1, ["realtime_pose"], "the first Sequence frame")
+        self.socket.push(sequence_state(2, False, "SEQUENCE_USER_CONTROL"))
+        self.wait_for_sent(mark, ["realtime_pose"], "resume after UE takes over")
+        self.assertEqual("已停止跟随，UE 正在控制序列", self.view()["message"])
+        self.assertEqual({}, self.socket.sent[mark].metadata)
+        self.enter_sequence()
+        self.socket.push(sequence_state(2, False))
+        self.socket.push(dict(sequence_state(4, False), session_id=SESSION_ID + 1))
+        self.socket.push(sequence_scene(2))
+        self.wait_until(lambda: self.view()["selection_revision"] == 2, "new selection")
+        self.assertTrue(self.view()["enabled"])
+        self.assertEqual(3, self.view()["mode_revision"])
+        self.assertEqual(1, self.socket.types().count("hello"))
+        self.assertFalse(self.fake_cmds.currentTime.called and any(
+            not call.kwargs.get("query") for call in self.fake_cmds.currentTime.call_args_list))
+        self.fake_cmds.undoInfo.assert_not_called()
+        self.fake_cmds.setAttr.assert_not_called()
+        self.fake_cmds.lookThru.assert_not_called()
 
+    def test_start_for_replaced_or_reopened_sequence_cannot_retarget_the_new_selection(self):
+        mark = len(self.socket.types())
+        self.controller.start_sequence()
+        mark = self.wait_for_sent(mark, ["sequence_control"], "start A")
+        self.assertEqual(1, self.socket.sent[mark - 1]["selection_revision"])
+        self.socket.push(sequence_scene(2, "/Game/B.B"))
+        self.socket.push(sequence_state(1, False, "SEQUENCE_UNAVAILABLE"))
+        self.wait_until(lambda: not self.view()["pending"], "reject old selection")
+        self.assertTrue(self.controller.actions()["cached"][0])
+        self.assertEqual("B", self.view()["sequence_name"])
+        self.socket.push(sequence_scene(3, "/Game/B.B"))
+        self.socket.push(sequence_prompt(1, 2))
+        self.wait_for_sent(mark, ["sequence_control"], "decline UE start for old selection")
+        self.assertEqual(mtou_protocol.make_sequence_control(SESSION_ID, 2, 1, False, 24),
+                         self.socket.sent[mark])
+        self.assertFalse(self.view()["enabled"])
+        self.assertTrue(self.controller.actions()["cached"][0])
+        self.socket.push(sequence_state(2, False))
+        self.wait_until(lambda: self.start_enabled()[0], "start available")
+        self.enter_sequence()
+        self.assertEqual(3, self.socket.sent[-2]["selection_revision"])
+
+    def test_start_refusal_preserves_current_scene_and_releases_cache(self):
+        mark = len(self.socket.types())
+        self.controller.start_sequence()
+        self.wait_for_sent(mark, ["sequence_control"], "a start request")
+        self.socket.push(sequence_state(1, False, "SEQUENCE_RATE_MISMATCH"))
+        self.wait_until(lambda: not self.view()["pending"], "rate mismatch")
+        view = self.view()
+        self.assertEqual(("Main", ("Stage", "Props"), "Hero", "Scene"),
+                         (view["level"], view["sublevels"], view["target"], view["sequence_name"]))
+        self.assertEqual("SEQUENCE_RATE_MISMATCH", view["code"])
+        self.assertIn("帧率", view["message"])
+        self.assertTrue(self.controller.actions()["cached"][0])
+        self.assertTrue(self.session.is_ready)
+
+    def test_input_revision_fences_the_old_connection_and_its_pending_notifications(self):
+        self.enter_sequence()
+        old = self.session
+        old._route_reply(sequence_state(2, False, "SEQUENCE_USER_CONTROL"))
+        self.controller._restart_for_input_change()
+        self.assertFalse(old.is_ready)
+        self.assertIsNotNone(self.controller._restart)
+        self.flush()
+        self.assertFalse(self.view()["enabled"])
+        self.assertEqual(0, self.view()["mode_revision"])
+        self.assertFalse(old.time_control.state == mtou_config.SEQUENCE_MODE)
+        self.assertFalse(self.start_enabled()[0])
+
+
+class CameraUpdateTests(ConnectionHarness):
+    """Use a real sender and manifest parser, replacing only Maya scene edits."""
+
+    @classmethod
+    def setUpClass(cls):
+        corpus = corpus_inputs()
+        cls.manifest = corpus["two-shots-with-a-returning-cut"]["json"]
+        cls.attachment = corpus["scene-included"]["json"]
+        cls.source = json.loads(cls.manifest)["source"]
+
+    def setUp(self):
+        from mtou_livelink import camera_import
+
+        self.host = camera_import
+        self.apply_package = camera_import.apply_shot_package
+        for name in ("read_imported_camera_state", "imported_camera_identity",
+                     "apply_shot_package", "import_shot_package"):
+            patcher = mock.patch.object(self.host, name)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.host.read_imported_camera_state.return_value = {}
+        self.host.imported_camera_identity.return_value = ()
+        self.imported = dict(self.source, camera_count=3)
+        self.host.apply_shot_package.return_value = types.SimpleNamespace(
+            state=self.imported, previous_time_unit="film", time_unit="23.976fps", scene_replaced=False,
+            retained_shots=(), previous_resolution=(640, 480), resolution=(1920, 1080))
+        self.unit = "film"
+        self.output = {"width": 640, "height": 480, "pixelAspect": 1.0,
+                       "deviceAspectRatio": 4 / 3, "lockDeviceAspectRatio": False}
+        self.locked = set()
+        super().setUp()
+        self.fake_cmds.currentUnit.side_effect = lambda **kw: "cm" if kw.get("linear") else self.unit
+        self.fake_cmds.referenceQuery.return_value = False
+        self.fake_cmds.lockNode.return_value = [False]
+        self.fake_cmds.connectionInfo.return_value = ""
+        self.fake_cmds.getAttr.side_effect = self.read_output
+        self.selection = sequence_scene(2, self.source["sequence_path"])
+        self.socket.push(self.selection)
+        self.wait_until(lambda: self.view()["selection_revision"] == 2, "camera source")
+
+    def read_output(self, plug, settable=False):
+        node, attr = plug.split(".")
+        self.assertEqual("defaultResolution", node)
+        return attr not in self.locked if settable else self.output[attr]
+
+    def request(self, number=1):
+        mark = self.socket.types().count("camera_request")
+        self.controller.update_camera()
+        self.controller.update_camera()
+        self.assertTrue(self.view()["camera_pending"])
+        self.assertFalse(self.controller.actions()["update_camera"][0])
+        self.wait_until(lambda: self.socket.types().count("camera_request") > mark, "camera request")
+        request = [m for m in self.socket.sent if outgoing_type(m) == "camera_request"][-1]
+        self.assertEqual(mtou_protocol.make_camera_request(
+            SESSION_ID, self.view()["selection_revision"], number, self.source["sequence_path"]), request)
+        return dict(request, type="camera_package", code="", message="", manifest=self.manifest)
+
+    def respond(self, reply, code):
+        self.socket.push(reply)
+        self.wait_until(lambda: not self.view()["camera_pending"], "request completed")
+        self.assertEqual(code, self.controller.snapshot()["diagnostic"].get("code"))
+
+    def test_explicit_request_and_changed_reference_only_after_success(self):
+        self.enter_sequence()
+        self.host.apply_shot_package.side_effect = ShotPackageError("SHOT_IMPORT_APPLY_FAILED", "failed")
+        self.respond(self.request(), "SHOT_IMPORT_APPLY_FAILED")
+        self.assertEqual({}, self.controller.snapshot()["camera_import"])
+        self.host.apply_shot_package.side_effect = None
+        reply = self.request(2)
+        self.socket.push(dict(reply, request_id=1))
+        self.socket.push(dict(reply, session_id=SESSION_ID + 1))
+        self.socket.push(dict(self.selection, shots_digest="a" * 64, digest_width=1920, digest_height=1080))
+        self.wait_until(lambda: self.view()["shots_digest"] == "a" * 64, "digest before import")
+        self.assertTrue(self.view()["camera_pending"])
+        self.assertFalse(self.view()["camera_update_available"])
+        self.assertEqual(1, self.socket.types().count("camera_reference"))
+        self.socket.push(reply)
+        self.wait_until(lambda: self.socket.types().count("camera_reference") == 2, "new reference")
+        reference = [m for m in self.socket.sent if outgoing_type(m) == "camera_reference"][-1]
+        self.assertEqual(mtou_protocol.make_camera_reference(
+            SESSION_ID, self.source["sequence_path"], 1920, 1080, self.source["shots_digest"]), reference)
+        self.assertTrue(self.view()["enabled"])
+        self.assertTrue(self.view()["camera_update_available"])
+        self.host.read_imported_camera_state.return_value = dict(self.imported, last_imported_at="new")
+        self.controller._on_undo_redo()
+        self.socket.push(sequence_scene(3, "/Game/Other.Other", shots_digest="b" * 64,
+                                        digest_width=1920, digest_height=1080))
+        self.wait_until(lambda: self.view()["selection_revision"] == 3, "other source")
+        self.assertFalse(self.view()["camera_update_available"])
+        self.assertFalse(self.controller.actions()["update_camera"][0])
+        self.controller.update_camera()
+        self.assertFalse(self.view()["camera_pending"])
+        self.assertEqual("SHOT_IMPORT_SCENE_CONFLICT", self.controller.snapshot()["diagnostic"]["code"])
+        self.assertEqual(2, self.socket.types().count("camera_reference"))
+        self.assertEqual(2, self.socket.types().count("camera_request"))
+        self.assertEqual(2, self.host.apply_shot_package.call_count)
+
+    def camera_variant(self, width_scale, height_scale, focal_delta=0):
+        manifest = json.loads(self.manifest)
+        source = manifest["source"]
+        source["output_resolution"]["width"] *= width_scale
+        source["output_resolution"]["height"] *= height_scale
+        for frame in manifest["frames"]:
+            for size in ("output_resolution", "aperture_resolution"):
+                frame["gate"][size]["x"] *= width_scale
+                frame["gate"][size]["y"] *= height_scale
+        manifest["frames"][1]["camera"]["focal_length_mm"] += focal_delta
+        digests, source["shots_digest"] = shot_package._content_digests(
+            source, manifest["shots"], manifest["frames"])
+        for shot in manifest["shots"]:
+            shot["content_digest"] = digests[shot["shot_id"]]
+        return dict(shot_package.validate_shot_package(manifest).source, camera_count=3)
+
+    def restore_camera(self, camera):
+        mark = self.socket.types().count("camera_reference")
+        self.host.read_imported_camera_state.return_value = camera
+        self.controller._on_undo_redo()
+        self.wait_until(lambda: self.socket.types().count("camera_reference") > mark, "camera reference")
+
+    def describe_camera(self, camera, **fields):
+        digest = camera["shots_digest"]
+        resolution = camera["output_resolution"]
+        self.socket.push(dict(self.selection, shots_digest=digest, digest_width=resolution["width"],
+                              digest_height=resolution["height"], **fields))
+        self.wait_until(lambda: self.view()["shots_digest"] == digest, "scene comparison")
+
+    def test_camera_comparison_tracks_the_imported_resolution_through_undo_and_redo(self):
+        large = self.camera_variant(2, 2)
+        edited = self.camera_variant(2, 2, focal_delta=10)
+        self.restore_camera(self.imported)
+        self.describe_camera(self.imported)
+        self.assertFalse(self.view()["camera_update_available"])
+        result = self.host.apply_shot_package.return_value
+        self.host.import_shot_package.return_value = types.SimpleNamespace(
+            **dict(vars(result), state=large, resolution=(3840, 2160)))
+        self.controller.import_shot_package("large")
+        self.assertFalse(self.view()["camera_update_available"])
+        self.describe_camera(self.imported, sublevels=["Props"])
+        self.wait_until(lambda: self.view()["sublevels"] == ("Props",), "repeated old comparison")
+        self.assertFalse(self.view()["camera_update_available"])
+        self.describe_camera(edited)
+        self.assertTrue(self.view()["camera_update_available"])
+        self.restore_camera(edited)
+        self.assertFalse(self.view()["camera_update_available"])
+        self.restore_camera(large)
+        self.assertTrue(self.view()["camera_update_available"])
+        self.restore_camera(self.imported)
+        self.assertFalse(self.view()["camera_update_available"])
+        self.describe_camera(self.imported)
+        self.assertFalse(self.view()["camera_update_available"])
+        self.restore_camera({})
+        self.assertFalse(self.view()["camera_update_available"])
+        self.restore_camera(large)
+        self.assertFalse(self.view()["camera_update_available"])
+        self.describe_camera(large)
+        self.assertFalse(self.view()["camera_update_available"])
+
+    def test_delayed_comparison_after_rapid_undo_must_not_mask_a_live_edit(self):
+        self.enter_sequence()
+        self.restore_camera(self.imported)
+        self.describe_camera(self.imported)
+        self.restore_camera(self.camera_variant(2, 2))
+        self.restore_camera(self.imported)
+        # Both replies describe the same previously unseen edit at different resolutions.
+        with self.subTest(reply="late 4K"):
+            self.describe_camera(self.camera_variant(2, 2, focal_delta=10), sublevels=["Props"])
+            self.assertEqual(("Props",), self.view()["sublevels"])
+            self.assertFalse(self.view()["camera_update_available"])
+        with self.subTest(reply="current HD"):
+            self.describe_camera(self.camera_variant(1, 1, focal_delta=10))
+            self.assertTrue(self.view()["camera_update_available"])
+        self.assertTrue(self.view()["enabled"])
+        self.controller.disconnect()
+        self.assertFalse(self.view()["camera_update_available"])
+
+    def test_matching_only_one_camera_dimension_cannot_trigger_an_update(self):
+        self.restore_camera(self.imported)
+        for scale in ((2, 1), (1, 2)):
+            with self.subTest(scale=scale):
+                self.describe_camera(self.camera_variant(*scale))
+                self.assertFalse(self.view()["camera_update_available"])
+
+    def test_malformed_wrong_source_attachment_and_refusal_can_be_retried(self):
+        wrong = json.loads(self.manifest)
+        wrong["source"]["sequence_path"] = "/Game/Other.Other"
+        file_path = str(pathlib.Path("camera/manifest.json").resolve())
+        for index, manifest in enumerate((file_path, self.attachment,
+                                          json.dumps(wrong), '{"schema": NaN}'), 1):
+            self.respond(dict(self.request(index), manifest=manifest), "SHOT_PACKAGE_INVALID_FIELD")
+            self.assertTrue(self.controller.actions()["update_camera"][0])
+        self.respond(dict(self.request(5), manifest="", code="CAMERA_PACKAGE_TOO_LARGE",
+                          message="too large"), "CAMERA_PACKAGE_TOO_LARGE")
+        self.host.apply_shot_package.assert_not_called()
+        self.assertEqual(1, self.socket.types().count("camera_reference"))
+        self.assertTrue(self.controller.actions()["update_camera"][0])
+
+    def test_playback_starts_or_camera_identity_changes_before_the_reply(self):
+        response = self.request()
+        self.fake_cmds.play.return_value = True
+        self.respond(response, "CAMERA_UPDATE_BUSY")
+        self.assertFalse(self.controller.actions()["update_camera"][0])
+        self.fake_cmds.play.return_value = False
+        response = self.request(2)
+        self.host.imported_camera_identity.return_value = ("recreated",)
+        self.respond(response, "CAMERA_UPDATE_EXPIRED")
+        response = self.request(3)
+        self.host.read_imported_camera_state.return_value = dict(self.source, camera_count=3)
+        self.respond(response, "CAMERA_UPDATE_EXPIRED")
+        response = self.request(4)
+        self.host.read_imported_camera_state.return_value = dict(self.source, camera_count=3,
+                                                               shots_digest="f" * 64)
+        self.respond(response, "CAMERA_UPDATE_EXPIRED")
+        self.host.apply_shot_package.assert_not_called()
+        self.assertTrue(self.controller.actions()["update_camera"][0])
+
+    def test_actual_render_settings_and_frame_rate_must_still_match_on_reply(self):
+        self.host.read_imported_camera_state.return_value = dict(self.source, camera_count=3)
+        self.host.apply_shot_package.side_effect = ShotPackageError("SHOT_IMPORT_APPLY_FAILED", "stale")
+        fields = ("time", "width", "height", "pixelAspect", "deviceAspectRatio", "lockDeviceAspectRatio")
+        for number, field in enumerate(fields, 1):
+            with self.subTest(field=field):
+                reply = self.request(number)
+                if field == "time":
+                    self.unit = "ntsc"
+                else:
+                    self.output[field] += 1
+                self.respond(reply, "CAMERA_UPDATE_EXPIRED")
+                self.assertTrue(self.controller.actions()["update_camera"][0])
+                self.host.apply_shot_package.assert_not_called()
+        # A deliberate retry may replace the settings the animator just chose.
+        self.host.apply_shot_package.side_effect = None
+        self.socket.push(self.request(len(fields) + 1))
+        self.wait_until(lambda: not self.view()["camera_pending"], "retry completed")
+        self.assertEqual("success", self.controller.snapshot()["diagnostic"]["outcome"])
+        self.assertEqual(1, self.host.apply_shot_package.call_count)
+
+    def test_locked_or_driven_resolution_blocks_the_request_and_any_late_reply(self):
+        self.locked.add("width")
+        self.controller.update_camera()
+        self.assertFalse(self.view()["camera_pending"])
+        self.assertEqual("SHOT_IMPORT_SCENE_MODIFIED", self.controller.snapshot()["diagnostic"]["code"])
+        self.locked.clear()
+        self.fake_cmds.connectionInfo.return_value = "external.output"
+        self.controller.update_camera()
+        self.assertFalse(self.view()["camera_pending"])
+        self.fake_cmds.connectionInfo.return_value = ""
+        self.fake_cmds.lockNode.return_value = [True]
+        self.controller.update_camera()
+        self.assertFalse(self.view()["camera_pending"])
+        self.assertNotIn("camera_request", self.socket.types())
+        self.fake_cmds.lockNode.return_value = [False]
+        reply = self.request()
+        self.locked.add("pixelAspect")
+        self.respond(reply, "CAMERA_UPDATE_EXPIRED")
+        self.locked.clear()
+        reply = self.request(2)
+        self.fake_cmds.connectionInfo.return_value = "external.output"
+        self.respond(reply, "CAMERA_UPDATE_EXPIRED")
+        self.host.apply_shot_package.assert_not_called()
+        self.assertTrue(self.controller.actions()["update_camera"][0])
+
+    def test_selection_reopened_even_when_its_callback_is_behind_the_package(self):
+        reply = self.request()
+        # The sender has seen both messages before Maya runs its main-thread queue.
+        self.session._route_reply(reply)
+        self.session._route_reply(dict(self.selection, selection_revision=3))
+        self.assertEqual(2, self.view()["selection_revision"])
+        self.assertEqual(3, self.session.latest_selection_revision)
+        self.flush()
+        self.assertEqual("CAMERA_UPDATE_EXPIRED", self.controller.snapshot()["diagnostic"]["code"])
+        self.assertFalse(self.view()["camera_pending"])
+        reply = self.request(2)
+        self.socket.push(dict(self.selection, selection_revision=4))
+        self.wait_until(lambda: not self.view()["camera_pending"], "superseded request")
+        self.session._route_reply(reply)
+        self.flush()
+        self.host.apply_shot_package.assert_not_called()
+        self.assertTrue(self.controller.actions()["update_camera"][0])
+
+    def test_selection_reopened_while_building_camera_keys_cannot_start_an_edit(self):
+        reply = self.request()
+        self.host.apply_shot_package.side_effect = self.apply_package
+        self.fake_cmds.upAxis.return_value = "y"
+        self.fake_cmds.undoInfo.return_value = False
+        self.fake_cmds.objExists.return_value = False
+        self.fake_cmds.ls.return_value = []
+        self.fake_om.MGlobal = mock.Mock()
+        received = threading.Event()
+        build = self.host.build_import_plan
+
+        def defer(callback):
+            self.deferred.append(callback)
+            if self.session.latest_selection_revision == 3:
+                received.set()
+
+        def build_keys(*args, **kwargs):
+            plan = build(*args, **kwargs)
+            self.socket.push(dict(self.selection, selection_revision=3))
+            self.assertTrue(received.wait(WAIT_SECONDS))
+            self.assertEqual(2, self.view()["selection_revision"])
+            return plan
+
+        self.fake_cmds.evalDeferred.side_effect = defer
+        with mock.patch.object(self.host, "build_import_plan", build_keys):
+            self.socket.push(reply)
+            self.wait_until(lambda: self.view()["selection_revision"] == 3, "reopened sequence")
+        self.fake_cmds.createNode.assert_not_called()
+        self.fake_cmds.setAttr.assert_not_called()
+        self.assertTrue(all(call.kwargs.get("query") for call in self.fake_cmds.undoInfo.call_args_list))
+        self.assertEqual("CAMERA_UPDATE_EXPIRED", self.controller.snapshot()["diagnostic"]["code"])
+        self.assertFalse(self.view()["camera_pending"])
+        self.assertTrue(self.controller.actions()["update_camera"][0])
+        self.host.apply_shot_package.side_effect = None
+        self.socket.push(self.request(2))
+        self.wait_until(lambda: not self.view()["camera_pending"], "retry completed")
+        self.assertEqual("success", self.controller.snapshot()["diagnostic"]["outcome"])
+
+    def test_switching_to_cache_or_starting_capture_cancels_an_inflight_update(self):
+        reply = self.request()
+        self.mode(mtou_config.CACHED_MODE)
+        self.assertFalse(self.view()["camera_pending"])
+        self.session._route_reply(reply)
+        self.flush()
         self.mode(mtou_config.REALTIME_MODE)
-        # The clear reaches Unreal first, then the first live pose.
-        self.wait_for_sent(mark, ["cache_clear", "frame"], "the cache clear and live pose")
-        self.assertEqual(mtou_config.REALTIME_MODE, control.state)
-        self.wait_until(lambda: not control.cache_holds_connection(),
-                        "Unreal to confirm the clear")
-        self.assertEqual([], self.errors)
+        self.wait_until(lambda: not self.session.time_control.cache_holds_connection(), "cache clear")
+        reply = self.request(2)
+        # Exercise the capture observer independently of the panel's mode action.
+        self.controller._cached_playback.enter()
+        self.controller._cached_playback.capture(capture_range=(1, 3))
+        self.assertFalse(self.view()["camera_pending"])
+        self.assertFalse(self.controller.actions()["update_camera"][0])
+        self.session._route_reply(reply)
+        self.flush()
+        self.host.apply_shot_package.assert_not_called()
+
+    def test_online_update_waits_for_cache_clear_but_file_import_and_follow_remain_independent(self):
+        def assert_blocked():
+            enabled, reason = self.controller.actions()["update_camera"]
+            self.assertFalse(enabled)
+            self.assertIn("实时", reason)
+            self.assertIn("清除", reason)
+            self.controller.update_camera()
+            self.assertFalse(self.view()["camera_pending"])
+            self.assertEqual("CACHE_NOT_CLEARED", self.controller.snapshot()["diagnostic"]["code"])
+            self.assertNotIn("camera_request", self.socket.types())
+
+        self.mode(mtou_config.CACHED_MODE)
+        assert_blocked()
+        self.assertTrue(self.controller.actions()["import_camera"][0])
+        self.host.import_shot_package.side_effect = ShotPackageError("SHOT_PACKAGE_INVALID_FIELD", "invalid")
+        self.controller.import_shot_package("offline")
+        self.host.import_shot_package.assert_called_once_with("offline")
+        self.socket.held_clears = []
+        self.mode(mtou_config.REALTIME_MODE)
+        self.wait_until(lambda: self.socket.held_clears, "the pending cache clear")
+        assert_blocked()
+        self.socket.confirm_clear(self.socket.held_clears.pop())
+        self.wait_until(lambda: self.controller.actions()["update_camera"][0]
+                        and self.socket.types()[-1] == "realtime_pose", "online update and live pose restored")
+        self.assertEqual({}, self.socket.sent[-1].metadata)
+        self.enter_sequence()
+        response = self.request()
+        self.respond(dict(response, manifest="", code="CACHE_NOT_CLEARED", message="busy"), "CACHE_NOT_CLEARED")
+        self.assertTrue(self.view()["enabled"])
+        self.assertTrue(self.controller.actions()["update_camera"][0])
+
+    def test_late_camera_reply_during_cache_entry_and_capture_cannot_apply(self):
+        reply = self.request()
+        self.controller._cached_playback.enter()
+        self.respond(reply, "CACHE_NOT_CLEARED")
+        self.host.apply_shot_package.assert_not_called()
+        self.controller._cached_playback.capture(capture_range=(1, 3))
+        self.assertFalse(self.controller.actions()["update_camera"][0])
+        self.controller.update_camera()
+        self.assertFalse(self.view()["camera_pending"])
+        self.assertEqual("CACHE_NOT_CLEARED", self.controller.snapshot()["diagnostic"]["code"])
+        self.assertEqual(1, self.socket.types().count("camera_request"))
+
+    def test_disconnect_before_the_main_thread_runs_fences_the_reply(self):
+        self.session._route_reply(self.request())
+        self.controller.disconnect()
+        self.flush()
+        self.assertFalse(self.view()["camera_pending"])
+        self.host.apply_shot_package.assert_not_called()
 
 
-
-class LinkageAfterCachedTests(ConnectionHarness):
-    """进入联动 waits for Unreal to confirm the clear that ended Cached Playback."""
-
+class SequenceAfterCachedTests(ConnectionHarness):
     def test_entry_is_refused_during_cached_playback_and_until_the_clear_is_confirmed(self):
         start = len(self.socket.types())
         self.mode(mtou_config.CACHED_MODE)
         mark = self.wait_for_sent(start, ["cache_enter"], "the cached entry")
-        enabled, tooltip = self.enter_linkage_enabled()
+        enabled, tooltip = self.start_enabled()
         self.assertFalse(enabled)
         self.assertIn("返回实时", tooltip)
-
-        self.controller.enter_linkage()
-        self.assertEqual("CACHE_NOT_CLEARED", self.errors[-1]["code"])
-
+        self.controller.start_sequence()
         self.socket.held_clears = []
         self.mode(mtou_config.REALTIME_MODE)
         mark = self.wait_for_sent(mark, ["cache_clear"], "the cache clear")
-        enabled, tooltip = self.enter_linkage_enabled()
-        self.assertFalse(enabled)
-        self.assertIn("确认清除缓存", tooltip)
+        self.tick()
+        self.assertEqual(mtou_config.CACHED_MODE, self.session.time_control.state)
+        self.assertFalse(self.start_enabled()[0])
+        self.controller.start_sequence()
+        self.assertNotIn("sequence_control", self.socket.types())
+        self.answer_unreal_entry(mark)
+        self.assertFalse(self.socket.sent[mark]["enabled"])
+        self.socket.push(sequence_state(1, False, "CACHE_NOT_CLEARED"))
+        self.wait_until(lambda: not self.view()["pending"], "end the refused start")
+        self.assertEqual(mtou_config.CACHED_MODE, self.controller._mode)
+        clear_id = self.socket.held_clears.pop()
+        self.socket.confirm_clear(clear_id + 1)
+        self.fire_timers()
+        self.assertEqual(mtou_config.CACHED_MODE, self.session.time_control.state)
+        self.socket.confirm_clear(clear_id)
+        self.wait_until(lambda: self.start_enabled()[0] and self.socket.types()[-1] == "realtime_pose",
+                        "resume ordinary realtime after cache clear")
+        self.enter_sequence()
+        self.assertEqual(mtou_config.SEQUENCE_MODE, self.controller._mode)
 
-        self.controller.enter_linkage()
-        self.assertEqual("CACHE_NOT_CLEARED", self.errors[-1]["code"])
-        self.assertIsNone(self.controller._linkage)
-        # No mode statement reached Unreal for either refused entry.
-        self.assertNotIn("mode", self.socket.types())
+    def test_full_control_queue_disconnects_instead_of_resuming_realtime(self):
+        start = len(self.socket.types())
+        self.mode(mtou_config.CACHED_MODE)
+        mark = self.wait_for_sent(start, ["cache_enter"], "the cached entry")
+        worker = self.session._worker
 
-        self.socket.confirm_clear(self.socket.held_clears.pop())
-        self.wait_until(lambda: self.enter_linkage_enabled()[0],
-                        "进入联动 to become available")
-        self.controller.enter_linkage()
-        self.assertEqual(mtou_config.LINKAGE_MODE, self.controller._mode)
-        self.wait_until(lambda: "mode" in self.sent_after(mark), "the linkage entry")
+        with mock.patch.object(worker, "_pop_stream_packet", return_value=(None, None, False)):
+            for _ in range(mtou_config.MAX_CONTROL_QUEUE):
+                self.session.submit_cached(mtou_protocol.make_cache_enter_message())
+            self.assertEqual(mtou_config.MAX_CONTROL_QUEUE, worker.ordered_pending())
+            self.mode(mtou_config.REALTIME_MODE)
+            self.wait_until(lambda: self.socket.closed and self.controller._session is None,
+                            "Maya to close a connection whose cache cannot be cleared")
+
+        self.assertEqual([], self.sent_after(mark))
+        self.assertEqual("STREAM_INTERRUPTED", self.controller._last_diagnostic["code"])
+
+    def test_unconfirmed_clear_times_out_and_disconnects_without_a_live_pose(self):
+        start = len(self.socket.types())
+        self.mode(mtou_config.CACHED_MODE)
+        mark = self.wait_for_sent(start, ["cache_enter"], "the cached entry")
+        self.socket.held_clears = []
+        self.mode(mtou_config.REALTIME_MODE)
+        mark = self.wait_for_sent(mark, ["cache_clear"], "the cache clear")
+        self.controller._cached_playback._clear_wait_deadline = time.monotonic() - 1
+        self.wait_until(lambda: self.socket.closed and self.controller._session is None,
+                        "Maya to close the connection after the missing confirmation")
+        self.assertEqual([], self.sent_after(mark))
+        self.assertEqual("STREAM_INTERRUPTED", self.controller._last_diagnostic["code"])
 
     def test_a_confirmation_that_arrives_before_the_release_still_frees_the_entry(self):
         # The clear is queued before the cache releases its lease, so the
@@ -407,20 +929,7 @@ class LinkageAfterCachedTests(ConnectionHarness):
         self.wait_for_sent(mark, ["cache_clear"], "the cache clear")
         self.assertIsNone(control.pending_clear())
         self.assertFalse(control.cache_holds_connection())
-        self.assertTrue(self.enter_linkage_enabled()[0])
-
-
-ANCHOR = {"location_cm": [0.0, 0.0, 0.0],
-          "rotation_deg": {"roll": 0.0, "pitch": 0.0, "yaw": 0.0}}
-
-
-def mode_state(revision, mode="linkage"):
-    message = {"type": "mode_state", "session_id": SESSION_ID,
-               "mode_revision": revision, "mode": mode,
-               "control": "unreal" if mode == "linkage" else "maya", "detail": ""}
-    if mode == "linkage":
-        message["anchor"] = ANCHOR
-    return message
+        self.assertTrue(self.start_enabled()[0])
 
 
 class UnrealDuringCachedTests(ConnectionHarness):
@@ -438,11 +947,8 @@ class UnrealDuringCachedTests(ConnectionHarness):
         self.answer_unreal_entry(mark)
 
         refusal = self.socket.sent[mark]
-        self.assertEqual(("realtime", 1, "failed"),
-                         (refusal["mode"], refusal["mode_revision"],
-                          refusal["transition"]))
-        self.assertEqual("CACHE_NOT_CLEARED", self.errors[-1]["code"])
-        self.assertIsNone(self.controller._linkage)
+        self.assertEqual(mtou_protocol.make_sequence_control(SESSION_ID, 1, 0, False, 24), refusal)
+        self.assertFalse(self.view()["enabled"])
         self.assertEqual(mtou_config.CACHED_MODE, self.session.time_control.state)
         self.assertEqual(view.state, self.controller._cached_playback.view.state)
         self.assertNotIn("cache_clear", self.sent_after(mark))
@@ -459,7 +965,7 @@ class DuringUploadTests(ConnectionHarness):
         self.mode(mtou_config.CACHED_MODE)
         self.wait_for_sent(start, ["cache_enter"], "the cached entry")
         cached = self.controller._cached_playback
-        cached.capture(24.0, capture_range=self.CAPTURE_RANGE)
+        cached.capture(capture_range=self.CAPTURE_RANGE)
         self.wait_until(lambda: (self.fire_timers() or "cache_end" in self.socket.types()),
                         "the upload to reach cache_end")
         self.assertEqual("uploading", cached._phase)
@@ -473,7 +979,7 @@ class DuringUploadTests(ConnectionHarness):
         self.wait_until(lambda: (self.fire_timers() or cached._phase == "ready_to_play"),
                         "the upload to become Ready")
 
-    # AC-04: an Unreal entry during the upload is refused at once and the
+    # An Unreal entry during the upload is refused at once and the
     # upload completes undisturbed.
     def test_an_unreal_entry_is_refused_at_once_and_the_upload_completes(self):
         mark = self.start_upload()
@@ -481,17 +987,15 @@ class DuringUploadTests(ConnectionHarness):
         self.answer_unreal_entry(mark)
 
         refusal = self.socket.sent[mark]
-        self.assertEqual(("realtime", 1, "failed"),
-                         (refusal["mode"], refusal["mode_revision"], refusal["transition"]))
-        self.assertEqual("CACHE_NOT_CLEARED", self.errors[-1]["code"])
-        self.assertIsNone(self.controller._linkage)
+        self.assertEqual(mtou_protocol.make_sequence_control(SESSION_ID, 1, 0, False, 24), refusal)
+        self.assertFalse(self.view()["enabled"])
         self.assertEqual("uploading", self.controller._cached_playback._phase)
         self.make_ready()
         self.assertEqual(mtou_config.CACHED_MODE, self.session.time_control.state)
         self.assertNotIn("cache_clear", self.sent_after(mark))
-        self.assertEqual(["CACHE_NOT_CLEARED"], [error["code"] for error in self.errors])
+        self.assertEqual([], self.errors)
 
-    # AC-08: a connection lost during the upload ends with its real reason.
+    # A connection lost during the upload ends with its real reason.
     def test_a_connection_lost_during_the_upload_ends_with_its_reason(self):
         self.start_upload()
 
@@ -528,16 +1032,14 @@ class UnrealErrorTests(ConnectionHarness):
         self.mode(mtou_config.CACHED_MODE)
         mark = self.wait_for_sent(start, ["cache_enter"], "the cached entry")
         self.mode(mtou_config.REALTIME_MODE)
-        mark = self.wait_for_sent(mark, ["cache_clear", "frame"], "the cache clear")
+        mark = self.wait_for_sent(mark, ["cache_clear", "realtime_pose"], "the cache clear")
         self.wait_until(lambda: not self.session.time_control.cache_holds_connection(),
                         "Unreal to confirm the clear")
-        self.controller.enter_linkage()
-        mark = self.wait_for_sent(mark, ["mode"], "the linkage entry")
-        self.controller.leave_linkage("realtime")
-        mark = self.wait_for_sent(mark, ["leave_linkage", "frame"],
-                                  "the return to realtime")
-        self.controller.leave_linkage("end")
-        self.wait_for_sent(mark, ["leave_linkage"], "the end of the preview")
+        self.enter_sequence()
+        self.controller.stop_sequence()
+        mark = self.wait_for_sent(mark + 2, ["sequence_control"], "the stop request")
+        self.socket.push(sequence_state(2, False))
+        self.wait_for_sent(mark, ["realtime_pose"], "resume realtime")
 
     def report(self):
         self.socket.push(dict(self.ERROR))
@@ -584,8 +1086,8 @@ class UnrealErrorTests(ConnectionHarness):
 
     def test_a_close_after_other_messages_is_not_blamed_on_the_error(self):
         self.assert_reported_once_and_kept()
-        self.socket.push(mode_state(50, mode="realtime"))
-        self.wait_until(lambda: self.controller._linkage_revision >= 50,
+        self.socket.push(sequence_state(50, False))
+        self.wait_until(lambda: self.view()["mode_revision"] >= 50,
                         "the message after the error")
         self.assert_a_later_close_has_its_own_reason()
 
@@ -598,8 +1100,8 @@ class UnrealErrorTests(ConnectionHarness):
     def test_a_cache_error_without_an_identity_is_ignored(self):
         self.socket.push({"type": "error", "code": "CACHE_METADATA_INVALID",
                           "message": "stale clear", "details": "clear_id 1"})
-        self.socket.push(mode_state(50, mode="realtime"))
-        self.wait_until(lambda: self.controller._linkage_revision >= 50,
+        self.socket.push(sequence_state(50, False))
+        self.wait_until(lambda: self.view()["mode_revision"] >= 50,
                         "the message after the error")
         self.assertEqual([], self.errors)
         self.assertTrue(self.session.is_ready)
@@ -637,11 +1139,11 @@ class UploadTimeoutTests(ConnectionHarness):
         cached._poll()
         self.flush()
 
-        self.wait_for_sent(mark, ["cache_clear", "frame"], "the clear and the live pose")
+        self.wait_for_sent(mark, ["cache_clear", "realtime_pose"], "the clear and the live pose")
         self.assertEqual(mtou_config.REALTIME_MODE, control.state)
         self.assertIs(self.session, self.controller._session)
         self.assertTrue(self.session.is_ready)
-        self.assertEqual("upload_failed", cached._phase)
+        self.assertEqual(cached.REALTIME, cached.view.state)
         # The panel stays connected and names the failure in its status line.
         self.assertEqual(mtou_cache.CachedPlayback.REALTIME, cached.view.state)
         self.assertEqual("CACHED_UPLOAD_TIMEOUT", self.controller._last_diagnostic["code"])
@@ -666,7 +1168,7 @@ class UploadTimeoutTests(ConnectionHarness):
         cached._poll()
         self.flush()
 
-        self.wait_for_sent(mark, ["cache_clear", "frame"], "the clear and the live pose")
+        self.wait_for_sent(mark, ["cache_clear", "realtime_pose"], "the clear and the live pose")
         self.assertEqual(mtou_config.REALTIME_MODE, self.session.time_control.state)
         self.assertTrue(self.controller._session_ready())
         self.assertEqual("CACHED_UPLOAD_INTERRUPTED",
@@ -677,10 +1179,8 @@ class UploadTimeoutTests(ConnectionHarness):
 class MayaDisconnectTests(ConnectionHarness):
     """Maya ends the connection itself (断开连接, closing the panel, a new scene)."""
 
-    # What Unreal answers a cache command during linkage: no identity.
     REFUSAL = {"type": "error", "code": "MODE_CONFLICT",
-               "message": "Unreal owns the sequence time while linkage is active.",
-               "details": "Unreal owns the sequence time while linkage is active."}
+               "message": "Cannot switch modes now.", "details": "Cache busy."}
 
     def queued_by(self, action):
         """The message types ``action`` hands the sender."""
@@ -698,24 +1198,21 @@ class MayaDisconnectTests(ConnectionHarness):
         action()
         return queued
 
-    def enter_linkage(self):
-        start = len(self.socket.types())
-        self.controller.enter_linkage()
-        self.wait_for_sent(start, ["mode"], "the linkage entry")
-
-    def test_during_linkage_no_cache_clear_is_sent(self):
-        self.enter_linkage()
+    def test_during_sequence_no_cache_clear_is_sent(self):
+        self.enter_sequence()
         self.assertNotIn("cache_clear", self.queued_by(self.controller.disconnect))
         self.assertEqual([], self.errors)
 
-    def test_during_cached_playback_the_cache_is_cleared(self):
+    def test_during_cached_playback_disconnect_closes_without_resuming(self):
         start = len(self.socket.types())
         self.mode(mtou_config.CACHED_MODE)
-        self.wait_for_sent(start, ["cache_enter"], "the cached entry")
-        self.assertIn("cache_clear", self.queued_by(self.controller.disconnect))
+        mark = self.wait_for_sent(start, ["cache_enter"], "the cached entry")
+        self.controller.disconnect()
+        self.wait_until(lambda: self.socket.closed, "the cached connection to close")
+        self.assertNotIn("realtime_pose", self.sent_after(mark))
 
     def test_an_error_arriving_after_the_disconnect_is_not_shown(self):
-        self.enter_linkage()
+        self.enter_sequence()
         route = self.session._route_reply
         self.controller.disconnect()
         route(dict(self.REFUSAL))
@@ -723,7 +1220,7 @@ class MayaDisconnectTests(ConnectionHarness):
         self.assertEqual([], self.errors)
 
     def test_an_error_reported_just_before_the_disconnect_is_not_shown(self):
-        self.enter_linkage()
+        self.enter_sequence()
         self.session._route_reply(dict(self.REFUSAL))
         # The dialog waits for Maya's next main-thread pass; the panel closes first.
         self.controller.disconnect()
@@ -732,7 +1229,7 @@ class MayaDisconnectTests(ConnectionHarness):
 
 
 class DisconnectReasonTests(ConnectionHarness):
-    """A connection lost while sampling is paused ends with its real reason."""
+    """Transport loss keeps its reason during both Sequence and cache playback."""
 
     def assert_ends_with(self, code, details=None):
         self.socket.hang_up()
@@ -749,10 +1246,8 @@ class DisconnectReasonTests(ConnectionHarness):
         self.wait_for_sent(start, ["cache_enter"], "the cached entry")
         self.assert_ends_with("STREAM_INTERRUPTED")
 
-    def test_during_linkage(self):
-        start = len(self.socket.types())
-        self.controller.enter_linkage()
-        self.wait_for_sent(start, ["mode"], "the linkage entry")
+    def test_during_sequence(self):
+        self.enter_sequence()
         self.assert_ends_with("STREAM_INTERRUPTED")
 
     def test_after_an_error_during_cached_playback(self):

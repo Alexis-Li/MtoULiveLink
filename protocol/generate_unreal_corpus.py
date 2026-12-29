@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from copy import deepcopy
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -18,30 +19,28 @@ OUTPUT_PATH = (
     / "Tests"
     / "MtoUConformanceCorpus.inl"
 )
-# Every wire operation protocol/README.md defines: negotiation, realtime frames,
-# the cache upload and its outcomes, the linkage pairing, the exclusive
-# time-control state, the complete pose group, the application acknowledgement
-# and the removal of the second object of a set.
-# ``unknown_type`` is a message whose ``type`` the protocol does not define: a
-# retired type belongs here.
+SHOT_OUTPUT_PATH = (
+    OUTPUT_PATH.parents[3] / "MtoULiveLinkEditor"
+    / "Private" / "Tests" / "MtoUShotPackageCorpus.inl"
+)
+# Control and framing cases. Binary cases and their session scenarios have
+# separate inputs so the runners can feed the actual wire bytes.
 OPERATIONS = {
-    "framing", "init", "frame", "ready", "ready_set", "error",
+    "framing", "init", "ready", "ready_set", "error",
     "cache_enter",
-    "cache_begin", "cache_frame", "cache_end",
+    "cache_begin", "cache_end",
     "cache_clear",
     "cache_ready", "cache_playing", "cache_progress", "cache_complete",
     "cache_paused", "cache_resumed", "cache_seeked", "cache_looped",
     "cache_loop_changed",
     "cache_stopped", "cache_cleared",
-    "hello", "hello_ack",
+    "hello", "hello_ack", "realtime_metrics",
     "restart_request", "restart_prepared", "restart_cancel", "restart_state",
-    "mode", "mode_state", "leave_linkage",
-    "camera_time",
-    "group",
-    "applied",
+    "sequence_control", "sequence_prompt", "sequence_state", "sequence_scene",
+    "camera_reference", "camera_request", "camera_package",
     "remove_object", "object_removed",
     "resource_limit",
-    "unknown_type",
+    "unknown_type", "extension",
 }
 HOSTS = {"maya", "unreal"}
 # The frozen budgets of protocol/README.md. A resource case names one of these keys and compares
@@ -49,40 +48,40 @@ HOSTS = {"maya", "unreal"}
 # case never carries a multi-megabyte payload of its own.
 LIMIT_KEYS = (
     "max_message_bytes",
-    "max_linkage_group_bytes",
     "max_control_queue",
     "max_cache_payload_bytes",
     "max_cache_frame_count",
     "max_set_objects",
+    "max_cache_intake_frames",
+    "max_cache_intake_bytes",
+    "max_cache_memory_bytes",
 )
 # Stable rejection codes from protocol/README.md; the message text is diagnostic
 # only, so a rejected corpus case must name one of these.
 ERROR_CODES = {
-    "PROTOCOL_VERSION_MISMATCH", "INVALID_MESSAGE", "INVALID_BINDING",
-    "PAIRING_REQUIRED", "TARGET_UNKNOWN", "TARGET_ALREADY_PAIRED",
-    "WRITER_NOT_ISOLATABLE", "SHARED_WRITER", "MOVING_SOCKET",
+    "CAPABILITY_NOT_NEGOTIATED", "PROTOCOL_VERSION_MISMATCH", "INVALID_MESSAGE", "INVALID_BINDING",
+    "BIND_POSE_INVALID", "PAIRING_REQUIRED", "TARGET_UNKNOWN", "TARGET_ALREADY_PAIRED",
     "ANCHOR_MISMATCH", "OBJECT_SET_UNSUPPORTED",
     "MODE_CONFLICT", "CACHE_NOT_CLEARED",
-    "SET_REVISION_STALE", "SPACE_REVISION_STALE", "EVAL_STALE",
+    "SET_REVISION_STALE",
     "RESOURCE_LIMIT",
-    "RECOVERY_REFUSED", "SUBJECT_CHANGED", "RESTART_TIMEOUT", "RESTART_CANCELLED",
-    "LINKAGE_NOT_ACTIVE",
+    "SUBJECT_CHANGED", "RESTART_TIMEOUT", "RESTART_CANCELLED",
     "CACHE_METADATA_INVALID", "CACHE_PAYLOAD_TOO_LARGE",
     "CACHE_FRAME_INDEX_INVALID", "CACHE_FRAME_CONTENTS_INVALID",
     "CACHE_NOT_READY", "CACHE_REVISION_MISMATCH", "CACHE_INVALID_STATE",
-}
-# Message types a linkage case may declare the pre-state of. Each one carries
-# the identity an adapter must match before it answers.
-LINKAGE_OPERATIONS = {
-    "camera_time", "applied", "mode_state", "leave_linkage",
-    "remove_object",
 }
 # Stable object ids of a set: the primary character and the second object.
 OBJECT_IDS = {"character", "secondary"}
 # ``expected.kind`` of a rejected case Unreal answers with an ``error``: the
 # ``error.kind`` that reply carries.
-ERROR_KINDS = {"scheduling", "failure"}
+ERROR_KINDS = {"failure"}
 PROTOCOL_VERSION = 12
+SHOT_ERRORS = {
+    "SHOT_PACKAGE_SCHEMA_UNSUPPORTED", "SHOT_PACKAGE_MISSING_FIELD",
+    "SHOT_PACKAGE_INVALID_FIELD", "SHOT_PACKAGE_DUPLICATE_SHOT",
+    "SHOT_PACKAGE_NON_CONTIGUOUS_FRAMES", "SHOT_PACKAGE_ORTHOGRAPHIC_CAMERA",
+}
+_OVERFLOW_MARKER = "-mtou-corpus-number-overflow-"
 
 
 def load_corpus(path: Path = CORPUS_PATH) -> dict:
@@ -157,7 +156,7 @@ def validate_corpus(corpus: object) -> list[str]:
         if not expected.get("accepted") and expected.get("error_code") not in ERROR_CODES:
             errors.append(prefix + " rejected case needs a stable error_code")
         if "kind" in expected and expected["kind"] not in ERROR_KINDS:
-            errors.append(prefix + " expected.kind must be 'scheduling' or 'failure'")
+            errors.append(prefix + " expected.kind must be 'failure'")
         keywords = expected.get("keywords", [])
         if not isinstance(keywords, list) or any(not isinstance(value, str) for value in keywords):
             errors.append(prefix + " expected.keywords must be a string array")
@@ -172,11 +171,181 @@ def validate_corpus(corpus: object) -> list[str]:
             errors.append(prefix + " session must be 'fresh' or 'uploaded'")
         if "negotiated_set" in case:
             errors.extend(validate_negotiated_set(prefix, case["negotiated_set"]))
-        if operation in LINKAGE_OPERATIONS:
-            errors.extend(validate_linkage_state(prefix, case))
+        if operation == "remove_object":
+            errors.extend(validate_removal_state(prefix, case))
         if operation == "resource_limit":
             errors.extend(validate_resource_case(prefix, case, limits))
+    try:
+        shot_case_inputs(corpus)
+    except ValueError as exc:
+        errors.append(str(exc))
+    try:
+        cases_by_id = {case["id"] for case in pose_wire_case_inputs(corpus)}
+        validate_wire_scenarios(corpus, cases_by_id)
+    except ValueError as exc:
+        errors.append(str(exc))
     return errors
+
+
+def shot_case_inputs(corpus: dict) -> list[dict]:
+    """Expand manifest edits into identically encoded test inputs for both hosts."""
+    cases = corpus.get("shot_package_cases")
+    if not isinstance(cases, list) or not cases:
+        raise ValueError("shot_package_cases must be a non-empty array")
+    manifests = {}
+    inputs = []
+    for index, case in enumerate(cases):
+        if not isinstance(case, dict):
+            raise ValueError(f"shot package case {index} must be an object")
+        case_id = case.get("id")
+        if not isinstance(case_id, str) or not case_id or case_id in manifests:
+            raise ValueError(f"shot package case {index} must have a unique non-empty id")
+        error = case.get("error_code")
+        if error is not None and (not isinstance(error, str) or error not in SHOT_ERRORS):
+            raise ValueError(f"shot package case {case_id} has an unknown error_code")
+        if "manifest" in case and "base" not in case and "edits" not in case:
+            manifest = case["manifest"]
+            if not isinstance(manifest, dict):
+                raise ValueError(f"shot package case {case_id} manifest must be an object")
+        else:
+            base = case.get("base")
+            edits = case.get("edits")
+            if (not isinstance(base, str) or base not in manifests
+                    or not isinstance(edits, list) or not edits or "manifest" in case):
+                raise ValueError(f"shot package case {case_id} must name an earlier base and edits")
+            manifest = deepcopy(manifests[base])
+            for edit in edits:
+                try:
+                    _apply_manifest_edit(manifest, edit)
+                except (KeyError, IndexError, TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"shot package case {case_id} has an invalid edit: {edit!r}") from exc
+        manifests[case_id] = manifest
+        raw = json.dumps(manifest, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        raw = raw.replace(json.dumps(_OVERFLOW_MARKER), "1e999")
+        inputs.append({"id": case_id, "json": raw, "error_code": error})
+    return inputs
+
+
+def _apply_manifest_edit(manifest, edit):
+    path = edit["path"]
+    if (not isinstance(path, list) or not path
+            or any(type(part) not in (str, int) or (type(part) is int and part < 0)
+                   for part in path)):
+        raise ValueError("invalid edit path")
+    target = manifest
+    for part in path[:-1]:
+        target = target[part]
+    field = path[-1]
+    if set(edit) == {"path", "value"}:
+        target[field] = edit["value"]
+    elif set(edit) == {"path", "remove"} and edit["remove"] is True:
+        del target[field]
+    elif set(edit) == {"path", "overflow"} and edit["overflow"] is True:
+        target[field] = _OVERFLOW_MARKER
+    else:
+        raise ValueError("edit must set, remove or overflow one value")
+
+
+def pose_wire_case_inputs(corpus: dict) -> list[dict]:
+    """Resolve literal bytes and edits without using either host's pose encoder."""
+    cases = corpus.get("pose_wire_cases")
+    if not isinstance(cases, list) or not cases:
+        raise ValueError("pose_wire_cases must be a non-empty array")
+    wire_by_id = {}
+    inputs = []
+    for index, case in enumerate(cases):
+        if not isinstance(case, dict):
+            raise ValueError(f"pose wire case {index} must be an object")
+        case_id = case.get("id")
+        if not isinstance(case_id, str) or not case_id or case_id in wire_by_id:
+            raise ValueError(f"pose wire case {index} must have a unique non-empty id")
+        try:
+            wire = _pose_case_bytes(case, wire_by_id)
+        except (IndexError, KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"pose wire case {case_id} has invalid wire input") from exc
+        wire_by_id[case_id] = wire
+        expected = case.get("expected")
+        if (not isinstance(expected, dict)
+                or type(expected.get("accepted")) is not bool
+                or type(expected.get("close")) is not bool
+                or expected.get("display") not in ("applied", "held")
+                or expected.get("upload") not in ("none", "receiving", "discarded")):
+            raise ValueError(
+                f"pose wire case {case_id} needs connection, display and upload outcomes")
+        if expected.get("error_code") is not None and expected["error_code"] not in ERROR_CODES:
+            raise ValueError(f"pose wire case {case_id} has an unknown error code")
+        if "kind" in expected and expected["kind"] not in ERROR_KINDS:
+            raise ValueError(f"pose wire case {case_id} has an unknown error kind")
+        if "state" in case and not isinstance(case["state"], dict):
+            raise ValueError(f"pose wire case {case_id} state must be an object")
+        if "eof" in case and type(case["eof"]) is not bool:
+            raise ValueError(f"pose wire case {case_id} eof must be boolean")
+        chunks = case.get("chunk_sizes", [])
+        if (not isinstance(chunks, list)
+                or any(type(size) is not int or size < 1 for size in chunks)
+                or sum(chunks) > len(wire)):
+            raise ValueError(f"pose wire case {case_id} has invalid TCP chunk sizes")
+        output = {key: value for key, value in case.items()
+                  if key not in ("base", "edits", "packets", "wire_hex")}
+        inputs.append(dict(output, wire_hex=wire.hex()))
+    return inputs
+
+
+def _pose_case_bytes(case: dict, wire_by_id: dict[str, bytes]) -> bytes:
+    source_fields = set(case) & {"wire_hex", "base", "packets"}
+    if source_fields == {"wire_hex"} and "edits" not in case:
+        wire = bytes.fromhex(case["wire_hex"])
+        if wire:
+            return wire
+    if source_fields == {"packets"} and "edits" not in case:
+        packets = case["packets"]
+        if isinstance(packets, list) and len(packets) >= 2:
+            return b"".join(wire_by_id[base] for base in packets)
+    if source_fields == {"base"} and isinstance(case.get("edits"), list) and case["edits"]:
+        wire = bytearray(wire_by_id[case["base"]])
+        for edit in case["edits"]:
+            if not isinstance(edit, dict):
+                raise ValueError("wire edit must be an object")
+            if set(edit) == {"offset", "replace"}:
+                offset = edit["offset"]
+                data = bytes.fromhex(edit["replace"])
+                if type(offset) is not int or not data or not 0 <= offset <= len(wire) - len(data):
+                    raise ValueError("wire replacement must fit its byte range")
+                wire[offset:offset + len(data)] = data
+            elif set(edit) == {"append"}:
+                wire.extend(bytes.fromhex(edit["append"]))
+            elif set(edit) == {"truncate"}:
+                length = edit["truncate"]
+                if type(length) is not int or not 0 <= length < len(wire):
+                    raise ValueError("wire truncation must remove bytes")
+                del wire[length:]
+            else:
+                raise ValueError("unknown wire edit")
+        return bytes(wire)
+    raise ValueError("expected one literal, list of packets, or edited base")
+
+
+def validate_wire_scenarios(corpus: dict, pose_ids: set[str]) -> None:
+    scenarios = corpus.get("wire_scenarios")
+    if not isinstance(scenarios, list) or not scenarios:
+        raise ValueError("wire_scenarios must be a non-empty array")
+    ids = set()
+    for index, scenario in enumerate(scenarios):
+        if not isinstance(scenario, dict):
+            raise ValueError(f"wire scenario {index} must be an object")
+        identifier = scenario.get("id")
+        if not isinstance(identifier, str) or not identifier or identifier in ids:
+            raise ValueError(f"wire scenario {index} must have a unique non-empty id")
+        ids.add(identifier)
+        steps = scenario.get("steps")
+        if not isinstance(steps, list) or not steps:
+            raise ValueError(f"wire scenario {identifier} must contain steps")
+        for step in steps:
+            if not isinstance(step, dict) or not isinstance(step.get("action"), str):
+                raise ValueError(f"wire scenario {identifier} needs an action for each step")
+            if "pose_case" in step and step["pose_case"] not in pose_ids:
+                raise ValueError(f"wire scenario {identifier} names an unknown pose case")
 
 
 def validate_peer_versions(prefix: str, case: dict) -> list[str]:
@@ -221,21 +390,16 @@ def validate_peer_versions(prefix: str, case: dict) -> list[str]:
     return errors
 
 
-def validate_linkage_state(prefix: str, case: dict) -> list[str]:
-    """A linkage case runs against a declared adapter state, so the identity it
-    must match is part of the case instead of hidden in a test fixture."""
-    errors = []
-    state = case.get("linkage")
+def validate_removal_state(prefix: str, case: dict) -> list[str]:
+    """Removal is validated against the connection's current object set."""
+    state = case.get("connection")
     if not isinstance(state, dict):
-        return [prefix + " linkage case must declare the linkage state it runs against"]
-    for name in ("session_id", "mode_revision", "set_revision", "space_revision"):
-        value = state.get(name)
-        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-            errors.append(
-                prefix + " linkage." + name + " must be a positive integer")
-    if not isinstance(state.get("active"), bool):
-        errors.append(prefix + " linkage.active must be boolean")
-    return errors
+        return [prefix + " removal needs the current connection"]
+    return [
+        prefix + " connection." + name + " must be a positive int32"
+        for name in ("session_id", "set_revision", "space_revision")
+        if type(state.get(name)) is not int or not 1 <= state[name] <= 2**31 - 1
+    ]
 
 
 def validate_negotiated_set(prefix: str, value: object) -> list[str]:
@@ -273,32 +437,76 @@ def validate_resource_case(prefix: str, case: dict, limits: dict) -> list[str]:
 
 def generated_text(corpus_path: Path = CORPUS_PATH) -> str:
     corpus = load_corpus(corpus_path)
-    canonical = json.dumps(corpus, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    wire = {key: value for key, value in corpus.items() if key != "shot_package_cases"}
+    wire["pose_wire_cases"] = pose_wire_case_inputs(corpus)
+    return _generated_bytes(wire, "GMtoUConformanceCorpus")
+
+
+def shot_generated_text(corpus_path: Path = CORPUS_PATH) -> str:
+    rows = [
+        "struct FMtoUShotPackageCorpusCase",
+        "{",
+        "    const ANSICHAR* Id;",
+        "    const ANSICHAR* Json;",
+        "    const ANSICHAR* ErrorCode;",
+        "};",
+        "",
+        "static constexpr FMtoUShotPackageCorpusCase GMtoUShotPackageCorpus[] = {",
+    ]
+    for case in shot_case_inputs(load_corpus(corpus_path)):
+        rows.append("    { " + _cpp_bytes(case["id"].encode("utf-8")) + ",")
+        manifest = case["json"].encode("utf-8")
+        for offset in range(0, len(manifest), 96):
+            rows.append("        " + _cpp_bytes(manifest[offset:offset + 96]))
+        error = case["error_code"]
+        rows.append("    , " + (_cpp_bytes(error.encode("ascii")) if error else "nullptr") + " },")
+    return _GENERATED_HEADER + "\n".join(rows) + "\n};\n"
+
+
+def _cpp_bytes(raw: bytes) -> str:
+    escapes = {ord('"'): '\\"', ord("\\"): "\\\\"}
+    return '"' + "".join(
+        escapes.get(value, chr(value) if 32 <= value < 127 else f"\\{value:03o}")
+        for value in raw
+    ) + '"'
+
+
+_GENERATED_HEADER = (
+    "// Copyright (C) 2026 Alexis-Li\n"
+    "// SPDX-License-Identifier: GPL-3.0-only\n"
+    "// Licensed under the GPL with additional terms; see NOTICE.\n"
+    "// Generated by protocol/generate_unreal_corpus.py; do not edit.\n"
+)
+
+
+def _generated_bytes(data, array_name):
+    canonical = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     rows = []
     for offset in range(0, len(canonical), 16):
         rows.append("    " + ", ".join(str(value) for value in canonical[offset:offset + 16]) + ",")
     return (
-        "// Copyright (C) 2026 Alexis-Li\n"
-        "// SPDX-License-Identifier: GPL-3.0-only\n"
-        "// Licensed under the GPL with additional terms; see NOTICE.\n"
-        "// Generated by protocol/generate_unreal_corpus.py; do not edit.\n"
-        "static const uint8 GMtoUConformanceCorpus[] = {\n"
+        _GENERATED_HEADER
+        + f"static const uint8 {array_name}[] = {{\n"
         + "\n".join(rows)
         + "\n};\n"
     )
 
 
 def check_generated(
-    corpus_path: Path = CORPUS_PATH, output_path: Path = OUTPUT_PATH
+    corpus_path: Path = CORPUS_PATH, output_path: Path = OUTPUT_PATH,
+    shot_output_path: Path = SHOT_OUTPUT_PATH,
 ) -> list[str]:
-    expected = generated_text(corpus_path)
-    try:
-        actual = output_path.read_text(encoding="utf-8")
-    except OSError:
-        return ["missing generated Unreal conformance data: {0}".format(output_path)]
-    if actual != expected:
-        return ["stale generated Unreal conformance data: {0}".format(output_path)]
-    return []
+    errors = []
+    for path, generate in ((output_path, generated_text), (shot_output_path, shot_generated_text)):
+        expected = generate(corpus_path)
+        try:
+            actual = path.read_text(encoding="utf-8")
+        except OSError:
+            errors.append(f"missing generated Unreal conformance data: {path}")
+            continue
+        if actual != expected:
+            errors.append(f"stale generated Unreal conformance data: {path}")
+    return errors
 
 
 def main(argv=None) -> int:
@@ -310,9 +518,9 @@ def main(argv=None) -> int:
         for error in errors:
             print(error)
         return 1 if errors else 0
-    OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    OUTPUT_PATH.write_text(generated_text(), encoding="utf-8", newline="\n")
-    print(OUTPUT_PATH)
+    for path, generate in ((OUTPUT_PATH, generated_text), (SHOT_OUTPUT_PATH, shot_generated_text)):
+        path.write_text(generate(), encoding="utf-8", newline="\n")
+        print(path)
     return 0
 
 

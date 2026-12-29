@@ -4,37 +4,28 @@
 """Protocol framing, message builders and reply validation."""
 
 import json
-from itertools import chain
 import math
+import re
 import struct
+from typing import NamedTuple
 
 from .config import (
     CHARACTER_OBJECT_ID,
-    CONTROL_MAYA,
-    CONTROL_UNREAL,
-    ERROR_KINDS,
-    LINKAGE_MODE,
+    ERROR_KIND_FAILURE,
     MAX_CACHE_FRAME_COUNT,
     MAX_CACHE_PAYLOAD_BYTES,
+    MAX_FRAME_RATE,
     MAX_MESSAGE_BYTES,
     MAX_SET_OBJECTS,
-    MODE_CONTROL,
-    MODES,
+    MIN_FRAME_RATE,
+    POSE_MAGIC,
     PROTOCOL_VERSION,
     SECONDARY_OBJECT_ID,
     WORKFLOW_ANIMATION,
+    WORKFLOW_MODEL,
     WORKFLOWS,
     __version__,
 )
-
-
-def finite(values):
-    return all(map(math.isfinite, map(float, values)))
-
-
-def validate_pose_values(transforms, curves, label="frame"):
-    if not finite(chain(chain.from_iterable(transforms), curves)):
-        raise ValueError("{0} values must be finite".format(label))
 
 
 def validate_set_objects(set_objects):
@@ -66,62 +57,21 @@ def make_init_message(bones, curves, revision, workflow=WORKFLOW_ANIMATION,
         raise ValueError("object id {0!r} is not part of set_objects".format(object_id))
     if workflow != WORKFLOW_ANIMATION and len(objects) > 1:
         raise ValueError("the Model workflow keeps the single-character object set")
-    return {
+    message = {
         "type": "init",
         "version": PROTOCOL_VERSION,
         "revision": int(revision),
         "object_id": str(object_id),
         "set_revision": _positive_int(set_revision, "set revision"),
-        "space_revision": _positive_int(space_revision, "space revision"),
         "workflow": workflow,
         "blendshapes_enabled": bool(blendshapes_enabled),
         "bones": bones,
         "curves": curves,
         "set_objects": objects,
     }
-
-
-def make_frame_message(transforms, curves, objects=None, *, validated=False):
-    """One realtime sample of the whole set at one Maya time.
-
-    The primary keeps the v9 top-level fields; ``objects`` carries every other
-    object of a two-object set, so both reach Unreal in one message.
-    """
-    if not validated:
-        validate_pose_values(transforms, curves)
-    message = {"type": "frame", "transforms": transforms, "curves": curves}
-    if objects:
-        message["objects"] = _object_rows(objects, "frame", primary_allowed=False,
-                                         validated=validated)
+    if space_revision is not None:
+        message["space_revision"] = _positive_int(space_revision, "space revision")
     return message
-
-
-def _object_rows(objects, label, primary_allowed=True, *, validated=False):
-    rows = []
-    seen = set()
-    for entry in objects:
-        if not isinstance(entry, dict):
-            raise ValueError("{0} object must be an object".format(label))
-        for field in ("object_id", "transforms", "curves"):
-            if field not in entry:
-                raise ValueError(
-                    "{0} object requires field '{1}'".format(label, field))
-        object_id = str(entry["object_id"])
-        if object_id in seen:
-            raise ValueError(
-                "{0} names a duplicate object id {1!r}".format(label, object_id))
-        if not primary_allowed and object_id == CHARACTER_OBJECT_ID:
-            raise ValueError(
-                "{0} object rows carry only the objects beside the primary".format(label))
-        seen.add(object_id)
-        if not validated:
-            validate_pose_values(entry["transforms"], entry["curves"], label)
-        rows.append({
-            "object_id": object_id,
-            "transforms": entry["transforms"],
-            "curves": entry["curves"],
-        })
-    return rows
 
 
 def make_cache_enter_message():
@@ -160,11 +110,67 @@ def make_cache_begin_message(revision, start_frame, end_frame, fps, payload_size
     }
 
 
+CHARACTER_SPACE_CONTRACT = "character_space_v1"
+POSE_CONTRACT = "world_matrix_v1"
+LEVEL_WORLD_SPACE = "level_world"
+BINDING_ORIGIN_SPACE = "binding_origin"
+
+
 DEFAULT_CAPABILITIES = {
-    "linkage": True,
+    "sequence_follow": True,
     "cache": True,
     "model": True,
+    "realtime_metrics": True,
 }
+
+
+CAPABILITY_NOT_NEGOTIATED = "CAPABILITY_NOT_NEGOTIATED"
+
+
+def validate_capabilities(capabilities):
+    if not isinstance(capabilities, dict):
+        raise ValueError("capabilities must be a JSON object")
+    for name, value in capabilities.items():
+        if not isinstance(name, str) or exact_bool(value) is None:
+            raise ValueError("capabilities.{0} must be a JSON boolean".format(name))
+    return capabilities
+
+
+def negotiated_capabilities(offered, acknowledged):
+    """Known, mutually enabled capabilities; omitted and false both disable."""
+    enabled = frozenset(name for name in DEFAULT_CAPABILITIES if acknowledged.get(name) is True)
+    for name in sorted(enabled):
+        if offered.get(name) is not True:
+            raise ValueError("hello_ack enabled an unoffered capability: " + name)
+    return enabled
+
+
+def validate_pose_contract(message):
+    if message.get("pose_contract") != POSE_CONTRACT:
+        raise ValueError("pose_contract must be world_matrix_v1. Update Maya and Unreal together.")
+
+
+def required_capability(message):
+    kind = message["type"]
+    if kind.startswith("cache_"):
+        return "cache"
+    if kind in SEQUENCE_REPLIES or kind in ("sequence_control", "camera_reference", "camera_request"):
+        return "sequence_follow"
+    if kind == "realtime_metrics":
+        return "realtime_metrics"
+    if kind in ("init", "ready") and message.get("workflow") == WORKFLOW_MODEL:
+        return "model"
+    if kind == "extension":
+        return message["capability"]
+    if kind == "error" and message["code"] != CAPABILITY_NOT_NEGOTIATED:
+        if "upload_id" in message or "play_id" in message:
+            return "cache"
+    return None
+
+
+def capability_error(capability):
+    return {"type": "error", "code": CAPABILITY_NOT_NEGOTIATED, "kind": "failure",
+            "message": "Capability not negotiated", "details": capability}
 
 
 def make_hello_message(maya_version, linear_unit, unit_scale, fps,
@@ -185,16 +191,16 @@ def make_hello_message(maya_version, linear_unit, unit_scale, fps,
     if scale is None or scale <= 0.0:
         raise ValueError("scene unit scale must be a positive finite number")
     rate = finite_float(fps)
-    if rate is None or rate <= 0.0:
-        raise ValueError("scene frame rate must be a positive finite number")
-    declared = dict(DEFAULT_CAPABILITIES)
-    if capabilities:
-        for name, value in capabilities.items():
-            declared[str(name)] = bool(value)
+    if rate is None or not MIN_FRAME_RATE <= rate <= MAX_FRAME_RATE:
+        raise ValueError("scene frame rate must be between 1 and 60")
+    declared = dict(validate_capabilities(
+        DEFAULT_CAPABILITIES if capabilities is None else capabilities))
     message = {
         "type": "hello",
         "version": PROTOCOL_VERSION,
         "host": "maya",
+        "space_contract": CHARACTER_SPACE_CONTRACT,
+        "pose_contract": POSE_CONTRACT,
         "maya_subject_id": subject_id,
         "maya_version": str(maya_version),
         "scene": {
@@ -214,15 +220,13 @@ def make_hello_message(maya_version, linear_unit, unit_scale, fps,
 # Stable reasons of an automatic operation that stopped. Text never classifies it.
 RESTART_STOP_CODES = frozenset({
     "SUBJECT_CHANGED", "RESTART_TIMEOUT", "RESTART_CANCELLED",
-    "RECOVERY_REFUSED", "PREVIEW_NOT_READY", "PREVIEW_MORPH_MISMATCH",
+    "PREVIEW_NOT_READY", "PREVIEW_MORPH_MISMATCH",
     "INVALID_BINDING", "INVALID_MESSAGE", "PROTOCOL_VERSION_MISMATCH", "SECOND_CLIENT_REJECTED",
     "NO_BINDING_ACTOR", "MULTIPLE_BINDING_ACTORS", "SKELETON_MISMATCH",
     "BIND_POSE_INVALID", "PAIRING_REQUIRED", "TARGET_UNKNOWN",
-    "TARGET_ALREADY_PAIRED", "WRITER_NOT_ISOLATABLE", "SHARED_WRITER",
-    "MOVING_SOCKET", "ANCHOR_MISMATCH", "OBJECT_SET_UNSUPPORTED",
+    "TARGET_ALREADY_PAIRED", "ANCHOR_MISMATCH", "OBJECT_SET_UNSUPPORTED",
     "MODE_CONFLICT", "CACHE_NOT_CLEARED", "SET_REVISION_STALE",
-    "SPACE_REVISION_STALE", "EVAL_STALE", "LINKAGE_APPLY_FAILED",
-    "LINKAGE_NOT_ACTIVE", "RESOURCE_LIMIT", "INTERNAL_ERROR",
+    "RESOURCE_LIMIT", "INTERNAL_ERROR",
     "CACHE_METADATA_INVALID", "CACHE_PAYLOAD_TOO_LARGE",
     "CACHE_FRAME_INDEX_INVALID", "CACHE_FRAME_CONTENTS_INVALID",
     "CACHE_INVALID_STATE", "CACHE_NOT_READY", "CACHE_REVISION_MISMATCH",
@@ -318,85 +322,85 @@ def validate_ready_identities(replies, set_objects):
     return {reply["object_id"]: reply["target_instance_id"] for reply in replies}
 
 
-def validate_mode_control(mode, control):
-    """A statement names a wire mode and the one controller that mode has.
-
-    ``linkage`` is controlled by ``unreal`` and ``realtime`` by ``maya``; any
-    other mode (``cached`` included) or pairing is not a statement either host
-    can follow.
-    """
-    if mode not in MODES:
-        raise ValueError("mode must be one of {0}".format(", ".join(MODES)))
-    if control not in (CONTROL_MAYA, CONTROL_UNREAL):
-        raise ValueError("control must be 'maya' or 'unreal'")
-    if MODE_CONTROL[mode] != control:
-        raise ValueError("mode '{0}' is controlled by '{1}', not '{2}'".format(
-            mode, MODE_CONTROL[mode], control))
+SEQUENCE_REPLIES = ("sequence_prompt", "sequence_state", "sequence_scene", "camera_package")
 
 
-def make_mode_message(session_id, mode_revision, mode, control, transition,
-                      detail=""):
-    """Maya's authority statement for one time-control state."""
-    validate_mode_control(mode, control)
-    if transition not in ("ready", "failed"):
-        raise ValueError("mode transition must be 'ready' or 'failed'")
-    if mode == LINKAGE_MODE and transition != "ready":
-        raise ValueError(
-            "a linkage statement is 'ready'; a failed transition is a realtime statement")
-    return {
-        "type": "mode",
-        "session_id": _positive_int(session_id, "session id"),
-        "mode_revision": _positive_int(mode_revision, "mode revision"),
-        "mode": mode,
-        "control": control,
-        "transition": transition,
-        "detail": str(detail),
-    }
+def valid_shots_digest(value):
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
 
 
-def make_leave_linkage_message(session_id, mode_revision, target, detail=""):
-    if target not in ("realtime", "end"):
-        raise ValueError("linkage exit target must be 'realtime' or 'end'")
-    return {
-        "type": "leave_linkage",
-        "session_id": _positive_int(session_id, "session id"),
-        "mode_revision": _positive_int(mode_revision, "mode revision"),
-        "target": target,
-        "detail": str(detail),
-    }
+def make_sequence_control(session_id, selection_revision, mode_revision, enabled, scene_fps):
+    rate = finite_float(scene_fps)
+    if rate is None or not MIN_FRAME_RATE <= rate <= MAX_FRAME_RATE:
+        raise ValueError("scene frame rate must be between 1 and 60")
+    if exact_bool(enabled) is None:
+        raise ValueError("enabled must be a boolean")
+    return {"type": "sequence_control", "session_id": _positive_int(session_id, "session_id"),
+            "selection_revision": _positive_int(selection_revision, "selection_revision"),
+            "mode_revision": _positive_int(mode_revision, "mode_revision", allow_zero=True),
+            "enabled": enabled, "scene_fps": rate}
 
 
-def make_group_message(session_id, set_revision, mode_revision, space_revision,
-                       eval_id, transport_serial, sample_serial, objects,
-                       camera, time, *, validated=False):
-    """One complete pose sample answering one linkage target."""
-    if not isinstance(objects, list) or not objects:
-        raise ValueError("linkage group must carry at least one object")
-    rows = _object_rows(objects, "linkage group", validated=validated)
-    return {
-        "type": "group",
-        "session_id": _positive_int(session_id, "session id"),
-        "set_revision": _positive_int(set_revision, "set revision"),
-        "mode_revision": _positive_int(mode_revision, "mode revision"),
-        "space_revision": _positive_int(space_revision, "space revision"),
-        "eval_id": str(eval_id),
-        "transport_serial": _positive_int(transport_serial, "transport serial"),
-        "sample_serial": _positive_int(sample_serial, "sample serial"),
-        "objects": rows,
-        "camera": camera,
-        "time": time,
-    }
+def make_camera_reference(session_id, sequence_path="", width=0, height=0, shots_digest=""):
+    if sequence_path:
+        _opaque_identity(sequence_path, "sequence_path")
+        _positive_int(width, "width")
+        _positive_int(height, "height")
+        if not valid_shots_digest(shots_digest):
+            raise ValueError("camera_reference needs a valid shots_digest")
+    elif (sequence_path != "" or shots_digest != ""
+          or exact_int(width) != 0 or exact_int(height) != 0):
+        raise ValueError("an empty camera_reference must have no dimensions or digest")
+    return {"type": "camera_reference", "session_id": _positive_int(session_id, "session_id"),
+            "sequence_path": sequence_path, "width": width, "height": height,
+            "shots_digest": shots_digest}
 
 
-def group_wire_size(message):
-    """Encoded UTF-8 byte length of one group message.
+def make_camera_request(session_id, selection_revision, request_id, sequence_path):
+    return {"type": "camera_request", "session_id": _positive_int(session_id, "session_id"),
+            "selection_revision": _positive_int(selection_revision, "selection_revision"),
+            "request_id": _positive_int(request_id, "request_id"),
+            "sequence_path": _opaque_identity(sequence_path, "sequence_path")}
 
-    The linkage budget meters the complete group, not one object at a time, so
-    the caller compares this against the frozen per-message ceiling.
-    """
-    payload = json.dumps(message, ensure_ascii=False, allow_nan=False,
-                         separators=(",", ":")).encode("utf-8")
-    return len(payload)
+
+def _validate_sequence_reply(reply):
+    kind = reply["type"]
+    _positive_int(reply.get("session_id"), "session_id")
+    if kind != "sequence_state":
+        _positive_int(reply.get("selection_revision"), "selection_revision")
+    if kind in ("sequence_prompt", "sequence_state"):
+        _positive_int(reply.get("mode_revision"), "mode_revision", allow_zero=True)
+    if kind == "sequence_scene":
+        for name in ("level", "sequence_name", "sequence_path", "target", "shots_digest"):
+            if not isinstance(reply.get(name), str):
+                raise ValueError("sequence_scene requires string " + name)
+        sublevels = reply.get("sublevels")
+        if not isinstance(sublevels, list) or any(not isinstance(item, str) for item in sublevels):
+            raise ValueError("sublevels must be a list of names")
+        if reply["shots_digest"]:
+            _opaque_identity(reply["sequence_path"], "sequence_path")
+            _positive_int(reply.get("digest_width"), "digest_width")
+            _positive_int(reply.get("digest_height"), "digest_height")
+            if not valid_shots_digest(reply["shots_digest"]):
+                raise ValueError("invalid shots_digest")
+        elif (exact_int(reply.get("digest_width")) != 0
+              or exact_int(reply.get("digest_height")) != 0):
+            raise ValueError("an empty shots_digest requires zero digest_width and digest_height")
+    if kind in ("sequence_state", "camera_package"):
+        code, message = reply.get("code"), reply.get("message")
+        if not isinstance(code, str) or not isinstance(message, str) or bool(code) != bool(message):
+            raise ValueError("a failure requires code and message, a success leaves both empty")
+        if kind == "sequence_state":
+            if (exact_bool(reply.get("enabled")) is None
+                    or (reply["enabled"] and (code or not reply["mode_revision"]))):
+                raise ValueError("invalid sequence state")
+        else:
+            _positive_int(reply.get("request_id"), "request_id")
+            _opaque_identity(reply.get("sequence_path"), "sequence_path")
+            manifest = reply.get("manifest")
+            if not isinstance(manifest, str) or bool(manifest) == bool(code):
+                raise ValueError("only a successful camera_package contains a manifest")
+    return reply
 
 
 def make_remove_object_message(session_id, object_id, set_revision, detail=""):
@@ -422,16 +426,6 @@ def _positive_int(value, label, allow_zero=False):
     return number
 
 
-def make_cache_frame_message(index, transforms, curves, *, validated=False):
-    index = int(index)
-    if index < 0:
-        raise ValueError("cached frame index must not be negative")
-    if not validated:
-        validate_pose_values(transforms, curves)
-    return {"type": "cache_frame", "index": index,
-            "transforms": transforms, "curves": curves}
-
-
 def make_cache_end_message():
     return {"type": "cache_end"}
 
@@ -442,42 +436,56 @@ def make_cache_clear_message(clear_id):
     return {"type": "cache_clear", "clear_id": clear_id}
 
 
-def cache_frame_wire_size(index, transforms, curves, *, validated=False):
-    """Exact transmitted UTF-8 JSON byte length of one cache_frame message.
-
-    The declared upload size must match what Unreal meters at the framing
-    boundary: the JSON payload only, without the length prefix or the
-    cache-file newline.
-    """
-    payload = json.dumps(
-        make_cache_frame_message(index, transforms, curves, validated=validated),
-        ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-    return len(payload.encode("utf-8"))
+def frame_payload(*parts):
+    size = sum(map(len, parts))
+    if not 1 <= size <= MAX_MESSAGE_BYTES:
+        raise ValueError("protocol message length exceeds the supported range")
+    return b"".join((struct.pack(">Q", size), *parts))
 
 
 def encode_message(message):
     payload = json.dumps(message, ensure_ascii=False, allow_nan=False,
                          separators=(",", ":")).encode("utf-8")
-    return struct.pack(">Q", len(payload)) + payload
+    return frame_payload(payload)
 
 
-def recv_exact(sock, size):
+def recv_exact(sock, size, *, allow_clean_eof=False):
     chunks = []
     remaining = size
     while remaining:
         chunk = sock.recv(remaining)
         if not chunk:
-            raise EOFError("connection closed while receiving a protocol message")
+            if allow_clean_eof and not chunks:
+                raise EOFError("connection closed before the next protocol message")
+            raise ValueError("connection closed during an incomplete protocol message")
         chunks.append(chunk)
         remaining -= len(chunk)
     return b"".join(chunks)
 
 
+def read_payload(sock):
+    size = struct.unpack(">Q", recv_exact(sock, 8, allow_clean_eof=True))[0]
+    if not 1 <= size <= MAX_MESSAGE_BYTES:
+        raise ValueError("protocol message length exceeds the supported range")
+    return recv_exact(sock, size)
+
+
+def _invalid_json_constant(value):
+    raise ValueError("invalid JSON constant: " + value)
+
+
+def decode_json_object(payload):
+    value = json.loads(payload.decode("utf-8"), parse_constant=_invalid_json_constant)
+    if not isinstance(value, dict):
+        raise ValueError("protocol message must be a JSON object")
+    return value
+
+
 def recv_message(sock):
-    size = struct.unpack(">Q", recv_exact(sock, 8))[0]
-    if size > MAX_MESSAGE_BYTES:
-        raise ValueError("protocol message length exceeds the supported message size")
-    return json.loads(recv_exact(sock, size).decode("utf-8"))
+    payload = read_payload(sock)
+    if payload.startswith(POSE_MAGIC):
+        raise ValueError("binary pose packets are only sent from Maya to Unreal")
+    return decode_json_object(payload)
 
 
 def exact_int(value):
@@ -501,32 +509,45 @@ def finite_float(value):
     """Return value as float when it is a non-bool finite JSON number."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
     return number if math.isfinite(number) else None
 
 
-def validate_anchor(anchor):
-    """A linkage ``mode_state`` names the target's placement.
+class _CharacterSpace(NamedTuple):
+    mode: str
+    revision: int
+    anchor: tuple
 
-    The shape is ``location_cm[3]`` and ``rotation_deg{roll, pitch, yaw}``,
-    all finite.
-    """
+
+def character_space(mode, revision, anchor):
+    """Validate and return the known fields of the negotiated character space."""
+    if mode not in (LEVEL_WORLD_SPACE, BINDING_ORIGIN_SPACE):
+        raise ValueError("character space mode must be 'level_world' or 'binding_origin'")
+    revision = _positive_int(revision, "character space_revision")
     if not isinstance(anchor, dict):
-        raise ValueError("a linkage mode_state must name its anchor")
+        raise ValueError("character space must name its anchor")
     location = anchor.get("location_cm")
     rotation = anchor.get("rotation_deg")
-    if (not isinstance(location, list) or len(location) != 3
-            or any(finite_float(value) is None for value in location)):
-        raise ValueError("anchor field 'location_cm' must be three finite numbers")
+    scale = anchor.get("scale")
+    for name, vector in (("location_cm", location), ("scale", scale)):
+        if (not isinstance(vector, list) or len(vector) != 3
+                or any(finite_float(value) is None for value in vector)):
+            raise ValueError("anchor field '{0}' must be three finite numbers".format(name))
+    angles = ("roll", "pitch", "yaw")
     if not isinstance(rotation, dict) or any(
-            finite_float(rotation.get(name)) is None
-            for name in ("roll", "pitch", "yaw")):
-        raise ValueError(
-            "anchor field 'rotation_deg' must name finite roll, pitch and yaw")
+            finite_float(rotation.get(name)) is None for name in angles):
+        raise ValueError("anchor field 'rotation_deg' must name finite roll, pitch and yaw")
+    transform = tuple(location), tuple(rotation[name] for name in angles), tuple(scale)
+    if mode == LEVEL_WORLD_SPACE and transform != ((0, 0, 0), (0, 0, 0), (1, 1, 1)):
+        raise ValueError("the level_world anchor must be the identity transform")
+    return _CharacterSpace(mode, revision, transform)
 
 
 # List fields whose entries are objects rather than names.
-STRING_LIST_EXCEPTIONS = ("components", "targets")
+STRING_LIST_EXCEPTIONS = ("targets",)
 
 # The code of an ``error`` that refuses a protocol version. It alone carries the
 # refusing release (``protocol_version`` and ``plugin_version``).
@@ -541,8 +562,9 @@ class ProtocolVersionMismatch(ValueError):
     ordinary malformed reply.
     """
 
-    def __init__(self, peer_protocol_version):
+    def __init__(self, peer_protocol_version, peer_plugin_version=None):
         self.peer_protocol_version = peer_protocol_version
+        self.peer_plugin_version = peer_plugin_version if isinstance(peer_plugin_version, str) else None
         super(ProtocolVersionMismatch, self).__init__(
             "protocol reply field 'version' is {0}; it must equal the current"
             " protocol version {1}".format(peer_protocol_version, PROTOCOL_VERSION))
@@ -552,9 +574,21 @@ def validate_reply(reply):
     if not isinstance(reply, dict):
         raise ValueError("protocol reply must be a JSON object")
     reply_type = reply.get("type")
+    if not isinstance(reply_type, str):
+        raise ValueError("protocol reply type must be a string")
+    if reply_type == "hello_ack" or "version" in reply:
+        peer_version = exact_int(reply.get("version"))
+        if peer_version is None:
+            raise ValueError("protocol reply field 'version' must equal the current protocol version")
+        if peer_version != PROTOCOL_VERSION:
+            peer_plugin = reply.get("ue_plugin_version") if reply_type == "hello_ack" else None
+            raise ProtocolVersionMismatch(peer_version, peer_plugin)
+    if reply_type in SEQUENCE_REPLIES:
+        return _validate_sequence_reply(reply)
     if reply_type == "restart_state":
         return validate_restart_message(reply)
     required = {
+        "extension": {"capability": str, "name": str, "payload": dict},
         "ready": {
             "target_instance_id": str,
             "object_id": str,
@@ -601,49 +635,23 @@ def validate_reply(reply):
             "upload_id": (int, float), "play_id": (int, float), "clear_id": int},
         "hello_ack": {
             "source_instance_id": str,
+            "pose_contract": str,
             "version": (int, float),
             "session_id": (int, float),
             "capabilities": dict,
             "targets": list,
             "space": dict,
         },
+        "realtime_metrics": {
+            "session_id": int,
+            "set_revision": int,
+            "editor_fps": int,
+        },
         "object_removed": {
             "session_id": (int, float),
             "object_id": str,
             "set_revision": (int, float),
-            "restored": bool,
             "detail": str,
-        },
-        "mode_state": {
-            "session_id": (int, float),
-            "mode_revision": (int, float),
-            "mode": str,
-            "control": str,
-            "detail": str,
-        },
-        "camera_time": {
-            "session_id": (int, float),
-            "set_revision": (int, float),
-            "mode_revision": (int, float),
-            "space_revision": (int, float),
-            "eval_id": str,
-            "eval_serial": (int, float),
-            "transport_serial": (int, float),
-            "frame_serial": (int, float),
-            "time": dict,
-            "camera": dict,
-            "gate": dict,
-        },
-        "applied": {
-            "session_id": (int, float),
-            "mode_revision": (int, float),
-            "eval_id": str,
-            "sample_serial": (int, float),
-            "applied": bool,
-            "applied_display_frame": (int, float),
-            "lag_seconds": (int, float),
-            "components": list,
-            "reason": str,
         },
     }
     # ``source_frame`` is present only once the attempt has applied a pose; a
@@ -652,27 +660,15 @@ def validate_reply(reply):
     optional = {
         "cache_paused": {"source_frame": (int, float)},
         "cache_resumed": {"source_frame": (int, float)},
-        "camera_time": {"cut": dict},
-        "applied": {"display_frame": (int, float)},
-        "hello_ack": {"detail": str},
+        "hello_ack": {"detail": str, "ue_host_version": str, "ue_plugin_version": str},
+        "realtime_metrics": {"apply_ms": (int, float)},
         # ``kind`` may be absent (a peer of another version answers
-        # PROTOCOL_VERSION_MISMATCH without one) and then reads as a failure;
-        # ``eval_id`` and ``sample_serial`` identify the group an error refused.
-        "error": {"kind": str, "eval_id": str, "sample_serial": (int, float)},
+        # PROTOCOL_VERSION_MISMATCH without one).
+        "error": {"kind": str, "upload_id": int, "play_id": int},
     }
     fields = required.get(reply_type)
-    if reply_type == "hello_ack" and exact_int(reply.get("version")) != PROTOCOL_VERSION:
-        # A peer of another version answers with another shape; the version is
-        # the reason, whatever else differs.
-        peer_version = exact_int(reply.get("version"))
-        if peer_version is not None:
-            raise ProtocolVersionMismatch(peer_version)
-        raise ValueError(
-            "protocol reply field 'version' must equal the current protocol version")
     if fields is None:
-        raise ValueError(
-            "protocol reply type must be 'ready', 'error', a cache outcome"
-            " or a linkage message")
+        raise ValueError("unknown or retired protocol reply type: " + reply_type)
     for name, expected_type in fields.items():
         if name not in reply:
             raise ValueError("protocol reply requires field '{0}'".format(name))
@@ -684,16 +680,32 @@ def validate_reply(reply):
     for name, expected_type in optional.get(reply_type, {}).items():
         if name in reply and not isinstance(reply[name], expected_type):
             raise ValueError("protocol reply field '{0}' has the wrong JSON type".format(name))
+    if reply_type == "extension":
+        _opaque_identity(reply["capability"], "extension capability")
+        _opaque_identity(reply["name"], "extension name")
+        return reply
+    if reply_type == "realtime_metrics":
+        for name in ("session_id", "set_revision", "editor_fps"):
+            value = exact_int(reply[name])
+            minimum = 0 if name == "editor_fps" else 1
+            if value is None or not minimum <= value <= 2147483647:
+                raise ValueError("realtime_metrics field '{0}' is out of range".format(name))
+        if "apply_ms" in reply:
+            value = finite_float(reply["apply_ms"])
+            if value is None or value < 0.0:
+                raise ValueError("realtime_metrics apply_ms must be a finite nonnegative number")
+        return reply
     for name in ("revision", "target_morph_count", "accepted_morph_count",
                  "upload_id", "play_id", "clear_id",
                  "applied_frame_count", "applied_frames", "round",
                  "start_frame", "end_frame", "session_id", "set_revision",
-                 "mode_revision", "space_revision", "eval_serial",
-                 "transport_serial", "frame_serial", "sample_serial",
-                 "version"):
+                 "space_revision", "version"):
         if name not in reply:
             continue
         value = reply[name]
+        if name == "space_revision" and reply_type == "ready":
+            _positive_int(value, "space_revision")
+            continue
         if isinstance(value, bool) or not float(value).is_integer():
             raise ValueError(
                 "protocol reply field '{0}' must be an integer count".format(name))
@@ -711,6 +723,10 @@ def validate_reply(reply):
             raise ValueError("ready names an unknown object_id")
     if reply_type == "hello_ack":
         _opaque_identity(reply["source_instance_id"], "source_instance_id")
+        validate_pose_contract(reply)
+        validate_capabilities(reply["capabilities"])
+        if exact_int(reply["session_id"]) is None or not 1 <= reply["session_id"] <= 2147483647:
+            raise ValueError("hello_ack session_id must be a positive int32")
         target_ids = []
         for target in reply["targets"]:
             if not isinstance(target, dict):
@@ -723,12 +739,18 @@ def validate_reply(reply):
         if target_ids:
             validate_set_objects(target_ids)
         space = reply["space"]
-        if not isinstance(space.get("anchor"), dict):
-            raise ValueError("hello_ack space field 'anchor' must be an object")
-    if reply_type == "error" and "kind" in reply and reply["kind"] not in ERROR_KINDS:
-        raise ValueError(
-            "protocol reply field 'kind' must be one of {0}".format(
-                ", ".join(ERROR_KINDS)))
+        character_space(space.get("mode"), space.get("space_revision"), space.get("anchor"))
+    if reply_type == "error" and reply.get("kind", ERROR_KIND_FAILURE) != ERROR_KIND_FAILURE:
+        raise ValueError("error kind must be failure")
+    if reply_type == "error":
+        for name in ("upload_id", "play_id"):
+            if name in reply and not 1 <= reply[name] <= 2147483647:
+                raise ValueError("error {0} must be a positive int32".format(name))
+    if reply_type == "error" and reply["code"] == CAPABILITY_NOT_NEGOTIATED:
+        _opaque_identity(reply["details"], "capability refusal details")
+        if (reply.get("kind") != "failure"
+                or any(name in reply for name in ("upload_id", "play_id", "protocol_version", "plugin_version"))):
+            raise ValueError("a capability refusal must be a core failure diagnostic")
     if reply_type == "error" and reply["code"] == PROTOCOL_VERSION_MISMATCH:
         # The refusing release, shown to the user. Either field may be absent
         # (a peer of another version names none), but not of another type.
@@ -738,24 +760,9 @@ def validate_reply(reply):
         if "plugin_version" in reply and not isinstance(reply["plugin_version"], str):
             raise ValueError(
                 "protocol reply field 'plugin_version' has the wrong JSON type")
-    if reply_type == "mode_state":
-        try:
-            validate_mode_control(reply["mode"], reply["control"])
-        except ValueError as exc:
-            raise ValueError("protocol reply mode_state: {0}".format(exc))
-        if reply["mode"] == LINKAGE_MODE:
-            validate_anchor(reply.get("anchor"))
-    if reply_type == "applied" and not reply["applied"]:
-        if not reply["reason"]:
-            raise ValueError(
-                "a failed linkage application must name its reason")
-    if reply_type in ("camera_time", "applied") and not reply["eval_id"]:
-        raise ValueError("protocol reply field 'eval_id' must not be empty")
     if "clear_id" in reply and not 1 <= reply["clear_id"] <= 2147483647:
         raise ValueError("protocol reply field 'clear_id' must be a positive int32")
     if "elapsed_seconds" in reply and finite_float(reply["elapsed_seconds"]) is None:
         raise ValueError(
             "protocol reply field 'elapsed_seconds' must be a finite number")
-    if "lag_seconds" in reply and finite_float(reply["lag_seconds"]) is None:
-        raise ValueError("protocol reply field 'lag_seconds' must be a finite number")
     return reply

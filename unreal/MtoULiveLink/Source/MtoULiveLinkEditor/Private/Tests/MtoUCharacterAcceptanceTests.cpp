@@ -14,6 +14,8 @@
 #include "MtoULiveLinkActor.h"
 #include "MtoULiveLinkBinding.h"
 #include "MtoUCharacterComposition.h"
+#include "MtoUEditorPoseTest.h"
+#include "MtoUPoseEvidence.h"
 #include "MtoULiveLinkPreview.h"
 #include "MtoULiveLinkSource.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -24,13 +26,6 @@
 #include "DrawDebugHelpers.h"
 #include "LevelEditorViewport.h"
 #include "UnrealClient.h"
-#include "Features/IModularFeatures.h"
-#include "ILiveLinkClient.h"
-#include "Roles/LiveLinkAnimationRole.h"
-#include "Roles/LiveLinkAnimationTypes.h"
-#include "SocketSubsystem.h"
-#include "Sockets.h"
-#include "IPAddress.h"
 #include "UObject/StrongObjectPtr.h"
 
 namespace
@@ -51,12 +46,47 @@ void WriteCharacterJson(const FString& Path, const TSharedRef<FJsonObject>& Valu
     FJsonSerializer::Serialize(Value, TJsonWriterFactory<>::Create(&Text));
     FFileHelper::SaveStringToFile(Text, *Path, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
 }
-FTransform CharacterTransform(const TSharedPtr<FJsonValue>& Value)
+bool ReadMayaMatrix(const TSharedPtr<FJsonValue>& Value, FMatrix& Out)
 {
-    const auto& A = Value->AsArray();
-    return FTransform(FQuat(A[3]->AsNumber(), A[4]->AsNumber(), A[5]->AsNumber(), A[6]->AsNumber()),
-        FVector(A[0]->AsNumber(), A[1]->AsNumber(), A[2]->AsNumber()),
-        FVector(A[7]->AsNumber(), A[8]->AsNumber(), A[9]->AsNumber()));
+    const TArray<TSharedPtr<FJsonValue>>* Cells = nullptr;
+    if (!Value || !Value->TryGetArray(Cells) || Cells->Num() != 16)
+    {
+        return false;
+    }
+    for (int32 Index = 0; Index < Cells->Num(); ++Index)
+    {
+        double& Cell = Out.M[Index / 4][Index % 4];
+        if (!(*Cells)[Index]->TryGetNumber(Cell) || !FMath::IsFinite(Cell))
+        {
+            return false;
+        }
+    }
+    return Out.M[0][3] == 0 && Out.M[1][3] == 0 && Out.M[2][3] == 0 && Out.M[3][3] == 1;
+}
+
+// Rebuild the historical bind-relative oracle from the independently sampled
+// Maya matrices. Remove local shear in Maya axes before changing basis.
+FMatrix MayaLocalWithoutShear(const FMatrix& Local)
+{
+    const FVector X = Local.GetScaledAxis(EAxis::X);
+    const FVector Y = Local.GetScaledAxis(EAxis::Y);
+    const FVector Z = Local.GetScaledAxis(EAxis::Z);
+    const FVector UnitX = X.GetSafeNormal(0.0);
+    const FVector YOrtho = Y - (Y | UnitX) * UnitX;
+    const FVector UnitY = YOrtho.GetSafeNormal(0.0);
+    const FVector ZOrtho = Z - (Z | UnitX) * UnitX - (Z | UnitY) * UnitY;
+    return MtoUPoseTestPackets::MayaAxes(FMatrix(X, YOrtho, ZOrtho, Local.GetOrigin()));
+}
+
+bool Relative(const FMatrix& World, const FMatrix& Parent, FMatrix& Local)
+{
+    FMatrix Inverse;
+    if (!VectorMatrixInverse(&Inverse, &Parent))
+    {
+        return false;
+    }
+    Local = World * Inverse;
+    return true;
 }
 
 // Explicit opt-in, asset-independent acceptance harness. The supplied project
@@ -76,7 +106,11 @@ public:
             if (FPlatformProcess::IsProcRunning(Process)) { FPlatformProcess::TerminateProc(Process, true); }
             FPlatformProcess::CloseProc(Process);
         }
-        if (Source && Client) { Source->StopListener(); Client->RemoveSource(Source.ToSharedRef()); }
+        if (Source)
+        {
+            Source->StopListener();
+            MtoUSetActiveSource(PreviousSource);
+        }
         if (Actor.IsValid()) { Actor->Destroy(); }
     }
     bool Update() override
@@ -88,7 +122,9 @@ public:
                 Actor.IsValid() ? *UEnum::GetValueAsString(Actor->GetConnectionState()) : TEXT("no actor")));
             return true;
         }
-        Source->Update(); Client->ForceTick();
+        // This latent test is in the actual editor world, which drives the
+        // pose owner once per editor frame.
+        Source->Update();
         if (Actor.IsValid() && Fixture->HasField(TEXT("debug_bones")))
         {
             auto* Component = Actor->GetSkeletalMeshComponent();
@@ -120,11 +156,20 @@ public:
             if (!Acknowledged(Result)) { return false; }
             Test->TestTrue(TEXT("Maya publishes a nonempty scene snapshot"),
                 Result->GetArrayField(TEXT("bones")).Num() > 0);
-            Test->AddInfo(TEXT("Negotiated remaps: ") + JsonText(Result->GetObjectField(TEXT("warning"))));
+            const TSharedPtr<FJsonObject>* Warning = nullptr;
+            const TArray<TSharedPtr<FJsonValue>>* Remaps = nullptr;
+            if (Result->TryGetObjectField(TEXT("warning"), Warning))
+            {
+                Test->AddInfo(TEXT("Negotiated warning: ") + JsonText(*Warning));
+                (*Warning)->TryGetArrayField(TEXT("bone_name_remaps"), Remaps);
+            }
             if (Fixture->HasField(TEXT("expected_remaps")))
             {
                 TArray<FString> Actual, Expected;
-                for (const auto& V : Result->GetObjectField(TEXT("warning"))->GetArrayField(TEXT("bone_name_remaps"))) { Actual.Add(V->AsString()); }
+                if (Remaps)
+                {
+                    for (const auto& V : *Remaps) { Actual.Add(V->AsString()); }
+                }
                 for (const auto& V : Fixture->GetArrayField(TEXT("expected_remaps"))) { Expected.Add(V->AsString()); }
                 Actual.Sort(); Expected.Sort();
                 Test->TestTrue(TEXT("actual handshake has exactly the expected remaps"), Actual == Expected);
@@ -199,10 +244,12 @@ public:
         else if (Stage == 5)
         {
             if (!Acknowledged(Result) || FPlatformTime::Seconds() - Settled < 2.0) { return false; }
-            FLiveLinkSubjectFrameData Old;
-            Test->TestFalse(TEXT("refresh removes ended Live Link subject"),
-                Client->EvaluateFrameFromSource_AnyThread(Key, ULiveLinkAnimationRole::StaticClass(), Old));
-            Test->TestTrue(TEXT("refresh returns listener"), Source->GetSourceStatus().ToString().Contains(TEXT("Listening on")));
+            Test->TestNull(TEXT("refresh clears the last complete display group"),
+                Source->GetLastDisplayedSampleForTest(TEXT("character")));
+            Test->TestFalse(TEXT("refresh returns the generated mesh's animation writer"),
+                MtoUEditorPoseTest::UsesMayaPose(*Actor->GetSkeletalMeshComponent()));
+            Test->TestTrue(TEXT("refresh leaves the listener accepting connections"),
+                Source->GetPanelSessionView().ListenerState == EMtoUListenerState::Listening);
             if (Workflow == TEXT("animation"))
             {
                 Workflow = TEXT("model"); Send(TEXT("connect"), 0, Workflow); Stage = 4;
@@ -226,15 +273,37 @@ public:
             if (FPlatformTime::Seconds() - Settled < 2.0) { return false; }
             if (!CheckPose(Result)) { return true; }
             Send(TEXT("stop")); Stage = 8;
+            StopDeadline = FPlatformTime::Seconds() + 30.0;
         }
         else if (Stage == 8 && Acknowledged(Result))
         {
-            if (FPlatformProcess::IsProcRunning(Process)) { return false; }
+            const bool bPeerRunning = FPlatformProcess::IsProcRunning(Process);
+            const FMtoUPanelSessionView Session = Source->GetPanelSessionView();
+            const USkeletalMeshComponent* Primary = Actor->GetSkeletalMeshComponent();
+            const bool bMayaWriter = MtoUEditorPoseTest::UsesMayaPose(*Primary);
+            const FMtoUAppliedDisplayGroup* Last = Source->GetLastDisplayedSampleForTest(TEXT("character"));
+            int32 MayaPartWriters = 0;
+            for (const TObjectPtr<UMtoUCharacterPartComponent>& Part : Actor->GetCharacterPartComponents())
+            {
+                MayaPartWriters += Part && MtoUEditorPoseTest::UsesMayaPose(*Part) ? 1 : 0;
+            }
+            if (bPeerRunning || Session.bConnected || bMayaWriter || Last || MayaPartWriters > 0)
+            {
+                if (FPlatformTime::Seconds() < StopDeadline)
+                {
+                    return false;
+                }
+                Test->AddError(FString::Printf(
+                    TEXT("Disconnect did not return display ownership (peer running %d, connection %d, actor %s, primary writer %s, part writers %d, last applied group %d)"),
+                    bPeerRunning, Session.bConnected, *UEnum::GetValueAsString(Actor->GetConnectionState()),
+                    Primary->GetAnimInstance() ? *Primary->GetAnimInstance()->GetClass()->GetName() : TEXT("none"),
+                    MayaPartWriters, Last != nullptr));
+            }
             int32 ExitCode = -1;
             FPlatformProcess::GetProcReturnCode(Process, &ExitCode);
             Test->TestEqual(TEXT("Maya peer completes lifecycle cleanup"), ExitCode, 0);
             WriteCharacterJson(FPaths::Combine(Evidence, TEXT("final-peer.json")), Result.ToSharedRef());
-            Test->AddInfo(TEXT("Character animation/model/refresh/reconnect acceptance complete."));
+            Test->AddInfo(TEXT("Character pose and lifecycle comparisons finished."));
             return true;
         }
         return false;
@@ -315,6 +384,16 @@ private:
         Actor = World->SpawnActor<AMtoULiveLinkActor>(FVector::ZeroVector, FRotator::ZeroRotator, Params);
         Actor->SetActorLabel(TEXT("MtoU Character Acceptance (unsaved)"));
         Actor->SetBinding(Binding.Get());
+        FProperty* Space = FindFProperty<FProperty>(AMtoULiveLinkActor::StaticClass(), TEXT("CharacterSpace"));
+        if (!Test->TestNotNull(TEXT("Binding coordinate setting"), Space))
+        {
+            return false;
+        }
+        const EMtoUCharacterSpace BindingOrigin = EMtoUCharacterSpace::BindingOrigin;
+        Space->SetValue_InContainer(Actor.Get(), &BindingOrigin);
+        FPropertyChangedEvent SpaceEdit(Space);
+        Actor->PostEditChangeProperty(SpaceEdit);
+
         for (auto* View : GEditor->GetLevelViewportClients())
         {
             if (!View || !View->IsPerspective()) { continue; }
@@ -325,15 +404,19 @@ private:
             View->SetRealtime(true); View->ChangeBufferVisualizationMode(FName(TEXT("BaseColor")));
             View->FocusViewportOnBox(Bounds.GetBox().ExpandBy(Bounds.SphereRadius * 0.15), true); View->Invalidate();
         }
-        auto* Sockets = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
-        FSocket* Socket = Sockets->CreateSocket(NAME_Stream, TEXT("Character acceptance port"));
-        auto Address = Sockets->CreateInternetAddr(); bool Valid = false;
-        Address->SetIp(TEXT("127.0.0.1"), Valid); Address->SetPort(0);
-        Socket->Bind(*Address); Socket->GetAddress(*Address); const int32 Port = Address->GetPort();
-        Socket->Close(); Sockets->DestroySocket(Socket);
-        Client = &IModularFeatures::Get().GetModularFeature<ILiveLinkClient>(ILiveLinkClient::ModularFeatureName);
-        Source = MakeShared<FMtoULiveLinkSource>(Port);
-        Key = FLiveLinkSubjectKey(Client->AddSource(Source.ToSharedRef()), FName(TEXT("MtoU_Character")));
+        Source = MakeShared<FMtoULiveLinkSource>(0);
+        PreviousSource = MtoUSetActiveSource(Source);
+        const double ListenDeadline = FPlatformTime::Seconds() + 2.0;
+        while (Source->GetPanelSessionView().ListenerState == EMtoUListenerState::Starting
+            && FPlatformTime::Seconds() < ListenDeadline)
+        {
+            FPlatformProcess::Sleep(0.002f);
+        }
+        const int32 Port = Source->GetPanelSessionView().Port;
+        if (!Test->TestTrue(TEXT("isolated listener opened"), Port > 0))
+        {
+            return false;
+        }
         IFileManager::Get().MakeDirectory(*Evidence, true);
         ResultPath = FPaths::Combine(Evidence, TEXT("character-peer.json"));
         CommandPath = FPaths::Combine(Evidence, TEXT("character-command.json"));
@@ -357,175 +440,298 @@ private:
     }
     bool CheckPose(TSharedPtr<FJsonObject> Result)
     {
-        FLiveLinkSubjectFrameData Frame;
-        if (!Test->TestTrue(TEXT("actual character frame is evaluated"),
-            Client->EvaluateFrameFromSource_AnyThread(Key, ULiveLinkAnimationRole::StaticClass(), Frame))) { return false; }
-        const auto* Static = Frame.StaticData.Cast<FLiveLinkSkeletonStaticData>();
-        const auto* Animation = Frame.FrameData.Cast<FLiveLinkAnimationFrameData>();
-        if (!Static || !Animation) { Test->AddError(TEXT("Streamed frame is incomplete")); return false; }
-        // The subject publishes the character's required bones: the positive
-        // skin influences of every enabled mesh plus their ancestors, not one
-        // mesh's complete exported hierarchy.
-        const FMtoUCharacterComposition Composition =
-            FMtoUCharacterComposition::Resolve(Binding.Get());
+        const FMtoUAppliedDisplayGroup* Applied = Source->GetLastDisplayedSampleForTest(TEXT("character"));
+        if (!Test->TestNotNull(TEXT("the character has a complete displayed pose"), Applied))
+        {
+            return false;
+        }
+        const FMtoUCharacterComposition Composition = FMtoUCharacterComposition::Resolve(Binding.Get());
         if (!Test->TestTrue(TEXT("character composition resolves for pose comparison"), Composition.IsUsable()))
         {
             Test->AddError(Composition.Diagnostics);
             return false;
         }
         const FReferenceSkeleton& Required = Composition.RequiredSkeleton;
-        if (!Test->TestEqual(TEXT("published required hierarchy"), Animation->Transforms.Num(), Required.GetNum())
-            || !Test->TestEqual(TEXT("published required names"), Static->BoneNames.Num(), Required.GetNum())
-            || !Test->TestEqual(TEXT("published required parents"), Static->BoneParents.Num(), Required.GetNum())) { return false; }
-        // The Maya peer reports its complete snapshot in Maya order, so each
-        // published bone is resolved to its Maya source by parent-scoped short
-        // name, exactly like the negotiation; the ready reply's remap list
-        // bridges an Unreal import rename.
         const TArray<TSharedPtr<FJsonValue>>& MayaBones = Result->GetArrayField(TEXT("bones"));
         const TArray<TSharedPtr<FJsonValue>>& MayaBind = Result->GetArrayField(TEXT("bind"));
-        const TArray<TSharedPtr<FJsonValue>>& MayaCurrent = Result->GetArrayField(TEXT("transforms"));
+        const TArray<TSharedPtr<FJsonValue>>& MayaCurrent = Result->GetArrayField(TEXT("world_matrices"));
         TArray<FString> MayaNames;
         TArray<int32> MayaParents;
         for (const TSharedPtr<FJsonValue>& Value : MayaBones)
         {
-            const TArray<TSharedPtr<FJsonValue>>& Entry = Value->AsArray();
+            const auto& Entry = Value->AsArray();
             MayaNames.Add(Entry.Num() > 0 ? Entry[0]->AsString() : FString());
             MayaParents.Add(Entry.Num() > 1 ? static_cast<int32>(Entry[1]->AsNumber()) : INDEX_NONE);
         }
-        if (!Test->TestEqual(TEXT("Maya snapshot carries its hierarchy"), MayaNames.Num(), MayaParents.Num())
-            || !Test->TestEqual(TEXT("Maya snapshot carries every bind transform"), MayaBind.Num(), MayaNames.Num())
-            || !Test->TestEqual(TEXT("Maya snapshot carries every current transform"), MayaCurrent.Num(), MayaNames.Num()))
-        { return false; }
-        TMap<FString, TSet<FString>> RenamedFrom;
-        if (Result->HasField(TEXT("warning")))
+        if (!Test->TestEqual(TEXT("Maya snapshot carries every raw bind input"), MayaBind.Num(), MayaNames.Num())
+            || !Test->TestEqual(TEXT("Maya snapshot carries every current world matrix"), MayaCurrent.Num(), MayaNames.Num()))
         {
-            for (const TSharedPtr<FJsonValue>& Value
-                : Result->GetObjectField(TEXT("warning"))->GetArrayField(TEXT("bone_name_remaps")))
+            return false;
+        }
+        TMap<FString, TSet<FString>> RenamedFrom;
+        const TSharedPtr<FJsonObject>* Warning = nullptr;
+        const TArray<TSharedPtr<FJsonValue>>* Remaps = nullptr;
+        if (Result->TryGetObjectField(TEXT("warning"), Warning)
+            && (*Warning)->TryGetArrayField(TEXT("bone_name_remaps"), Remaps))
+        {
+            for (const TSharedPtr<FJsonValue>& Value : *Remaps)
             {
                 FString MayaPath, UnrealName;
                 if (Value->AsString().Split(TEXT(" -> "), &MayaPath, &UnrealName))
                 {
-                    FString MayaParent, MayaName;
-                    if (MayaPath.Split(TEXT("/"), &MayaParent, &MayaName))
+                    int32 Sep = INDEX_NONE;
+                    if (MayaPath.FindLastChar(TEXT('/'), Sep))
                     {
-                        RenamedFrom.FindOrAdd(UnrealName).Add(MayaName);
+                        RenamedFrom.FindOrAdd(UnrealName).Add(MayaPath.Mid(Sep + 1));
                     }
                 }
             }
         }
-        TArray<int32> PublishedToMaya;
-        PublishedToMaya.Init(INDEX_NONE, Static->BoneNames.Num());
+        TArray<int32> RequiredToMaya;
+        RequiredToMaya.Init(INDEX_NONE, Required.GetNum());
         TSet<int32> ClaimedMaya;
         bool bResolved = true;
-        for (int32 I = 0; I < Static->BoneNames.Num() && bResolved; ++I)
+        for (int32 I = 0; I < Required.GetNum() && bResolved; ++I)
         {
-            const int32 PublishedParent = Static->BoneParents[I];
-            const int32 MayaParent = PublishedParent == INDEX_NONE ? INDEX_NONE : PublishedToMaya[PublishedParent];
-            const FString PublishedName = Static->BoneNames[I].ToString();
+            const int32 RequiredParent = Required.GetParentIndex(I);
+            const int32 MayaParent = RequiredParent == INDEX_NONE ? INDEX_NONE : RequiredToMaya[RequiredParent];
+            const FString RequiredName = Required.GetBoneName(I).ToString();
             TArray<int32> Candidates;
             for (int32 Maya = 0; Maya < MayaNames.Num(); ++Maya)
             {
                 if (MayaParents[Maya] != MayaParent || ClaimedMaya.Contains(Maya)) { continue; }
-                const TSet<FString>* Sources = RenamedFrom.Find(PublishedName);
-                if (MayaNames[Maya] == PublishedName || (Sources && Sources->Contains(MayaNames[Maya])))
+                const TSet<FString>* Sources = RenamedFrom.Find(RequiredName);
+                if (MayaNames[Maya] == RequiredName || (Sources && Sources->Contains(MayaNames[Maya])))
                 {
                     Candidates.Add(Maya);
                 }
             }
-            bResolved = Test->TestTrue(FString::Printf(TEXT("published bone %s resolves to one Maya source"),
-                *PublishedName), Candidates.Num() == 1)
-                && Test->TestTrue(TEXT("published hierarchy keeps the required order and parents"),
-                    Static->BoneNames[I] == Required.GetBoneName(I)
-                    && PublishedParent == Required.GetParentIndex(I));
+            bResolved = Test->TestTrue(FString::Printf(TEXT("required bone %s resolves to one Maya source"),
+                *RequiredName), Candidates.Num() == 1);
             if (bResolved)
             {
-                PublishedToMaya[I] = Candidates[0];
+                RequiredToMaya[I] = Candidates[0];
                 ClaimedMaya.Add(Candidates[0]);
             }
         }
         if (!bResolved) { return false; }
-        TArray<FMatrix> BindWorld, CurrentWorld, RequiredWorld, PublishedWorld;
-        BindWorld.SetNum(MayaNames.Num());
-        CurrentWorld.SetNum(MayaNames.Num());
-        for (int32 Maya = 0; Maya < MayaNames.Num(); ++Maya)
+        TArray<FMatrix> ResolvedBind, RawCurrent, BindComponents, CurrentComponents;
+        for (int32 Bone = 0; Bone < MayaNames.Num(); ++Bone)
         {
-            const int32 P = MayaParents[Maya];
-            if (P >= Maya || (P >= 0 && !BindWorld.IsValidIndex(P))) { Test->AddError(TEXT("Maya snapshot hierarchy is not parent-first")); return false; }
-            BindWorld[Maya] = CharacterTransform(MayaBind[Maya]).ToMatrixWithScale()
-                * (P < 0 ? FMatrix::Identity : BindWorld[P]);
-            CurrentWorld[Maya] = CharacterTransform(MayaCurrent[Maya]).ToMatrixWithScale()
-                * (P < 0 ? FMatrix::Identity : CurrentWorld[P]);
-        }
-        for (int32 I = 0; I < Required.GetNum(); ++I)
-        {
-            const int32 P = Required.GetParentIndex(I);
-            RequiredWorld.Add(Required.GetRefBonePose()[I].ToMatrixWithScale() * (P < 0 ? FMatrix::Identity : RequiredWorld[P]));
-        }
-        double MaxPositionError = 0;
-        double MaxDisplayedError = 0;
-        double MaxAxisError = 0, MaxDisplayedAxisError = 0;
-        for (int32 I = 0; I < Static->BoneNames.Num(); ++I)
-        {
-            const int32 P = Static->BoneParents[I];
-            const FName BoneName = Static->BoneNames[I];
-            const int32 Maya = PublishedToMaya[I];
-            PublishedWorld.Add(Animation->Transforms[I].ToMatrixWithScale()
-                * (P < 0 ? FMatrix::Identity : PublishedWorld[P]));
-            FMatrix Inverse;
-            if (!VectorMatrixInverse(&Inverse, &BindWorld[Maya])) { Test->AddError(TEXT("Fixture bind inverse failed")); return false; }
-            const FMatrix Expected = RequiredWorld[I] * Inverse * CurrentWorld[Maya];
-            MaxPositionError = FMath::Max(MaxPositionError, FVector::Distance(Expected.GetOrigin(), PublishedWorld[I].GetOrigin()));
-            for (EAxis::Type Axis : {EAxis::X, EAxis::Y, EAxis::Z})
+            const int32 Parent = MayaParents[Bone];
+            if (Bone == 0 ? Parent != INDEX_NONE : Parent < 0 || Parent >= Bone)
             {
-                MaxAxisError = FMath::Max(MaxAxisError, FVector::Distance(
-                    Expected.GetScaledAxis(Axis).GetSafeNormal(0.0),
-                    PublishedWorld[I].GetScaledAxis(Axis).GetSafeNormal(0.0)));
+                Test->AddError(TEXT("Maya snapshot hierarchy is not parent-first"));
+                return false;
             }
-            // Verify every mesh that owns a shared bone, and the owning part
-            // for part-only bones. Checking only the Primary would miss a
-            // detached Head or Hair component in the real character.
-            TArray<const USkeletalMeshComponent*> Displays;
-            Displays.Add(Actor->GetSkeletalMeshComponent());
-            for (const TObjectPtr<UMtoUCharacterPartComponent>& Part : Actor->GetCharacterPartComponents())
+            const FMatrix ParentBind = Parent == INDEX_NONE ? FMatrix::Identity : ResolvedBind[Parent];
+            const FMatrix ParentCurrent = Parent == INDEX_NONE ? FMatrix::Identity : RawCurrent[Parent];
+            FMatrix BindWorld, CurrentWorld, BindLocal, CurrentLocal;
+            const TArray<TSharedPtr<FJsonValue>>* Bind = nullptr;
+            if (!MayaBind[Bone]->TryGetArray(Bind) || Bind->Num() != 2
+                || !ReadMayaMatrix((*Bind)[0], BindWorld))
             {
-                if (Part) { Displays.Add(Part); }
+                Test->AddError(FString::Printf(TEXT("Invalid raw bind matrix for %s"), *MayaNames[Bone]));
+                return false;
             }
-            bool bDisplayed = false;
-            for (const USkeletalMeshComponent* DisplayComponent : Displays)
+            if (!ReadMayaMatrix(MayaCurrent[Bone], CurrentWorld)
+                || !Relative(CurrentWorld, ParentCurrent, CurrentLocal))
             {
-                if (!DisplayComponent) { continue; }
-                const int32 DisplayIndex = DisplayComponent->GetBoneIndex(BoneName);
-                if (DisplayIndex == INDEX_NONE) { continue; }
-                const TArray<FTransform>& Displayed = DisplayComponent->GetComponentSpaceTransforms();
-                if (!Displayed.IsValidIndex(DisplayIndex))
-                { Test->AddError(TEXT("Displayed skeleton is incomplete")); return false; }
-                bDisplayed = true;
-                MaxDisplayedError = FMath::Max(MaxDisplayedError,
-                    FVector::Distance(PublishedWorld[I].GetOrigin(), Displayed[DisplayIndex].GetTranslation()));
-                const FMatrix DisplayedMatrix = Displayed[DisplayIndex].ToMatrixWithScale();
-                for (EAxis::Type Axis : {EAxis::X, EAxis::Y, EAxis::Z})
+                Test->AddError(FString::Printf(TEXT("Invalid current matrix for %s"), *MayaNames[Bone]));
+                return false;
+            }
+            if ((*Bind)[1]->IsNull())
+            {
+                if (!Relative(BindWorld, ParentBind, BindLocal))
                 {
-                    MaxDisplayedAxisError = FMath::Max(MaxDisplayedAxisError, FVector::Distance(
-                        PublishedWorld[I].GetScaledAxis(Axis).GetSafeNormal(0.0),
-                        DisplayedMatrix.GetScaledAxis(Axis).GetSafeNormal(0.0)));
+                    Test->AddError(FString::Printf(TEXT("Invalid saved bind parent for %s"), *MayaNames[Bone]));
+                    return false;
                 }
             }
-            if (!bDisplayed) { Test->AddError(TEXT("No displayed component owns a required bone")); return false; }
+            else
+            {
+                FMatrix CapturedParent;
+                if (!ReadMayaMatrix((*Bind)[1], CapturedParent)
+                    || !Relative(BindWorld, CapturedParent, BindLocal))
+                {
+                    Test->AddError(FString::Printf(TEXT("Invalid captured bind parent for %s"), *MayaNames[Bone]));
+                    return false;
+                }
+                BindWorld = BindLocal * ParentBind;
+            }
+            ResolvedBind.Add(BindWorld);
+            RawCurrent.Add(CurrentWorld);
+            BindComponents.Add(MayaLocalWithoutShear(BindLocal)
+                * (Parent < 0 ? FMatrix::Identity : BindComponents[Parent]));
+            CurrentComponents.Add(MayaLocalWithoutShear(CurrentLocal)
+                * (Parent < 0 ? FMatrix::Identity : CurrentComponents[Parent]));
         }
-        Test->AddInfo(FString::Printf(TEXT("%s pose %d: %d bones, maximum world position error %.9g cm"),
-            *Workflow, Pose, Static->BoneNames.Num(), MaxPositionError));
-        Test->TestTrue(TEXT("published world positions match component bind-space motion"), MaxPositionError < 0.1);
-        Test->TestTrue(TEXT("published world axes match component bind-space motion"), MaxAxisError < 1.e-3);
-        Test->AddInfo(FString::Printf(TEXT("Maximum normalized world axis error %.9g"), MaxAxisError));
-        Test->AddInfo(FString::Printf(TEXT("Maximum displayed component position error %.9g cm"), MaxDisplayedError));
-        Test->TestTrue(TEXT("rendered component follows published pose"), MaxDisplayedError < 0.1);
-        Test->TestTrue(TEXT("rendered component axes follow published pose"), MaxDisplayedAxisError < 1.e-3);
-        Test->AddInfo(FString::Printf(TEXT("Maximum displayed normalized axis error %.9g"), MaxDisplayedAxisError));
-        Test->TestTrue(TEXT("workflow selects the intended display"), Actor->GetDisplayTarget() ==
+
+        TMap<FName, int32> MayaByName;
+        for (int32 Index = 0; Index < Required.GetNum(); ++Index)
+        {
+            MayaByName.Add(Required.GetBoneName(Index), RequiredToMaya[Index]);
+        }
+        TArray<USkeletalMeshComponent*> Displays{Actor->GetSkeletalMeshComponent()};
+        for (const TObjectPtr<UMtoUCharacterPartComponent>& Part : Actor->GetCharacterPartComponents())
+        {
+            if (Part)
+            {
+                Displays.Add(Part);
+            }
+        }
+
+        // Each mesh renders its own bone subset and uses its own imported
+        // bind pose. A bone present by name can be unused on another mesh or
+        // at this LOD. Check every bone in each component's actual pose.
+        double PositionError = 0.0, AxisError = 0.0;
+        FString PositionWorst, AxisWorst;
+        TSet<FName> ComparedNames;
+        int32 ComparedRows = 0;
+        for (USkeletalMeshComponent* Display : Displays)
+        {
+            const USkeletalMesh* Mesh = Display ? Display->GetSkeletalMeshAsset() : nullptr;
+            if (!Test->TestTrue(TEXT("actual mesh uses the session pose writer"),
+                Mesh && Display->IsRegistered() && MtoUEditorPoseTest::UsesMayaPose(*Display)))
+            {
+                return false;
+            }
+            const FReferenceSkeleton& MeshSkeleton = Mesh->GetRefSkeleton();
+            TArray<FBoneIndexType> MeshBones, FillBones;
+            Display->ComputeRequiredBones(MeshBones, FillBones, Display->GetPredictedLODLevel(), false);
+            const TArray<FTransform>& Displayed = Display->GetComponentSpaceTransforms();
+            if (!Test->TestTrue(TEXT("the current LOD has a complete displayed pose"),
+                !MeshBones.IsEmpty() && Displayed.Num() == MeshSkeleton.GetNum()))
+            {
+                return false;
+            }
+            TArray<FMatrix> RefComponents, TargetComponents;
+            TArray<FTransform> Expected;
+            int32 MappedBones = 0;
+            for (int32 Index = 0; Index < MeshSkeleton.GetNum(); ++Index)
+            {
+                const int32 Parent = MeshSkeleton.GetParentIndex(Index);
+                const FName Name = MeshSkeleton.GetBoneName(Index);
+                FTransform Local = MeshSkeleton.GetRefBonePose()[Index];
+                const FMatrix ParentRef = Parent < 0 ? FMatrix::Identity : RefComponents[Parent];
+                const FMatrix ParentTarget = Parent < 0 ? FMatrix::Identity : TargetComponents[Parent];
+                const FMatrix Ref = Local.ToMatrixWithScale() * ParentRef;
+                FMatrix Target = Local.ToMatrixWithScale() * ParentTarget;
+                if (const int32* Maya = MayaByName.Find(Name))
+                {
+                    FMatrix BindInverse, TargetLocal;
+                    if (!VectorMatrixInverse(&BindInverse, &BindComponents[*Maya]))
+                    {
+                        Test->AddError(TEXT("Fixture bind inverse failed for ") + Name.ToString());
+                        return false;
+                    }
+                    Target = Ref * BindInverse * CurrentComponents[*Maya];
+                    if (!Relative(Target, ParentTarget, TargetLocal))
+                    {
+                        Test->AddError(TEXT("Fixture target parent inverse failed for ") + Name.ToString());
+                        return false;
+                    }
+                    Local = FTransform(TargetLocal);
+                }
+                RefComponents.Add(Ref);
+                TargetComponents.Add(Target);
+                Expected.Add(Parent < 0 ? Local : Local * Expected[Parent]);
+            }
+            for (const FBoneIndexType Index : MeshBones)
+            {
+                const FName Name = MeshSkeleton.GetBoneName(Index);
+                if (!MayaByName.Contains(Name))
+                {
+                    continue;
+                }
+                ++MappedBones;
+                ComparedNames.Add(Name);
+                const FTransform& Actual = Displayed[Index];
+                const double Distance = FVector::Distance(Expected[Index].GetLocation(), Actual.GetLocation());
+                const FString Label = Mesh->GetName() + TEXT("/") + Name.ToString();
+                if (Distance > PositionError)
+                {
+                    PositionError = Distance;
+                    PositionWorst = Label;
+                }
+                const FMatrix ExpectedMatrix = Expected[Index].ToMatrixWithScale();
+                const FMatrix ActualMatrix = Actual.ToMatrixWithScale();
+                for (EAxis::Type Axis : {EAxis::X, EAxis::Y, EAxis::Z})
+                {
+                    const double Difference = FVector::Distance(
+                        ExpectedMatrix.GetScaledAxis(Axis).GetSafeNormal(0.0),
+                        ActualMatrix.GetScaledAxis(Axis).GetSafeNormal(0.0));
+                    if (Difference > AxisError)
+                    {
+                        AxisError = Difference;
+                        AxisWorst = Label;
+                    }
+                }
+            }
+            if (!Test->TestTrue(TEXT("every displayed mesh has source-driven bones at this LOD"), MappedBones > 0))
+            {
+                return false;
+            }
+            ComparedRows += MappedBones;
+        }
+        Test->AddInfo(FString::Printf(TEXT("%s pose %d: %d bones on %d mesh rows; max position %.9g cm (%s), axis %.9g (%s)"),
+            *Workflow, Pose, ComparedNames.Num(), ComparedRows, PositionError, *PositionWorst, AxisError, *AxisWorst));
+        const bool bPositions = Test->TestTrue(TEXT("actual component positions match the Maya bind-relative oracle"),
+            PositionError < 0.1);
+        const bool bAxes = Test->TestTrue(TEXT("actual component axes match the Maya bind-relative oracle"),
+            AxisError < 1.e-3);
+        const bool bTarget = Test->TestTrue(TEXT("workflow selects the intended display"), Actor->GetDisplayTarget() ==
             (Workflow == TEXT("model") ? EMtoUDisplayTarget::GeneratedPreview : EMtoUDisplayTarget::Driver));
+        // The Model follower has its own morph weights even when it follows
+        // the generated mesh for bones.
+        if (Workflow == TEXT("model") && Actor->GetModelFollowerComponent())
+        {
+            Displays.Add(Actor->GetModelFollowerComponent());
+        }
+        const TArray<TSharedPtr<FJsonValue>>* CurveNames = nullptr;
+        const TArray<TSharedPtr<FJsonValue>>* CurveValues = nullptr;
+        if (!Test->TestTrue(TEXT("Maya returned the sampled Morph names and values"),
+                Result->TryGetArrayField(TEXT("curve_names"), CurveNames)
+                && Result->TryGetArrayField(TEXT("curves"), CurveValues))
+            || !Test->TestEqual(TEXT("Maya returned values for every sampled Morph name"),
+                CurveValues->Num(), CurveNames->Num()))
+        {
+            return false;
+        }
+        TMap<FName, double> ExpectedMorphs;
+        for (int32 Index = 0; Index < CurveNames->Num(); ++Index)
+        {
+            ExpectedMorphs.Add(FName(*(*CurveNames)[Index]->AsString()), (*CurveValues)[Index]->AsNumber());
+        }
+        int32 MorphCount = 0;
+        double MorphError = 0.0;
+        for (const USkeletalMeshComponent* Display : Displays)
+        {
+            for (const UMorphTarget* Morph : Display->GetSkeletalMeshAsset()->GetMorphTargets())
+            {
+                if (const double* Value = ExpectedMorphs.Find(Morph->GetFName()))
+                {
+                    MorphError = FMath::Max(MorphError, FMath::Abs(*Value
+                        - MtoUEditorPoseTest::DisplayedMorph(*Display, *Morph)));
+                    ++MorphCount;
+                }
+            }
+        }
+        Test->AddInfo(FString::Printf(TEXT("%d actual Morph weights compared, maximum error %.9g"),
+            MorphCount, MorphError));
+        const bool bMorphs = Test->TestTrue(TEXT("actual Morph weights match the Maya snapshot"),
+            MorphError <= 0.0001);
+        Result->SetNumberField(TEXT("negotiated_bones"), Required.GetNum());
+        Result->SetNumberField(TEXT("compared_bones"), ComparedNames.Num());
+        Result->SetNumberField(TEXT("compared_mesh_bone_rows"), ComparedRows);
+        Result->SetStringField(TEXT("max_position_bone"), PositionWorst);
+        Result->SetNumberField(TEXT("max_position_cm"), PositionError);
+        Result->SetStringField(TEXT("max_axis_bone"), AxisWorst);
+        Result->SetNumberField(TEXT("max_axis_error"), AxisError);
+        Result->SetObjectField(TEXT("unreal_display"), MtoUPoseEvidence::Actor(*Actor));
         const FString Record = FPaths::Combine(Evidence, FString::Printf(TEXT("%s-pose-%d.json"), *Workflow, Pose));
         WriteCharacterJson(Record, Result.ToSharedRef());
-        return MaxPositionError < 0.1 && MaxDisplayedError < 0.1 && MaxAxisError < 1.e-3 && MaxDisplayedAxisError < 1.e-3;
+        return bPositions && bAxes && bTarget && bMorphs;
     }
     FAutomationTestBase* Test;
     FString FixturePath, Mayapy, Peer, Evidence, ResultPath, CommandPath, Workflow = TEXT("animation");
@@ -533,11 +739,10 @@ private:
     TStrongObjectPtr<UMtoULiveLinkBinding> Binding;
     TWeakObjectPtr<AMtoULiveLinkActor> Actor;
     TSharedPtr<FMtoULiveLinkSource> Source;
-    ILiveLinkClient* Client = nullptr;
-    FLiveLinkSubjectKey Key;
+    TSharedPtr<FMtoULiveLinkSource> PreviousSource;
     FProcHandle Process;
     int32 Stage = -1, CommandId = 0, Pose = 0;
-    double Deadline = 0, Settled = 0;
+    double Deadline = 0, Settled = 0, StopDeadline = 0;
     bool bPreviewStages = true;
 };
 }

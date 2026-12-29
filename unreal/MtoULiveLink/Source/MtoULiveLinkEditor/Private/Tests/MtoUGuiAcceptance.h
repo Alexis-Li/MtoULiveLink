@@ -54,7 +54,7 @@ inline bool MtoUActorIsConnected(const AMtoULiveLinkActor& Actor)
 
 /**
  * Shared pieces of the opt-in acceptance tests that drive a real Maya GUI
- * through `maya_gui_linkage_driver.py` and render the Binding Actor's Details.
+ * through `maya_gui_driver.py` and render the Binding Actor's Details.
  */
 namespace MtoUGuiAcceptance
 {
@@ -189,7 +189,7 @@ public:
         MayaFixture->SetStringField(TEXT("evidence"), EvidenceDir);
         const FString DriverFixture = FPaths::Combine(EvidenceDir, TEXT("maya-driver-fixture.json"));
         WriteJsonFile(DriverFixture, MayaFixture.ToSharedRef());
-        FPlatformMisc::SetEnvironmentVar(TEXT("MTOU_LINKAGE_DRIVER_FIXTURE"), *DriverFixture);
+        FPlatformMisc::SetEnvironmentVar(TEXT("MTOU_GUI_DRIVER_FIXTURE"), *DriverFixture);
         FPlatformMisc::SetEnvironmentVar(TEXT("MAYA_APP_DIR"), *AppDir);
         // A listener moved off the default port is where this Maya connects.
         FString Port;

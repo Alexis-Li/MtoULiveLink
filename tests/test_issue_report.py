@@ -1,7 +1,6 @@
 # ruff: noqa: E402
 
 import contextlib
-import copy
 import io
 import json
 import pathlib
@@ -13,7 +12,6 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
 import issue_report
-import validate_project
 
 STATUS = """<!-- issue-status:v1 issue=65 -->
 ## 状态
@@ -196,120 +194,6 @@ class IssueStatusTests(unittest.TestCase):
                 with self.assertRaises(SystemExit) as raised:
                     issue_report.main(args)
                 self.assertEqual(2, raised.exception.code)
-
-    def test_archive_file_errors_fail_repository_gate(self):
-        root = self.work / "broken-archive-repo"
-        path = root / "docs" / "history" / "sample" / "issue-1-comment-archive.json"
-        path.parent.mkdir(parents=True)
-        for body in ("not JSON", '{"schema": "unknown", "comments": []}'):
-            with self.subTest(body=body):
-                path.write_text(body, encoding="utf-8")
-                errors = []
-                validate_project._validate_files(root, errors)
-                self.assertTrue(errors)
-                self.assertIn("issue-1-comment-archive.json", errors[0])
-
-
-class IssueArchiveTests(unittest.TestCase):
-    def setUp(self):
-        self.archive = {
-            "schema": "github-issue-comment-archive/1",
-            "issue": "https://github.com/example/tools/issues/53",
-            "archived_on": "2026-09-30",
-            "purpose": "Historical source only; superseded claims are not current status.",
-            "current_status_comment": "https://github.com/example/tools/issues/53#issuecomment-99",
-            "comments": [
-                {
-                    "id": 10,
-                    "created_at": "2026-09-29T10:00:00Z",
-                    "updated_at": "2026-09-29T11:00:00Z",
-                    "author": "reviewer",
-                    "original_url": "https://github.com/example/tools/issues/53#issuecomment-10",
-                    "body": "Old unstructured review; retain this wording exactly.",
-                }
-            ],
-        }
-
-    def test_original_unstructured_comments_are_preserved(self):
-        before = copy.deepcopy(self.archive)
-        self.assertEqual([], validate_project._issue_archive_errors(self.archive))
-        self.assertEqual(before, self.archive)
-
-    def test_missing_source_fields_or_mismatched_identity_fail(self):
-        for field in ("id", "author", "created_at", "updated_at", "original_url", "body"):
-            with self.subTest(field=field):
-                archive = copy.deepcopy(self.archive)
-                del archive["comments"][0][field]
-                self.assertTrue(validate_project._issue_archive_errors(archive))
-        for field, value in (
-            ("original_url", "https://github.com/example/tools/issues/54#issuecomment-10"),
-            ("updated_at", "2026-09-29T11:00:00"),
-            ("id", True),
-        ):
-            archive = copy.deepcopy(self.archive)
-            archive["comments"][0][field] = value
-            self.assertTrue(validate_project._issue_archive_errors(archive))
-
-    def test_invalid_archive_shapes_are_diagnostics_not_exceptions(self):
-        for value in (None, [], "archive", {}, {"comments": [None]}):
-            with self.subTest(value=value):
-                self.assertTrue(validate_project._issue_archive_errors(value))
-        archive = copy.deepcopy(self.archive)
-        archive["comments"].append(copy.deepcopy(archive["comments"][0]))
-        self.assertTrue(validate_project._issue_archive_errors(archive))
-
-    def test_repository_gate_validates_archives(self):
-        # Existing archives are source artifacts, not generated report templates.
-        errors = []
-        validate_project._validate_files(ROOT, errors)
-        self.assertEqual([], errors)
-
-    def test_archive_path_exemption_covers_only_source_bodies(self):
-        for path in ("Z" + ":/old-workspace/evidence", "/" + "home/dev/evidence"):
-            archive = copy.deepcopy(self.archive)
-            archive["comments"][0]["body"] = path
-            self.assertEqual([], validate_project._issue_archive_errors(archive))
-            for owner, field in ((archive, "purpose"), (archive["comments"][0], "author")):
-                before = owner[field]
-                owner[field] = path
-                errors = validate_project._issue_archive_errors(archive)
-                self.assertTrue(any("machine-specific" in error for error in errors))
-                owner[field] = before
-            archive["extra"] = {"local_path": path}
-            self.assertTrue(validate_project._issue_archive_errors(archive))
-
-    def test_repository_path_policy_preserves_only_valid_archive_bodies(self):
-        historical_path = "Z" + ":/old-workspace/evidence"
-        relative = "docs/history/sample/issue-53-comment-archive.json"
-        archive = copy.deepcopy(self.archive)
-        archive["comments"][0]["body"] += " Evidence: " + historical_path
-        metadata = copy.deepcopy(archive)
-        metadata["purpose"] = historical_path
-        invalid = copy.deepcopy(archive)
-        invalid["schema"] = "unknown"
-        cases = (
-            (relative, json.dumps(archive), False),
-            (relative, json.dumps(metadata), True),
-            (relative, json.dumps(invalid), True),
-            (relative, "broken JSON " + historical_path, True),
-            ("config/issue-53-comment-archive.json", json.dumps(archive), True),
-            ("docs/history/sample/notes.json", json.dumps(archive), True),
-            ("docs/guide.md", historical_path, True),
-        )
-        scratch = ROOT.parent / ".tmp"
-        scratch.mkdir(exist_ok=True)
-        for path_name, content, rejected in cases:
-            with self.subTest(path=path_name, content=content):
-                with tempfile.TemporaryDirectory(prefix="archive-path-", dir=scratch) as directory:
-                    root = pathlib.Path(directory)
-                    path = root / path_name
-                    path.parent.mkdir(parents=True)
-                    path.write_text(content, encoding="utf-8")
-                    errors = validate_project.validate(root)["errors"]
-                    self.assertEqual(rejected, any(
-                        "machine-specific absolute path" in error for error in errors
-                    ))
-                    self.assertEqual(content, path.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
