@@ -533,6 +533,7 @@ class InstallCheckEvaluationTests(unittest.TestCase):
         return {
             "install_old": {"loaded": old, "windows": panel},
             "drag_install": {
+                "dialogs": [{"message": "conflict"}, {"message": "installed"}],
                 "install": dict(installed, restart_required="e.py", shelf="kept"),
                 "loaded_before": old, "loaded": old, "legacy_entry_left": False,
                 "tool_buttons_after": [self.check.SHELF]},
@@ -546,9 +547,11 @@ class InstallCheckEvaluationTests(unittest.TestCase):
                 "after_close": {self.check.MAIN: False, self.check.DIAGNOSTICS: False},
                 "window_count": {self.check.MAIN: 1, self.check.DIAGNOSTICS: 0}},
             "reinstall": {
+                "dialogs": [{"message": "installed"}],
                 "install": dict(installed, removed=[]), "tool_buttons_after": ["s"],
                 "modules_listing": ["MtoULiveLink", "MtoULiveLink.mod"], "loaded": new},
             "same_session": {
+                "dialogs": [{"message": "installed"}, {"message": "restart"}],
                 "same_package": {"installed": True, "restart_required": None},
                 "changed_package": {"installed": True, "restart_required": "e.py"},
                 "loaded": new, "imported_version_after": self.VERSION, "mod_text": mod},
@@ -566,8 +569,12 @@ class InstallCheckEvaluationTests(unittest.TestCase):
                                 "error": "MtoU_LiveLink 安装不完整：找不到 mtou_livelink。"},
             "rollback": {"loaded": old, "windows": panel},
             "clean_install": {
+                "dialogs": [{"message": "installed"}],
                 "install": dict(installed, shelf="added"), "tool_buttons_after": ["s"],
                 "current_shelf": "s", "loaded": new, "windows": panel},
+            "shared_registration": {
+                "install": {"installed": False}, "shared_unchanged": True,
+                "dialogs": [{"message": "MtoULiveLink.mod OtherTool 重新拖入 install.mel"}]},
             "clean_restart": {
                 "loaded": dict(new, entry_file=os.path.join("release ascii", "e.py"))},
         }
@@ -599,6 +606,7 @@ class InstallCheckEvaluationTests(unittest.TestCase):
             "missing_package": ignored_error,
             "rollback": {"loaded": {"version": self.VERSION}},
             "clean_install": {"current_shelf": "another"},
+            "shared_registration": {"shared_unchanged": False},
             "clean_restart": {"loaded": {"version": self.VERSION, "entry_file": "other"}},
         }
         self.assertEqual(set(self.check.STEPS), set(cases))

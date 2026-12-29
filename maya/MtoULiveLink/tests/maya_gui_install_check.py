@@ -45,6 +45,8 @@ dialogs are answered with their first button and recorded.
    the ASCII-path package's ``install.mel`` adds a button to the current shelf
    and opens the new release without a restart; after a restart the module
    loads from the extracted folder.
+10. ``shared_registration``: a second tool shares the default module file.
+    Reinstall must stop and preserve the file and shelf.
 
 Inside Maya the same file runs one step, chosen by ``MTOU_INSTALL_STEP``, and
 writes ``<step>.json`` and window images into the evidence directory. The host
@@ -70,8 +72,8 @@ DIAGNOSTICS = "MtoULiveLinkDiagnosticWindow"
 WINDOWS = (MAIN, DIAGNOSTICS)
 STEPS = ("install_old", "drag_install", "upgrade", "reinstall", "same_session",
          "broken_package", "partial_package", "missing_module", "missing_package", "rollback",
-         "clean_install", "clean_restart")
-CLEAN_STEPS = ("clean_install", "clean_restart")
+         "clean_install", "clean_restart", "shared_registration")
+CLEAN_STEPS = ("clean_install", "clean_restart", "shared_registration")
 # Steps that start by pressing a button saved by an earlier step.
 SAVED_BUTTON_STEPS = ("drag_install", "upgrade", "same_session", "missing_module",
                       "missing_package", "rollback", "clean_restart")
@@ -193,6 +195,10 @@ def _in_maya():
         def answer(*args, **kwargs):
             buttons = kwargs.get("button") or ["OK"]
             result["dialogs"].append({"message": kwargs.get("message"), "buttons": buttons})
+            if buttons != ["OK"] and not (
+                    step == "drag_install" and buttons == ["删除并继续", "取消"]
+                    and "MtoULiveLink.py" in kwargs["message"]):
+                raise RuntimeError("unexpected install dialog: " + str(kwargs))
             return buttons[0]
 
         cmds.confirmDialog = answer
@@ -277,6 +283,14 @@ def _in_maya():
             result["loaded"] = loaded()
             result["imported_version_after"] = __import__("importlib").import_module(
                 "mtou_livelink.config").__version__
+        elif step == "shared_registration":
+            modules = Path(cmds.internalVar(userAppDir=True)) / "modules"
+            mod = modules / "MtoULiveLink.mod"
+            shared = mod.read_bytes() + b"\n+ OtherTool 1.0 ./OtherTool\n"
+            mod.write_bytes(shared)
+            before = tool_buttons()
+            drop_install_mel()
+            result["shared_unchanged"] = mod.read_bytes() == shared and tool_buttons() == before
         elif step == "partial_package":
             drop_install_mel()
             copy = Path(cmds.internalVar(userAppDir=True)) / "modules" / "MtoULiveLink"
@@ -418,7 +432,18 @@ def evaluate(step, result, version, old_version, previous=None):
                "loaded version {0!r}, expected {1!r}".format(loaded.get("version"), expected))
         expect(not loaded.get("repository_on_path"), "a repository checkout is on sys.path")
 
-    if step in ("install_old", "rollback"):
+    dialogs = result.get("dialogs") or []
+    expected_counts = {"drag_install": 2, "same_session": 2, "broken_package": 1,
+                       "partial_package": 1, "reinstall": 1, "clean_install": 1,
+                       "shared_registration": 1}
+    expect(len(dialogs) == expected_counts.get(step, 0), "unexpected installer dialog count")
+    if step == "shared_registration":
+        expect(install.get("installed") is False, "shared registration was not blocked")
+        expect(result.get("shared_unchanged"), "shared file or shelf changed")
+        message = dialogs[0]["message"] if dialogs else ""
+        expect(all(term in message for term in ("OtherTool", "MtoULiveLink.mod", "重新拖入")),
+               "missing shared registration details or recovery")
+    elif step in ("install_old", "rollback"):
         expect_loaded(old_version)
         expect(windows.get("MtoULiveLinkWindow"), "the panel did not open")
     elif step == "drag_install":

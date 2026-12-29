@@ -296,7 +296,8 @@ class PanelWindow(QtWidgets.QDialog):
         self._import_camera.setMenu(menu)
         self._update_camera = button(text("update_camera"), "updateCameraButton", c.update_camera, "ghost")
         camera.addLayout(row(self._import_camera, self._update_camera, None))
-        self._camera_notice = label(name="cameraUpdateNotice", tone="amber", wrap=True)
+        self._camera_notice = named(WrappingNote(), "cameraUpdateNotice")
+        self._camera_notice.setProperty("tone", "amber")
         camera.addWidget(self._camera_notice)
         self._apply_camera = button(text("apply_camera_update"), "applyCameraButton", c.apply_camera_update, "primary")
         self._cancel_camera = button(text("cancel"), "cancelCameraButton", c.cancel_camera_update, "ghost")
@@ -599,7 +600,8 @@ class PanelWindow(QtWidgets.QDialog):
         self._import_camera.setVisible(not preview)
         notice = preview or (text("camera_waiting") if sequence["camera_pending"] else
                   text("camera_changed") if sequence["camera_update_available"] else "")
-        self._camera_notice.setText(notice)
+        if self._camera_notice.toPlainText() != notice:
+            self._camera_notice.setPlainText(notice)
         self._camera_notice.setVisible(bool(notice))
         for widget in (self._toggle_scene, self._remove_scene):
             widget.setVisible(actions["imported_scene"][0])

@@ -188,12 +188,16 @@ def panel_visuals(panel, listener, evidence, result, stage, wait):
     for action in ("cancel", "apply"):
         gui.click(panel, "updateCameraButton")
         yield wait("camera setting differences", lambda: gui.control(panel, "applyCameraButton").isVisible())
-        assert "24 → 23.976" in notice.text() and "640 × 480 → 1920 × 1080" in notice.text()
+        assert "24 → 23.976" in notice.toPlainText() and "640 × 480 → 1920 × 1080" in notice.toPlainText()
         assert not cmds.objExists("|MtoU_Cameras")
         assert cmds.currentUnit(query=True, time=True) == "film"
         assert cmds.getAttr("defaultResolution.width") == 640
         if action == "cancel":
+            yield wait("complete settings preview", lambda:
+                       notice.height() >= notice.document().size().height())
             shot("camera-settings")
+            right = notice.mapTo(panel, notice.rect().topRight()).x()
+            assert right < panel.width(), (right, panel.width())
             gui.click(panel, "cancelCameraButton")
             assert not cmds.objExists("|MtoU_Cameras")
             assert gui.control(panel, "updateCameraButton").isEnabled()
@@ -212,7 +216,7 @@ def panel_visuals(panel, listener, evidence, result, stage, wait):
     assert not gui.control(panel, "applyCameraButton").isVisible()
     assert not notice.isVisible()
     peer.describe(clients[0], "b" * 64)
-    yield wait("camera edit notice", lambda: notice.isVisible() and notice.text() == "UE 相机有更新")
+    yield wait("camera edit notice", lambda: notice.isVisible() and notice.toPlainText() == "UE 相机有更新")
 
     def scene_state():
         return {
@@ -242,6 +246,9 @@ def panel_visuals(panel, listener, evidence, result, stage, wait):
                and not peer.poses[-1].metadata)
     result["unchanged"] = baseline == scene_state()
     assert result["unchanged"], (baseline, scene_state())
+    cmds.undo()
+    assert cmds.objExists("|MtoU_Cameras|MtoU_MasterCamera")
+    assert peer.references[-1]["shots_digest"] == digest
     cmds.undo()
     yield wait("undo explicit import", lambda: not cmds.objExists("|MtoU_Cameras")
                and not peer.references[-1]["sequence_path"])
@@ -515,13 +522,19 @@ def scene_settings(evidence, step, result, stage, wait, until_idle, open_panel, 
         cmds.select(candidate, replace=True)
         prompts = []
 
-        def cancel_replacement():
+        def answer_replacement(accept):
             dialog = QtWidgets.QApplication.activeModalWidget()
             if isinstance(dialog, QtWidgets.QMessageBox):
                 prompts.append((dialog.objectName(), dialog.text(), dialog.defaultButton().text()))
-                dialog.defaultButton().click()
+                if accept and dialog.objectName() == "replaceRoleDialog":
+                    button, = [item for item in dialog.buttons()
+                               if dialog.buttonRole(item) == QtWidgets.QMessageBox.AcceptRole]
+                    prompts.append(button.text())
+                    button.click()
+                else:
+                    dialog.defaultButton().click()
 
-        QtCore.QTimer.singleShot(0, cancel_replacement)
+        QtCore.QTimer.singleShot(0, lambda: answer_replacement(False))
         gui.click(panel, "connectButton")
         assert len(prompts) == 1 and prompts[0][0] == "replaceRoleDialog", prompts
         assert primary in prompts[0][1] and candidate in prompts[0][1] and prompts[0][2] == "取消"
@@ -533,6 +546,23 @@ def scene_settings(evidence, step, result, stage, wait, until_idle, open_panel, 
         yield wait("original binding recovery", lambda: snapshot()["root"] == primary)
         verify(settings_a, "original reference recovered")
         assert not cmds.file(query=True, modified=True)
+
+        stage("confirm a replacement even when Unreal is unreachable")
+        node = cmds.referenceQuery(primary, referenceNode=True)
+        cmds.file(str(missing), loadReference=node)
+        yield from until_idle("missing path again")
+        yield wait("missing original after reopen", lambda:
+                   (snapshot()["diagnostic"] or {}).get("code") == "PREFERENCES_ROLE_MISSING")
+        assert panel.controller.settings.root == primary
+        cmds.select(candidate, replace=True)
+        prompts.clear()
+        QtCore.QTimer.singleShot(0, lambda: answer_replacement(True))
+        gui.click(panel, "connectButton")
+        assert len(prompts) == 2 and prompts[1] == "改用 binding:Root 并连接", prompts
+        yield wait("unreachable after explicit replacement", lambda:
+                   (snapshot()["diagnostic"] or {}).get("code") == "UNREAL_NOT_REACHABLE")
+        assert panel.controller.settings.root == candidate and snapshot()["root"] == candidate
+        result["confirmed_replacement"] = candidate
         result["file_hashes"] = expected_hashes
 
     assert {path.name: _hash(path) for path in (a, b, copy)} == result["file_hashes"]
