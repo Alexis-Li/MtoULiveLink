@@ -465,6 +465,14 @@ USkeletalMesh* MakeMorphDriver(UObject& Outer, bool bSplitMissingSurface = false
         return nullptr;
     }
     Driver->InitMorphTargets();
+    // The duplicate already initialized its resources without the five transient Morphs.
+    // Reinitialize from the registered deltas, which are absent from the source MeshDescription.
+    if (FApp::CanEverRender())
+    {
+        Driver->ReleaseResources();
+        FlushRenderingCommands();
+        Driver->InitResources();
+    }
     return Driver;
 }
 }
@@ -3867,6 +3875,21 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
     {
         return false;
     }
+    auto CheckMorphBuffers = [this](const TCHAR* Stage, USkeletalMesh* Mesh)
+    {
+        const FSkeletalMeshRenderData* Data = Mesh ? Mesh->GetResourceForRendering() : nullptr;
+        const int32 Count = Mesh ? Mesh->GetMorphTargets().Num() : 0;
+        TestTrue(FString::Printf(TEXT("%s has Corrective"), Stage),
+            Count > 0 && Mesh->FindMorphTarget(TEXT("Corrective")));
+        if (FApp::CanEverRender())
+        {
+            const int32 Buffered = Data && !Data->LODRenderData.IsEmpty()
+                ? int32(Data->LODRenderData[0].MorphTargetVertexInfoBuffers.GetNumMorphs()) : INDEX_NONE;
+            TestEqual(FString::Printf(TEXT("%s LOD0 render Morph count"), Stage), Buffered, Count);
+            AddInfo(FString::Printf(TEXT("%s: %d Morphs, %d buffered"), Stage, Count, Buffered));
+        }
+    };
+    CheckMorphBuffers(TEXT("Driver before binding"), Driver);
     UWorld* World = UWorld::CreateWorld(EWorldType::Editor, false, TEXT("MtoURefreshEndsSessionWorld"), WorldPackage, true);
     TestNotNull(TEXT("editor world is created"), World);
     if (!World)
@@ -4287,6 +4310,11 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
             MtoUEditorPoseTest::Tick(*World);
             return EvaluateRoot(ModelRoot) && ModelRoot.Equals(FVector(41.0, 42.0, 43.0));
         }));
+    CheckMorphBuffers(TEXT("Model preview"), AnimRefreshedMesh);
+    const UMorphTarget* Corrective = AnimRefreshedMesh ? AnimRefreshedMesh->FindMorphTarget(TEXT("Corrective")) : nullptr;
+    TestTrue(TEXT("the generated preview displays the negotiated nonzero weight"),
+        Corrective && FMath::IsNearlyEqual(MtoUEditorPoseTest::DisplayedMorph(
+            *Actor->GetSkeletalMeshComponent(), *Corrective), 0.5f));
     TArray<USkeletalMeshComponent*> ModelDisplayMeshes;
     Actor->GetComponents(ModelDisplayMeshes);
     USkeletalMeshComponent** ModelDriverEntry = ModelDisplayMeshes.FindByPredicate(
@@ -4523,6 +4551,8 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
     USkeletalMesh* RecoveredMesh = Recovered.GeneratedPreview;
     TestTrue(TEXT("failed-refresh recovery restores Generated Preview"),
         Recovered.IsUsable() && RecoveredMesh != nullptr
+            && Actor->GetConnectionState() == EMtoUConnectionState::Disconnected
+            && !Source->GetPanelSessionView().bConnected
             && Actor->GetDisplayTarget() == EMtoUDisplayTarget::GeneratedPreview);
     TestTrue(TEXT("successful recovery requests a manual reconnect in Maya"),
         FMtoULiveLinkActorDetails::MakeStatusView(Actor).NextStep.ToString().Contains(TEXT("回到 Maya 点击「连接」")));
@@ -4538,6 +4568,21 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
             && Actor->GetDisplayTarget() == EMtoUDisplayTarget::GeneratedPreview
             && Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset() == RecoveredMesh);
     const uint64 ModelReconnectSession = Source->GetPanelSessionView().PrimarySessionId;
+    const TArray<uint8> RecoveredFrame = Realtime(FVector(61.0, 62.0, 63.0), {0.65f});
+    FVector RecoveredRoot;
+    TestTrue(TEXT("a new model session drives the recovered mesh after failure"),
+        ModelReconnectSession != FailingSession && ModelReconnect
+        && SendBytes(*ModelReconnect, RecoveredFrame.GetData(), RecoveredFrame.Num())
+        && PollUntil([&]()
+        {
+            Source->Update();
+            MtoUEditorPoseTest::Tick(*World);
+            return EvaluateRoot(RecoveredRoot) && RecoveredRoot.Equals(FVector(61.0, 62.0, 63.0));
+        }));
+    const UMorphTarget* RecoveredMorph = RecoveredMesh ? RecoveredMesh->FindMorphTarget(TEXT("Corrective")) : nullptr;
+    TestTrue(TEXT("the recovered mesh displays the new session weight"),
+        RecoveredMorph && FMath::IsNearlyEqual(MtoUEditorPoseTest::DisplayedMorph(
+            *Actor->GetSkeletalMeshComponent(), *RecoveredMorph), 0.65f));
     DestroySocket(ModelReconnect);
     // The previous socket close is observed asynchronously: a new client
     // connecting first would be rejected as a second client.
