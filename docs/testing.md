@@ -632,8 +632,9 @@ reopen, restart and path-matched rig replacement without modifying scene files.
 
 ## Acceptance fixtures
 
-Use the [local MtoU directory](../AGENTS.md#documentation-and-delivery)
-for the following folders. Keep all four outside version control.
+The [local MtoU directory](../AGENTS.md#documentation-and-delivery) is
+`.tmp/mtou/` relative to the root of the MtoULiveLink checkout. Git ignores
+all four folders below.
 
 | Folder | Contents |
 | --- | --- |
