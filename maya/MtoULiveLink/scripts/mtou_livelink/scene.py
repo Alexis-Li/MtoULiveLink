@@ -14,23 +14,13 @@ from time import perf_counter
 
 from . import mayaapi
 from .config import BIND_MATRIX_TOLERANCE, CURVE_VALUE_TOLERANCE
-from .diagnostics import DIAGNOSTICS, make_diagnostic
+from .diagnostics import DIAGNOSTICS
 from .install import SAMPLER_ABI
 from .mayaapi import cmds, om, oma
 
 
 def normalize_name(path):
     return path.rsplit("|", 1)[-1].rsplit(":", 1)[-1]
-
-
-class DuplicateBoneNamesError(ValueError):
-    def __init__(self, duplicate_paths):
-        self.duplicate_paths = duplicate_paths
-        self.paths = [path for name in sorted(duplicate_paths)
-                      for path in duplicate_paths[name]]
-        names = ", ".join(sorted(duplicate_paths))
-        super(DuplicateBoneNamesError, self).__init__(
-            "duplicate normalized bone names: {0}".format(names))
 
 
 def duplicate_bone_paths(records):
@@ -42,7 +32,7 @@ def duplicate_bone_paths(records):
     }
 
 
-def build_hierarchy(root, children, allow_duplicates=False):
+def build_hierarchy(root, children):
     records = []
     stack = [(root, -1)]
     while stack:
@@ -51,21 +41,7 @@ def build_hierarchy(root, children, allow_duplicates=False):
         records.append({"path": path, "name": normalize_name(path), "parent": parent})
         child_paths = list(children(path) or [])
         stack.extend((child, index) for child in reversed(child_paths))
-    duplicates = duplicate_bone_paths(records)
-    if duplicates and not allow_duplicates:
-        raise DuplicateBoneNamesError(duplicates)
     return records
-
-
-def duplicate_bone_diagnostic(error):
-    lines = ["Duplicate normalized bone names:"]
-    for name in sorted(error.duplicate_paths):
-        lines.append("{0}:".format(name))
-        lines.extend("  " + path for path in error.duplicate_paths[name])
-    diagnostic = make_diagnostic(
-        "DUPLICATE_BONE_NAMES", str(error), details="\n".join(lines))
-    diagnostic["duplicate_paths"] = list(error.paths)
-    return diagnostic
 
 
 def require_maya():
@@ -530,7 +506,7 @@ def discover_curve_plugs(bone_paths, visible_meshes=None, previous_curves=()):
 def capture_subject(root=None, bind_fallbacks=None, previous_curves=()):
     require_maya()
     root = root or selected_root()
-    bones = build_hierarchy(root, maya_children, allow_duplicates=True)
+    bones = build_hierarchy(root, maya_children)
     ensure_complete_capture(root, bones)
     for bone in bones:
         bone["dag_path"] = dag_path(bone["path"])
@@ -558,13 +534,11 @@ def capture_subject(root=None, bind_fallbacks=None, previous_curves=()):
 
 
 class CharacterSceneError(RuntimeError):
-    def __init__(self, code, message="", details="", context=None,
-                 duplicate_paths=None):
+    def __init__(self, code, message="", details="", context=None):
         self._code = code
         self._message = message or code
         self._details = details or self._message
         self._context = dict(context or {})
-        self._duplicate_paths = tuple(duplicate_paths or ())
         super(CharacterSceneError, self).__init__(self._message)
 
     @property
@@ -582,10 +556,6 @@ class CharacterSceneError(RuntimeError):
     @property
     def context(self):
         return dict(self._context)
-
-    @property
-    def duplicate_paths(self):
-        return self._duplicate_paths
 
 
 class CharacterSnapshot(object):
@@ -1006,7 +976,7 @@ class CharacterScene(object):
         old_ids, self._input_callback_ids = self._input_callback_ids, []
         self._remove_callback_ids(old_ids)
         self._update_paths()
-        bones = build_hierarchy(self._root, maya_children, allow_duplicates=True)
+        bones = build_hierarchy(self._root, maya_children)
         candidates = skinned_mesh_candidates([bone["path"] for bone in bones])
         self._candidate_paths = tuple(candidates)
         self._candidate_uuids = tuple(cmds.ls(path, uuid=True)[0] for path in candidates)

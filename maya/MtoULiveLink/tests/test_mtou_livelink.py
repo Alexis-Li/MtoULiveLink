@@ -3406,12 +3406,15 @@ class CachedPlaybackTests(unittest.TestCase):
         for count, size in ((1, 32 << 20), (64, 16 << 20), (20000, 192)):
             with self.subTest(count=count):
                 scene = self._scene()
-                cached, stream = self._attached(scene=scene)
+                controller = mtou_controller.Controller()
+                cached, stream = self._attached(
+                    scene=scene, on_change=controller._on_cached_playback_view)
                 bones, tail = divmod(size - pose_wire.cache_payload_size(0, 0),
                                      pose_wire.MATRIX_BYTES)
                 curves = tail // pose_wire.CURVE_BYTES
                 self.assertEqual(size, pose_wire.cache_payload_size(bones, curves))
                 snapshot = mock.Mock(revision=stream.revision, bones=range(bones),
+                                     duplicate_paths=(), mesh_paths=(),
                                      curve_names=range(curves))
                 scene.snapshot.return_value = snapshot
                 if count == 20000:
@@ -3424,13 +3427,13 @@ class CachedPlaybackTests(unittest.TestCase):
                 self.assertEqual(code, caught.exception.code)
                 self.assertFalse(stream.time_control.cache_holds_connection())
                 self.assertEqual([], list(pathlib.Path(self.temp.name).iterdir()))
-                controller = mtou_controller.Controller()
                 controller._session = stream
                 controller._scene = scene
                 controller._cached_playback = cached
                 controller._interact = mock.Mock()
                 cached.enter()
                 self.timeline.ranges = invalid
+                previous_status = controller.snapshot()["cache_status"]
                 before = list(self.timeline.set_frames)
                 for custom in (True, False):
                     with self.subTest(custom=custom):
@@ -3439,6 +3442,10 @@ class CachedPlaybackTests(unittest.TestCase):
                         kind, diagnostic = controller._interact.call_args.args
                         self.assertEqual("error", kind)
                         self.assertEqual(code, diagnostic["code"])
+                        panel = controller.snapshot()
+                        self.assertEqual(previous_status, panel["cache_status"])
+                        self.assertEqual(code, panel["diagnostic"]["code"])
+                        self.assertTrue(panel["actions"]["capture"][0])
                         scene.sample_world.assert_not_called()
                         self.assertEqual(before, self.timeline.set_frames)
                         dialog = mtou_diagnostics.diagnostic_dialog_text(diagnostic)
@@ -3462,6 +3469,7 @@ class CachedPlaybackTests(unittest.TestCase):
                 self.assertEqual(2, controller._interact.call_count)
                 self.assertEqual(cached.CAPTURING, cached.view.state)
                 scene.sample_world.assert_not_called()
+                self.assertIn("0/{0}".format(count), controller.snapshot()["cache_status"])
                 cached.discard()
 
     def test_capture_rejects_a_range_one_byte_over_the_exact_payload_limit(self):
@@ -4938,31 +4946,14 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual("spine_01", mtou_scene.normalize_name("|Rig|Hero:spine_01"))
         self.assertEqual("jaw", mtou_scene.normalize_name("|Rig|show:Hero:jaw"))
 
-    def test_hierarchy_is_parent_first_and_rejects_duplicates(self):
-        children = {"|root": ["|root|a", "|root|b"], "|root|a": ["|root|a|tip"]}
+    def test_hierarchy_preserves_parent_order_and_namespaced_duplicates(self):
+        children = {"|root": ["|root|A:arm", "|root|B:arm"],
+                    "|root|A:arm": ["|root|A:arm|tip"]}
         records = mtou_scene.build_hierarchy("|root", lambda path: children.get(path, []))
-        self.assertEqual(["root", "a", "tip", "b"], [record["name"] for record in records])
-        self.assertEqual([-1, 0, 1, 0], [record["parent"] for record in records])
-        with self.assertRaisesRegex(
-                mtou_scene.DuplicateBoneNamesError,
-                "duplicate normalized bone names: arm") as caught:
-            mtou_scene.build_hierarchy(
-                "|root",
-                lambda path: ["|root|A:arm", "|root|B:arm"]
-                if path == "|root" else [],
-            )
-        self.assertEqual(["|root|A:arm", "|root|B:arm"], caught.exception.paths)
-        diagnostic = mtou_scene.duplicate_bone_diagnostic(caught.exception)
-        self.assertEqual("DUPLICATE_BONE_NAMES", diagnostic["code"])
-        self.assertEqual(caught.exception.paths, diagnostic["duplicate_paths"])
-        self.assertIn("|root|A:arm", diagnostic["details"])
-        allowed = mtou_scene.build_hierarchy(
-            "|root",
-            lambda path: ["|root|A:arm", "|root|B:arm"]
-            if path == "|root" else [],
-            allow_duplicates=True,
-        )
-        self.assertEqual(["root", "arm", "arm"], [item["name"] for item in allowed])
+        self.assertEqual(["root", "arm", "tip", "arm"], [item["name"] for item in records])
+        self.assertEqual([-1, 0, 1, 0], [item["parent"] for item in records])
+        self.assertEqual({"arm": ["|root|A:arm", "|root|B:arm"]},
+                         mtou_scene.duplicate_bone_paths(records))
 
     def test_units_and_basis_conversion(self):
         self.assertEqual(100.0, mtou_space.centimeters_per_unit("m"))
@@ -5154,7 +5145,7 @@ class StructuralHierarchyTests(unittest.TestCase):
         fake_cmds, _ = self._fake_cmds(children, types, joint_descendants)
         with patch_global("cmds", fake_cmds):
             records = mtou_scene.build_hierarchy(
-                "|root", mtou_scene.maya_children, allow_duplicates=True)
+                "|root", mtou_scene.maya_children)
         self.assertEqual(
             ["root", "spine_02", "spine_03", "joints_grp", "spine_04"],
             [record["name"] for record in records])
@@ -5195,7 +5186,7 @@ class StructuralHierarchyTests(unittest.TestCase):
         fake_cmds, _ = self._fake_cmds(children, types, joint_descendants)
         with patch_global("cmds", fake_cmds):
             records = mtou_scene.build_hierarchy(
-                "|root", mtou_scene.maya_children, allow_duplicates=True)
+                "|root", mtou_scene.maya_children)
         paths = [record["path"] for record in records]
         self.assertEqual(
             ["|root", "|root|j1", "|root|j1|T1",
@@ -5232,11 +5223,9 @@ class StructuralHierarchyTests(unittest.TestCase):
         fake_cmds, _ = self._fake_cmds(children, types, joint_descendants)
         with patch_global("cmds", fake_cmds):
             hero = mtou_scene.build_hierarchy(
-                "|Group|Hero:root", mtou_scene.maya_children,
-                allow_duplicates=True)
+                "|Group|Hero:root", mtou_scene.maya_children)
             villain = mtou_scene.build_hierarchy(
-                "|Group|Villain:root", mtou_scene.maya_children,
-                allow_duplicates=True)
+                "|Group|Villain:root", mtou_scene.maya_children)
         self.assertEqual(
             ["|Group|Hero:root", "|Group|Hero:root|Hero:grp",
              "|Group|Hero:root|Hero:grp|Hero:arm"],
@@ -5262,7 +5251,7 @@ class StructuralHierarchyTests(unittest.TestCase):
         fake_cmds, _ = self._fake_cmds(children, types, {})
         with patch_global("cmds", fake_cmds):
             records = mtou_scene.build_hierarchy(
-                "|root", mtou_scene.maya_children, allow_duplicates=True)
+                "|root", mtou_scene.maya_children)
         self.assertEqual(["root", "a", "tip", "b"],
                          [record["name"] for record in records])
         self.assertEqual([-1, 0, 1, 0],
@@ -5357,8 +5346,7 @@ class StructuralHierarchyTests(unittest.TestCase):
             ],
         }
         records = mtou_scene.build_hierarchy(
-            "|Group|root", lambda path: children.get(path, []),
-            allow_duplicates=True)
+            "|Group|root", lambda path: children.get(path, []))
         by_name = {}
         for record in records:
             by_name.setdefault(record["name"], []).append(record["path"])
