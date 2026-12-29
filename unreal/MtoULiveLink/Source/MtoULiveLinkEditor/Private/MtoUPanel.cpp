@@ -575,36 +575,48 @@ private:
                 ? LOCTEXT("CheckExit", "已取消联动。若已开始清除，成功后返回实时，否则保留缓存。")
                 : LOCTEXT("PermitExit", "已请求退出缓存。取消后不会开始联动，若已开始清除，成功后返回实时，否则保留缓存。");
         }
-        else if (Time.bSwitchCancelled)
-        {
-            SequenceStatus = Time.Authority == EMtoUTimeAuthority::Cache
-                ? LOCTEXT("SwitchRetained", "未开始联动，保留缓存。")
-                : LOCTEXT("SwitchRealtime", "未开始联动，已返回实时预览。");
-        }
         else if (Time.bTransitioning || Time.bWaitingForCheck)
         {
             SequenceStatus = LOCTEXT("WaitingForMaya", "正在等待 Maya 确认…");
         }
-        else if (Time.bCanSwitchFromCache)
-        {
-            SequenceStatus = !Time.Error.IsEmpty() ? FText::FromString(Time.Error)
-                : !FMtoUSequenceEditor::CurrentSequencer() ? LOCTEXT("OpenSequenceForSwitch", "请先打开关卡序列。")
-                : LOCTEXT("ExitCache", "退出后将放弃暂停位置和循环，由 Maya 时间轴控制 UE 序列。");
-        }
-        else if (Time.Authority == EMtoUTimeAuthority::Cache)
-        {
-            SequenceStatus = LOCTEXT("CacheActive", "请先在 Maya 返回实时预览。");
-        }
-        else if (!Time.bFollowing && Time.ErrorCode == TEXT("SEQUENCE_USER_CONTROL"))
-        {
-            SequenceStatus = LOCTEXT("ManualControl", "已停止跟随，UE 正在控制序列");
-        }
         else
         {
-            const TSharedPtr<ISequencer> Editor = FMtoUSequenceEditor::CurrentSequencer();
-            const UMovieSceneSequence* Root = Editor ? Editor->GetRootMovieSceneSequence() : nullptr;
-            SequenceStatus = Root ? FText::Format(LOCTEXT("SequenceName", "当前序列：{0}"), FText::FromString(Root->GetName()))
-                : LOCTEXT("OpenSequence", "请先打开关卡序列。");
+            // A completed request can outlive the active Sequencer selection.
+            FText Result;
+            if (Time.bSwitchCancelled)
+            {
+                Result = Time.Authority == EMtoUTimeAuthority::Cache
+                    ? LOCTEXT("SwitchRetained", "未开始联动，保留缓存。")
+                    : LOCTEXT("SwitchRealtime", "未开始联动，已返回实时预览。");
+            }
+            if (!Time.bFollowing && Time.ErrorCode == TEXT("SEQUENCE_USER_CONTROL"))
+            {
+                Result = LOCTEXT("ManualControl", "已停止跟随，UE 正在控制序列");
+            }
+            else if (Time.bCanSwitchFromCache && !Time.Error.IsEmpty())
+            {
+                const FText Error = FText::FromString(Time.Error);
+                Result = Result.IsEmpty() ? Error
+                    : FText::Format(LOCTEXT("SwitchResultDetail", "{0}{1}"), Result, Error);
+            }
+
+            if (Time.Authority == EMtoUTimeAuthority::Cache && !Time.bCanSwitchFromCache)
+            {
+                SequenceStatus = LOCTEXT("CacheActive", "请先在 Maya 返回实时预览。");
+            }
+            else
+            {
+                const TSharedPtr<ISequencer> Editor = FMtoUSequenceEditor::CurrentSequencer();
+                const UMovieSceneSequence* Root = Editor ? Editor->GetRootMovieSceneSequence() : nullptr;
+                SequenceStatus = !Root ? LOCTEXT("OpenSequence", "请先打开关卡序列。")
+                    : Time.bCanSwitchFromCache
+                    ? LOCTEXT("ExitCache", "退出后将放弃暂停位置和循环，由 Maya 时间轴控制 UE 序列。")
+                    : FText::Format(LOCTEXT("SequenceName", "当前序列：{0}"), FText::FromString(Root->GetName()));
+            }
+            if (!Result.IsEmpty())
+            {
+                SequenceStatus = FText::Format(LOCTEXT("SequenceWithResult", "上次联动：{0}\n{1}"), Result, SequenceStatus);
+            }
         }
         if (FPlatformTime::Seconds() >= FeedbackUntil)
         {

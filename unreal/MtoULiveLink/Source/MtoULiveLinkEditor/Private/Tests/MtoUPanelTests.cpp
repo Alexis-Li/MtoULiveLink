@@ -7,6 +7,7 @@
 #include "MtoUEditorPoseTest.h"
 #include "MtoUGuiAcceptance.h"
 #include "MtoUSequenceFollow.h"
+#include "MtoUSequenceEditor.h"
 #include "MtoULiveLinkBinding.h"
 #include "MtoULiveLinkPreviewDetail.h"
 #include "Framework/Application/SlateApplication.h"
@@ -15,6 +16,8 @@
 #include "MtoUSetupCheck.h"
 
 #include "Editor.h"
+#include "LevelSequence.h"
+#include "Subsystems/AssetEditorSubsystem.h"
 #include "Engine/Selection.h"
 #include "Engine/World.h"
 #include "Framework/Docking/LayoutService.h"
@@ -1192,14 +1195,21 @@ bool FMtoUPanelSequenceStatus::RunTest(const FString&)
     TestTrue(TEXT("grant refreshes immediately without promising a clear"),
         ShownInPanel(FindText(Panel, TEXT("否则保留缓存"))));
     Time.bSwitchCancelled = true;
-    Time.bExitPermitted = false;
     Time.bWaitingForCheck = false;
+    TestTrue(TEXT("unresolved cancellation explains both outcomes"), Check(TEXT("退出缓存并开始联动"), true)
+        && ShownInPanel(FindText(Panel, TEXT("否则保留缓存"))));
+    Time.bExitPermitted = false;
     TestTrue(TEXT("failed final check retains cache"), Check(TEXT("退出缓存并开始联动"), true)
         && ShownInPanel(FindText(Panel, TEXT("未开始联动，保留缓存"))));
+    const bool bOpen = FMtoUSequenceEditor::CurrentSequencer().IsValid();
+    TestTrue(TEXT("cancellation does not obscure the next action"),
+        ShownInPanel(FindText(Panel, bOpen ? TEXT("放弃暂停位置和循环") : TEXT("请先打开关卡序列"))));
     Time.Authority = EMtoUTimeAuthority::Maya;
     Time.bCanSwitchFromCache = false;
     TestTrue(TEXT("cleared cancellation reports realtime"), Check(TEXT("开始联动"), true)
         && ShownInPanel(FindText(Panel, TEXT("已返回实时预览"))));
+    TestTrue(TEXT("realtime cancellation still provides sequence guidance"),
+        ShownInPanel(FindText(Panel, bOpen ? TEXT("当前序列：") : TEXT("请先打开关卡序列"))));
     Time.bSwitchCancelled = false;
     Time.bTransitioning = true;
     TestTrue(TEXT("can cancel pending prompt"), Check(TEXT("取消联动请求"), true));
@@ -1386,6 +1396,80 @@ bool FMtoUPanelVisualRender::RunTest(const FString&)
         ShownInPanel(FindButton(ActivePanel, TEXT("播放")))
         && ShownInPanel(FindButton(ActivePanel, TEXT("定位"), TEXT("MtoUCacheSeek"))));
     RenderPanel(*this, ActivePanel, FPaths::Combine(Directory, TEXT("panel-cache-ready-420.png")));
+
+    // Exercise the same Slate instance across actual editor close and reopen.
+    UAssetEditorSubsystem* Editors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
+    TStrongObjectPtr<ULevelSequence> Sequence(NewObject<ULevelSequence>(
+        CreatePackage(*(TEXT("/Temp/MtoUPanelRetry_") + FGuid::NewGuid().ToString())), TEXT("MtoUPanelRetry"), RF_Transient));
+    Sequence->Initialize();
+    ON_SCOPE_EXIT { Editors->CloseAllEditorsForAsset(Sequence.Get()); };
+    if (!TestTrue(TEXT("open temporary sequence"), Editors->OpenEditorForAsset(Sequence.Get()))) { return false; }
+    auto& Time = Session.TimeControl;
+    Time.bCanSwitchFromCache = true;
+    Active->Cache.State = EMtoUCacheState::Paused;
+    Active->Cache.bLoopEnabled = true;
+    Active->Cache.CurrentSourceFrame = 2;
+    Active->Cache.AppliedFrames = 5;
+    Active->Cache.bHasAppliedSourceFrame = true;
+    const auto CheckRetry = [&](const TCHAR* File, const TCHAR* Result, bool bOpen)
+    {
+        FMtoUPanel::RefreshWidgetForTesting(*ActivePanel);
+        ActivePanel->SlatePrepass(1.0f);
+        const auto Button = FindButton(ActivePanel, TEXT("退出缓存并开始联动"), TEXT("MtoUSequenceFollow"));
+        TestTrue(TEXT("retry remains available"), Button && ShownInPanel(Button) && Button->IsEnabled());
+        const auto Feedback = FindText(ActivePanel, TEXT("上次联动"));
+        TestTrue(TEXT("prior result is visible"), ShownInPanel(Feedback) && Feedback->GetText().ToString().Contains(Result));
+        TestTrue(TEXT("loss of pause and loop is clear when open"),
+            ShownInPanel(FindText(ActivePanel, TEXT("放弃暂停位置和循环"))) == bOpen);
+        TestTrue(TEXT("guide to open only when closed"),
+            ShownInPanel(FindText(ActivePanel, TEXT("请先打开关卡序列"))) == !bOpen);
+        RenderPanel(*this, ActivePanel, FPaths::Combine(Directory, File));
+    };
+    Time.bWaitingForCheck = Time.bExitPermitted = true;
+    FMtoUPanel::RefreshWidgetForTesting(*ActivePanel);
+    ActivePanel->SlatePrepass(1.0f);
+    TestTrue(TEXT("no completed result before the disposition"),
+        ShownInPanel(FindButton(ActivePanel, TEXT("取消联动请求"), TEXT("MtoUSequenceFollow")))
+        && ShownInPanel(FindText(ActivePanel, TEXT("否则保留缓存")))
+        && !ShownInPanel(FindText(ActivePanel, TEXT("上次联动"))));
+    RenderPanel(*this, ActivePanel, FPaths::Combine(Directory, TEXT("panel-cancel-pending-420.png")));
+    Time.bWaitingForCheck = Time.bExitPermitted = false;
+    Time.bSwitchCancelled = true;
+    CheckRetry(TEXT("panel-cancel-420.png"), TEXT("未开始联动，保留缓存"), true);
+    Editors->CloseAllEditorsForAsset(Sequence.Get());
+    CheckRetry(TEXT("panel-cancel-closed-420.png"), TEXT("未开始联动，保留缓存"), false);
+    if (!TestTrue(TEXT("reopen temporary sequence"), Editors->OpenEditorForAsset(Sequence.Get()))) { return false; }
+    CheckRetry(TEXT("panel-cancel-reopened-420.png"), TEXT("未开始联动，保留缓存"), true);
+    Time.ErrorCode = TEXT("SEQUENCE_UNAVAILABLE");
+    Time.Error = TEXT("Maya 未确认切换，请检查缓存状态并重试。");
+    CheckRetry(TEXT("panel-timeout-420.png"), *Time.Error, true);
+    TestTrue(TEXT("timeout keeps both the outcome and reason"),
+        ShownInPanel(FindText(ActivePanel, TEXT("未开始联动，保留缓存"))));
+    Time.bSwitchCancelled = false;
+    Time.ErrorCode = TEXT("SEQUENCE_RATE_MISMATCH");
+    Time.Error = TEXT("Maya 帧率 24 与序列显示帧率 30 不一致，请统一后再跟随。");
+    CheckRetry(TEXT("panel-refused-420.png"), *Time.Error, true);
+    Editors->CloseAllEditorsForAsset(Sequence.Get());
+    CheckRetry(TEXT("panel-refused-closed-420.png"), *Time.Error, false);
+    Time.ErrorCode = TEXT("SEQUENCE_UNAVAILABLE");
+    Time.Error = TEXT("Maya 未确认切换，请检查缓存状态并重试。");
+    CheckRetry(TEXT("panel-timeout-closed-420.png"), *Time.Error, false);
+
+    Time.Error.Reset();
+    Time.ErrorCode.Reset();
+    Time.bSwitchCancelled = true;
+    Time.Authority = EMtoUTimeAuthority::Maya;
+    Time.bCanSwitchFromCache = false;
+    Active->Cache = FMtoUCachePlaybackView();
+    if (!TestTrue(TEXT("open temporary sequence in realtime"), Editors->OpenEditorForAsset(Sequence.Get()))) { return false; }
+    FMtoUPanel::RefreshWidgetForTesting(*ActivePanel);
+    ActivePanel->SlatePrepass(1.0f);
+    TestTrue(TEXT("cancel after clearing names the current sequence"),
+        ShownInPanel(FindText(ActivePanel, TEXT("已返回实时预览")))
+        && ShownInPanel(FindText(ActivePanel, TEXT("当前序列：MtoUPanelRetry")))
+        && !ShownInPanel(FindText(ActivePanel, TEXT("放弃暂停位置和循环"))));
+    RenderPanel(*this, ActivePanel, FPaths::Combine(Directory, TEXT("panel-cancel-realtime-420.png")));
+    Editors->CloseAllEditorsForAsset(Sequence.Get());
 
     UWorld* World = UWorld::CreateWorld(EWorldType::EditorPreview, false);
     if (!TestNotNull(TEXT("preview feedback fixture world"), World)) { return false; }
