@@ -1441,7 +1441,7 @@ private:
         CheckNames(Agreement, TEXT("accepted"), Accepted);
     }
 
-    void CheckComponentMorphs(const USkeletalMeshComponent& Display, const FString& Role,
+    void CheckComponentMorphs(USkeletalMeshComponent& Display, const FString& Role,
         const FString& Stage, const FJsonObject& Agreement, bool bMorphs, TSet<FName>& Library, FJsonObject& Row)
     {
         const FString Label = Stage + TEXT(" / ") + Role;
@@ -1513,11 +1513,11 @@ private:
     }
 
     TArray<TSharedPtr<FJsonValue>> CompareDisplayComponents(const FJsonObject& Snapshot,
-        const USkeletalMeshComponent& Primary, const FString& Stage, double WorldTolerance, bool bMorphs)
+        USkeletalMeshComponent& Primary, const FString& Stage, double WorldTolerance, bool bMorphs)
     {
         const EMtoUDisplayTarget Target = Actor->GetDisplayTarget();
         const bool bModel = Target == EMtoUDisplayTarget::GeneratedPreview || Target == EMtoUDisplayTarget::OriginalGarment;
-        TMap<FString, const USkeletalMeshComponent*> Displays;
+        TMap<FString, USkeletalMeshComponent*> Displays;
         Displays.Add(TEXT("driver"), bModel ? Actor->GetModelFollowerComponent() : &Primary);
         if (bModel)
         {
@@ -1549,7 +1549,7 @@ private:
         const auto Joints = Snapshot.GetObjectField(TEXT("joints"));
         for (const auto& Entry : Displays)
         {
-            const USkeletalMeshComponent* Display = Entry.Value;
+            USkeletalMeshComponent* Display = Entry.Value;
             if (!Test->TestTrue(*(Stage + TEXT(": the expected display has its skeletal mesh")),
                 Display && Display->GetSkeletalMeshAsset()))
             {
