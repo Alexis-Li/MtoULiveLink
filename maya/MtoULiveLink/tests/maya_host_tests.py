@@ -235,6 +235,76 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         packet = pose_wire.decode_pose_payload(payload[8:])
         self.assertEqual([5.0, 3.0], [pose_wire.pose_values(row)[0][0][12] for row in packet.objects])
 
+    def test_native_capture_matches_panel_and_keeps_old_keyframes_until_recapture(self):
+        root = cmds.createNode("joint", name="primary")
+        self._skinned_outfit(root, "body")
+        cmds.setKeyframe(root, attribute="translateX", time=4, value=2)
+        cmds.playbackOptions(min=-1.75, max=9.75)
+        cmds.currentTime(4)
+        character = mtou_scene.CharacterScene.capture(root)
+        self.addCleanup(character.close)
+        session, worker = self._ready_pose_session(character)
+        controller = mtou_controller.Controller()
+        controller._started = True
+        self.assertEqual((-2, 10), controller.snapshot()["frame_range"])
+
+        def drain():
+            messages = []
+            while True:
+                data, pending, unused = worker._pop_stream_packet()
+                if data is None:
+                    return messages
+                if pending is not None:
+                    pending.task_done()
+                payload = data[8:]
+                messages.append(pose_wire.decode_pose_payload(payload) if payload.startswith(b"M2UP")
+                                else mtou_protocol.decode_json_object(payload))
+
+        def finish():
+            while cached.view.state == cached.CAPTURING:
+                self.assertTrue(cached._capture_step())
+            packets = drain()
+            while not cached._upload.end_sent:
+                cached._upload.advance()
+                packets.extend(drain())
+            begin = next(row for row in packets if isinstance(row, dict) and row["type"] == "cache_begin")
+            self.assertEqual((-2, 10, 13), (begin["start_frame"], begin["end_frame"], begin["frame_count"]))
+            poses = [p for p in packets if not isinstance(p, dict) and p.kind == pose_wire.CACHE]
+            self.assertEqual(list(range(-2, 11)), [p.maya_frame for p in poses])
+            self.assertEqual(4, cmds.currentTime(query=True))
+            self.assertEqual((-1.75, 9.75), mtou_timeline.MayaTimeline().playback_range())
+            return pose_wire.pose_values(poses[6].objects[0])[0][0][12]
+
+        def clear():
+            cached.leave()
+            request = next(row for row in drain() if isinstance(row, dict) and row["type"] == "cache_clear")
+            session._route_reply({"type": "cache_cleared", "clear_id": request["clear_id"],
+                                  "upload_id": 0, "play_id": 0})
+            cached._poll()
+            drain()
+
+        with tempfile.TemporaryDirectory() as directory:
+            cached = mtou_cache.CachedPlayback(character, session, temp_dir=directory)
+            try:
+                cached.capture()
+                self.assertEqual(2, finish())
+                summary = cached.view.cache_summary
+                revision = character.snapshot().revision
+                clear()
+                cmds.setKeyframe(root, attribute="translateX", time=4, value=999)
+                cmds.currentTime(4)
+                self.assertEqual(revision, character.snapshot().revision)
+                self.assertEqual(999, cmds.getAttr(root + ".translateX"))
+                cached.upload_retained_cache()
+                self.assertEqual(summary, cached.view.cache_summary)
+                self.assertEqual(2, finish())
+                clear()
+                cached.capture()
+                self.assertEqual(999, finish())
+                self.assertGreater(cached.view.cache_summary.capture_time, summary.capture_time)
+            finally:
+                cached.discard()
+
     def test_native_cache_captures_binary_records_retries_and_aborts_on_rate_change(self):
         from mtou_livelink import pose_wire
 

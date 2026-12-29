@@ -14752,13 +14752,31 @@ bool FMtoUMayaSequenceHostTest::RunTest(const FString& Parameters)
     int32 SessionId = 0;
     int32 StartRevision = 0;
     int32 StopRevision = 0;
+    const FMtoUSequenceScene OpenSelection = F.Hooks.Selection;
+    F.Hooks.Selection.SequenceName.Reset();
+    F.Hooks.Selection.SequencePath.Reset();
+    bool bWrongRate = true;
+    int32 Checks = 0;
+    TArray<double> FirstFrames;
     FMtoUSequenceHooks HostHooks = F.Hooks.Hooks;
+    HostHooks.Preflight = [&](double Rate, FString& Error, FString& Code)
+    {
+        ++Checks;
+        if (!FMath::IsNearlyEqual(Rate, bWrongRate ? Fps + 1.0 : Fps, 0.0001))
+        {
+            Code = TEXT("SEQUENCE_RATE_MISMATCH");
+            Error = TEXT("Maya and the open sequence use different display rates.");
+            return false;
+        }
+        return true;
+    };
     HostHooks.FollowFrame = [&](double Time, double Rate, FString& Error, FString& Code)
     {
         const FMtoUAppliedDisplayGroup* Shown = F.Source->GetLastDisplayedSampleForTest(TEXT("character"));
         const double RootX = Display->GetBoneTransform(Root, RTS_Component).GetLocation().X;
         const FMtoUTimeControlView View = F.Source->GetTimeControlView();
         SessionId = FMtoUSessionEndTestAccess::Greeting(*F.Source);
+        if (StartRevision != View.ModeRevision) { FirstFrames.Add(Time); }
         StartRevision = View.ModeRevision;
         bDisplayMatches &= Shown && Shown->EngineFrame == GFrameCounter
             && Shown->Group.Session == static_cast<uint64>(SessionId) && Shown->Group.SampleTime == Time
@@ -14784,6 +14802,7 @@ bool FMtoUMayaSequenceHostTest::RunTest(const FString& Parameters)
     const TArray<TSharedPtr<FJsonValue>> Bones = MayaPeerFixtureBones(Mesh->GetRefSkeleton());
     TestFalse(TEXT("the negotiated skeleton is sent to the peer"), Bones.IsEmpty());
     FixtureObject->SetArrayField(TEXT("synthetic_bones"), Bones);
+    FixtureObject->SetBoolField(TEXT("cache_switches"), true);
     WriteMtoUEvidence(RuntimeFixture, FixtureObject.ToSharedRef());
     FFileHelper::SaveStringToFile(TEXT("{\"phase\":\"starting\"}"), *ResultPath);
 
@@ -14807,10 +14826,76 @@ bool FMtoUMayaSequenceHostTest::RunTest(const FString& Parameters)
         }
         return Value;
     };
+    FString Handled;
+    bool bChanged = false;
+    bool bPauseRequested = false;
+    const auto Held = [&]()
+    {
+        const FMtoUCachePlaybackView Cache = F.Actor->GetCachePlaybackView();
+        return Cache.State == EMtoUCacheState::Paused && Cache.bLoopEnabled && Cache.CurrentSourceFrame == 2
+            && F.Hooks.BeginCalls == 0 && F.Source->GetTimeControlView().ModeRevision == 0;
+    };
+    const auto RequestSwitch = [&]()
+    {
+        FString Error, Code;
+        TestTrue(TEXT("UE requests an explicit cache exit"), MtoURequestSequenceFollow(true, Error, Code, true));
+    };
     const bool bFinished = PollUntil([&]()
     {
         F.Pump();
         const FMtoUTimeControlView View = F.Source->GetTimeControlView();
+        const auto Progress = ReadResult();
+        FString Phase;
+        if (Progress && Progress->TryGetStringField(TEXT("phase"), Phase) && Phase != Handled)
+        {
+            Handled = Phase;
+            if (Phase == TEXT("closed_ready"))
+            {
+                const auto Cache = F.Actor->GetCachePlaybackView();
+                TestTrue(TEXT("inclusive source bounds before follow"), Cache.StartFrame == -2
+                    && Cache.EndFrame == 10 && Cache.FrameCount == 13);
+                TestTrue(TEXT("seek both endpoints then hold frame 2 with loop enabled"),
+                    F.Actor->SeekCachedPlayback(-2) && F.Actor->SeekCachedPlayback(10)
+                    && F.Actor->SeekCachedPlayback(2) && F.Actor->SetCachedLoopEnabled(true));
+            }
+            else if (Phase == TEXT("open_sequence"))
+            {
+                TestTrue(TEXT("closed sequence preserves paused position and loop"), Held() && Checks == 0);
+                F.Hooks.Selection = OpenSelection;
+                ++F.Hooks.Selection.SelectionId;
+            }
+            else if (Phase == TEXT("change_target"))
+            {
+                TestTrue(TEXT("wrong rate preserves paused position and loop"), Held() && Checks == 1);
+                bWrongRate = false;
+                RequestSwitch();
+            }
+            else if (Phase == TEXT("loop_ready") || Phase == TEXT("pause_ready"))
+            {
+                TestTrue(TEXT("only explicit UE playback starts the new upload"),
+                    F.Actor->SetCachedLoopEnabled(true) && F.Actor->StartCachedPlayback());
+            }
+            else if (Phase == TEXT("pause_switch"))
+            {
+                TestTrue(TEXT("UE switch starts paused"), F.Actor->GetCachePlaybackView().State == EMtoUCacheState::Paused);
+                RequestSwitch();
+            }
+        }
+        if (Handled == TEXT("change_target") && !bChanged && View.Authority == EMtoUTimeAuthority::Maya)
+        {
+            ++F.Hooks.Selection.SelectionId;
+            F.Hooks.Selection.SequencePath = TEXT("/Game/New.New");
+            F.Hooks.Selection.SequenceName = TEXT("New");
+            bChanged = true;
+        }
+        if (Handled == TEXT("pause_ready") && !bPauseRequested)
+        {
+            const auto Cache = F.Actor->GetCachePlaybackView();
+            if (Cache.State == EMtoUCacheState::Playing && Cache.bHasAppliedSourceFrame)
+            {
+                bPauseRequested = F.Actor->PauseCachedPlayback();
+            }
+        }
         if (View.bConnected && !View.bFollowing && F.Hooks.EndCalls > 0)
         {
             StopRevision = View.ModeRevision;
@@ -14849,7 +14934,11 @@ bool FMtoUMayaSequenceHostTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("the peer recorded no errors"), Result->GetArrayField(TEXT("errors")).IsEmpty());
     TestTrue(TEXT("every displayed root and seek match in the same engine frame"), bDisplayMatches);
     TestTrue(TEXT("Maya's full requested frame order reached the display"), Received == Expected);
-    TestTrue(TEXT("one start, one stop before disconnect"), F.Hooks.BeginCalls == 1 && F.Hooks.EndCalls == 1);
+    TestTrue(TEXT("new target, timeout and refusal never start; both valid switches release"),
+        Checks == 5 && bChanged && bPauseRequested && F.Hooks.BeginCalls == 2 && F.Hooks.EndCalls == 2
+        && Result->GetBoolField(TEXT("clear_timeout")) && Result->GetNumberField(TEXT("loop_round")) > 0);
+    TestTrue(TEXT("first displayed sample on both starts matches the restored Maya time"),
+        FirstFrames.Num() == 2 && FirstFrames[0] == Expected[0] && FirstFrames[1] == Expected.Last());
     TestFalse(TEXT("the peer leaves no driven display"), F.HasDisplay());
 
     const TSharedRef<FJsonObject> Report = MakeShared<FJsonObject>();

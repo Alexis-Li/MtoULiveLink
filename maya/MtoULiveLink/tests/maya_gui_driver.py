@@ -1062,6 +1062,7 @@ def cache_panel_state():
 
 def observe_cache_ready(panel):
     """Only credit the upload started by this capture on this session."""
+    from mtou_livelink.diagnostics import cache_summary_text
     from mtou_livelink.strings import text
 
     request = RESULT.get("cache_request")
@@ -1083,9 +1084,45 @@ def observe_cache_ready(panel):
             and cached._active_upload_id == request["previous_upload"] + 1
             and summary.capture_range == (first, last)
             and view.current == view.total == summary.frame_count == last - first + 1
-            and label.isVisible() and label.text() == text("cache_ready")
+            and label.isVisible() and text("cache_ready") in label.text()
+            and cache_summary_text(summary) in label.text() and "上次捕获" in label.text()
             and progress.isVisible() and progress.value() == progress.maximum()):
         panel["ready_request"] = request["id"]
+
+
+def cancel_cache_at(stage, first):
+    """Use actual Qt clicks on the first visible update of each short-lived phase."""
+    from mtou_livelink.cache import CachedPlayback
+    from mtou_livelink.strings import text
+
+    gui.set_capture_range(PANEL, first, first + 2)
+
+    def observe(snapshot):
+        view = snapshot["cache"]
+        if not view:
+            return
+        if stage == "upload":
+            if view.state != CachedPlayback.UPLOADING:
+                return
+        elif (view.state != CachedPlayback.CAPTURING or
+              (not view.waiting_clear if stage == "clear" else view.current != 1)):
+            return
+        unsubscribe()
+        try:
+            before = cache_panel_state()
+            if before["capture_enabled"]:
+                raise AssertionError("Another capture is available while busy")
+            gui.click(PANEL, "cancelCaptureButton")
+            after = cache_panel_state()
+            expected = text("cache_clear_unconfirmed" if stage == "upload" else "cache_cancelling")
+            if expected not in after["status"]:
+                raise AssertionError(f"Cancellation feedback missing: {after}")
+            RESULT.setdefault("cancel_cache", {})[stage] = {"before": before, "after": after}
+        except Exception:
+            fail(traceback.format_exc()[-1500:])
+
+    unsubscribe = CONTROLLER.subscribe(observe)
+    gui.click(PANEL, "captureButton")
 
 
 def capture_over_limit():
@@ -1228,6 +1265,12 @@ def run_command(command):
         gui.page(PANEL, gui.PREVIEW)
         target = command["target"]
         gui.click(PANEL, "cachedMode" if target == "cached" else "realtimeMode")
+    elif action == "cancel_cache":
+        cancel_cache_at(command["stage_name"], command["first"])
+    elif action == "retry_cache":
+        if "上次捕获" not in gui.control(PANEL, "cacheStatus").text():
+            raise AssertionError("The completed capture is no longer identified")
+        gui.click(PANEL, "uploadButton")
     elif action == "capture_over_limit":
         capture_over_limit()
     elif action == "check_capture_recovery":

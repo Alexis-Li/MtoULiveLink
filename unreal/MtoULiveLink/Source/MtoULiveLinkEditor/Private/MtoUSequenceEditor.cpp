@@ -166,7 +166,7 @@ struct FEditorSession
     {
         FMtoUSequenceHooks Hooks;
         Hooks.Scene = [this](const FMtoUCameraReference& Reference) { return Describe(Reference); };
-        Hooks.Begin = [this](double SceneFps, FString& Error, FString& Code)
+        const auto Begin = [this](double SceneFps, FString& Error, FString& Code, bool bCheckOnly)
         {
             const auto Current = FMtoUSequenceEditor::CurrentSequencer();
             if (!Current || Current != Editor.Pin() || !World.IsValid() || EditorWorld() != World.Get()
@@ -176,8 +176,10 @@ struct FEditorSession
                 Code = TEXT("SEQUENCE_UNAVAILABLE");
                 return false;
             }
-            return Preview.Begin(*Current, *World, SessionBindings(), SceneFps, Error, Code);
+            return Preview.Begin(*Current, *World, SessionBindings(), SceneFps, Error, Code, bCheckOnly);
         };
+        Hooks.Preflight = [Begin](double Fps, FString& Error, FString& Code) { return Begin(Fps, Error, Code, true); };
+        Hooks.Begin = [Begin](double Fps, FString& Error, FString& Code) { return Begin(Fps, Error, Code, false); };
         Hooks.FollowFrame = [this](double FrameNumber, double SceneFps, FString& Error, FString& Code)
         {
             return Preview.FollowFrame(FMtoUSequenceEditor::CurrentSequencer().Get(), FrameNumber, SceneFps, Error, Code);

@@ -5,6 +5,7 @@
 
 import logging
 import threading
+import time
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
@@ -12,7 +13,7 @@ from types import MappingProxyType
 from uuid import uuid4
 
 from . import mayaapi
-from .cache import CachedPlayback, CachedPlaybackError
+from .cache import CachedPlayback, CachedPlaybackError, playback_frames
 from .config import (
     CACHED_MODE,
     CONTROL_MAYA,
@@ -32,7 +33,7 @@ from .diagnostics import (
     shot_import_diagnostic,
 )
 from .mayaapi import cmds, om
-from .protocol import SEQUENCE_REPLIES, exact_int
+from .protocol import SEQUENCE_REPLIES, cache_follow_notice, cache_follow_payload, exact_int
 from .scene import CharacterScene, CharacterSceneError, long_transform, require_maya, selected_root
 from .session import StreamingSession, StreamingSessionError, bind_conflict_status
 from .sequence import SequenceFollow
@@ -179,8 +180,8 @@ class Controller:
                 timeline = MayaTimeline()
                 scene_frame = timeline.current_frame()
                 if not self.settings.custom_range:
-                    frame_range = timeline.playback_range()
-            except (RuntimeError, ValueError, TypeError):
+                    frame_range = playback_frames(timeline.playback_range())
+            except (RuntimeError, ValueError, TypeError, OverflowError):
                 pass
         mode = self._mode
         diagnostic = self._diagnostics.latest
@@ -222,9 +223,14 @@ class Controller:
         connection_reason = (text("role_and_connection_required") if not ready else
                              text("capability_unavailable") if not self._supports_sequence() else
                              text("sequence_requires_scene") if not sequence.scene["sequence_path"] else "")
+        switching = sequence.switch is not None
+        can_switch = (cached_owner and sequence.cache_follow_supported and self._cached_view
+                      and self._cached_view.state in (CachedPlayback.READY, CachedPlayback.REPLAYING,
+                                                      CachedPlayback.PAUSED, CachedPlayback.SEEKED,
+                                                      CachedPlayback.COMPLETED, CachedPlayback.STOPPED))
         start_reason = (connection_reason or
-                        (text("sequence_cache_busy") if cached_owner else
-                         text("sequence_wait") if sequence.pending else
+                        (text("sequence_cache_busy") if cached_owner and not can_switch else
+                         text("sequence_wait") if sequence.pending or switching else
                          text("sequence_already_active") if active else ""))
         update_reason = connection_reason or (text("camera_waiting") if sequence.camera_request
                                               else self._camera_update_block()[1])
@@ -232,7 +238,7 @@ class Controller:
         realtime = self._mode != CACHED_MODE
         view = self._cached_view
         clearing_cache = bool(view and view.state == CachedPlayback.CLEARING)
-        can_capture = bool(view and view.can_capture)
+        can_capture = bool(view and view.can_capture and not switching)
         can_upload = bool(view and view.can_upload)
         can_cancel = bool(view and view.can_cancel)
         can_leave = bool(view and view.can_leave)
@@ -248,15 +254,15 @@ class Controller:
             "select_duplicates": (bool(self._duplicate_paths()), text("no_duplicate_bones")),
             "blendshapes": (not animation, text("animation_always_passes_blendshapes")),
             "cap": (realtime and not can_cancel, text("cap_requires_realtime")),
-            "realtime": (realtime or can_leave, text("realtime_unavailable")),
-            "cached": (animation and ready and not (can_cancel or active or two_objects or clearing_cache),
+            "realtime": ((realtime or can_leave) and not switching, text("realtime_unavailable")),
+            "cached": (animation and ready and not (can_cancel or active or two_objects or clearing_cache or switching),
                        cached_reason),
             "range": (animation and not can_cancel, text("range_unavailable")),
             "capture": (not realtime and can_capture, text("capture_requires_cached")),
             "upload": (not realtime and can_upload, text("upload_requires_retention")),
             "cancel": (not realtime and can_cancel, text("cancel_requires_capture")),
             "start_sequence": (not start_reason, start_reason),
-            "stop_sequence": (ready and sequence.enabled and not sequence.pending,
+            "stop_sequence": (ready and (switching or sequence.enabled and not sequence.pending),
                               text("sequence_wait" if sequence.pending else "sequence_inactive")),
             "update_camera": (not update_reason, update_reason),
             "disconnecting": (busy, ""),
@@ -800,6 +806,8 @@ class Controller:
         return self._cached_playback
 
     def set_mode(self, mode):
+        if self._sequence.switch is not None:
+            return
         if mode == CACHED_MODE and self.settings.workflow != WORKFLOW_ANIMATION:
             return
         if mode == CACHED_MODE:
@@ -843,7 +851,7 @@ class Controller:
         self._publish()
 
     def capture_cache(self):
-        if self._mode != CACHED_MODE:
+        if self._mode != CACHED_MODE or self._sequence.switch is not None:
             return
         self._diagnostics.begin("cache")
         self._cache_attempt = self._diagnostics.stamp
@@ -888,6 +896,9 @@ class Controller:
     def cancel_capture(self):
         if self._cached_playback is not None:
             self._cached_playback.cancel_capture()
+            if self._cached_view and self._cached_view.state == CachedPlayback.CAPTURING:
+                self._cache_status = text("cache_cancelling")
+                self._publish()
 
     def _on_cached_playback_view(self, view):
         previous = self._cached_view
@@ -907,6 +918,8 @@ class Controller:
         }.get(state, "")
         if state == CachedPlayback.CAPTURING:
             self._invalidate_camera_request()
+            if view.waiting_clear:
+                status = text("cache_waiting_clear")
         if state == CachedPlayback.REPLAYING and not view.current:
             status = text("cache_local_playback")
         elif state == CachedPlayback.REPLAYING and view.loop_round:
@@ -937,6 +950,8 @@ class Controller:
         elif state == CachedPlayback.REALTIME and previous is not None and previous.state == CachedPlayback.CLEARING:
             self._operation_succeeded("realtime_mode")
             self._set_connected(True, text("connected_realtime"))
+            if self._sequence.switch_clearing:
+                self._finish_switch()
         self._publish()
 
     def _selected_display(self):
@@ -1352,7 +1367,7 @@ class Controller:
                 try:
                     cached_playback = CachedPlayback(
                         self._scene, session, on_change=self._on_cached_playback_view,
-                        retention=self._cached_retention)
+                        retention=self._cached_retention, on_poll=self._poll_switch)
                 except CachedPlaybackError as error:
                     diagnostic = make_diagnostic(
                         error.code if error.code in DIAGNOSTICS else "INTERNAL_ERROR",
@@ -1530,11 +1545,127 @@ class Controller:
 
     def start_sequence(self):
         if self.actions()["start_sequence"][0]:
-            self._request_sequence(True)
+            if self._cached_owns_session():
+                self._begin_switch()
+            else:
+                self._request_sequence(True)
 
     def stop_sequence(self):
-        if self.actions()["stop_sequence"][0]:
+        if self._sequence.switch is not None:
+            self._cancel_switch(text("switch_cancelled"))
+        elif self.actions()["stop_sequence"][0]:
             self._request_sequence(False)
+
+    def _cancel_switch(self, message, code=""):
+        seq = self._sequence
+        switch, seq.switch = seq.switch, None
+        seq.code = code
+        seq.message = text("switch_cancel_pending") if seq.switch_clearing else message
+        if switch and self._session_ready():
+            try:
+                self._session.submit_sequence(cache_follow_notice("cancel", **switch))
+            except StreamingSessionError:
+                pass  # Optional notification. The local request is already retired.
+        self._publish()
+
+    def _poll_switch(self):
+        seq = self._sequence
+        if seq.switch and not seq.switch_clearing and time.monotonic() >= seq.switch_deadline:
+            self._cancel_switch(text("switch_timeout"), "SEQUENCE_UNAVAILABLE")
+
+    def _switch_context(self):
+        session = self._session
+        seq = self._sequence
+        if (not self._session_ready() or self._restart or not self._cached_playback
+                or not seq.scene["sequence_path"] or self._session_has_secondary()
+                or seq.scene["selection_revision"] < session.latest_selection_revision
+                or session.revision != self._scene.snapshot().revision):
+            return None
+        session_id, set_revision, unused = session.pose_identity
+        fps = validate_frame_rate(frames_per_second(cmds.currentUnit(query=True, time=True)))
+        return dict(session_id=session_id, set_revision=set_revision, selection_revision=seq.scene["selection_revision"],
+                    mode_revision=seq.revision, scene_fps=fps)
+
+    def _begin_switch(self, intent=None):
+        seq = self._sequence
+        try:
+            context = self._switch_context()
+            cache = self._cached_playback.switch_identity() if context else None
+            if not cache:
+                self._cancel_switch(text("switch_changed"), "SEQUENCE_UNAVAILABLE")
+                return
+            upload, play, cache_fps = cache
+            context.update(upload_id=upload, play_id=play)
+            if intent and any(intent[key] != value for key, value in dict(context, scene_fps=cache_fps).items()):
+                self._cancel_switch(text("switch_changed"), "SEQUENCE_UNAVAILABLE")
+                return
+            context.update(intent_id=intent["intent_id"] if intent else 0, request_id=seq.next_check)
+            seq.next_check += 1
+            self._session.submit_sequence(cache_follow_notice("check", **context))
+            seq.switch = context
+            seq.switch_deadline = time.monotonic() + 5.0
+            seq.message, seq.code = text("switch_checking"), ""
+        except (RuntimeError, ValueError) as error:
+            self._cancel_switch(str(error), "SEQUENCE_UNAVAILABLE")
+        self._publish()
+
+    def _switch_matches(self, cleared=False):
+        seq = self._sequence
+        try:
+            current = self._switch_context()
+            cache = self._cached_playback
+            ids = cache.cleared_identity if cleared else cache.switch_identity()
+            return (current and ids and ids[:2] == (seq.switch["upload_id"], seq.switch["play_id"])
+                    and all(seq.switch[key] == value for key, value in current.items()))
+        except (RuntimeError, ValueError):
+            return False
+
+    def _finish_switch(self):
+        # Only the cache owner's matching clear acknowledgement reaches this callback.
+        seq = self._sequence
+        seq.switch_clearing = False
+        if not seq.switch or not self._switch_matches(cleared=True):
+            self._cancel_switch(text("switch_realtime"), "SEQUENCE_UNAVAILABLE" if seq.switch else "")
+            return
+        seq.switch = None
+        self._request_sequence(True)
+
+    def _switch_notice(self, body):
+        seq = self._sequence
+        event = body["event"]
+        if event == "support":
+            if (not seq.cache_follow_supported
+                    and self._session.hello_reply.get("capabilities", {}).get("cache")):
+                try:
+                    self._session.submit_sequence(cache_follow_notice("support", body["session_id"]))
+                    seq.cache_follow_supported = True
+                except StreamingSessionError:
+                    return
+        elif not seq.cache_follow_supported:
+            return
+        elif event == "intent":
+            if body["intent_id"] <= seq.last_intent:
+                return
+            seq.last_intent = body["intent_id"]
+            if self._cached_owns_session() and self.actions()["start_sequence"][0]:
+                self._begin_switch(body)
+        elif event == "cancel":
+            seq.last_intent = max(seq.last_intent, body["intent_id"])
+            if seq.switch and seq.switch["intent_id"] == body["intent_id"]:
+                self._cancel_switch(text("switch_cancelled"))
+        elif (event == "result" and seq.switch and not seq.switch_clearing
+              and all(body[key] == value for key, value in seq.switch.items())):
+            self._poll_switch()
+            if not seq.switch:
+                return
+            if body["code"]:
+                self._cancel_switch(body["message"], body["code"])
+            elif not self._switch_matches():
+                self._cancel_switch(text("switch_changed"), "SEQUENCE_UNAVAILABLE")
+            else:
+                seq.switch_clearing = True
+                seq.message = text("switch_clearing")
+                self._cached_playback.leave()
 
     def _request_sequence(self, enabled, prompt=None):
         try:
@@ -1549,13 +1680,19 @@ class Controller:
         self._publish()
 
     def _receive_sequence(self, session, reply):
-        if (session is None or session is not self._session or not self._session_ready()
-                or reply["session_id"] != self._session_id_of(session)
+        kind = reply["type"]
+        body = cache_follow_payload(reply) if kind == "extension" else reply
+        if (not body or session is None or session is not self._session or not self._session_ready()
+                or body["session_id"] != self._session_id_of(session)
                 or not self._supports_sequence()):
             return
-        kind = reply["type"]
-        if kind == "sequence_scene":
+        if kind == "extension":
+            self._switch_notice(body)
+        elif kind == "sequence_scene":
             self._sequence.describe(reply)
+            switch = self._sequence.switch
+            if switch and switch["selection_revision"] != self._sequence.scene["selection_revision"]:
+                self._cancel_switch(text("switch_changed"), "SEQUENCE_UNAVAILABLE")
             request = self._sequence.camera_request
             if request and (self._sequence.scene["selection_revision"] != request.selection_revision
                             or self._sequence.scene["sequence_path"] != request.sequence_path):
@@ -1566,6 +1703,8 @@ class Controller:
         elif kind == "camera_package":
             self._receive_camera(session, reply)
         elif self._sequence.confirm(session, reply):
+            if self._sequence.switch:
+                self._cancel_switch(text("switch_changed"), "SEQUENCE_UNAVAILABLE")
             if reply["code"]:
                 diagnostic = error_reply_diagnostic(reply)
                 self._diagnostics.record(diagnostic, "sequence")
@@ -1584,7 +1723,7 @@ class Controller:
     def _on_session_statement(self, holder, reply):
         """Resolve the receiving session on Maya's thread, even during start()."""
         kind = reply.get("type")
-        if kind in SEQUENCE_REPLIES:
+        if kind in SEQUENCE_REPLIES or kind == "extension":
             self._defer_ui(lambda: self._receive_sequence(holder.get("session"), reply))
         elif kind == "object_removed":
             self._defer_ui(lambda: self._finish_object_removal(reply, holder.get("session")))
@@ -1782,7 +1921,7 @@ class Controller:
             try:
                 cached_playback = CachedPlayback(
                     self._scene, session, on_change=self._on_cached_playback_view,
-                    retention=self._cached_retention)
+                    retention=self._cached_retention, on_poll=self._poll_switch)
             except CachedPlaybackError:
                 cached_playback = None
             if cached_playback is not None:

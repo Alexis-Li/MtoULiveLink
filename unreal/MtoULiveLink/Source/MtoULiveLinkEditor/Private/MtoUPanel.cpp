@@ -218,7 +218,7 @@ private:
     {
         return Section(SNew(SVerticalBox)
             + SVerticalBox::Slot().AutoHeight()
-            [WrappedText(LOCTEXT("Sequence", "序列跟随"), true)]
+            [WrappedText(LOCTEXT("Sequence", "序列联动"), true)]
             + SVerticalBox::Slot().AutoHeight().Padding(0, 4, 0, 0)
             [LiveText([this]() { return SequenceStatus; })]
             + SVerticalBox::Slot().AutoHeight().Padding(0, 6, 0, 0)
@@ -228,14 +228,16 @@ private:
                 .IsEnabled_Lambda([this]()
                 {
                     const FMtoUTimeControlView& Time = Inputs.Session.TimeControl;
-                    return Time.bFollowing || Time.bTransitioning
+                    return Time.bFollowing || Time.bTransitioning || Time.bWaitingForCheck || Time.bCanSwitchFromCache
                         || (Time.bConnected && Time.bSequenceSupported && Time.Authority == EMtoUTimeAuthority::Maya);
                 })
                 .OnClicked_Lambda([this]()
                 {
                     const FMtoUTimeControlView& Time = Inputs.Session.TimeControl;
                     FString Error, Code;
-                    const bool bSucceeded = MtoURequestSequenceFollow(!Time.bFollowing && !Time.bTransitioning, Error, Code);
+                    const bool bSucceeded = MtoURequestSequenceFollow(
+                        !Time.bFollowing && !Time.bTransitioning && !Time.bWaitingForCheck,
+                        Error, Code, Time.bCanSwitchFromCache);
                     MtoUReportEditorActionResult(bSucceeded, Code, Error);
                     ReadState();
                     return FReply::Handled();
@@ -244,8 +246,9 @@ private:
                     LiveText([this]()
                     {
                         const FMtoUTimeControlView& Time = Inputs.Session.TimeControl;
-                        if (Time.bTransitioning) { return LOCTEXT("CancelFollow", "取消跟随请求"); }
-                        return Time.bFollowing ? LOCTEXT("StopFollow", "停止跟随") : LOCTEXT("StartFollow", "开始跟随 Maya");
+                        if (Time.bTransitioning || Time.bWaitingForCheck) { return LOCTEXT("CancelFollow", "取消联动请求"); }
+                        if (Time.bCanSwitchFromCache) { return LOCTEXT("SwitchFollow", "退出缓存并开始联动"); }
+                        return Time.bFollowing ? LOCTEXT("StopFollow", "结束联动") : LOCTEXT("StartFollow", "开始联动");
                     })
                 ]
             ]);
@@ -314,7 +317,7 @@ private:
                 [CacheButton(LOCTEXT("Resume", "继续"), &FMtoUCachePlaybackView::CanResume,
                     &MtoUResumeSessionCachedPlayback, TEXT("Cached playback resume was refused."))]
                 + SHorizontalBox::Slot().FillWidth(1.0f)
-                [CacheButton(LOCTEXT("Stop", "停止"), &FMtoUCachePlaybackView::CanStop,
+                [CacheButton(LOCTEXT("Stop", "停止播放"), &FMtoUCachePlaybackView::CanStop,
                     &MtoUStopSessionCachedPlayback, TEXT("Cached playback stop was refused."))]
             ]
             + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 6.0f, 0.0f, 0.0f)
@@ -532,9 +535,15 @@ private:
         {
             SequenceStatus = LOCTEXT("FollowUnsupported", "当前连接不支持序列跟随，请更新两端插件。");
         }
-        else if (Time.bTransitioning)
+        else if (Time.bTransitioning || Time.bWaitingForCheck)
         {
             SequenceStatus = LOCTEXT("WaitingForMaya", "正在等待 Maya 确认…");
+        }
+        else if (Time.bCanSwitchFromCache)
+        {
+            SequenceStatus = !Time.Error.IsEmpty() ? FText::FromString(Time.Error)
+                : !FMtoUSequenceEditor::CurrentSequencer() ? LOCTEXT("OpenSequenceForSwitch", "请先打开关卡序列。")
+                : LOCTEXT("ExitCache", "退出后将放弃暂停位置和循环，由 Maya 时间轴控制 UE 序列。");
         }
         else if (Time.Authority == EMtoUTimeAuthority::Cache)
         {

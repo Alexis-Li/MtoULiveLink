@@ -1124,24 +1124,30 @@ bool FMtoUPanelSequenceStatus::RunTest(const FString&)
         const auto Button = FindButton(Panel, Label, TEXT("MtoUSequenceFollow"));
         return Button && Button->IsEnabled() == bEnabled;
     };
-    TestTrue(TEXT("disconnected"), Check(TEXT("开始跟随 Maya"), false));
+    TestTrue(TEXT("disconnected"), Check(TEXT("开始联动"), false));
     Time.bConnected = true;
-    TestTrue(TEXT("no optional capability"), Check(TEXT("开始跟随 Maya"), false));
+    TestTrue(TEXT("no optional capability"), Check(TEXT("开始联动"), false));
     Time.bSequenceSupported = true;
-    TestTrue(TEXT("ready"), Check(TEXT("开始跟随 Maya"), true));
+    TestTrue(TEXT("ready"), Check(TEXT("开始联动"), true));
     Time.Authority = EMtoUTimeAuthority::Cache;
-    TestTrue(TEXT("cache owns time"), Check(TEXT("开始跟随 Maya"), false));
+    TestTrue(TEXT("cache owns time"), Check(TEXT("开始联动"), false));
+    Time.bCanSwitchFromCache = true;
+    TestTrue(TEXT("switch names the loss of cache"), Check(TEXT("退出缓存并开始联动"), true));
+    Time.bWaitingForCheck = true;
+    TestTrue(TEXT("cancel before clearing"), Check(TEXT("取消联动请求"), true));
+    Time.bWaitingForCheck = false;
+    Time.bCanSwitchFromCache = false;
     Time.Authority = EMtoUTimeAuthority::Maya;
     Time.bTransitioning = true;
-    TestTrue(TEXT("can cancel pending prompt"), Check(TEXT("取消跟随请求"), true));
+    TestTrue(TEXT("can cancel pending prompt"), Check(TEXT("取消联动请求"), true));
     Time.bTransitioning = false;
     Time.bFollowing = true;
-    TestTrue(TEXT("Maya stays in charge"), Check(TEXT("停止跟随"), true)
+    TestTrue(TEXT("Maya stays in charge"), Check(TEXT("结束联动"), true)
         && FindText(Panel, TEXT("Maya 控制时间")).IsValid());
     Time.bFollowing = false;
     Time.ErrorCode = TEXT("SEQUENCE_USER_CONTROL");
     TestTrue(TEXT("manual control explains the interruption and offers restart"),
-        Check(TEXT("开始跟随 Maya"), true) && FindText(Panel, TEXT("已停止跟随，UE 正在控制序列")).IsValid());
+        Check(TEXT("开始联动"), true) && FindText(Panel, TEXT("已停止跟随，UE 正在控制序列")).IsValid());
     return true;
 }
 

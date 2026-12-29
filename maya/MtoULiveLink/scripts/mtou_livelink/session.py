@@ -50,6 +50,7 @@ from .protocol import (
     make_restart_prepared_message,
     make_restart_request_message,
     SEQUENCE_REPLIES,
+    cache_follow_payload,
     negotiated_capabilities,
     recv_message,
     required_capability,
@@ -125,7 +126,7 @@ def route_reply(reply, time_control, on_statement=None, note_reason=None):
             if reported is not False and note_reason is not None:
                 note_reason(error_reply_diagnostic(reply))
         return True
-    route = REPLY_ROUTES.get(kind)
+    route = STATEMENTS if kind == "extension" and cache_follow_payload(reply) else REPLY_ROUTES.get(kind)
     if route is None:
         return False
     if kind == "cache_cleared":
@@ -692,7 +693,7 @@ class SenderWorker(threading.Thread):
             self._send_packet(sock, encode_message(capability_error(capability)), deadline,
                               "responding to an unnegotiated capability")
             return None
-        if kind == "extension":
+        if kind == "extension" and (not stream or cache_follow_payload(reply) is None):
             return None
         return reply
 
