@@ -619,12 +619,13 @@ class MayaDriverCommandTests(unittest.TestCase):
                 state = driver_functions()
                 state.update({name: mock.Mock() for name in (
                     "write_result", "open_scene",
-                    "DialogObserver", "QtWidgets", "QtCore", "launch_panel",
+                    "record_dialog", "QtCore", "launch_panel",
                     "install_session_census", "connect_role", "fail", "tick")})
                 state["FIXTURE"]["start_disconnected"] = disconnected
                 state["TIMER"] = [None]
                 state["start"]()
                 state["fail"].assert_not_called()
+                state["gui"].observe_dialogs.assert_called_once_with(state["record_dialog"])
                 state["connect_role"].assert_called_once_with(connect=not disconnected)
 
 
