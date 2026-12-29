@@ -34,7 +34,7 @@ repository's issues.
 - Moved Unreal's cache controls to the **MtoU Live Link** panel. The panel and Binding Actor Details show Chinese diagnostics with error codes, and **复制完整诊断** includes the original technical details. (#48)
 - Reorganized the Maya panel into **连接**, **预览**, **相机** and **诊断** pages, with 15/20/24/30/60 fps **传输上限** in **预览** and selectable/copyable text in **完整诊断**. (#47)
 - Real-time Preview skips duplicate poses. Sequence follow also sends frame changes across held poses. (#45, #50)
-- Select only the deformation root for **设置角色**. Visible skinned meshes determine the outfit. Display supplies an optional label. Changing the outfit, workflow, **传递 BS** or character parts reconnects the same character and targets automatically. After a stop or failure, click **连接**. (#46)
+- Select only the deformation root for **设置角色**. Visible skinned meshes determine the outfit. Display supplies an optional label. For the same character and targets, MtoU reconnects automatically when you change the outfit, workflow, **传递 BS**, the set of enabled parts or their Skeletal Meshes. After a stop or failure, click **连接**. (#46)
 - Protocol mismatches report 连接失败 · 插件协议版本不匹配 with both hosts' loaded plugin and protocol versions (未知（对端未提供） when omitted) and advise reinstalling both from one release. (#34, #39)
 
 ### Fixed
@@ -49,7 +49,7 @@ repository's issues.
 - Opening or starting a scene no longer clears a newly set role or second object moments later. (#9)
 - Placing, refreshing or deleting an unconnected Binding Actor no longer interrupts an active connection. Removed Actors show 已移出对象集合 instead of 连接状态未知. Disconnecting no longer reports a false control-queue overflow. (#13)
 - When Maya quits while Unreal is sending, Unreal detects the loss and accepts a new connection. (#29)
-- Undoing or redoing an Additional Parts edit in Unreal now always ends the affected Binding Actor's streaming connection. (#31)
+- In Unreal, Undo and Redo for **Additional Parts** now end the affected Binding Actor's current connection when they change which parts are enabled or which Skeletal Meshes those parts use. (#31)
 
 ## 1.0.0 - 2026-10-30
 

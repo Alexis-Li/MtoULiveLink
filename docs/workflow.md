@@ -15,7 +15,8 @@ changelog entries use this repository's tracker.
 ## Design before implementation
 
 - For a local fix or small feature that leaves interfaces and state ownership
-  unchanged, a short note in the task suffices. Describe the actual call chain,
+  unchanged, write a short note in the task. Do not create a separate
+  document. Describe the actual call chain,
   where the change belongs, which behavior it directly affects and how to
   verify it.
 - For a cross-module feature or a change to a public interface or ownership

@@ -9,10 +9,11 @@ Connection negotiation combines the Morph names on the Generated Preview,
 Primary Driver and enabled Additional Parts. The Accepted Preview Morph set
 is the intersection of that union and the Maya manifest. No outfit-name or
 node-prefix filter applies. Comparing the original and generated garments
-leaves the negotiated set unchanged.
+does not renegotiate the accepted set.
 
-Only accepted names receive streamed values. A name found on just one mesh
-still drives that mesh. Every other generated Morph remains at zero.
+Only accepted names receive streamed values. An accepted name found on just one
+mesh still drives that mesh. Generated Morphs outside the Accepted Preview
+Morph set remain at zero.
 A partial intersection produces a visible warning listing Maya-only and
 Unreal-only names and counts.
 

@@ -255,8 +255,9 @@ camera edits and for the standalone measurements below.
   and changing Maya scenes during follow. Add `lifecycle_check` after the
   Unreal exit scenarios to repeat the counts. Keep `close_world` last.
 
-For `conflict`, `time_control`, `arms`, coordinate changes and automatic
-reconnection, supply distinct moving poses at the first two `oracle_frames`.
+For `conflict`, `time_control`, `composition_swaps`, `composition_reconnect`,
+`arms` and `character_space_switch`, supply distinct moving poses at the
+first two `oracle_frames`.
 Confirm that ordinary preview displays new poses without moving a paused
 Unreal playhead. For composition changes see the reconnection checks below.
 

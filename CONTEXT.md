@@ -69,8 +69,9 @@ _Avoid_: Ready reply, validation result
 
 **Bone-name mapping**:
 The unique match between a duplicated Maya short bone name and the name
-Unreal generated for that bone on import. Unreal may add a numeric suffix
-or append `_` and exactly 32 hexadecimal digits to the complete short name.
+Unreal generated for that bone on import. Only two suffix forms match. The
+complete short name must be followed by either one or more digits or `_`
+and exactly 32 hexadecimal digits.
 Within an already matched parent branch, exact-name sources reserve their
 required targets first. The remaining rename candidates must allow exactly
 one assignment of sources to required targets. Two Maya sources with the

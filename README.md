@@ -10,9 +10,10 @@ When you [drive a Level Sequence from Maya](#drive-a-level-sequence-from-maya),
 Unreal follows the frame you scrub or play in Maya and switches cameras at each cut.
 
 To review a section repeatedly, capture it in Maya and [play the cache](#animation-preview)
-in Unreal. In real-time preview and while a sequence follows Maya, you can preview
-a [second skeletal object](#second-object) alongside your character. You don't need
-to create animation or preview assets.
+in Unreal. Cached Playback supports one character only. In the **动画** workflow,
+you can preview a [second skeletal object](#second-object) alongside your character
+in real-time preview and while a sequence follows Maya. You don't need to
+create animation or preview assets.
 
 While connected, click **更新相机** in Maya to [import cameras from Unreal](#import-cameras-from-unreal)
 or update previously imported cameras. You can also import a camera package
@@ -159,10 +160,11 @@ on the Binding. All enabled parts move and appear together over one connection.
   the connection. The message identifies the affected part and bone.
 - A Morph Target unique to one part still receives animation. Morph Targets
   with the same name on several parts receive the same value.
-- Adding, removing, enabling, disabling or replacing a part ends the current
-  session. MtoU reconnects automatically to the same character and targets
-  and keeps the generated garment preview. Renaming or reordering parts
-  leaves the connection open.
+- Enabling or disabling a part ends the current session. So does adding,
+  removing or replacing an enabled part or changing its Skeletal Mesh.
+  MtoU reconnects automatically to the same character and targets and keeps
+  the generated garment preview. Renaming or reordering parts or editing a
+  part that stays disabled leaves the connection open.
 - Click **刷新预览** (Refresh Preview) after changing the Primary Driver, the
   Preview Static Mesh, the **Driver Garment Slot Override** or relevant imported data.
 
@@ -189,16 +191,18 @@ the character's previous animation driver and update settings.
 To find a Binding Actor in the level, use **选中** to select it or **定位** to
 frame it in Unreal. Maya's **连接** page shows the character, outfit, root path
 and counts of bones, BlendShapes and outfit meshes. Hover a shortened name or
-path to read it in full. Use **重设** to choose a new root. Here you can also
-use **选择 Display 控制器**, set or remove a second object, or click **选中重名骨骼**
-when Maya reports duplicate names.
+path to read it in full. To change the root, select the new root and click
+**重设**. You can also use **选择 Display 控制器** or click **选中重名骨骼** when
+Maya reports duplicate names. On the same page, the **副对象** section shows
+**设为副对象** until you set a second object, then **移除副对象**.
 
 In the primary Binding Actor’s **预览控制 > 角色坐标**, **关卡坐标** is the default.
 The character follows its placement in Maya, including animation on parent
 groups. Moving, rotating or scaling the Binding Actor leaves the connected
 preview in place. Choose **以 Binding 为原点** to preview origin-based animation
-at the Actor’s placement, as in earlier releases. The level saves this choice
-on the primary Actor. It applies to both the character and any second object.
+at the Actor’s placement, as in earlier releases. The level saves each Binding
+Actor's choice separately. During a connection, both the character and any
+second object use the primary Actor's setting.
 
 In **关卡坐标**, you can import the mesh and its animation together or import
 the mesh in its bind pose and add the animation separately. If Unreal imports
@@ -279,9 +283,10 @@ end the old session and start a new connection with the latest settings.
 
 - Change which outfit meshes are visible, switch between **动画** and **模型**
   or change **传递 BS**.
-- Add, remove, enable, disable or replace **Additional Parts**, or change
-  **角色坐标** on the primary Actor. Switching coordinates keeps the generated
-  garment preview.
+- Change which **Additional Parts** are enabled or which Skeletal Mesh an
+  enabled part uses.
+- Change **角色坐标** on the primary Actor. Switching coordinates keeps the
+  generated garment preview.
 - Change or reimport relevant Driver or Preview inputs. The same rules apply
   when you undo or redo any of these changes.
 
@@ -299,8 +304,9 @@ following Maya.
 
 **When do I need to reconnect manually?**
 
-- In Maya, changing or resetting the character, deleting or unloading its root, opening
-  or creating a scene, or closing the Maya panel ends the connection.
+- In Maya, clicking **重设** disconnects you first, even if you select the
+  same root again. Deleting or unloading the root, opening or creating a scene,
+  or closing the Maya panel also ends the connection.
 - In Unreal, changing or closing the level, deleting or replacing a connected
   Actor, changing its Binding instance or changing the pairing also ends the
   connection. Recreating an object with the same name won't restore it.
@@ -459,8 +465,9 @@ sequence or turn off isolation before starting again.
 
 ## Second object
 
-Preview one independent skeletal prop or a second character together with the
-main character in real-time preview and while the sequence follows Maya.
+Choose the **动画** workflow to preview one independent skeletal prop or a
+second character alongside the main character in real-time preview and while
+the sequence follows Maya.
 Without a second object, every workflow stays as described above.
 
 1. Place a second Binding Actor and click **配对为副对象** under **Maya 对象配对** in Details.

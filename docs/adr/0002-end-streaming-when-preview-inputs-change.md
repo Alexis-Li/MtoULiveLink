@@ -41,11 +41,15 @@ On success the disconnected actor displays the Generated Preview.
 Failure keeps Error readiness and restores the Driver for inspection.
 Both outcomes require the user to connect explicitly.
 
-Character composition is separate from the Preview revision. Adding, removing,
-enabling, disabling or replacing an Additional Part ends the old session at the
-same boundary and may automatically negotiate the new composition for unchanged
-subjects. Old samples and cache commands cannot reach the new composition's
-display components.
+Character composition is separate from the Preview revision. The old session
+ends at the same input-change boundary if the set of enabled Additional
+Parts changes or if an enabled part's Skeletal Mesh changes.
+This includes enabling or disabling a part, adding
+or removing an enabled part, and replacing an enabled part or its mesh.
+For unchanged subjects, the hosts may automatically negotiate the new
+composition. Old samples and cache commands cannot reach the new composition's
+display components. Editing a part that stays disabled leaves the connection
+intact.
 
 The Primary Driver and Preview Static Mesh still own garment resolution,
 weight transfer and Preview Morph transfer,
