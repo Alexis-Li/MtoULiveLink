@@ -11,6 +11,19 @@ UE 5.7.4 project loading `unreal/`, `<scratch>` the task scratch directory,
 `<fixtures>` the shared acceptance fixtures and `<evidence>` the run-record
 directory named by a Maya GUI fixture.
 
+## Unreal acceptance scope
+
+Use stock UE 5.7.4 as the acceptance baseline for MtoU. Use production scenes
+to verify the required workflows under real working conditions. Custom engine
+extensions and game-specific behavior are outside the release criteria unless
+the task explicitly requires them.
+
+When a project dependency is missing, record the original test result and
+which MtoU behaviors were observed. If the dependency prevents a required
+check, mark that check as unverified. For example, switching sequences and
+restoring a character can be verified even when a game's dialogue event fails
+to load. That failure remains in the test report.
+
 ## General and iteration rules
 
 - Run only the opt-in checks a task affects. A test started without its

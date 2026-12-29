@@ -55,7 +55,8 @@
 ## 1.2 开发计划
 
 [Sequence 联动 #50](https://github.com/Alexis-Li/MtoULiveLink/issues/50) 已合入开发分支，尚未发布。
-两端已验证原过场的切换与恢复。测试项目的导演事件由 [#68](https://github.com/Alexis-Li/MtoULiveLink/issues/68) 单独验收。
+已在官方 UE 5.7.4 验证过场切换和[多部件角色的隐藏与恢复](https://github.com/Alexis-Li/MtoULiveLink/issues/67)。
+[原项目的对话和灯光事件](https://github.com/Alexis-Li/MtoULiveLink/issues/68)未验证，属于[通用版验收范围](testing.md#unreal-acceptance-scope)之外的项目逻辑。
 [交付收尾 #52](https://github.com/Alexis-Li/MtoULiveLink/issues/52) 涵盖官方引擎预编译安装包和配套文档。
 [直接驱动关卡角色 #51](https://github.com/Alexis-Li/MtoULiveLink/issues/51) 属于 1.2 之后的调研。
 各项需求与依赖见[产品方向总工单 #43](https://github.com/Alexis-Li/MtoULiveLink/issues/43)。
