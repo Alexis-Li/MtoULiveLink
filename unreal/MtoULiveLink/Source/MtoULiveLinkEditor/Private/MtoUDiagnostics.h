@@ -49,6 +49,7 @@ FText ObjectRole(const FString& Id);
 FText DisplayText(EMtoUDisplayTarget Target);
 FText PreviewStageText(EMtoUPreviewBuildStage Stage);
 FText RealtimePerformance(const TOptional<FMtoURealtimeMetrics>& Metrics);
+bool ShowCache(const FMtoUPanelSessionView& Session, const FMtoUCachePlaybackView& Cache);
 FText CacheStateText(const FMtoUCachePlaybackView& View);
 FText CacheSummaryText(const FMtoUCachePlaybackView& View);
 bool ParseSeekSourceFrame(const FString& Input, int32& OutFrame);

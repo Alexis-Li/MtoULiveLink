@@ -469,6 +469,12 @@ FText PreviewStageText(EMtoUPreviewBuildStage Stage)
     }
 }
 
+bool ShowCache(const FMtoUPanelSessionView& Session, const FMtoUCachePlaybackView& Cache)
+{
+    return Session.bConnected && Cache.bConnected && Cache.State != EMtoUCacheState::Idle
+        && Session.Objects.Num() == 1 && Session.Objects[0].Workflow == TEXT("animation");
+}
+
 FText CacheStateText(const FMtoUCachePlaybackView& View)
 {
     if (!View.bConnected)
@@ -519,9 +525,17 @@ FText CacheStateText(const FMtoUCachePlaybackView& View)
 
 FText CacheSummaryText(const FMtoUCachePlaybackView& View)
 {
-    if (!View.bConnected || View.FrameCount <= 0)
+    if (!View.bConnected || View.State == EMtoUCacheState::Idle)
     {
-        return LOCTEXT("CacheNoFrames", "缓存：无。请在 Maya 捕获并上传。");
+        return FText::GetEmpty();
+    }
+    if (View.State == EMtoUCacheState::Entered)
+    {
+        return LOCTEXT("CacheAwaitingCapture", "在 Maya 的「预览」页选择「捕获并上传」，已开始则等待完成。");
+    }
+    if (View.FrameCount <= 0)
+    {
+        return FText::GetEmpty();
     }
     // The numbers are data, not prose: they keep their exact digits, including
     // negative source frames, while the skeleton around them is localizable.
@@ -1029,8 +1043,11 @@ FString MtoUBuildFullDiagnosticsReport(const FMtoUSetupCheckInput& Input,
     Lines.Add(TEXT("\n上次断开或结束原因"));
     Lines.Add(Session.LastEndReason.IsEmpty() ? TEXT("无")
         : MtoUFormatDiagnostic(Session.LastEndReason).FormatForDisplay().ToString());
-    Lines.Add(TEXT("\n缓存播放\n") + CacheStateText(Cache).ToString() + TEXT("\n")
-        + CacheSummaryText(Cache).ToString());
+    if (ShowCache(Session, Cache))
+    {
+        Lines.Add(TEXT("\n缓存播放\n") + CacheStateText(Cache).ToString() + TEXT("\n")
+            + CacheSummaryText(Cache).ToString());
+    }
     const FText Performance = RealtimePerformance(Metrics);
     Lines.Add(Performance.IsEmpty() ? TEXT("\n实时预览性能：暂无读数") : TEXT("\n") + Performance.ToString());
     Lines.Add(TEXT("\n关卡中的 Binding Actor"));

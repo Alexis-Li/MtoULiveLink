@@ -99,6 +99,17 @@ TSharedPtr<STextBlock> FindText(const TSharedRef<SWidget>& Root, const FString& 
     return nullptr;
 }
 
+bool ShownInPanel(TSharedPtr<SWidget> Widget)
+{
+    if (!Widget) { return false; }
+    while (Widget)
+    {
+        if (!Widget->GetVisibility().IsVisible()) { return false; }
+        Widget = Widget->GetParentWidget();
+    }
+    return true;
+}
+
 TSharedPtr<SButton> FindButton(const TSharedRef<SWidget>& Root, const FString& Label, FName Tag = NAME_None)
 {
     for (const TSharedRef<SWidget>& Widget : PanelWidgets(Root))
@@ -1155,7 +1166,7 @@ bool FMtoUPanelSequenceStatus::RunTest(const FString&)
         FMtoUPanel::RefreshWidgetForTesting(*Panel);
         Panel->SlatePrepass(1.0f);
         const auto Button = FindButton(Panel, Label, TEXT("MtoUSequenceFollow"));
-        return Button && Button->IsEnabled() == bEnabled;
+        return Button && Button->IsEnabled() == bEnabled && ShownInPanel(Button) == bEnabled;
     };
     TestTrue(TEXT("disconnected"), Check(TEXT("开始联动"), false));
     Time.bConnected = true;
@@ -1217,6 +1228,71 @@ bool FMtoUPanelExpressionFeedback::RunTest(const FString&)
     return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUPanelPlaybackVisibility, "MtoULiveLink.Editor.Panel.PlaybackVisibility",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUPanelPlaybackVisibility::RunTest(const FString&)
+{
+    const auto State = MakeShared<FMtoUPanel::FTestState>();
+    auto& Session = State->Inputs.Session;
+    auto& Cache = State->Cache;
+    const auto Panel = FMtoUPanel::CreateWidgetForTesting(State);
+    const auto Refresh = [&]()
+    {
+        FMtoUPanel::RefreshWidgetForTesting(*Panel);
+        Panel->SlatePrepass(1.0f);
+    };
+    const auto Visible = [&](const TCHAR* Label) { return ShownInPanel(FindButton(Panel, Label)); };
+    const auto SeekVisible = [&]() { return ShownInPanel(FindButton(Panel, TEXT("定位"), TEXT("MtoUCacheSeek"))); };
+    const auto CacheVisible = [&]() { return ShownInPanel(FindText(Panel, TEXT("缓存播放："))); };
+    Refresh();
+    TestTrue(TEXT("no session keeps diagnostics without playback or upload prompts"),
+        Visible(TEXT("复制完整诊断")) && !Visible(TEXT("结束预览")) && !SeekVisible() && !CacheVisible()
+        && !MtoUBuildFullDiagnosticsReport(State->Inputs, Cache, {}).Contains(TEXT("捕获并上传")));
+    Session.Phase = EMtoUSessionPhase::Validating;
+    Refresh();
+    TestTrue(TEXT("validation can still be ended"), Visible(TEXT("结束预览")));
+    Session.Phase = EMtoUSessionPhase::Connected;
+    Session.bConnected = Cache.bConnected = true;
+    Session.Objects.AddDefaulted_GetRef().Workflow = TEXT("animation");
+    Refresh();
+    TestTrue(TEXT("realtime hides cache actions"), Visible(TEXT("结束预览")) && !CacheVisible() && !SeekVisible());
+    Cache.State = EMtoUCacheState::Entered;
+    Refresh();
+    TestTrue(TEXT("waiting explains the Maya action without unusable controls"),
+        CacheVisible() && ShownInPanel(FindText(Panel, TEXT("捕获并上传"))) && !SeekVisible());
+    Cache.State = EMtoUCacheState::Receiving;
+    Cache.FrameCount = 2;
+    Refresh();
+    TestTrue(TEXT("receiving shows progress without offering playback"),
+        CacheVisible() && !Visible(TEXT("播放")) && !SeekVisible());
+    Cache.State = EMtoUCacheState::Ready;
+    Refresh();
+    TestTrue(TEXT("complete cache offers play, loop and seek"),
+        Visible(TEXT("播放")) && ShownInPanel(FindText(Panel, TEXT("循环播放"))) && SeekVisible()
+        && !Visible(TEXT("继续")) && !Visible(TEXT("停止播放")));
+    Cache.State = EMtoUCacheState::Playing;
+    Refresh();
+    TestTrue(TEXT("playing offers pause and stop"), Visible(TEXT("暂停")) && Visible(TEXT("停止播放"))
+        && SeekVisible() && !Visible(TEXT("播放")));
+    Cache.State = EMtoUCacheState::Paused;
+    Refresh();
+    TestTrue(TEXT("paused offers resume and stop"), Visible(TEXT("继续")) && Visible(TEXT("停止播放"))
+        && SeekVisible() && !Visible(TEXT("暂停")));
+    Cache.State = EMtoUCacheState::Failed;
+    Refresh();
+    TestTrue(TEXT("retained failed playback can retry"), Visible(TEXT("再次播放")) && SeekVisible());
+    Session.Objects[0].Workflow = TEXT("model");
+    Refresh();
+    TestTrue(TEXT("model cannot offer stale animation actions"), !CacheVisible() && !SeekVisible());
+    Session.bConnected = false;
+    Session.Phase = EMtoUSessionPhase::Ended;
+    Refresh();
+    TestTrue(TEXT("end clears actions and preserves copy"), !Visible(TEXT("结束预览"))
+        && !SeekVisible() && Visible(TEXT("复制完整诊断")));
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUPanelVisualRender, "MtoUOptIn.Editor.Panel.VisualRender",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
@@ -1268,8 +1344,29 @@ bool FMtoUPanelVisualRender::RunTest(const FString&)
     Active->Metrics->EditorFrames = 60;
     Active->Metrics->EditorFPS = 60;
     const TSharedRef<SWidget> ActivePanel = FMtoUPanel::CreateWidgetForTesting(Active);
-    TestTrue(TEXT("connected fixture shows real-time preview"), FindText(ActivePanel, TEXT("缓存播放：实时预览")).IsValid());
+    ActivePanel->SlatePrepass(1.0f);
+    TestTrue(TEXT("connected fixture shows real-time ownership without cache actions"),
+        ShownInPanel(FindText(ActivePanel, TEXT("Maya 实时")))
+        && !ShownInPanel(FindText(ActivePanel, TEXT("缓存播放：")))
+        && !ShownInPanel(FindButton(ActivePanel, TEXT("定位"), TEXT("MtoUCacheSeek"))));
     RenderPanel(*this, ActivePanel, FPaths::Combine(Directory, TEXT("panel-connected-diagnostic-420.png")));
+
+    Session.TimeControl.Authority = EMtoUTimeAuthority::Cache;
+    Session.LastDiagnostic = {};
+    Entry.StatusView.Summary = FText::GetEmpty();
+    Entry.StatusView.NextStep = FText::GetEmpty();
+    Active->Metrics.Reset();
+    Active->Cache.State = EMtoUCacheState::Ready;
+    Active->Cache.StartFrame = -2;
+    Active->Cache.EndFrame = 10;
+    Active->Cache.FrameCount = 13;
+    Active->Cache.Fps = 24;
+    FMtoUPanel::RefreshWidgetForTesting(*ActivePanel);
+    ActivePanel->SlatePrepass(1.0f);
+    TestTrue(TEXT("the same panel exposes the completed cache"),
+        ShownInPanel(FindButton(ActivePanel, TEXT("播放")))
+        && ShownInPanel(FindButton(ActivePanel, TEXT("定位"), TEXT("MtoUCacheSeek"))));
+    RenderPanel(*this, ActivePanel, FPaths::Combine(Directory, TEXT("panel-cache-ready-420.png")));
 
     UWorld* World = UWorld::CreateWorld(EWorldType::EditorPreview, false);
     if (!TestNotNull(TEXT("preview feedback fixture world"), World)) { return false; }
@@ -1277,11 +1374,12 @@ bool FMtoUPanelVisualRender::RunTest(const FString&)
     AMtoULiveLinkActor* Actor = World->SpawnActor<AMtoULiveLinkActor>();
     if (!TestNotNull(TEXT("preview feedback fixture actor"), Actor)) { return false; }
     Session = FMtoUPanelSessionView();
+    Session.bSourceActive = Session.bEverConnected = true;
+    Session.Port = 54321;
     Session.Phase = EMtoUSessionPhase::Ended;
     Session.ListenerState = EMtoUListenerState::Listening;
     Session.LastEndReason = {3, TEXT("PREVIEW_REFRESH_STOPPED"), {}, {},
         EMtoUDiagnosticSeverity::Info, TEXT("Disconnect")};
-    Active->Metrics.Reset();
     Active->Cache = FMtoUCachePlaybackView();
     Actor->SetConnectionState(EMtoUConnectionState::Disconnected, {}, Session.LastEndReason.Code);
     FMtoUPreviewReadiness Readiness;
@@ -1290,6 +1388,12 @@ bool FMtoUPanelVisualRender::RunTest(const FString&)
         Readiness.State = State;
         Entry.StatusView = MtoUDiagnostics::BuildStatusView(*Actor, Readiness, Session);
         const TSharedRef<SWidget> Panel = FMtoUPanel::CreateWidgetForTesting(Active);
+        Panel->SlatePrepass(1.0f);
+        TestTrue(TEXT("refresh leaves listener ready without disconnected cache or end controls"),
+            ShownInPanel(FindText(Panel, TEXT("正在监听端口 54321")))
+            && !ShownInPanel(FindButton(Panel, TEXT("结束预览")))
+            && !ShownInPanel(FindText(Panel, TEXT("捕获并上传")))
+            && !ShownInPanel(FindButton(Panel, TEXT("定位"), TEXT("MtoUCacheSeek"))));
         TestTrue(TEXT("refresh result has relevant guidance"),
             Entry.StatusView.NextStep.ToString().Contains(Expected) && FindText(Panel, Expected));
         RenderPanel(*this, Panel, FPaths::Combine(Directory, File));

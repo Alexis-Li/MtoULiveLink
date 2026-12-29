@@ -207,6 +207,11 @@ FMtoUSetupCheckResult MtoUEvaluateSetupChecks(const FMtoUSetupCheckInput& Input)
         Add(ConnectionId, ConnectionTitle, EStatus::InProgress, MtoUDiagnostics::SessionConnection(Session),
             LOCTEXT("WaitConnection", "请等待连接确认。"));
     }
+    else if (Session.LastEndReason.Code == TEXT("PREVIEW_REFRESH_STOPPED"))
+    {
+        Add(ConnectionId, ConnectionTitle, EStatus::Missing, MtoUDiagnostics::SessionConnection(Session),
+            LOCTEXT("WaitRefresh", "请查看下方角色的刷新结果，成功后回到 Maya 点击「连接」。"));
+    }
     else
     {
         const bool bHasDiagnostic = !Session.LastEndReason.IsEmpty() || !Session.LastDiagnostic.IsEmpty();

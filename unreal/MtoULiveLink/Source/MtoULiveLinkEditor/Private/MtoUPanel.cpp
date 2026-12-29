@@ -216,6 +216,12 @@ private:
 
     TSharedRef<SWidget> BuildSequenceSection()
     {
+        const auto CanControlSequence = [this]()
+        {
+            const FMtoUTimeControlView& Time = Inputs.Session.TimeControl;
+            return Time.bFollowing || Time.bTransitioning || Time.bWaitingForCheck || Time.bCanSwitchFromCache
+                || (Time.bConnected && Time.bSequenceSupported && Time.Authority == EMtoUTimeAuthority::Maya);
+        };
         return Section(SNew(SVerticalBox)
             + SVerticalBox::Slot().AutoHeight()
             [WrappedText(LOCTEXT("Sequence", "序列联动"), true)]
@@ -225,11 +231,10 @@ private:
             [
                 SNew(SButton)
                 .Tag("MtoUSequenceFollow")
-                .IsEnabled_Lambda([this]()
+                .IsEnabled_Lambda(CanControlSequence)
+                .Visibility_Lambda([CanControlSequence]()
                 {
-                    const FMtoUTimeControlView& Time = Inputs.Session.TimeControl;
-                    return Time.bFollowing || Time.bTransitioning || Time.bWaitingForCheck || Time.bCanSwitchFromCache
-                        || (Time.bConnected && Time.bSequenceSupported && Time.Authority == EMtoUTimeAuthority::Maya);
+                    return CanControlSequence() ? EVisibility::Visible : EVisibility::Collapsed;
                 })
                 .OnClicked_Lambda([this]()
                 {
@@ -254,6 +259,11 @@ private:
             ]);
     }
 
+    bool ShowCache() const
+    {
+        return MtoUDiagnostics::ShowCache(Inputs.Session, Cache);
+    }
+
     TSharedRef<SButton> CacheButton(const TAttribute<FText>& Label,
         bool (FMtoUCachePlaybackView::*CanRun)() const, bool (*Run)(), const TCHAR* RawFailure)
     {
@@ -265,6 +275,10 @@ private:
                 Latest.ErrorDetails.IsEmpty() ? FString(RawFailure) : Latest.ErrorDetails);
             ReadState();
             return FReply::Handled();
+        }));
+        Button->SetVisibility(TAttribute<EVisibility>::CreateLambda([this, CanRun]()
+        {
+            return ShowCache() && (Cache.*CanRun)() ? EVisibility::Visible : EVisibility::Collapsed;
         }));
         Button->SetEnabled(TAttribute<bool>::CreateLambda([this, CanRun]() { return (Cache.*CanRun)(); }));
         return Button;
@@ -285,22 +299,37 @@ private:
                 return Reply;
             }));
         EndButton->SetEnabled(TAttribute<bool>::CreateLambda([this]() { return CanEndPreview(); }));
-        EndButton->SetToolTipText(TAttribute<FText>::CreateLambda([this]()
+        EndButton->SetVisibility(TAttribute<EVisibility>::CreateLambda([this]()
         {
-            return CanEndPreview() ? LOCTEXT("EndReady", "结束当前 Maya 预览，恢复被替换角色的显示。")
-                : LOCTEXT("EndUnavailable", "当前没有可以结束的预览，请先在 Maya 中连接。");
+            return CanEndPreview() ? EVisibility::Visible : EVisibility::Collapsed;
         }));
+        EndButton->SetToolTipText(LOCTEXT("EndReady", "断开当前 Maya 连接，恢复被替换角色的显示。"));
+        const auto CacheLine = LiveText([this]() { return CacheStatus; });
+        CacheLine->SetVisibility(TAttribute<EVisibility>::CreateLambda([this]()
+        {
+            return ShowCache() ? EVisibility::Visible : EVisibility::Collapsed;
+        }));
+        const auto SummaryLine = LiveText([this]() { return CacheSummary; });
+        SummaryLine->SetVisibility(TAttribute<EVisibility>::CreateLambda([this]()
+        {
+            return ShowCache() && !CacheSummary.IsEmpty() ? EVisibility::Visible : EVisibility::Collapsed;
+        }));
+        const auto PlaybackVisibility = [this]()
+        {
+            return ShowCache() && Cache.CanSeek() ? EVisibility::Visible : EVisibility::Collapsed;
+        };
 
         return Section(SNew(SVerticalBox)
             + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 6.0f)
             [WrappedText(LOCTEXT("Actions", "常用操作"), true)]
             + SVerticalBox::Slot().AutoHeight()
-            [LiveText([this]() { return CacheStatus; })]
+            [CacheLine]
             + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 3.0f, 0.0f, 0.0f)
-            [LiveText([this]() { return CacheSummary; })]
+            [SummaryLine]
             + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 6.0f, 0.0f, 0.0f)
             [
                 SNew(SHorizontalBox)
+                .Visibility_Lambda(PlaybackVisibility)
                 + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 4.0f, 0.0f)
                 [
                     CacheButton(TAttribute<FText>::CreateLambda([this]()
@@ -323,6 +352,7 @@ private:
             + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 6.0f, 0.0f, 0.0f)
             [
                 SNew(SCheckBox)
+                .Visibility_Lambda(PlaybackVisibility)
                 .IsEnabled_Lambda([this]() { return Cache.CanSeek(); })
                 .IsChecked_Lambda([this]() { return Cache.bLoopEnabled ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
                 .OnCheckStateChanged_Lambda([this](ECheckBoxState State)
@@ -336,6 +366,7 @@ private:
             + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 6.0f, 0.0f, 0.0f)
             [
                 SNew(SHorizontalBox)
+                .Visibility_Lambda(PlaybackVisibility)
                 + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 6.0f, 0.0f)
                 [
                     SAssignNew(SeekBox, SEditableTextBox)
