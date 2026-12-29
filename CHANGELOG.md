@@ -2,7 +2,7 @@
 
 Linked issues belong to the [collection tracker](https://github.com/Alexis-Li/Alexis_Script_Plugin_Package/issues) used until 2026-10-30. Bare numbers refer to this repository.
 
-## Unreleased
+## 1.2.1 - 2026-12-29 (unreleased)
 
 ### Fixed
 
