@@ -1,28 +1,13 @@
 # GPL notices and section 7 terms, without a license gate
 
-MtoU Live Link is licensed under GPL-3.0-only with an additional permission and
-additional terms under section 7, all stated in `NOTICE`. Both release archives
-carry `LICENSE` and `NOTICE`, shipped source files carry a copyright and SPDX
-header that points to `NOTICE`, and both hosts display the Appropriate Legal
-Notices where a tool's owner information is expected, out of the working area:
-the **关于** button on the Maya panel's **诊断** page, and the plugin's
-description in Unreal's Plugins window. The panel's cards and the Binding Actor's
-Details hold only working controls.
+MtoU Live Link is licensed under GPL-3.0-only with an additional permission and additional terms under section 7, all stated in `NOTICE`. Both release archives carry `LICENSE` and `NOTICE`. Each shipped source file carries a copyright and SPDX header pointing to `NOTICE`.
 
-The notices are displayed and never checked. Nothing refuses to start when they
-are missing or changed. A check could be removed by editing one line of source
-that the recipient holds, section 3 of the License gives it no legal force, and
-a false positive would stop a production.
+Both hosts display the Appropriate Legal Notices outside the working area, where users expect to find owner information. In Maya, the **关于** button on the panel's **诊断** page displays them. In Unreal, they appear in the plugin description in the Plugins window. The panel's cards and the Binding Actor's Details hold only working controls.
 
-The protection therefore applies to works that are conveyed: section 5(d) makes
-a modified version keep the displayed notices, and section 7 covers attribution,
-misrepresented origin, publicity and the product's names. Use inside a company
-that conveys nothing is allowed by section 2, unattributed and modified included.
+Neither host checks the notices. Missing or changed notices do not prevent startup. A recipient could remove a check by editing one line of source. Section 3 of the License gives such a check no legal force, and a false positive would stop a production.
 
-The additional permission covers linking or combining with Autodesk Maya and
-Unreal Engine, whose licenses are not compatible with the GPL. It was written
-without legal review and its effect against the Unreal Engine EULA is unconfirmed.
+The protection applies to works that are conveyed. Section 5(d) requires modified versions to keep the displayed notices. Section 7 covers attribution, misrepresented origin, publicity and the product's names. Section 2 allows internal use by a company that conveys nothing, including modified or unattributed use.
 
-Outside code contributions are not accepted for now, so a single copyright holder
-can still change the terms of later versions. Releases already published keep the
-terms they shipped with.
+The additional permission covers linking or combining with Autodesk Maya and Unreal Engine, whose licenses are not compatible with the GPL. It was written without legal review and its effect against the Unreal Engine EULA is unconfirmed.
+
+Outside code contributions are not accepted for now, so a single copyright holder can still change the terms of later versions. Releases already published keep the terms they shipped with.
