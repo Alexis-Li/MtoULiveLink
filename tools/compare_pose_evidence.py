@@ -1,7 +1,7 @@
 # Copyright (C) 2026 Alexis-Li
 # SPDX-License-Identifier: GPL-3.0-only
 # Licensed under the GPL with additional terms; see NOTICE.
-"""Compare paired AC-03 exports from the old and replacement display paths."""
+"""Check Maya and Unreal pose records within and between two runs."""
 
 import argparse
 import hashlib
@@ -57,7 +57,7 @@ def angle_difference(left, right):
     return math.degrees(2 * math.acos(min(1.0, abs(dot))))
 
 
-def compare_component(old, new, maxima, context):
+def compare_component(old, new, maxima, context, target=None):
     keys = ("role", "visible", "registered", "hidden_in_game", "lod", "forced_lod",
             "render_lods")
     for key in keys:
@@ -93,10 +93,16 @@ def compare_component(old, new, maxima, context):
                     (a < 0) != (b < 0) for a, b in zip(left[7:], right[7:]))
                 maxima["zeroed_scale_axes"] += sum(
                     a != 0 and b == 0 for a, b in zip(left[7:], right[7:]))
+    active = 0
     for name, weight in old["morphs"].items():
         candidate = new["morphs"][name]
         require(math.isfinite(weight) and math.isfinite(candidate), context, "invalid Morph weight")
         maxima["morph"] = max(maxima["morph"], abs(weight - candidate))
+        if min(abs(weight), abs(candidate)) > MORPH_WEIGHT:
+            active += 1
+    if target:
+        counts = maxima["active_morph_rows"]
+        counts[target] = counts.get(target, 0) + (active if old.get("visible") else 0)
     maxima["required_bone_rows"] += len(required)
     maxima["all_bone_rows"] += len(old["bones"])
     maxima["morph_rows"] += len(old["morphs"])
@@ -190,14 +196,14 @@ def display_samples(directory):
     return names, cache_sources(directory, names)
 
 
-def compare_runs(reference, candidate):
+def compare_runs(reference, candidate, require_active_morph=()):
     old_names, old_cache = display_samples(reference)
     new_names, new_cache = display_samples(candidate)
     require(old_names and old_names == new_names, "frames", "display sample filenames differ")
     maxima = dict(component_cm=0.0, world_cm=0.0, component_degrees=0.0,
                   world_degrees=0.0, scale=0.0, morph=0.0,
                   scale_sign_differences=0, zeroed_scale_axes=0,
-                  required_bone_rows=0, all_bone_rows=0, morph_rows=0, display_samples=0,
+                  required_bone_rows=0, all_bone_rows=0, morph_rows=0, active_morph_rows={}, display_samples=0,
                   cache_raw_matrix_samples=0, cache_legacy_projection_samples=0)
     for name in sorted(old_names):
         old, new = load(reference / name), load(candidate / name)
@@ -233,8 +239,8 @@ def compare_runs(reference, candidate):
             maya_name = name.replace("ue-", "maya-", 1).replace("world-moved-", "world-", 1)
             before, after = load(reference / maya_name), load(candidate / maya_name)
             compare_sources(before, after, old["objects"], name)
-            check_source_wire(reference, before, name)
-            check_source_wire(candidate, after, name)
+            check_source_wire(reference, before, old, name)
+            check_source_wire(candidate, after, new, name)
         for key, before in old["objects"].items():
             after = new["objects"][key]
             label = f"{name}/{key}"
@@ -244,28 +250,88 @@ def compare_runs(reference, candidate):
             latter = index_components(after["components"], label)
             require(former.keys() == latter.keys(), label, "display component list differs")
             for component, value in former.items():
-                compare_component(value, latter[component], maxima, label)
+                role, index = component
+                target = f"{key}/{role}" + (f"/{index}" if role == "part" else "")
+                compare_component(value, latter[component], maxima, label, target)
         maxima["display_samples"] += 1
+    for target in require_active_morph:
+        require(maxima["active_morph_rows"].get(target), target,
+                "no matching active Morph on this visible component in both runs")
     return maxima
 
 
-def check_source_wire(directory, source, context):
+def same_frame(a, b):
+    return abs(a - b) <= 1e-4
+
+
+def realtime_delivery(source, display, pose, context):
+    requested, delivered = source["realtime_pose"], source["realtime_delivery"]
+    applied = display["realtime"]
+    reuse = requested["reuse"]
+    require(display["mode"] == "realtime" and not pose.metadata and type(reuse) is bool
+            and requested["sha256"] == applied["sha256"] == delivered["sha256"]
+            and same_frame(requested["frame"], source["frame"])
+            and (reuse or same_frame(requested["frame"], pose.maya_frame))
+            and same_frame(applied["applied_maya_frame"], pose.maya_frame),
+            context, "realtime request and displayed pose disagree")
+    require(delivered["sent"] > 0 and (applied["generation"] == applied["prior_generation"]) == reuse
+            and requested["sent_before"] == applied["sent_before"]
+            and delivered["sent"] == requested["sent_before"] + (not reuse)
+            and delivered["sent"] == applied["sent"] == applied["parsed"]
+            == applied["retargeted"] == applied["applied_to_all_components"],
+            context, "realtime send and component application counts disagree")
+    return delivered
+
+
+def check_source_wire(directory, source, display, name):
+    context = f"{directory}/{name}"
+    # Archived Unreal-led linkage mapped sequence time onto a different Maya range.
+    if not (name.startswith("ue-linkage-") and display.get("mode") == "linkage"):
+        require(same_frame(source["frame"], display["frame"]), context,
+                "display time disagrees with its Maya source frame")
     record = source.get("wire", {}).get("frame", {})
+    realtime = ("realtime_pose" in source or "realtime_delivery" in source
+                or "realtime" in display or display.get("mode") == "realtime")
+    sequence = "sequence_sample" in display or display.get("mode") == "sequence"
     if "kind" not in record:
+        # Archived realtime runs used JSON frames and did not capture raw bind inputs.
+        binary = ("bind_world_inputs" in source["objects"]["character"]
+                  or "payload_sha256" in source.get("realtime_delivery", {}) or "payload_sha256" in record)
+        require(not sequence and not (realtime and binary), context, "missing binary pose record")
         return
     pose = binary_pose(directory, record, pose_wire.REALTIME, context)
-    if "realtime_pose" in source:
-        requested, delivered = source["realtime_pose"], source["realtime_delivery"]
-        require(requested["sha256"] == delivered["sha256"] == record["content_sha256"]
-                and delivered["payload_sha256"] == record["payload_sha256"]
-                and source["frame"] == requested["frame"]
-                and (requested["reuse"] or requested["frame"] == pose.maya_frame)
-                and delivered["sent"] == requested["sent_before"] + (not requested["reuse"]),
-                context, "realtime request and delivery disagree")
-        for row, obj in zip(record["objects"], source["objects"].values(), strict=True):
-            require((row["world_matrices"], row["curves"]) == (
-                obj["world_matrices"], obj["sampled_curves_f32"]),
-                    context, "realtime payload differs from the evaluated Maya source")
+    # GUI workflows can also record the last live packet during cached playback.
+    # Only the reference scenarios request a specific packet for every stop.
+    if not (realtime or sequence):
+        if "applied_maya_frame" in display:
+            require(same_frame(display["applied_maya_frame"], pose.maya_frame),
+                    context, "applied Maya frame differs from the packet")
+        return
+    require(realtime != sequence, context, "conflicting realtime and sequence records")
+    if realtime:
+        delivered = realtime_delivery(source, display, pose, context)
+    else:
+        sample = display["sequence_sample"]
+        delivered = sample["delivery"]
+        require(display["mode"] == "sequence" and "mode_revision" in pose.metadata
+                and display["mode_revision"] == delivered["mode_revision"] == pose.metadata["mode_revision"]
+                and sample["objects"] == len(pose.objects)
+                and same_frame(sample["maya_frame"], pose.maya_frame)
+                and same_frame(source["frame"], pose.maya_frame),
+                context, "sequence delivery and display disagree")
+    require(delivered["sha256"] == record["content_sha256"]
+            and delivered["payload_sha256"] == record["payload_sha256"]
+            and same_frame(delivered["frame"], pose.maya_frame),
+            context, "delivery differs from the saved packet")
+    objects = source["objects"]
+    names = ("character", "secondary")[:len(pose.objects)]
+    require(objects.keys() == set(names), context, "packet object set differs from the Maya source")
+    for slot, row in enumerate(record["objects"]):
+        require(row["slot"] == slot, context, "incorrect packet object slot")
+        obj = objects[names[slot]]
+        require((row["snapshot_revision"], row["world_matrices"], row["curves"]) == (
+            obj["revision"], obj["world_matrices"], obj["sampled_curves_f32"]),
+                context, "payload differs from the evaluated Maya source")
 
 
 def compare_sources(old, new, displayed_objects, context):
@@ -311,9 +377,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
     parser.add_argument("candidate", type=Path)
+    parser.add_argument("--require-active-morph", action="append", default=[], metavar="COMPONENT",
+                        help="Require matching active Morph weights, e.g. character/part/0. Repeat per component.")
     args = parser.parse_args()
     try:
-        maxima = compare_runs(args.reference, args.candidate)
+        maxima = compare_runs(args.reference, args.candidate, args.require_active_morph)
     except (KeyError, OSError, TypeError, ValueError) as error:
         parser.exit(1, f"{error}\n")
     print(json.dumps(maxima, indent=2))
