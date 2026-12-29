@@ -80,8 +80,10 @@ def editor_driver():
         elif Path(path).name == "motion.json":
             measurements.update(value)
 
-    with mock.patch.dict(sys.modules, {"unreal": api}), mock.patch.dict(
-            acceptance.os.environ, {"MTOU_BACKGROUND_RUN": "run.json"}), mock.patch.object(
+    # Restoring os.environ in place loses empty variables in Windows child processes.
+    with mock.patch.dict(sys.modules, {"unreal": api}), mock.patch.object(
+            acceptance.os, "environ", dict(acceptance.os.environ, MTOU_BACKGROUND_RUN="run.json")
+    ), mock.patch.object(
             acceptance, "read_json", side_effect=read), mock.patch.object(
             acceptance, "write_json", side_effect=write):
         acceptance.editor_main()
@@ -178,7 +180,8 @@ class BackgroundAcceptanceTests(unittest.TestCase):
             acceptance.prepare_motion(box, [300, 304])
 
     def test_performance_preferences_observe_persisted_changes_and_keep_full_file_hashes(self):
-        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(acceptance.os.environ, LOCALAPPDATA=directory):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+                acceptance.os, "environ", dict(acceptance.os.environ, LOCALAPPDATA=directory)):
             root = Path(directory) / "UnrealEngine/5.7/Saved/Config/WindowsEditor"
             root.mkdir(parents=True)
             path = root / "EditorSettings.ini"

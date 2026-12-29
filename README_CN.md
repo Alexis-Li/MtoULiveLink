@@ -45,18 +45,26 @@ Level Sequence 就能跟到同一帧，按序列切换镜头。
 
 **Unreal**
 
-1. 将 `unreal/MtoULiveLink/`（或 Unreal 压缩包中的 `MtoULiveLink` 文件夹）复制到
-   `<Project>/Plugins/MtoULiveLink/`。
-2. 编译 Unreal 项目。
-3. 启用 **MtoU_LiveLink**，然后重启 Unreal Editor。MtoU 独立于 Unreal 自带的
-   **Live Link** 插件运行。
+关闭 Unreal Editor，选择以下一种方式安装。如果项目里还没有 `Plugins` 文件夹，请先新建。
+
+- **预编译包（推荐）。** 在 64 位 Windows 上使用官方原版 Unreal Editor 5.7.4 时，
+  将 Unreal 压缩包中的 `MtoULiveLink` 文件夹完整解压到 `<Project>/Plugins/`，
+  保留 `Binaries` 和 `Source`。纯蓝图项目也能直接使用，无需 C++ 编译器，项目路径可以含中文。
+- **从源码编译。** 准备好 C++ 项目和 UE 5.7.4 的 C++ 编译工具。
+  将仓库中的 `unreal/MtoULiveLink/` 复制到 `<Project>/Plugins/MtoULiveLink/`，
+  编译项目的 Win64 Development Editor 目标。只有从源码编译时，才需要确保项目路径只含 ASCII 字符。
+
+确认插件文件位于 `<Project>/Plugins/MtoULiveLink/MtoULiveLink.uplugin`。
+打开项目，在 **编辑 > 插件** 中启用 **MtoU_LiveLink**，然后重启 Unreal Editor。
+MtoU 独立于 Unreal 自带的 **Live Link** 插件运行。
 
 **升级、回退与卸载**
 
 Maya 与 Unreal 组件成对升级和回退，请使用同一发布版本或同一次开发构建的两端。
 未发布的协议 v12 开发版本之间切换时也要成对更换。请先结束当前会话。
 
-- **升级。** 关闭 Unreal Editor，替换插件，重新编译项目并打开编辑器。
+- **升级。** 关闭 Unreal Editor，按上面的一种安装方式整体替换 `MtoULiveLink` 插件文件夹。
+  预编译包无需重新编译，替换后即可打开编辑器。
   把新版 Maya 组件的 `install.mel` 拖入 Maya，按提示完成安装后再连接。
   每个场景首次使用新版面板时，请在 **连接** 页设置角色和所需的副对象。
   旧版的 Follow Scene（跟随场景）传输上限会转为 **60** 帧／秒。
