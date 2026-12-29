@@ -10061,7 +10061,7 @@
       "operation": "extension",
       "applies_to": ["maya", "unreal"],
       "payload": {
-        "type": "extension", "capability": "sequence_follow", "name": "cache_follow_v1",
+        "type": "extension", "capability": "sequence_follow", "name": "cache_follow_v2",
         "payload": {"event": "support", "session_id": 1}
       },
       "expected": {"accepted": true, "close": false}
@@ -10071,7 +10071,7 @@
       "operation": "extension",
       "applies_to": ["maya", "unreal"],
       "payload": {
-        "type": "extension", "capability": "sequence_follow", "name": "cache_follow_v1",
+        "type": "extension", "capability": "sequence_follow", "name": "cache_follow_v2",
         "payload": {
           "event": "check", "session_id": 1, "set_revision": 1,
           "selection_revision": 2, "mode_revision": 0, "upload_id": 3, "play_id": 0,

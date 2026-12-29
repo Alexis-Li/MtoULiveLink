@@ -998,12 +998,63 @@ class DuringUploadTests(ConnectionHarness):
         self.assertEqual(intent, check["intent_id"])
         return dict(self.socket.sent[mark], payload=dict(check, event="result", code="", message=""))
 
+    def approve_switch(self, result):
+        mark = len(self.socket.types())
+        self.socket.push(result)
+        self.wait_for_sent(mark, ["extension"], "Maya accepts the check")
+        self.assertEqual("accept", self.socket.sent[mark]["payload"]["event"])
+        self.socket.push(dict(result, payload=dict(result["payload"], event="confirmed")))
+        return mark + 1
+
+    def test_switch_v1_peer_keeps_manual_exit_path(self):
+        self.start_upload()
+        self.make_ready()
+        self.socket.push(dict(mtou_protocol.cache_follow_notice("support", SESSION_ID), name="cache_follow_v1"))
+        self.socket.push(dict(sequence_scene(), level="Marker"))
+        self.wait_until(lambda: self.view()["level"] == "Marker", "legacy notice")
+        self.assertFalse(self.start_enabled()[0])
+        self.assertNotIn("extension", self.socket.types())
+        self.mode(mtou_config.REALTIME_MODE)
+        self.wait_until(lambda: self.socket.types()[-1] == "realtime_pose", "manual exit")
+        self.enter_sequence()
+
+    def test_switch_stale_grant_and_cancel_cannot_retire_a_retry(self):
+        cache = self.ready_switch()
+        first = self.switch_check()
+        mark = len(self.socket.types())
+        self.socket.push(first)
+        self.wait_for_sent(mark, ["extension"], "accept")
+        self.controller.stop_sequence()
+        self.wait_for_sent(mark + 1, ["extension"], "cancel")
+        second = self.switch_check()
+        self.socket.push(second)
+        self.socket.push(dict(first, payload=dict(first["payload"], event="confirmed")))
+        self.socket.push(dict(first, payload=dict(first["payload"], event="cancel")))
+        self.socket.push(dict(sequence_scene(), level="Marker"))
+        self.wait_until(lambda: self.view()["level"] == "Marker", "old notices")
+        self.assertEqual(cache.READY, cache.view.state)
+        self.assertTrue(self.view()["pending"])
+        self.assertIn("否则保留缓存", self.view()["message"])
+        self.socket.push(dict(second, payload=dict(second["payload"], event="confirmed")))
+        self.wait_until(lambda: self.socket.held_clears, "fresh exit")
+
+    def test_switch_result_queued_before_ue_cancel_does_not_clear(self):
+        cache = self.ready_switch()
+        result = self.switch_check(intent=1)
+        mark = len(self.socket.types())
+        self.socket.push(result)
+        self.socket.push(dict(result, payload=dict(result["payload"], event="cancel")))
+        self.socket.push(dict(sequence_scene(), level="Marker"))
+        self.wait_until(lambda: self.view()["level"] == "Marker", "queued cancellation")
+        self.assertNotIn("cache_clear", self.sent_after(mark))
+        self.assertEqual(cache.READY, cache.view.state)
+        self.assertFalse(self.view()["pending"])
+
     def test_switch_from_unreal_waits_for_matching_clear_and_publishes_first_pose(self):
         cache = self.ready_switch()
         result = self.switch_check(intent=1)
         self.controller.start_sequence()
-        mark = len(self.socket.types())
-        self.socket.push(result)
+        mark = self.approve_switch(result)
         self.wait_for_sent(mark, ["cache_clear"], "approved cache exit")
         clear = self.socket.held_clears.pop()
         self.socket.confirm_clear(clear + 1)
@@ -1055,8 +1106,7 @@ class DuringUploadTests(ConnectionHarness):
     def test_switch_after_clear_selection_change_does_not_follow_and_can_retry(self):
         self.ready_switch()
         approval = self.switch_check()
-        mark = len(self.socket.types())
-        self.socket.push(approval)
+        mark = self.approve_switch(approval)
         self.wait_for_sent(mark, ["cache_clear"], "approved cache exit")
         self.socket.push(sequence_scene(2, "/Game/Other.Other"))
         self.wait_until(lambda: self.view()["selection_revision"] == 2, "new selection")
@@ -1086,7 +1136,7 @@ class DuringUploadTests(ConnectionHarness):
     def test_switch_cancel_after_submission_and_wrong_release_identity_return_to_realtime(self):
         cache = self.ready_switch()
         approval = self.switch_check()
-        self.socket.push(approval)
+        self.approve_switch(approval)
         self.wait_until(lambda: self.socket.held_clears, "cache exit")
         self.controller.stop_sequence()
         self.socket.push(dict(type="cache_cleared", clear_id=self.socket.held_clears.pop(), upload_id=1, play_id=0))
@@ -1096,7 +1146,7 @@ class DuringUploadTests(ConnectionHarness):
         self.controller.upload_cache()
         self.wait_until(lambda: self.socket.types().count("cache_end") == 2, "second upload")
         self.make_ready()
-        self.socket.push(self.switch_check())
+        self.approve_switch(self.switch_check())
         self.wait_until(lambda: self.socket.held_clears, "second exit")
         self.socket.push(dict(type="cache_cleared", clear_id=self.socket.held_clears.pop(), upload_id=1, play_id=0))
         self.wait_until(lambda: cache.view.state == cache.REALTIME, "wrong cache identity")
@@ -1106,8 +1156,7 @@ class DuringUploadTests(ConnectionHarness):
     def test_switch_unconfirmed_clear_disconnects_without_a_start(self):
         cache = self.ready_switch()
         approval = self.switch_check()
-        mark = len(self.socket.types())
-        self.socket.push(approval)
+        mark = self.approve_switch(approval)
         self.wait_for_sent(mark, ["cache_clear"], "approved cache exit")
         cache._clear_wait_deadline = 0
         self.wait_until(lambda: self.socket.closed and self.controller._session is None, "disconnect")

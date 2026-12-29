@@ -268,6 +268,7 @@ private:
     void HandleControlOnGameThread(const FMtoUPendingControl& Control);
     void RefreshSequenceScene();
     void HandleSequenceMessage(const FMtoUSequenceMessage& Message);
+    void CancelCacheSwitch();
     void PublishSequenceState();
     void ChangeSequenceState(bool bEnabled, const FString& Error = {}, const FString& Code = {});
     void ResetSequence();
@@ -495,7 +496,11 @@ private:
         bool bPeerSupportsSwitch = false;
         int32 LastCacheCheck = 0;
         int32 LastIntent = 0;
+        // RequestId zero means the UE intent has not yet received Maya's check.
         double IntentDeadline = 0;
+        bool bExitPermitted = false;
+        bool bSwitchCancelled = false;
+        bool bAwaitingDisposition = false;
         FMtoUSequenceMessage Intent;
         FString Error;
         FString Code;

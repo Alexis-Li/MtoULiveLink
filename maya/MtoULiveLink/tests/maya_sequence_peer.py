@@ -144,8 +144,10 @@ def exercise(fixture, result, result_path):
                 if cached.view.state == cached.CAPTURING:
                     cached._capture_step()
                 # Hold only the cache poller while the socket receives the new selection.
-                if not (result["phase"] == "change_target" and cached.view.state == cached.CLEARING
-                        and controller._sequence.scene["selection_revision"] == result["before_change"]):
+                hold_clear = (result["phase"] == "change_target"
+                              and controller._sequence.scene["selection_revision"] == result["before_change"])
+                hold_cancel = result["phase"] == "cancel_clear" and controller._sequence.switch is not None
+                if cached.view.state != cached.CLEARING or not (hold_clear or hold_cancel):
                     cached._poll()
             else:
                 session._sample_and_submit()
@@ -187,6 +189,53 @@ def exercise(fixture, result, result_path):
             controller.start_sequence()
             wait(lambda state: state["code"] == "SEQUENCE_RATE_MISMATCH", allowed=("SEQUENCE_RATE_MISMATCH",))
             assert cached.view == held and cached._clear_id == clear_id
+            from unittest.mock import patch
+            phase("cancel_result")
+            notice = controller._switch_notice
+            queued = []
+
+            def hold_result(body):
+                if body["event"] == "result" and not body["code"]:
+                    queued.append(body)
+                    phase("result_held")
+                elif body["event"] == "cancel" and queued:
+                    notice(queued[0])
+                    notice(body)
+                    notice(queued[0])
+                    result["cancel_before_clear"] = True
+                else:
+                    notice(body)
+
+            with patch.object(controller, "_switch_notice", side_effect=hold_result):
+                wait(lambda state: result.get("cancel_before_clear") or
+                     (queued and time.monotonic() >= controller._sequence.switch_deadline),
+                     allowed=("SEQUENCE_RATE_MISMATCH", "SEQUENCE_UNAVAILABLE"))
+            assert result.get("cancel_before_clear"), "UE cancellation after successful preflight never arrived"
+            assert cached.view == held and cached._clear_id == clear_id
+            # UE has granted permission, but Maya has not consumed it yet. Expiry
+            # must keep the paused cache, including when the permission is replayed.
+            phase("cancel_grant")
+            queued.clear()
+
+            def hold_grant(body):
+                if body["event"] == "confirmed":
+                    queued.append(body)
+                    phase("grant_held")
+                elif body["event"] == "cancel" and queued:
+                    controller._sequence.switch_deadline = 0
+                    notice(queued[0])
+                    notice(body)
+                    result["expired_grant"] = True
+                else:
+                    notice(body)
+
+            with patch.object(controller, "_switch_notice", side_effect=hold_grant):
+                wait(lambda state: result.get("expired_grant") and state["mode_revision"] == 1,
+                     allowed=("SEQUENCE_UNAVAILABLE",))
+            assert cached.view == held and cached._clear_id == clear_id
+            assert not controller._sequence.switch
+            assert "保留缓存" in controller.snapshot()["sequence"]["message"]
+            notice(queued[0])
             result["before_change"] = controller._sequence.scene["selection_revision"]
             phase("change_target")
             wait(lambda state: cached.view.state == cached.REALTIME and not state["enabled"]
@@ -196,6 +245,20 @@ def exercise(fixture, result, result_path):
             controller.set_mode(config.CACHED_MODE)
             controller.upload_cache()
             wait(lambda state: cached.view.state == cached.READY, allowed=("SEQUENCE_UNAVAILABLE",))
+            before_cancel = controller._sequence.revision
+            phase("cancel_clear")
+            wait(lambda state: cached.view.state == cached.REALTIME and not state["enabled"]
+                 and state["mode_revision"] > before_cancel, allowed=("SEQUENCE_UNAVAILABLE",))
+            assert not controller._sequence.pending and cached._clear_id == clear_id + 2
+            # Deliver an old start as if already submitted when UE cancelled.
+            # Its mode revision must be obsolete before the independent retry.
+            from mtou_livelink.protocol import make_sequence_control
+            controller._session.submit_sequence(make_sequence_control(
+                result["session_id"], controller._sequence.scene["selection_revision"], before_cancel, True, fps))
+            result["cancel_after_clear"] = True
+            controller.set_mode(config.CACHED_MODE)
+            controller.upload_cache()
+            wait(lambda state: cached.view.state == cached.READY)
             phase("loop_ready")
             wait(lambda state: cached.view.loop_round > 0, allowed=("SEQUENCE_UNAVAILABLE",))
             result["loop_round"] = cached.view.loop_round

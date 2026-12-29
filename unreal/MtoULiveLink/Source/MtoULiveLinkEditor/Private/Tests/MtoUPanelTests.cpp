@@ -1186,9 +1186,21 @@ bool FMtoUPanelSequenceStatus::RunTest(const FString&)
     TestTrue(TEXT("switch recovers on the same panel"), Check(TEXT("退出缓存并开始联动"), true));
     Time.bWaitingForCheck = true;
     TestTrue(TEXT("cancel before clearing"), Check(TEXT("取消联动请求"), true));
+    Time.bExitPermitted = true;
+    MtoUOnCacheSwitchChanged().Broadcast();
+    Panel->SlatePrepass(1.0f);
+    TestTrue(TEXT("grant refreshes immediately without promising a clear"),
+        ShownInPanel(FindText(Panel, TEXT("否则保留缓存"))));
+    Time.bSwitchCancelled = true;
+    Time.bExitPermitted = false;
     Time.bWaitingForCheck = false;
-    Time.bCanSwitchFromCache = false;
+    TestTrue(TEXT("failed final check retains cache"), Check(TEXT("退出缓存并开始联动"), true)
+        && ShownInPanel(FindText(Panel, TEXT("未开始联动，保留缓存"))));
     Time.Authority = EMtoUTimeAuthority::Maya;
+    Time.bCanSwitchFromCache = false;
+    TestTrue(TEXT("cleared cancellation reports realtime"), Check(TEXT("开始联动"), true)
+        && ShownInPanel(FindText(Panel, TEXT("已返回实时预览"))));
+    Time.bSwitchCancelled = false;
     Time.bTransitioning = true;
     TestTrue(TEXT("can cancel pending prompt"), Check(TEXT("取消联动请求"), true));
     Time.bTransitioning = false;

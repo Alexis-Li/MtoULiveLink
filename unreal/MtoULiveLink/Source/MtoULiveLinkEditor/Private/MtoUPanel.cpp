@@ -138,6 +138,7 @@ public:
         ];
         BuildActorRows();
         UpdateSequenceButton();
+        MtoUOnCacheSwitchChanged().AddSP(this, &SMtoUPanel::ReadState);
         RegisterActiveTimer(0.25f, FWidgetActiveTimerDelegate::CreateSP(this, &SMtoUPanel::OnRefresh));
     }
 
@@ -567,6 +568,18 @@ private:
         else if (!Time.bSequenceSupported)
         {
             SequenceStatus = LOCTEXT("FollowUnsupported", "当前连接不支持序列跟随，请更新两端插件。");
+        }
+        else if (Time.bExitPermitted)
+        {
+            SequenceStatus = Time.bSwitchCancelled
+                ? LOCTEXT("CheckExit", "已取消联动。若已开始清除，成功后返回实时，否则保留缓存。")
+                : LOCTEXT("PermitExit", "已请求退出缓存。取消后不会开始联动，若已开始清除，成功后返回实时，否则保留缓存。");
+        }
+        else if (Time.bSwitchCancelled)
+        {
+            SequenceStatus = Time.Authority == EMtoUTimeAuthority::Cache
+                ? LOCTEXT("SwitchRetained", "未开始联动，保留缓存。")
+                : LOCTEXT("SwitchRealtime", "未开始联动，已返回实时预览。");
         }
         else if (Time.bTransitioning || Time.bWaitingForCheck)
         {
