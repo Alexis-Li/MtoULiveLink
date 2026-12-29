@@ -1117,11 +1117,11 @@ def check_capture_recovery():
 def run_command(command):
     global SWAP_STOP
     action = command.get("action")
-    if action in ("sequence_start", "sequence_stop", "camera_update"):
+    if action in ("sequence_start", "sequence_stop", "camera_update", "camera_apply"):
         gui.page(PANEL, gui.CAMERA)
         gui.click(PANEL, {"sequence_start": "startSequenceButton",
                           "sequence_stop": "stopSequenceButton",
-                          "camera_update": "updateCameraButton"}[action])
+                          "camera_update": "updateCameraButton", "camera_apply": "applyCameraButton"}[action])
     elif action == "imported_view":
         imported_view(command)
     elif action == "play":
@@ -1293,7 +1293,8 @@ def select_secondary():
 
 
 PANEL_CONTROLS = (("sequence_start", "startSequenceButton"), ("sequence_stop", "stopSequenceButton"),
-                  ("camera_update", "updateCameraButton"), ("realtime", "realtimeMode"),
+                  ("camera_update", "updateCameraButton"), ("camera_apply", "applyCameraButton"),
+                  ("realtime", "realtimeMode"),
                   ("cached", "cachedMode"), ("capture", "captureButton"))
 
 

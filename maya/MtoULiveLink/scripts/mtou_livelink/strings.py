@@ -236,6 +236,9 @@ DIAGNOSTICS = {
     "SHOT_PACKAGE_ORTHOGRAPHIC_CAMERA": (
         "相机包包含正交相机",
         "请在 UE 中改用透视相机，再重新导出。"),
+    "SHOT_IMPORT_CHANGED": (
+        "相机包或 Maya 场景已变化，未导入",
+        "请重新选择相机包并核对导入设置。"),
     "SHOT_IMPORT_UNSUPPORTED_FPS": (
         "Maya 无法使用相机包的帧率",
         "请在 UE 中选用 Maya 支持的序列显示帧率，再重新导出。"),
@@ -447,6 +450,17 @@ TEXT = {
     "camera_imported": "已导入「{0}」",
     "camera_import_frame_rate": "场景帧率 {0} → {1} 帧/秒",
     "camera_import_resolution": "渲染分辨率 {0} × {1} → {2} × {3}",
+    "apply_camera_update": "应用设置并更新相机",
+    "camera_preview": "「{0}」导入后将使用以下设置",
+    "camera_settings_unchanged": "帧率和画幅保持不变。",
+    "camera_pixel_aspect": "像素宽高比 {0:g} → {1:g}",
+    "camera_redo_warning": "当前有重做记录。更新相机会清除重做记录，即使写入失败也可能无法恢复。",
+    "camera_history_cleared": "撤销和重做记录已清空，无法恢复。",
+    "camera_redo_cleared": "原有重做记录已清空，无法恢复。",
+    "camera_scene_question": "包内附带场景。导入场景会替换上次导入的模型，清空撤销和重做记录，即使导入失败也无法恢复。",
+    "camera_scene_only": "仅更新相机，保留现有布景",
+    "camera_scene_apply": "更新相机并导入场景",
+    "camera_scene_skipped": "仅更新了相机，布景未更新。",
     "camera_scene_replaced": "已替换上一次导入的附带场景。",
     "camera_scene_visibility": "导入场景显隐",
     "hide_imported_scene": "隐藏导入场景",

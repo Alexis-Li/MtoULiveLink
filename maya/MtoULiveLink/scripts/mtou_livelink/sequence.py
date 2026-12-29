@@ -9,6 +9,7 @@ from .config import SEQUENCE_MODE
 from .protocol import (
     make_camera_reference, make_camera_request, make_sequence_control, valid_shots_digest,
 )
+from .shot_package import ShotPackage
 from .strings import text
 from .timecontrol import TimeControlRefused
 
@@ -24,6 +25,14 @@ class CameraRequest:
         return (reply["selection_revision"] == self.selection_revision
                 and reply["sequence_path"] == self.sequence_path
                 and identity == self.camera_identity)
+
+
+@dataclass(frozen=True)
+class CameraPreview:
+    package: ShotPackage
+    reply: dict
+    source_digest: str
+    summary: str
 
 
 def camera_reference(session_id, camera):
@@ -50,6 +59,7 @@ class SequenceFollow:
         self.code = ""
         self.reference = None
         self.camera_request = None
+        self.camera_preview = None
         self._next_request = 1
 
     @property
@@ -66,7 +76,8 @@ class SequenceFollow:
                        and reference["shots_digest"] != digest)
         return dict(self.scene, enabled=self.enabled, pending=self.pending,
                     mode_revision=self.revision, code=self.code, message=self.message,
-                    camera_pending=self.camera_request is not None, camera_update_available=changed)
+                    camera_pending=self.camera_request is not None, camera_update_available=changed,
+                    camera_preview=self.camera_preview.summary if self.camera_preview else "")
 
     def describe(self, reply):
         if reply["selection_revision"] < self.scene["selection_revision"]:

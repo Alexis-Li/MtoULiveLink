@@ -10,7 +10,8 @@ from ..diagnostics import (
     cache_summary_text, camera_checkpoint_warning, camera_import_time_text, camera_quality_text,
     camera_range_text, camera_retained_text, diagnostic_dialog_text, diagnostic_result,
 )
-from ..strings import LEGAL_TITLE, legal_text, text
+from ..shot_package import ShotPackageError
+from ..strings import DIAGNOSTICS, LEGAL_TITLE, legal_text, text
 from ..qt_compat import QtCore, QtGui, QtWidgets
 from . import style
 from .details import DiagnosticWindow, metric_value
@@ -22,6 +23,55 @@ from .widgets import (
 Qt = QtCore.Qt
 WINDOW_NAME = "MtoULiveLinkWindow"
 DIAGNOSTIC_WINDOW_NAME = "MtoULiveLinkDiagnosticWindow"
+
+
+class _CameraPicker(QtWidgets.QFileDialog):
+    """Keep settings visible while choosing a package, including typed paths."""
+
+    def __init__(self, panel, title, folder):
+        super().__init__(panel, title)
+        self.setObjectName("cameraPackagePicker")
+        self.setOption(QtWidgets.QFileDialog.DontUseNativeDialog)
+        if folder:
+            self.setFileMode(QtWidgets.QFileDialog.Directory)
+            self.setOption(QtWidgets.QFileDialog.ShowDirsOnly)
+        else:
+            self.setFileMode(QtWidgets.QFileDialog.ExistingFile)
+            self.setNameFilter(text("camera_manifest_filter"))
+        self._controller = panel.controller
+        self._selected = None
+        self.prepared = None
+        self._notice = label(name="cameraPackagePreview", wrap=True)
+        grid = self.layout()
+        grid.addWidget(self._notice, grid.rowCount(), 0, 1, grid.columnCount())
+        self.currentChanged.connect(self._preview)
+        self.directoryEntered.connect(self._preview)
+        entry = self.findChild(QtWidgets.QLineEdit, "fileNameEdit")
+        if entry:
+            entry.textChanged.connect(lambda _: self._preview_selected())
+
+    def _preview_selected(self):
+        paths = self.selectedFiles()
+        self._preview(paths[0] if paths else "")
+
+    def _preview(self, path):
+        if not path or self._selected == path:
+            return
+        self._selected = path
+        self.prepared = None
+        try:
+            self.prepared = self._controller.preview_shot_package(path)
+            self._notice.setText(self.prepared[2])
+        except ShotPackageError as error:
+            self._notice.setText("\n".join(DIAGNOSTICS[error.code]))
+
+    def accept(self):
+        previous = self.prepared
+        self._preview_selected()
+        # Pasted paths or a bookmarked folder can bypass currentChanged.
+        if self.prepared is None or previous is not self.prepared:
+            return
+        super().accept()
 
 
 class PanelWindow(QtWidgets.QDialog):
@@ -242,6 +292,9 @@ class PanelWindow(QtWidgets.QDialog):
         camera.addLayout(row(self._import_camera, self._update_camera, None))
         self._camera_notice = label(name="cameraUpdateNotice", tone="amber", wrap=True)
         camera.addWidget(self._camera_notice)
+        self._apply_camera = button(text("apply_camera_update"), "applyCameraButton", c.apply_camera_update, "primary")
+        self._cancel_camera = button(text("cancel"), "cancelCameraButton", c.cancel_camera_update, "ghost")
+        camera.addLayout(row(self._apply_camera, self._cancel_camera, None))
         self._toggle_scene = button(text("hide_imported_scene"), "toggleImportedSceneButton",
                                     c.toggle_imported_scene, "ghost")
         self._remove_scene = button(text("remove_imported_scene"), "removeImportedSceneButton",
@@ -491,17 +544,10 @@ class PanelWindow(QtWidgets.QDialog):
 
     def _choose_camera_package(self, folder):
         title = text("choose_camera_folder" if folder else "choose_camera_manifest")
-        dialog = named(QtWidgets.QFileDialog(self, title), "cameraPackagePicker")
-        dialog.setOption(QtWidgets.QFileDialog.DontUseNativeDialog)
-        if folder:
-            dialog.setFileMode(QtWidgets.QFileDialog.Directory)
-            dialog.setOption(QtWidgets.QFileDialog.ShowDirsOnly)
-        else:
-            dialog.setFileMode(QtWidgets.QFileDialog.ExistingFile)
-            dialog.setNameFilter(text("camera_manifest_filter"))
+        dialog = _CameraPicker(self, title, folder)
         try:
             if qt_compat.dialog_exec(dialog):
-                self.controller.import_shot_package(dialog.selectedFiles()[0])
+                self.controller.import_shot_package(dialog.selectedFiles()[0], dialog.prepared)
         finally:
             dialog.deleteLater()
 
@@ -521,7 +567,12 @@ class PanelWindow(QtWidgets.QDialog):
         if self._update_camera.isEnabled():
             self._update_camera.setToolTip(text("camera_update_help"))
         sequence = state["sequence"]
-        notice = (text("camera_waiting") if sequence["camera_pending"] else
+        preview = sequence["camera_preview"]
+        self._apply_camera.setVisible(bool(preview))
+        self._cancel_camera.setVisible(bool(preview))
+        self._update_camera.setVisible(not preview)
+        self._import_camera.setVisible(not preview)
+        notice = preview or (text("camera_waiting") if sequence["camera_pending"] else
                   text("camera_changed") if sequence["camera_update_available"] else "")
         self._camera_notice.setText(notice)
         self._camera_notice.setVisible(bool(notice))
@@ -598,6 +649,25 @@ class PanelWindow(QtWidgets.QDialog):
     def _interact(self, kind, data):
         if kind == "choose_enum":
             return self._choose_outfit_attribute(data)
+        if kind == "import_camera_scene":
+            dialog = named(QtWidgets.QMessageBox(self), "importCameraSceneDialog")
+            dialog.setWindowTitle(text("camera_import_operation"))
+            dialog.setTextFormat(Qt.PlainText)
+            dialog.setText(data + "\n\n" + text("camera_scene_question"))
+            camera = dialog.addButton(text("camera_scene_only"), QtWidgets.QMessageBox.AcceptRole)
+            scene = dialog.addButton(text("camera_scene_apply"), QtWidgets.QMessageBox.DestructiveRole)
+            cancel = dialog.addButton(text("cancel"), QtWidgets.QMessageBox.RejectRole)
+            dialog.setDefaultButton(camera)
+            dialog.setEscapeButton(cancel)
+            try:
+                qt_compat.dialog_exec(dialog)
+                if dialog.clickedButton() is scene:
+                    return "scene"
+                if dialog.clickedButton() is camera:
+                    return "camera"
+                return None
+            finally:
+                dialog.deleteLater()
         if kind == "remove_imported_scene":
             dialog = named(QtWidgets.QMessageBox(self), "removeImportedSceneDialog")
             dialog.setWindowTitle(text("remove_imported_scene"))
