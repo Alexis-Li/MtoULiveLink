@@ -143,13 +143,15 @@ SECONDARY_WARNING_PREFIX = text("secondary_warning_prefix")
 
 
 def merge_object_warnings(warnings):
-    """One warning for the whole set; the second object's entries are prefixed."""
+    """Keep the original connection report and its per-object inputs separate."""
     merged = {"missing_in_unreal": [], "missing_in_maya": [],
               "bone_name_remaps": [], "has_warning": False}
-    for index, warning in enumerate(warnings):
+    if len(warnings) > 1:
+        merged["by_object"] = warnings
+    for object_id, warning in warnings.items():
         if warning.get("no_curves"):
             merged["no_curves"] = True
-        prefix = "" if index == 0 else SECONDARY_WARNING_PREFIX
+        prefix = SECONDARY_WARNING_PREFIX if object_id == SECONDARY_OBJECT_ID else ""
         for key in ("missing_in_unreal", "missing_in_maya", "bone_name_remaps"):
             merged[key].extend(prefix + str(value) for value in warning.get(key) or ())
         merged["has_warning"] = merged["has_warning"] or bool(warning.get("has_warning"))
@@ -788,7 +790,7 @@ class SenderWorker(threading.Thread):
         return None
 
     def _negotiate_set(self, sock):
-        warnings, replies = [], []
+        warnings, replies = {}, []
         for init_message in self._init_messages:
             reply = self._read_handshake_reply(sock, "ready")
             if reply is None:
@@ -797,7 +799,7 @@ class SenderWorker(threading.Thread):
             if identity_error is not None:
                 raise ValueError("The Ready reply does not echo the negotiated identity. "
                                  + identity_error)
-            warnings.append(negotiated_warning(init_message, reply))
+            warnings[init_message["object_id"]] = negotiated_warning(init_message, reply)
             replies.append(reply)
         objects = self._init_messages[0]["set_objects"]
         targets = validate_ready_identities(replies, objects)
