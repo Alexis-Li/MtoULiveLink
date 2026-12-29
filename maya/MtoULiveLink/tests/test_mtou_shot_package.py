@@ -15,7 +15,7 @@ import unittest
 REPO = Path(__file__).resolve().parents[3]
 if "mtou_livelink" not in sys.modules:
     sys.path.insert(0, str(REPO / "maya" / "MtoULiveLink" / "scripts"))
-from mtou_livelink import camera, shot_package  # noqa: E402
+from mtou_livelink import camera, camera_import, shot_package  # noqa: E402
 
 
 def corpus_inputs():
@@ -72,6 +72,80 @@ class ShotPackageTests(unittest.TestCase):
                     self.assertEqual("SHOT_PACKAGE_INVALID_FIELD", caught.exception.code)
                     manifest.write_text(base[:-1] + ',"future":' + json.dumps(constant) + "}", encoding="utf-8")
                     self.assertEqual(self.package, shot_package.load_and_validate_shot_package(manifest))
+
+    def test_legacy_fields_cannot_replace_required_camera_or_gate_fields(self):
+        cases = (
+            ("camera", "location", {"world_location": {"x": 1, "y": 2, "z": 3}}),
+            ("camera", "focal_length_mm", {"current_focal_length_mm": 85}),
+            ("camera", "right", {"rotation": {"roll": 0, "pitch": 0, "yaw": 90}}),
+            ("camera", "depth_of_field", {"focus_method": "Disable"}),
+            ("gate", "output_resolution", {"output_width": 1920, "output_height": 1080}),
+            ("gate", "aperture_resolution", {"aperture_width": 1920, "aperture_height": 1080}),
+            ("gate", "pixel_aspect_ratio", {"pixel_aspect": 1}),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / shot_package.MANIFEST
+            for section, field, extra in cases:
+                manifest = deepcopy(self.manifest)
+                sample = manifest["frames"][0][section]
+                del sample[field]
+                sample.update(extra)
+                body = json.dumps(manifest)
+                path.write_text(body, encoding="utf-8")
+                for reader, args in (
+                    (camera_import.import_shot_package, (path,)),
+                    (shot_package.validate_camera_manifest, (body, self.package.source["sequence_path"])),
+                ):
+                    with self.subTest(field=field, reader=reader.__name__):
+                        with self.assertRaises(shot_package.ShotPackageError) as caught:
+                            reader(*args)
+                        self.assertEqual("SHOT_PACKAGE_MISSING_FIELD", caught.exception.code)
+                        self.assertIn(f"frames[0].{section}.{field}", caught.exception.detail)
+
+    def test_invalid_camera_values_are_rejected_before_digest_comparison(self):
+        for field, value in (
+            ("focal_length_mm", 0), ("sensor_width_mm", -1), ("f_stop", False),
+            ("squeeze_factor", 0), ("focus_distance_cm", -5), ("far_clip_cm", 0),
+            ("aspect_axis_constraint", "maintain_xfov"), ("up", [0, 1, 0]),
+        ):
+            with self.subTest(field=field):
+                manifest = deepcopy(self.manifest)
+                manifest["frames"][0]["camera"][field] = value
+                with self.assertRaises(shot_package.ShotPackageError) as caught:
+                    shot_package.validate_shot_package(manifest)
+                self.assertEqual("SHOT_PACKAGE_INVALID_FIELD", caught.exception.code)
+                self.assertIn(f"frames[0].camera.{field}", caught.exception.detail)
+
+    def test_plan_maps_optics_and_ignores_conflicting_extensions(self):
+        for axis, aspect, fit in (
+            ("MaintainXFOV", 0.5, camera.FILM_FIT_HORIZONTAL),
+            ("MaintainYFOV", 2, camera.FILM_FIT_VERTICAL),
+            ("MaintainMajorAxisFOV", 2, camera.FILM_FIT_HORIZONTAL),
+            ("MaintainMajorAxisFOV", 1, camera.FILM_FIT_VERTICAL),
+            ("MaintainMajorAxisFOV", 0.5, camera.FILM_FIT_VERTICAL),
+        ):
+            with self.subTest(axis=axis, aspect=aspect):
+                manifest = deepcopy(self.manifest)
+                frame = manifest["frames"][0]
+                sample = frame["camera"]
+                sample.update(aspect_axis_constraint=axis, rendered_aspect_ratio=aspect,
+                              sensor_horizontal_offset_mm=0.5, sensor_vertical_offset_mm=-0.25,
+                              squeeze_factor=1.5, focus_distance_cm=0)
+                self._rehash(manifest)
+                plan = shot_package.build_import_plan(shot_package.validate_shot_package(manifest))
+                attrs = plan.master.keys[0].attributes
+                self.assertEqual(fit, attrs["filmFit"])
+                self.assertAlmostEqual(0.5 / 25.4, attrs["horizontalFilmOffset"])
+                self.assertAlmostEqual(-0.25 / 25.4, attrs["verticalFilmOffset"])
+                self.assertEqual(1.5, attrs["lensSqueezeRatio"])
+                self.assertEqual(1.0, attrs["focusDistance"])
+                self.assertNotIn("depthOfField", attrs)
+                sample.update(current_focal_length_mm=90, rotation=[90, 0, 0],
+                              manual_focus_distance_cm=200, lens_squeeze_ratio=3)
+                frame["gate"].update(output_width=1, output_height=2, pixel_aspect=2)
+                package = shot_package.validate_camera_manifest(
+                    json.dumps(manifest), self.package.source["sequence_path"])
+                self.assertEqual(plan, shot_package.build_import_plan(package))
 
     def test_time_unit_keeps_exact_rationals_and_accepts_only_supported_rates(self):
         rates = {

@@ -496,6 +496,42 @@ def _camera_names(shots):
     return names
 
 
+def _film_fit(sample, device_aspect):
+    aspect = float(sample["rendered_aspect_ratio"])
+    if sample["constrain_aspect_ratio"]:
+        return camera.FILM_FIT_HORIZONTAL if aspect >= device_aspect else camera.FILM_FIT_VERTICAL
+    constraint = sample["aspect_axis_constraint"]
+    if constraint == "MaintainXFOV":
+        return camera.FILM_FIT_HORIZONTAL
+    if constraint == "MaintainYFOV":
+        return camera.FILM_FIT_VERTICAL
+    # MaintainMajorAxisFOV uses the vertical axis for a square output.
+    return camera.FILM_FIT_HORIZONTAL if aspect > 1.0 else camera.FILM_FIT_VERTICAL
+
+
+def _camera_attributes(sample, device_aspect):
+    """Map a validated frame to the optical keys written by the Maya importer."""
+    aperture = camera.film_aperture_inches(sample["sensor_width_mm"], sample["sensor_height_mm"])
+    offsets = camera.film_offset_inches(
+        sample["sensor_horizontal_offset_mm"], sample["sensor_vertical_offset_mm"])
+    far = sample["far_clip_cm"]
+    return {
+        "focalLength": float(sample["focal_length_mm"]),
+        "horizontalFilmAperture": aperture[0],
+        "verticalFilmAperture": aperture[1],
+        "horizontalFilmOffset": offsets[0],
+        "verticalFilmOffset": offsets[1],
+        "filmFit": _film_fit(sample, device_aspect),
+        "lensSqueezeRatio": float(sample["squeeze_factor"]),
+        "nearClipPlane": float(sample["near_clip_cm"]),
+        "farClipPlane": camera.DEFAULT_FAR_CLIP_CM if far is None else float(far),
+        "fStop": float(sample["f_stop"]),
+        # Maya requires a positive optical distance even when UE focus is off.
+        "focusDistance": float(sample["focus_distance_cm"]) or 1.0,
+        "displayFilmGate": sample["constrain_aspect_ratio"],
+    }
+
+
 def build_import_plan(package, *, up_axis="y"):
     """Generate keys on the exact display frames and mark all intervening cuts."""
     time_unit = resolve_maya_time_unit(package.source["display_rate"])
@@ -509,21 +545,15 @@ def build_import_plan(package, *, up_axis="y"):
     for index, frame in enumerate(package.frames):
         identifier = frame["shot_id"]
         sample = frame["camera"]
-        matrix = camera.ue_basis_to_maya_matrix(
-            *camera.payload_basis(sample), camera.payload_location(sample), up_axis=up_axis)
-        attributes, notes = camera.camera_attributes(sample, frame["gate"])
-        # Maya's optical focus distance is positive even when UE focus is off.
-        attributes.setdefault("focusDistance", 1.0)
-        attributes.pop("depthOfField", None)
-        attributes["displayFilmGate"] = sample["constrain_aspect_ratio"]
+        location, right, up, forward = (
+            tuple(sample[field][axis] for axis in "xyz") for field in _VECTOR_FIELDS)
+        matrix = camera.ue_basis_to_maya_matrix(right, up, forward, location, up_axis=up_axis)
+        attributes = _camera_attributes(sample, device_aspect)
         if sample["constrain_aspect_ratio"]:
-            aspect = sample["rendered_aspect_ratio"]
-            attributes["filmFit"] = (camera.FILM_FIT_HORIZONTAL if aspect >= device_aspect
-                                     else camera.FILM_FIT_VERTICAL)
             aperture = frame["gate"]["aperture_resolution"]
             if (aperture["x"], aperture["y"]) != resolution:
                 approximations["constrained_letterbox"] = None
-        if notes["far_clip_substituted"]:
+        if sample["far_clip_cm"] is None:
             approximations["far_clip_default"] = None
         cut = index + 1 < len(package.frames) and package.frames[index + 1]["shot_id"] != identifier
         number = int(frame["display_frame"])
