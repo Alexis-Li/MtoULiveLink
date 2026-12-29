@@ -14872,9 +14872,17 @@ bool FMtoUMayaSequenceHostTest::RunTest(const FString& Parameters)
                 const auto Cache = F.Actor->GetCachePlaybackView();
                 TestTrue(TEXT("inclusive source bounds before follow"), Cache.StartFrame == -2
                     && Cache.EndFrame == 10 && Cache.FrameCount == 13);
-                TestTrue(TEXT("seek both endpoints then hold frame 2 with loop enabled"),
-                    F.Actor->SeekCachedPlayback(-2) && F.Actor->SeekCachedPlayback(10)
-                    && F.Actor->SeekCachedPlayback(2) && F.Actor->SetCachedLoopEnabled(true));
+                // The source coalesces seeks until the next display tick. Check each
+                // displayed position before changing the loop on the active attempt.
+                for (const int32 Frame : {-2, 10, 2})
+                {
+                    TestTrue(TEXT("seek inside the uploaded range"), F.Actor->SeekCachedPlayback(Frame));
+                    F.Pump();
+                    const auto Displayed = F.Actor->GetCachePlaybackView();
+                    TestTrue(TEXT("each requested position is displayed"), Displayed.bHasAppliedSourceFrame
+                        && Displayed.CurrentSourceFrame == Frame && Displayed.State == EMtoUCacheState::Paused);
+                }
+                TestTrue(TEXT("enable looping on the held attempt"), F.Actor->SetCachedLoopEnabled(true));
             }
             else if (Phase == TEXT("open_sequence"))
             {
