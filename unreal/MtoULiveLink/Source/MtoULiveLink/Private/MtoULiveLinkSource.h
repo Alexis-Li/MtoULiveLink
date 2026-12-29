@@ -268,6 +268,7 @@ private:
     void HandleControlOnGameThread(const FMtoUPendingControl& Control);
     void RefreshSequenceScene();
     void HandleSequenceMessage(const FMtoUSequenceMessage& Message);
+    void BeginCacheSwitch(const FMtoUSequenceMessage& Intent);
     void CancelCacheSwitch();
     void PublishSequenceState();
     void ChangeSequenceState(bool bEnabled, const FString& Error = {}, const FString& Code = {});

@@ -250,7 +250,7 @@ private:
                     const bool bSucceeded = MtoURequestSequenceFollow(
                         !Time.bFollowing && !Time.bTransitioning && !Time.bWaitingForCheck,
                         Error, Code, Time.bCanSwitchFromCache);
-                    MtoUReportEditorActionResult(bSucceeded, Code, Error);
+                    MtoUReportSequenceActionResult(bSucceeded, Code, Error);
                     ReadState();
                     return FReply::Handled();
                 })

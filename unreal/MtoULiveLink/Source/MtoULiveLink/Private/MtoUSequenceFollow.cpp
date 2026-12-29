@@ -165,6 +165,19 @@ void FMtoULiveLinkSource::ChangeSequenceState(bool bEnabled, const FString& Erro
     if (bCompletingSwitch) { MtoUOnCacheSwitchChanged().Broadcast(); }
 }
 
+void FMtoULiveLinkSource::BeginCacheSwitch(const FMtoUSequenceMessage& Intent)
+{
+    // Retire previous feedback only when this request owns the switch. A
+    // cancellation or a delayed disposition must keep the current failure.
+    Sequence.Intent = Intent;
+    Sequence.IntentDeadline = FPlatformTime::Seconds() + 5.0;
+    Sequence.bSwitchCancelled = false;
+    Sequence.bAwaitingDisposition = false;
+    Sequence.Error.Reset();
+    Sequence.Code.Reset();
+    ClearSequenceDiagnostic(GameThreadSession);
+}
+
 void FMtoULiveLinkSource::CancelCacheSwitch()
 {
     if (Sequence.IntentDeadline <= 0) { return; }
@@ -296,9 +309,7 @@ bool FMtoULiveLinkSource::RequestSequenceFollow(bool bEnabled, FString& OutError
             return Refuse(TEXT("CACHE_NOT_CLEARED"), TEXT("缓存已变化，请重新检查。"));
         }
         if (Sequence.IntentDeadline > 0) { return true; }
-        FMtoUSequenceMessage& Intent = Sequence.Intent;
-        Sequence.bSwitchCancelled = false;
-        Intent = {};
+        FMtoUSequenceMessage Intent;
         Intent.SessionId = static_cast<int32>(GameThreadSession);
         Intent.SetRevision = NegotiatedSetRevision;
         Intent.SelectionRevision = Sequence.SelectionRevision;
@@ -307,7 +318,7 @@ bool FMtoULiveLinkSource::RequestSequenceFollow(bool bEnabled, FString& OutError
         Intent.PlayId = CacheSession.GetActivePlayId();
         Intent.SceneFps = CacheSession.GetView().Fps;
         Intent.IntentId = ++Sequence.LastIntent;
-        Sequence.IntentDeadline = FPlatformTime::Seconds() + 5.0;
+        BeginCacheSwitch(Intent);
         EnqueueControlReplyOnGameThread(GameThreadSession,
             FMtoUProtocol::EncodeCacheFollowNotice(TEXT("intent"), Intent));
         return true;
@@ -364,6 +375,9 @@ void FMtoULiveLinkSource::HandleSequenceMessage(const FMtoUSequenceMessage& Mess
     {
         const bool bAccept = Message.Kind == EKind::CacheAccept;
         if (!Sequence.bPeerSupportsSwitch || Sequence.bExitPermitted) { return; }
+        const bool bCurrentContext = Message.SelectionRevision == Sequence.SelectionRevision
+            && Message.ModeRevision == Sequence.ModeRevision && Message.SetRevision == NegotiatedSetRevision
+            && Message.UploadId == CacheSession.GetActiveUploadId() && Message.PlayId == CacheSession.GetActivePlayId();
         if (bAccept)
         {
             if (Sequence.IntentDeadline <= 0 || !Sequence.Intent.MatchesSwitch(Message)) { return; }
@@ -376,14 +390,17 @@ void FMtoULiveLinkSource::HandleSequenceMessage(const FMtoUSequenceMessage& Mess
             {
                 return;
             }
-            Sequence.bSwitchCancelled = false;
+            if (!bCurrentContext)
+            {
+                // Answer the old peer request without replacing the current result or intent.
+                EnqueueControlReplyOnGameThread(GameThreadSession, FMtoUProtocol::EncodeCacheFollowNotice(
+                    TEXT("result"), Message, TEXT("SEQUENCE_UNAVAILABLE"), TEXT("序列、对象或缓存已更改，请检查后重试。")));
+                return;
+            }
             Sequence.LastCacheCheck = Message.RequestId;
-            Sequence.Intent = Message;
-            Sequence.IntentDeadline = FPlatformTime::Seconds() + 5.0;
+            BeginCacheSwitch(Message);
         }
-        if (!bCurrentSelection || Message.ModeRevision != Sequence.ModeRevision
-            || Message.SetRevision != NegotiatedSetRevision || Message.UploadId != CacheSession.GetActiveUploadId()
-            || Message.PlayId != CacheSession.GetActivePlayId() || !GetTimeControlView().bCanSwitchFromCache
+        if (!bCurrentContext || !bCurrentSelection || !GetTimeControlView().bCanSwitchFromCache
             || !SequenceHooks.Begin || !SequenceHooks.End || !SequenceHooks.FollowFrame)
         {
             Error = TEXT("序列、对象或缓存已更改，请检查后重试。");

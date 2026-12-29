@@ -994,6 +994,18 @@ bool FMtoUPanelDiagnosticsLocalization::RunTest(const FString&)
     {
         TestTrue(FString::Printf(TEXT("clipboard preserves '%s'"), *Expected), Report.Contains(Expected));
     }
+    const FString Missing = TEXT("Open a Level Sequence before following.");
+    Fixture.Source->RecordSequenceRefusal(TEXT("SEQUENCE_UNAVAILABLE"), Missing);
+    MtoUReportSequenceActionResult(false, TEXT("SEQUENCE_UNAVAILABLE"), Missing);
+    TestTrue(TEXT("a source-owned refusal has one current record and retains editor history"),
+        MtoUGetLastEditorActionDiagnostic().ActiveRecord.IsEmpty()
+        && MtoUGetLastEditorActionDiagnostic().LastRefusalRecord.RawDetails == Missing
+        && MtoUDiagnostics::Current(MtoUGetPanelSessionView(), {}).ToString().Contains(TEXT("[SEQUENCE_UNAVAILABLE]")));
+    TestTrue(TEXT("retiring the source result clears current text but preserves the copied refusal"),
+        !MtoUDiagnostics::Current({}, {}).ToString().Contains(TEXT("[SEQUENCE_UNAVAILABLE]"))
+        && MtoUBuildFullDiagnosticsReport(State->Inputs, State->Cache, State->Metrics).Contains(Missing));
+    MtoUReportSequenceActionResult(false, TEXT("SEQUENCE_UNAVAILABLE"), Raw);
+    TestEqual(TEXT("a distinct editor refusal stays active"), MtoUGetLastEditorActionDiagnostic().ActiveRecord.RawDetails, Raw);
     return true;
 }
 
@@ -1457,7 +1469,21 @@ bool FMtoUPanelVisualRender::RunTest(const FString&)
 
     Time.Error.Reset();
     Time.ErrorCode.Reset();
+    Time.bWaitingForCheck = true;
+    if (!TestTrue(TEXT("reopen for a fresh check"), Editors->OpenEditorForAsset(Sequence.Get()))) { return false; }
+    FMtoUPanel::RefreshWidgetForTesting(*ActivePanel);
+    ActivePanel->SlatePrepass(1.0f);
+    TestTrue(TEXT("the pending retry hides the old reason and offers cancellation"),
+        ShownInPanel(FindText(ActivePanel, TEXT("正在等待 Maya 确认")))
+        && ShownInPanel(FindButton(ActivePanel, TEXT("取消联动请求"), TEXT("MtoUSequenceFollow")))
+        && !FindText(ActivePanel, TEXT("上次联动")).IsValid());
+    Time.bWaitingForCheck = false;
     Time.bSwitchCancelled = true;
+    CheckRetry(TEXT("panel-retry-cancel-420.png"), TEXT("未开始联动，保留缓存"), true);
+    TestTrue(TEXT("this cancellation has no stale rate, timeout or takeover"),
+        !FindText(ActivePanel, TEXT("帧率")).IsValid() && !FindText(ActivePanel, TEXT("未确认切换")).IsValid()
+        && !FindText(ActivePanel, TEXT("已停止跟随")).IsValid());
+    Editors->CloseAllEditorsForAsset(Sequence.Get());
     Time.Authority = EMtoUTimeAuthority::Maya;
     Time.bCanSwitchFromCache = false;
     Active->Cache = FMtoUCachePlaybackView();

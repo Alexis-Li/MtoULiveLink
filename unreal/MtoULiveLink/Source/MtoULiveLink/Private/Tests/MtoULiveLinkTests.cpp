@@ -13725,6 +13725,29 @@ public:
         // The numeric ID also protects subjects between a restart and its next hello.
         return Source.NegotiatedHello.MayaSubjectId.IsEmpty() ? 0 : static_cast<int32>(Source.GreetedSession);
     }
+    static FMtoUSequenceMessage SwitchCheck(FMtoULiveLinkSource& Source, int32 RequestId)
+    {
+        FMtoUSequenceMessage Check;
+        Check.Kind = FMtoUSequenceMessage::EKind::CacheCheck;
+        Check.SessionId = Greeting(Source);
+        Check.SetRevision = Source.NegotiatedSetRevision;
+        Check.SelectionRevision = Source.Sequence.SelectionRevision;
+        Check.ModeRevision = Source.Sequence.ModeRevision;
+        Check.UploadId = Source.CacheSession.GetActiveUploadId();
+        Check.PlayId = Source.CacheSession.GetActivePlayId();
+        Check.SceneFps = 24;
+        Check.RequestId = RequestId;
+        return Check;
+    }
+    static void Notice(FMtoULiveLinkSource& Source, const FMtoUSequenceMessage& Message)
+    {
+        Source.HandleSequenceMessage(Message);
+    }
+    static void ExpireSwitch(FMtoULiveLinkSource& Source)
+    {
+        Source.Sequence.IntentDeadline = FPlatformTime::Seconds() - 1;
+        Source.RefreshSequenceScene();
+    }
     static void QueueSequence(FMtoULiveLinkSource& Source, int32 SessionId, int32 ModeRevision, bool bEnabled)
     {
         FMtoUPendingControl Control;
@@ -14902,7 +14925,20 @@ bool FMtoUMayaSequenceHostTest::RunTest(const FString& Parameters)
             else if (Phase == TEXT("cancel_result"))
             {
                 TestTrue(TEXT("wrong rate preserves paused position and loop"), Held() && Checks == 1);
+                TestEqual(TEXT("the previous check reports the rate refusal"), View.ErrorCode,
+                    FString(TEXT("SEQUENCE_RATE_MISMATCH")));
                 bWrongRate = false;
+                RequestSwitch();
+                const auto Pending = MtoUGetPanelSessionView();
+                TestTrue(TEXT("retry retires the rate refusal before the next Maya check"),
+                    Pending.TimeControl.bWaitingForCheck && Pending.TimeControl.ErrorCode.IsEmpty()
+                    && Pending.TimeControl.Error.IsEmpty() && Pending.LastDiagnostic.Code != TEXT("SEQUENCE_RATE_MISMATCH"));
+                FString Error, Code;
+                TestTrue(TEXT("withdraw the UE intent before receiving a check"), MtoURequestSequenceFollow(false, Error, Code));
+                const auto Cancelled = MtoUGetPanelSessionView().TimeControl;
+                TestTrue(TEXT("early cancellation preserves the held pose without the former reason"),
+                    Cancelled.bSwitchCancelled && !Cancelled.bWaitingForCheck && Cancelled.ErrorCode.IsEmpty()
+                    && Cancelled.Error.IsEmpty() && Held() && Checks == 1);
                 RequestSwitch();
             }
             else if (Phase == TEXT("result_held"))
@@ -18122,6 +18158,100 @@ bool FMtoUCacheNegativeFrameSocketTest::RunTest(const FString& Parameters)
     F.Pump();
     TestEqual(TEXT("the resumed play advances to frame zero"),
         MtoUGetSessionCachePlaybackView().CurrentSourceFrame, 0);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUSequenceSwitchResultTest, "MtoULiveLink.Sequence.SwitchResult",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUSequenceSwitchResultTest::RunTest(const FString&)
+{
+    FMtoUSessionEndFixture F;
+    ON_SCOPE_EXIT { F.Close(); };
+    if (!F.Open(*this)) { return false; }
+    int32 DisplayRate = 30;
+    FMtoUSequenceHooks Hooks = F.Hooks.Hooks;
+    Hooks.Preflight = [&](double Fps, FString& Error, FString& Code)
+    {
+        if (Fps == DisplayRate) { return true; }
+        Code = TEXT("SEQUENCE_RATE_MISMATCH");
+        Error = TEXT("24 vs 30");
+        return false;
+    };
+    F.Source->SetSequenceHooks(Hooks);
+    FMtoUSessionEndMaya Maya(F);
+    if (!Maya.Connect(*this, true) || !Maya.Control(*this, 0, true)) { return false; }
+    MtoUStopSequenceFollow(TEXT("Scrubbed"), TEXT("SEQUENCE_USER_CONTROL"));
+    const USkeletalMesh* Mesh = F.Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset();
+    const FRow Row{0, 9, ReferenceWorlds(Mesh->GetRefSkeleton()), {}};
+    const auto Frame = Cache(CurrentSample(*F.Source, 2), Row, 1, 0);
+    auto Upload = Packet(FString::Printf(TEXT("{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":9,\"fps\":24,"
+        "\"start_frame\":2,\"end_frame\":2,\"frame_count\":1,\"payload_size\":%d}"), Frame.Num() - 8));
+    Upload.Append(Frame);
+    Upload.Append(Packet(TEXT("{\"type\":\"cache_end\"}")));
+    TSharedPtr<FJsonObject> Reply;
+    if (!TestTrue(TEXT("upload and hold frame two"), Maya.Send(Upload) && Maya.ReadReply(TEXT("cache_ready"), Reply)
+        && MtoUSeekSessionCachedPlayback(2) && MtoUSetSessionCachedLoopEnabled(true))) { return false; }
+    F.Pump();
+    using Access = FMtoUSessionEndTestAccess;
+    using Kind = FMtoUSequenceMessage::EKind;
+    FMtoUSequenceMessage Support;
+    Support.Kind = Kind::CacheSupport;
+    Support.SessionId = Maya.SessionId;
+    Access::Notice(*F.Source, Support);
+    FString Error, Code;
+    const auto Start = [&]() { return MtoURequestSequenceFollow(true, Error, Code, true); };
+    const auto Cancel = [&]() { return MtoURequestSequenceFollow(false, Error, Code); };
+    const auto Clean = [&](bool bWaiting)
+    {
+        const auto Panel = MtoUGetPanelSessionView();
+        const auto& Time = Panel.TimeControl;
+        const auto CacheView = MtoUGetSessionCachePlaybackView();
+        return Time.bWaitingForCheck == bWaiting && Time.bSwitchCancelled == !bWaiting && !Time.bExitPermitted
+            && Time.Error.IsEmpty() && Time.ErrorCode.IsEmpty() && Time.bCanSwitchFromCache && Time.ModeRevision == 2
+            && CacheView.State == EMtoUCacheState::Paused && CacheView.CurrentSourceFrame == 2 && CacheView.bLoopEnabled;
+    };
+    TestEqual(TEXT("takeover is initially current"), MtoUGetPanelSessionView().LastDiagnostic.Code,
+        FString(TEXT("SEQUENCE_USER_CONTROL")));
+    auto First = Access::SwitchCheck(*F.Source, 1);
+    Access::Notice(*F.Source, First);
+    const auto Refused = MtoUGetPanelSessionView();
+    TestTrue(TEXT("Maya check supersedes takeover with the actual rate refusal"),
+        Refused.LastDiagnostic.IsEmpty() && Refused.TimeControl.ErrorCode == TEXT("SEQUENCE_RATE_MISMATCH")
+        && Refused.TimeControl.Error == TEXT("24 vs 30"));
+    DisplayRate = 24;
+    ++F.Hooks.Selection.SelectionId;
+    F.Pump();
+    TestTrue(TEXT("an unaccepted action does not retire the previous result"),
+        !MtoURequestSequenceFollow(true, Error, Code) && MtoUGetTimeControlView().Error == TEXT("24 vs 30"));
+    TestTrue(TEXT("retry starts without stale refusal"), Start() && Clean(true)
+        && MtoUGetPanelSessionView().LastDiagnostic.IsEmpty());
+    TestTrue(TEXT("cancelling before check does not inherit the previous error"), Cancel() && Clean(false));
+    auto Late = Access::SwitchCheck(*F.Source, 2);
+    Late.IntentId = 1;
+    Access::Notice(*F.Source, Late);
+    First.Kind = Kind::CacheCancel;
+    Access::Notice(*F.Source, First);
+    TestTrue(TEXT("late check and old cancel leave the new outcome intact"), Clean(false));
+    TestTrue(TEXT("retry after cancellation"), Start() && Clean(true));
+    Access::ExpireSwitch(*F.Source);
+    const auto TimedOut = MtoUGetTimeControlView();
+    TestTrue(TEXT("expiry reports the current failure"), TimedOut.bSwitchCancelled
+        && TimedOut.ErrorCode == TEXT("SEQUENCE_UNAVAILABLE") && !TimedOut.Error.IsEmpty());
+    Late.IntentId = 0;
+    Late.SelectionRevision = First.SelectionRevision;
+    Late.RequestId = 3;
+    Access::Notice(*F.Source, Late);
+    TestTrue(TEXT("obsolete selection cannot replace the timeout"),
+        MtoUGetTimeControlView().Error == TimedOut.Error && MtoUGetTimeControlView().bSwitchCancelled);
+    F.Source->RecordSequenceRefusal(TEXT("PAIRING_REFUSED"), TEXT("Other action"));
+    auto Retry = Access::SwitchCheck(*F.Source, 4);
+    Access::Notice(*F.Source, Retry);
+    TestTrue(TEXT("a fresh Maya check retires timeout but not pairing"), Clean(true)
+        && MtoUGetPanelSessionView().LastDiagnostic.Code == TEXT("PAIRING_REFUSED"));
+    Retry.Kind = Kind::CacheCancel;
+    Access::Notice(*F.Source, Retry);
+    TestTrue(TEXT("retiring the new check preserves the loop and frame"), Clean(false));
     return true;
 }
 

@@ -38,6 +38,7 @@ void MtoUDismissEditorActionDiagnostic();
 void MtoUClearEditorActionDiagnostic();
 const FMtoUEditorActionDiagnostic& MtoUGetLastEditorActionDiagnostic();
 void MtoUReportEditorActionResult(bool bSucceeded, const FString& Code, const FString& RawDetails);
+void MtoUReportSequenceActionResult(bool bSucceeded, const FString& Code, const FString& RawDetails);
 
 namespace MtoUDiagnostics
 {

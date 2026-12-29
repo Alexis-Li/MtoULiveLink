@@ -310,6 +310,23 @@ void MtoUReportEditorActionResult(bool bSucceeded, const FString& Code, const FS
     }
 }
 
+void MtoUReportSequenceActionResult(bool bSucceeded, const FString& Code, const FString& RawDetails)
+{
+    MtoUReportEditorActionResult(bSucceeded, Code, RawDetails);
+    if (!bSucceeded)
+    {
+        // The source owns this refusal's lifetime, including retries from Maya.
+        // Keep the editor action in the copied history without a second active copy.
+        const auto Session = MtoUGetPanelSessionView();
+        const auto& Last = Session.LastDiagnostic;
+        if (Last.SessionId == Session.PrimarySessionId && Last.Source == TEXT("Sequence")
+            && Last.Code == Code && Last.RawMessage.Equals(RawDetails, ESearchCase::CaseSensitive))
+        {
+            MtoUDismissEditorActionDiagnostic();
+        }
+    }
+}
+
 namespace MtoUDiagnostics
 {
 FText ShotExportSummary(const FMtoUShotPackageData& Package, const FString& Directory)

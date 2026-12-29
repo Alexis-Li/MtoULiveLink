@@ -327,7 +327,8 @@ void FMtoULiveLinkSource::ClearSequenceDiagnostic(uint64 SessionId)
     FScopeLock Lock(&DiagnosticMutex);
     if (SessionId == LatestSessionId && LastDiagnostic.SessionId == SessionId
         && LastDiagnostic.Source == TEXT("Sequence")
-        && LastDiagnostic.Code.StartsWith(TEXT("SEQUENCE_")))
+        && (LastDiagnostic.Code.StartsWith(TEXT("SEQUENCE_")) || LastDiagnostic.Code == TEXT("CACHE_NOT_CLEARED")
+            || LastDiagnostic.Code == TEXT("ANCHOR_MISMATCH")))
     {
         LastDiagnostic = {};
         ++DiagnosticRevision;
