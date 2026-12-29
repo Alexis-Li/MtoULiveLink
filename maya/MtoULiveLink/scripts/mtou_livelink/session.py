@@ -26,9 +26,8 @@ from .config import (
 )
 from .diagnostics import (
     DIAGNOSTICS,
-    blendshape_warning_from_reply,
     error_reply_diagnostic,
-    filter_bone_driven_differences,
+    negotiated_warning,
     make_diagnostic,
     version_mismatch_diagnostic,
 )
@@ -147,6 +146,8 @@ def merge_object_warnings(warnings):
     merged = {"missing_in_unreal": [], "missing_in_maya": [],
               "bone_name_remaps": [], "has_warning": False}
     for index, warning in enumerate(warnings):
+        if warning.get("no_curves"):
+            merged["no_curves"] = True
         prefix = "" if index == 0 else SECONDARY_WARNING_PREFIX
         for key in ("missing_in_unreal", "missing_in_maya", "bone_name_remaps"):
             merged[key].extend(prefix + str(value) for value in warning.get(key) or ())
@@ -795,8 +796,7 @@ class SenderWorker(threading.Thread):
             if identity_error is not None:
                 raise ValueError("The Ready reply does not echo the negotiated identity. "
                                  + identity_error)
-            warnings.append(blendshape_warning_from_reply(
-                filter_bone_driven_differences(init_message, reply)))
+            warnings.append(negotiated_warning(init_message, reply))
             replies.append(reply)
         objects = self._init_messages[0]["set_objects"]
         targets = validate_ready_identities(replies, objects)

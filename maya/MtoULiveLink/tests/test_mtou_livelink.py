@@ -1602,7 +1602,22 @@ class SenderLifecycleTests(unittest.TestCase):
                 state, detail, warning, diagnostic = worker.status()
                 self.assertEqual(("ready", "Connected", None), (state, detail, diagnostic))
                 self.assertEqual(bool(curves), warning["has_warning"])
+                self.assertEqual(not curves, warning.get("no_curves", False))
                 self.assertEqual(["Projected"] if curves else [], warning["missing_in_maya"])
+
+    def test_model_bs_off_suppresses_expression_differences_but_keeps_bone_remaps(self):
+        init = description(["Smile"], workflow="model", blendshapes_enabled=False)
+        for remaps in ([], ["root -> Root"]):
+            reply = _ready_reply(workflow="model", missing_in_maya=["Projected"],
+                                 target_morph_count=1, missing_in_unreal=["Smile"],
+                                 bone_name_remaps=remaps)
+            worker, connected, _ = _handshake(init, acknowledgement(), reply)
+            self.assertTrue(connected)
+            warning = worker.status()[2]
+            self.assertEqual(bool(remaps), warning["has_warning"])
+            self.assertEqual([], warning["missing_in_maya"])
+            self.assertEqual([], warning["missing_in_unreal"])
+            self.assertEqual(remaps, warning["bone_name_remaps"])
 
     def test_ready_must_echo_each_negotiated_field(self):
         case = next(row for row in CORPUS["cases"] if row["id"] == "ready-basic")

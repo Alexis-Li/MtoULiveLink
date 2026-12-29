@@ -7129,6 +7129,15 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
         && Actor->GetConnectionState() == EMtoUConnectionState::Connected
         && Actor->GetPreviewReadiness().State == EMtoUPreviewState::Ready
         && Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset() == GeneratedPreview);
+    TestTrue(TEXT("a fresh bone-driven connection replaces BS-off feedback without expected differences"),
+        PollUntil([&]()
+        {
+            const auto Panel = Source->GetPanelSessionView();
+            return Panel.bConnected && Panel.Objects.Num() == 1 && Panel.Objects[0].Expressions
+                && Panel.Objects[0].Expressions->MayaCount == 0
+                && Panel.Objects[0].Expressions->UnrealOnly.IsEmpty()
+                && Panel.LastDiagnostic.Code != TEXT("PREVIEW_BONE_ONLY");
+        }));
     TestTrue(TEXT("bone-driven diagnostics report the declared-zero manifest"),
         Actor->GetModelDiagnostics().Contains(TEXT("Maya current BlendShape count: 0"))
         && Actor->GetModelDiagnostics().Contains(TEXT("Bone-driven outfit"))
@@ -7217,6 +7226,15 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
         Actor && Actor->GetPreviewReadiness().State == EMtoUPreviewState::Ready
         && Actor->GetModelDiagnosticLevel() == EMtoUModelDiagnosticLevel::Partial
         && Actor->GetConnectionState() == EMtoUConnectionState::ConnectedPartialMorph);
+    TestTrue(TEXT("the panel preserves both sides of the partial match"),
+        PollUntil([&]()
+        {
+            const auto Panel = Source->GetPanelSessionView();
+            return Panel.bConnected && Panel.Objects.Num() == 1 && Panel.Objects[0].Expressions
+                && Panel.Objects[0].Expressions->AcceptedCount == 3
+                && Panel.Objects[0].Expressions->MayaOnly.Contains(FName(TEXT("OtherOutfit")))
+                && Panel.Objects[0].Expressions->UnrealOnly.Contains(FName(TEXT("NeverAccepted")));
+        }));
     TestTrue(TEXT("Model diagnostics report all five requested counts"),
         Actor && Actor->GetModelDiagnostics().Contains(TEXT("Maya current BlendShape count: 4"))
         && Actor->GetModelDiagnostics().Contains(TEXT("Model display Morph total: 4"))

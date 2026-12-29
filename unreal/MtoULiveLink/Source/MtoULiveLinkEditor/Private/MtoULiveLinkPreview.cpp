@@ -501,6 +501,49 @@ bool GeneratePreviewMorphs(
 }
 }
 
+FMtoUPreviewInputProblem MtoUCheckPreviewInputs(const UMtoULiveLinkBinding* Binding)
+{
+    if (!IsInGameThread())
+    {
+        return {TEXT("Refresh Preview must run on the Unreal Game Thread."),
+            NSLOCTEXT("MtoUPreview", "Thread", "请在 UE 编辑器中刷新预览。")};
+    }
+    if (!IsValid(Binding))
+    {
+        return {TEXT("The actor has no MtoU_LiveLink Binding."),
+            NSLOCTEXT("MtoUPreview", "Binding", "请先为当前 Actor 指定绑定资产。")};
+    }
+    USkeletalMesh* Driver = Binding->SkeletalMesh;
+    UStaticMesh* Preview = Binding->PreviewStaticMesh;
+    if (!IsValid(Driver))
+    {
+        return {TEXT("Select a Driver Skeletal Mesh."), IsValid(Preview)
+            ? NSLOCTEXT("MtoUPreview", "Driver", "请在绑定资产中指定主体骨骼网格。")
+            : NSLOCTEXT("MtoUPreview", "Meshes", "请在绑定资产中指定主体骨骼网格和预览静态网格。")};
+    }
+    if (!IsValid(Preview))
+    {
+        return {TEXT("Select a Preview Static Mesh."),
+            NSLOCTEXT("MtoUPreview", "Preview", "请在绑定资产中指定预览静态网格。")};
+    }
+    if (!Driver->GetSkeleton() || Driver->GetRefSkeleton().GetNum() == 0)
+    {
+        return {TEXT("Driver Skeletal Mesh has no usable target skeleton."),
+            NSLOCTEXT("MtoUPreview", "Skeleton", "请为主体指定可用的骨架，或更换主体骨骼网格。")};
+    }
+    if (Driver->GetNumSourceModels() < 1 || !Driver->HasMeshDescription(0))
+    {
+        return {TEXT("Driver Skeletal Mesh LOD0 source data is unavailable; RenderData is not used."),
+            NSLOCTEXT("MtoUPreview", "DriverSource", "主体缺少 LOD0 源数据，请重新导入主体骨骼网格。")};
+    }
+    if (!Preview->IsSourceModelValid(0) || !Preview->IsMeshDescriptionValid(0))
+    {
+        return {TEXT("Preview Static Mesh LOD0 source data is unavailable; RenderData is not used."),
+            NSLOCTEXT("MtoUPreview", "PreviewSource", "预览网格缺少 LOD0 源数据，请重新导入预览静态网格。")};
+    }
+    return {};
+}
+
 FMtoUPreviewPreparationResult MtoUPreparePreview(
     AMtoULiveLinkActor& Owner,
     const UMtoULiveLinkBinding& Binding,
@@ -510,33 +553,14 @@ FMtoUPreviewPreparationResult MtoUPreparePreview(
     FMtoUPreviewPreparationResult Result;
     ObserveStage(Result, EMtoUPreviewBuildStage::Preflight, OnStage);
 
+    const FMtoUPreviewInputProblem Problem = MtoUCheckPreviewInputs(&Binding);
+    if (!Problem.Diagnostics.IsEmpty())
+    {
+        Result.Diagnostics = Problem.Diagnostics;
+        return Result;
+    }
     USkeletalMesh* Driver = Binding.SkeletalMesh;
     UStaticMesh* Preview = Binding.PreviewStaticMesh;
-    if (!IsInGameThread())
-    {
-        Result.Diagnostics = TEXT("Refresh Preview must run on the Unreal Game Thread.");
-        return Result;
-    }
-    if (!Driver || !Preview)
-    {
-        Result.Diagnostics = TEXT("Select both Driver Skeletal Mesh and Preview Static Mesh.");
-        return Result;
-    }
-    if (!Driver->GetSkeleton() || Driver->GetRefSkeleton().GetNum() == 0)
-    {
-        Result.Diagnostics = TEXT("Driver Skeletal Mesh has no usable target skeleton.");
-        return Result;
-    }
-    if (Driver->GetNumSourceModels() < 1 || !Driver->HasMeshDescription(0))
-    {
-        Result.Diagnostics = TEXT("Driver Skeletal Mesh LOD0 source data is unavailable; RenderData is not used.");
-        return Result;
-    }
-    if (!Preview->IsSourceModelValid(0) || !Preview->IsMeshDescriptionValid(0))
-    {
-        Result.Diagnostics = TEXT("Preview Static Mesh LOD0 source data is unavailable; RenderData is not used.");
-        return Result;
-    }
     Result.CompletedStages.Add(EMtoUPreviewBuildStage::Preflight);
 
     ObserveStage(Result, EMtoUPreviewBuildStage::GeometryConversion, OnStage);
@@ -828,6 +852,17 @@ FMtoUPreviewReadiness FMtoUPreviewPreparation::RefreshActor(
     {
         return Actor.GetPreviewReadiness();
     }
+    const FMtoUPreviewInputProblem Problem = MtoUCheckPreviewInputs(Actor.GetBinding());
+    if (!Problem.Diagnostics.IsEmpty())
+    {
+        // Reject the request without changing the actor's display, readiness or session.
+        FMtoUPreviewReadiness Rejected;
+        Rejected.State = EMtoUPreviewState::Error;
+        Rejected.Stage = EMtoUPreviewBuildStage::Preflight;
+        Rejected.Diagnostics = Problem.Diagnostics;
+        Rejected.Summary = Problem.Guidance.ToString();
+        return Rejected;
+    }
     if (!Actor.BeginPreviewBuild())
     {
         const FMtoUPreviewReadiness Readiness = Actor.GetPreviewReadiness();
@@ -883,6 +918,10 @@ FMtoUPreviewReadiness FMtoUPreviewPreparation::RefreshActor(
             // Readiness commit does not own display selection; the explicit
             // refresh separately shows the committed Generated Preview.
             Actor.ShowGeneratedPreview(false);
+            if (Actor.GetConnectionState() == EMtoUConnectionState::PreviewNotReady)
+            {
+                Actor.SetConnectionState(EMtoUConnectionState::Disconnected);
+            }
         }
     }
     else

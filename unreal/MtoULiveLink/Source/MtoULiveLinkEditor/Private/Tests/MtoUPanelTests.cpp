@@ -8,6 +8,8 @@
 #include "MtoUGuiAcceptance.h"
 #include "MtoUSequenceFollow.h"
 #include "MtoULiveLinkBinding.h"
+#include "MtoULiveLinkPreviewDetail.h"
+#include "Framework/Application/SlateApplication.h"
 #include "MtoULiveLinkSource.h"
 #include "MtoUPanel.h"
 #include "MtoUSetupCheck.h"
@@ -581,6 +583,18 @@ bool FMtoUPanelSessionLifecycle::RunTest(const FString&)
             && FindText(Panel.ToSharedRef(), TEXT("主角色 · 动画预览")).IsValid()
             && FindText(Panel.ToSharedRef(), TEXT("Panel Hero")).IsValid());
 
+    const uint64 SessionBeforeRefresh = MtoUGetPanelSessionView().PrimarySessionId;
+    const FMtoUPreviewReadiness BeforeRefresh = Hero->GetPreviewReadiness();
+    TestTrue(TEXT("animation is not blocked on an optional model preview"),
+        FindText(Panel.ToSharedRef(), TEXT("动画预览跟随 Maya")).IsValid());
+    const FMtoUPreviewReadiness Rejected = FMtoUPreviewPreparation::RefreshActor(*Hero);
+    TestTrue(TEXT("missing preview mesh rejects refresh but preserves readiness and live session"),
+        Rejected.State == EMtoUPreviewState::Error && Rejected.Stage == EMtoUPreviewBuildStage::Preflight
+            && Rejected.Summary.Contains(TEXT("预览静态网格"))
+            && Hero->GetPreviewReadiness().State == BeforeRefresh.State
+            && Hero->GetPreviewReadiness().GeneratedPreview == BeforeRefresh.GeneratedPreview
+            && MtoUGetPanelSessionView().PrimarySessionId == SessionBeforeRefresh
+            && MtoUGetPanelSessionView().bConnected);
     TestTrue(TEXT("realtime frame sent"), Fixture.SendRealtime());
     TestTrue(TEXT("the source measures and shows the realtime pose"), Fixture.Wait([&Fixture, Hero]()
     {
@@ -640,6 +654,18 @@ bool FMtoUPanelSessionLifecycle::RunTest(const FString&)
         TestTrue(TEXT("the session is playing"), MtoUGetSessionCachePlaybackView().State == EMtoUCacheState::Playing);
 
         const TSharedRef<SEditableTextBox> SeekInput = StaticCastSharedRef<SEditableTextBox>(*SeekField);
+        SeekInput->SetText(FText::FromString(TEXT("-")));
+        if (bCanUseLiveTab)
+        {
+            FSlateApplication::Get().SetKeyboardFocus(SeekInput, EFocusCause::SetDirectly);
+        }
+        Refresh();
+        TestEqual(TEXT("refresh preserves an incomplete frame edit"), SeekInput->GetText().ToString(), FString(TEXT("-")));
+        if (bCanUseLiveTab)
+        {
+            TestTrue(TEXT("refresh leaves keyboard focus in the frame field"),
+                SeekInput->HasKeyboardFocus() || SeekInput->HasFocusedDescendants());
+        }
         SeekInput->SetText(FText::FromString(TEXT("999")));
         Seek->SimulateClick();
         Panel->SlatePrepass(1.0f);
@@ -820,6 +846,10 @@ bool FMtoUPanelConsistency::RunTest(const FString&)
         };
         CheckTooltip(Panel, TEXT("Standalone panel"));
         CheckTooltip(DetailsView, TEXT("Details view"));
+        const TSharedPtr<SButton> RefreshButton = FindButton(DetailsView, TEXT("刷新预览"));
+        TestTrue(TEXT("missing model input is explained beside a disabled refresh"),
+            RefreshButton && !RefreshButton->IsEnabled()
+            && FindText(DetailsView, TEXT("请在绑定资产中指定预览静态网格")));
 
         const TSharedPtr<SButton> Unpair = FindButton(DetailsView, TEXT("解除配对"));
         const TSharedPtr<IToolTip> UnpairTip = Unpair ? Unpair->GetToolTip() : nullptr;
@@ -1145,6 +1175,39 @@ bool FMtoUPanelSequenceStatus::RunTest(const FString&)
     return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUPanelExpressionFeedback, "MtoULiveLink.Editor.Panel.ExpressionFeedback",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUPanelExpressionFeedback::RunTest(const FString&)
+{
+    FMtoUSetupCheckInput Inputs;
+    Inputs.Session.bConnected = true;
+    auto& Object = Inputs.Session.Objects.AddDefaulted_GetRef();
+    Object.Workflow = TEXT("model");
+    Object.ConnectionState = EMtoUConnectionState::ConnectedBoneOnly;
+    const auto Read = [&Inputs]() { return MtoUDiagnostics::SessionObjects(Inputs.Session).ToString(); };
+    TestTrue(TEXT("BS disabled excludes model acceptance"), Read().Contains(TEXT("不能用于模型验收")));
+    Object.ConnectionState = EMtoUConnectionState::Connected;
+    auto Coverage = MakeShared<FMtoUExpressionCoverage>();
+    Object.Expressions = Coverage;
+    TestTrue(TEXT("a bone-driven outfit has no false warning"),
+        Read().Contains(TEXT("没有表情曲线")) && !Read().Contains(TEXT("未完全匹配")));
+    Coverage->MayaCount = 2;
+    Coverage->AcceptedCount = 1;
+    Coverage->MayaOnly.Add(FName(TEXT("Blink")));
+    Coverage->UnrealOnly.Add(FName(TEXT("Jaw")));
+    TestTrue(TEXT("partial coverage links to missing names"),
+        Read().Contains(TEXT("未完全匹配")) && Read().Contains(TEXT("复制完整诊断")));
+    Object.Workflow = TEXT("animation");
+    const FString Report = MtoUBuildFullDiagnosticsReport(Inputs, {}, {});
+    TestTrue(TEXT("animation differences survive in the report for this object"),
+        Read().Contains(TEXT("未完全匹配")) && Report.Contains(TEXT("仅 Maya 有：Blink"))
+        && Report.Contains(TEXT("仅 UE 有：Jaw")));
+    Inputs.Session.bConnected = false;
+    TestFalse(TEXT("disconnect clears current coverage"), Read().Contains(TEXT("未完全匹配")));
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUPanelVisualRender, "MtoUOptIn.Editor.Panel.VisualRender",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
@@ -1197,8 +1260,37 @@ bool FMtoUPanelVisualRender::RunTest(const FString&)
     Active->Metrics->EditorFPS = 60;
     const TSharedRef<SWidget> ActivePanel = FMtoUPanel::CreateWidgetForTesting(Active);
     TestTrue(TEXT("connected fixture shows real-time preview"), FindText(ActivePanel, TEXT("缓存播放：实时预览")).IsValid());
-    return RenderPanel(*this, ActivePanel,
-        FPaths::Combine(Directory, TEXT("panel-connected-diagnostic-420.png")));
+    RenderPanel(*this, ActivePanel, FPaths::Combine(Directory, TEXT("panel-connected-diagnostic-420.png")));
+
+    UWorld* World = UWorld::CreateWorld(EWorldType::EditorPreview, false);
+    if (!TestNotNull(TEXT("preview feedback fixture world"), World)) { return false; }
+    ON_SCOPE_EXIT { World->DestroyWorld(false); };
+    AMtoULiveLinkActor* Actor = World->SpawnActor<AMtoULiveLinkActor>();
+    if (!TestNotNull(TEXT("preview feedback fixture actor"), Actor)) { return false; }
+    Session = FMtoUPanelSessionView();
+    Session.Phase = EMtoUSessionPhase::Ended;
+    Session.ListenerState = EMtoUListenerState::Listening;
+    Session.LastEndReason = {3, TEXT("PREVIEW_REFRESH_STOPPED"), {}, {},
+        EMtoUDiagnosticSeverity::Info, TEXT("Disconnect")};
+    Active->Metrics.Reset();
+    Active->Cache = FMtoUCachePlaybackView();
+    Actor->SetConnectionState(EMtoUConnectionState::Disconnected, {}, Session.LastEndReason.Code);
+    FMtoUPreviewReadiness Readiness;
+    const auto RenderState = [&](EMtoUPreviewState State, const TCHAR* Expected, const TCHAR* File)
+    {
+        Readiness.State = State;
+        Entry.StatusView = MtoUDiagnostics::BuildStatusView(*Actor, Readiness, Session);
+        const TSharedRef<SWidget> Panel = FMtoUPanel::CreateWidgetForTesting(Active);
+        TestTrue(TEXT("refresh result has relevant guidance"),
+            Entry.StatusView.NextStep.ToString().Contains(Expected) && FindText(Panel, Expected));
+        RenderPanel(*this, Panel, FPaths::Combine(Directory, File));
+    };
+    Readiness.Stage = EMtoUPreviewBuildStage::WeightTransfer;
+    RenderState(EMtoUPreviewState::Building, TEXT("正在刷新预览"), TEXT("panel-refreshing-420.png"));
+    RenderState(EMtoUPreviewState::Error, TEXT("修正输入"), TEXT("panel-refresh-failed-420.png"));
+    Readiness.Stage = EMtoUPreviewBuildStage::Validation;
+    RenderState(EMtoUPreviewState::Ready, TEXT("回到 Maya 点击「连接」"), TEXT("panel-refresh-ready-420.png"));
+    return true;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUPanelLayoutPersistSave, "MtoUOptIn.Editor.Panel.LayoutPersistSave",

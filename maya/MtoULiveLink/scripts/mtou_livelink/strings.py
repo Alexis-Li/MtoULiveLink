@@ -69,7 +69,7 @@ DIAGNOSTICS = {
         "请查看诊断中的等候阶段，然后手动连接。"),
     "RESTART_CANCELLED": (
         "已取消自动重新连接",
-        "可在确认当前角色和目标后手动连接。"),
+        "请确认角色和目标。如果在 UE 刷新了预览，请等刷新成功后回到 Maya 点击「连接」。"),
     "SAMPLING_FAILED": (
         "Maya 动画采样失败",
         "请检查骨架、BlendShape 和当前服装是否在连接期间被修改。"),
@@ -205,10 +205,10 @@ DIAGNOSTICS = {
         "请输入整数开始和结束帧，结束帧不得早于开始帧。"),
     "PREVIEW_NOT_READY": (
         "模型预览尚未生成，无法连接模型工作流",
-        "请先在 UE 中对该 Binding Actor 执行 Refresh Preview 生成预览，再重新连接。"),
+        "请在 UE 的绑定 Actor 细节面板点击「刷新预览」，完成后回到 Maya 点击「连接」。"),
     "PREVIEW_BUILD_FAILED": (
         "模型预览生成失败",
-        "请按完整诊断修复输入后，在 UE 中重新执行 Refresh Preview。"),
+        "请按完整诊断修复输入，在 UE 点击「刷新预览」，成功后回到 Maya 点击「连接」。"),
     "PREVIEW_MORPH_MISMATCH": (
         "Maya 与模型预览的 BlendShape 没有交集",
         "请确认当前服装与 UE Binding 一致并重新生成预览；也可关闭“传递 BS”进行仅骨骼对比。"),
@@ -494,7 +494,11 @@ TEXT = {
     "reset_role": "重设",
     "root_unselected": "尚未选择根骨骼",
     "select_duplicate_count": "选中重名骨骼（{0}）",
-    "bs_explanation": "把当前服装的 BlendShape 值一起传给 UE",
+    "bs_explanation": "用当前服装的 BlendShape 驱动 UE 中的同名表情",
+    "bs_disabled": "已关闭传递 BS，仅看骨骼，不能用于模型验收。",
+    "bs_no_curves": "当前服装没有表情曲线，正常使用骨骼驱动。",
+    "bs_partial": "表情未完全匹配，请在「完整诊断」核对未参与的名称。",
+    "close_disconnect": "关闭 Maya 工具会断开连接并释放临时资源。",
     "bs_always": "动画工作流始终传递 BlendShape",
     "custom_range_help": "选择“自定义”以编辑帧范围。",
     "frames_count": "共 {0:,} 帧",

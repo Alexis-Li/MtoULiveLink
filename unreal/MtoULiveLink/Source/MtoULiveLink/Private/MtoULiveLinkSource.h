@@ -159,6 +159,7 @@ struct FMtoUSessionObject
     TMap<FName, int32> CompositionBoneByName;
     TArray<int32> SourceBoneByComposition;
     TArray<FName> AcceptedCurveNames;
+    TSharedPtr<const FMtoUExpressionCoverage> Expressions;
     TArray<FMtoUMeshPoseBinding> MeshBindings;
 };
 

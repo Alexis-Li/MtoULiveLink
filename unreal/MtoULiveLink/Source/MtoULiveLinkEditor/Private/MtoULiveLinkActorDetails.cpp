@@ -5,7 +5,7 @@
 
 #include "MtoULiveLinkActor.h"
 #include "MtoULiveLinkBinding.h"
-#include "MtoULiveLinkPreview.h"
+#include "MtoULiveLinkPreviewDetail.h"
 
 #include "MtoUSequenceFollow.h"
 #include "MtoUDiagnostics.h"
@@ -74,11 +74,21 @@ FSlateColor SeverityColor(ESeverity Severity)
 
 FText RefreshPreviewTooltip(TWeakObjectPtr<AMtoULiveLinkActor> Actor)
 {
-    return Actor.IsValid()
-        ? LOCTEXT("RefreshPreviewTooltip",
-            "根据当前绑定输入重新生成预览；会结束当前会话并显示新网格。")
-        : LOCTEXT("RefreshPreviewUnavailable",
-            "选择绑定 Actor 后刷新预览。");
+    if (!Actor.IsValid())
+    {
+        return LOCTEXT("RefreshPreviewUnavailable", "选择绑定 Actor 后刷新预览。");
+    }
+    if (Actor->GetPreviewReadiness().State == EMtoUPreviewState::Building)
+    {
+        return LOCTEXT("RefreshInProgress", "正在刷新预览，请等待结果。");
+    }
+    const FMtoUPreviewInputProblem Problem = MtoUCheckPreviewInputs(Actor->GetBinding());
+    if (!Problem.Guidance.IsEmpty())
+    {
+        return Problem.Guidance;
+    }
+    return LOCTEXT("RefreshPreviewTooltip",
+        "刷新会断开此角色所在的整个连接。成功后请在 Maya 点击「连接」。");
 }
 
 FText DeletePreviewTooltip(TWeakObjectPtr<AMtoULiveLinkActor> Actor)
@@ -414,7 +424,11 @@ void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBui
                 SNew(SButton)
                 .Text(LOCTEXT("RefreshPreview", "刷新预览"))
                 .ToolTipText_Lambda([Actor]() { return RefreshPreviewTooltip(Actor); })
-                .IsEnabled_Lambda([Actor]() { return Actor.IsValid(); })
+                .IsEnabled_Lambda([Actor]()
+                {
+                    return Actor.IsValid() && Actor->GetPreviewReadiness().State != EMtoUPreviewState::Building
+                        && MtoUCheckPreviewInputs(Actor->GetBinding()).Diagnostics.IsEmpty();
+                })
                 .OnClicked_Lambda([Actor]() { return HandleRefreshPreviewClicked(Actor); })
             ]
             + SHorizontalBox::Slot().AutoWidth()
@@ -432,6 +446,14 @@ void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBui
                     return FReply::Handled();
                 })
             ]
+        ];
+
+    Controls.AddCustomRow(LOCTEXT("RefreshGuidance", "刷新预览"))
+        .WholeRowContent()
+        [
+            SNew(STextBlock)
+            .AutoWrapText(true)
+            .Text_Lambda([Actor]() { return RefreshPreviewTooltip(Actor); })
         ];
 
     IDetailCategoryBuilder& Pairing = DetailBuilder.EditCategory(
@@ -752,7 +774,9 @@ FReply FMtoULiveLinkActorDetails::HandleGarmentComparisonClicked(
 
 FReply FMtoULiveLinkActorDetails::HandleRefreshPreviewClicked(TWeakObjectPtr<AMtoULiveLinkActor> Actor)
 {
-    if (AMtoULiveLinkActor* Target = Actor.Get())
+    if (AMtoULiveLinkActor* Target = Actor.Get(); Target
+        && Target->GetPreviewReadiness().State != EMtoUPreviewState::Building
+        && MtoUCheckPreviewInputs(Target->GetBinding()).Diagnostics.IsEmpty())
     {
         FScopedSlowTask Progress(5.0f, LOCTEXT(
             "PreparingPreview", "正在生成预览网格"));
