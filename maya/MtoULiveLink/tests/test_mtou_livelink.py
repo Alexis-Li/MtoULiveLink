@@ -4917,6 +4917,8 @@ class ProtocolTests(unittest.TestCase):
         operation = case["operation"]
         expected = case["expected"]
         if operation == "ready_set":
+            for reply in case["payloads"]:
+                self.assertEqual(reply, mtou_protocol.validate_reply(reply))
             if expected["accepted"]:
                 actual = mtou_protocol.validate_ready_identities(case["payloads"], case["negotiated_set"])
                 self.assertEqual({row["object_id"]: row["target_instance_id"] for row in case["payloads"]}, actual)
