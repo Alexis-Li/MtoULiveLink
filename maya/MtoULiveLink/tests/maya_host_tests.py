@@ -1263,14 +1263,18 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         cmds.joint(name="duplicateTip")
         paths = cmds.ls("duplicateTip", long=True, type="joint")
 
-        class FakeScene(object):
-            @staticmethod
-            def snapshot():
-                return mtou_scene.CharacterSnapshot(
-                    1, "|duplicateRoot", "Clothes01", [], [], paths)
-
+        mesh = cmds.polyCube(name="body")[0]
+        cmds.skinCluster(root, mesh)
+        scene = mtou_scene.CharacterScene.capture(root)
+        self.addCleanup(scene.close)
+        self.assertEqual((("duplicateRoot", -1), ("leftHair", 0), ("duplicateTip", 1),
+                          ("rightHair", 0), ("duplicateTip", 3)), scene.snapshot().bones)
         controller = mtou_controller.Controller()
-        controller._scene = FakeScene()
+        controller._scene = scene
+        panel = controller.snapshot()
+        self.assertEqual(2, len(paths))
+        self.assertEqual(sorted(paths), sorted(panel["duplicates"]))
+        self.assertTrue(panel["actions"]["select_duplicates"][0])
         controller.select_duplicate_bones()
 
         self.assertEqual(sorted(paths), sorted(cmds.ls(selection=True, long=True)))

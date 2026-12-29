@@ -116,9 +116,6 @@ DIAGNOSTICS = {
     "INVALID_DISPLAY_ATTRIBUTE": (
         "所选服装属性已失效",
         "请重新设置 Display 控制器并选择带有 Clothes 选项的枚举属性。"),
-    "DUPLICATE_BONE_NAMES": (
-        "骨架中存在重名骨骼",
-        "可以继续连接并由 UE 尝试映射；也可点击“选中重名骨骼”定位整理。"),
     "BONE_NAME_REMAP": (
         "UE 已自动映射重名骨骼",
         "连接可用；建议后续统一 Maya 与 UE 的骨骼名称，并保留本次映射详情。"),

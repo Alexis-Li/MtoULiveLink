@@ -128,7 +128,6 @@ void FMtoULiveLinkSource::ReflectRestartOnGameThread()
     }
     if (Copy.Phase == FMtoURestartOperation::EPhase::Ready && Copy.ActiveSession == GameThreadSession)
     {
-        SetStatus(TEXT("Connected to Maya"));
         for (const FMtoUSessionObject& Object : SessionObjects)
         {
             if (AMtoULiveLinkActor* Actor = Object.Actor.Get())
@@ -147,7 +146,6 @@ void FMtoULiveLinkSource::ReflectRestartOnGameThread()
         ? GetSessionEndReason(Copy.ActiveSession) : FMtoUDiagnosticRecord();
     FString Detail = bStopped ? Copy.Code + TEXT(": ") + Copy.Detail
         : TEXT("Reconnecting after inputs changed...");
-    SetStatus(Detail);
     for (const FProtectedSubject& Subject : ProtectedSubjects)
     {
         if (AMtoULiveLinkActor* Actor = Subject.Actor.Get())

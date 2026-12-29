@@ -32,7 +32,7 @@
 
 ## 发布后维护
 
-截至 2026-12-29，[姿势验收与协议检查](https://github.com/Alexis-Li/MtoULiveLink/pull/77)已合入开发分支，未改变两端产品行为。以下三轮已立项，基础清理已实施，后两轮尚未开始。每轮独立验收，具体范围以工单为准。
+截至 2026-12-29，[姿势验收与协议检查](https://github.com/Alexis-Li/MtoULiveLink/pull/77)已合入开发分支。基础清理、连接与角色协商两轮维护已实施，下一轮是相机采样与导入。每轮独立验收，具体范围以工单为准。
 
 1. [基础清理 #78](https://github.com/Alexis-Li/MtoULiveLink/issues/78)　移除无法触发的缓存确认、无调用的接口和无用打包配置，保留容量保护和安装包内容。
 2. [连接与角色协商 #79](https://github.com/Alexis-Li/MtoULiveLink/issues/79)　对齐握手样例、骨骼匹配和会话状态检查，验证失败恢复后再移除旧接口。

@@ -18,21 +18,11 @@ struct FMtoUCharacterDescription
     TArray<FName> CurveNames;
 };
 
+/** Required bones of the enabled meshes. Unused Maya branches are allowed. */
 struct FMtoUTargetDescription
 {
     TArray<FMtoUDescriptionBone> Bones;
     TArray<FName> MorphTargetNames;
-    /**
-     * Composition targets require every target bone, but allow unused Maya
-     * branches. Exact-name sources in a mapped parent scope reserve their
-     * targets before importer renames. The remaining rename candidates are
-     * resolved as one relation over the complete scope, and the required
-     * targets are accepted only when exactly one assignment of sources to
-     * targets covers them; several possible assignments, indistinguishable
-     * same-parent siblings, and a target no source can drive are refused
-     * rather than settled by traversal order.
-     */
-    bool bAllowUnusedSourceBones = false;
     TArray<FString> BoneOwners;
 };
 
@@ -47,7 +37,7 @@ struct FMtoUNegotiationFailure
     FString MayaPath;
     /** Mapped Unreal parent the bone had to match, or `<root>` for a root bone. */
     FString ExpectedParent;
-    /** Why the mapping failed: no candidate, parent mismatch, or ambiguity. */
+    /** Why this source could not be assigned uniquely. */
     FString Reason;
     /** Maya descendants that stay unpublished while this bone is unmapped. */
     int32 BlockedDescendants = 0;
@@ -69,7 +59,6 @@ struct FMtoUNegotiationOutcome
     TArray<FName> MayaOnlyMorphNames;
     TArray<FName> UnrealOnlyMorphNames;
     FString FailureCategory;
-    TArray<FString> MissingBones;
     TArray<FString> ExtraBones;
     /** Unreal bones below an unmatched ancestor: never examined, so they are
         not confirmed extra bones. */

@@ -6,6 +6,8 @@ Linked issues belong to the [collection tracker](https://github.com/Alexis-Li/Al
 
 ### Fixed
 
+- UE now includes the skeleton path (for example, `[root/cloth]`) when reporting a required bone missing for a character part. (#79)
+- Maya restores the previous cache status after **捕获并上传** rejects an over-limit capture. (#79)
 - Maya’s **捕获并上传** now explains before sampling whether a single frame, the total cache size or the frame count exceeds its limit and how to fix it. (#78)
 
 ## 1.2.0 - 2026-12-29
