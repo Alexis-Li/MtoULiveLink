@@ -462,7 +462,9 @@ def driver_functions():
                                    "reopen_scene", "run_command", "start", "start_motion", "step_motion",
                                    "stop_motion", "tick", "poll_command")]
     controller = mock.Mock()
-    controller.objects_state.return_value = {"secondary": None}
+    controller.settings.root = "|root"
+    controller.settings.secondary_root = ""
+    controller.objects_state.return_value = {"secondary": None, "requested": False}
     namespace = {"FIXTURE": {"root": "root"}, "CONTROLLER": controller,
                  "PANEL": mock.sentinel.panel, "gui": mock.Mock(),
                  "cmds": mock.Mock(), "RESULT": {}, "time": time,
@@ -538,6 +540,23 @@ class MayaDriverCommandTests(unittest.TestCase):
         state["connect_role"](False)
         self.assertEqual([mock.call(panel, "setRoleButton"),
                           mock.call(panel, "setSecondaryButton")], clicks.call_args_list)
+
+    def test_connection_rejoins_saved_secondary_only_when_not_already_requested(self):
+        state = driver_functions()
+        state["FIXTURE"]["secondary"] = {"root": "|secondary"}
+        controller = state["CONTROLLER"]
+        controller.settings.secondary_root = "|secondary"
+        panel = state["PANEL"]
+        for requested in (False, True):
+            controller.objects_state.return_value = {"secondary": "|secondary", "requested": requested}
+            state["gui"].click.reset_mock()
+            state["connect_role"]()
+            expected = [mock.call(panel, "setRoleButton")]
+            if not requested:
+                expected.append(mock.call(panel, "joinSecondaryButton"))
+            expected.append(mock.call(panel, "connectButton"))
+            self.assertEqual(expected, state["gui"].click.call_args_list)
+            state["select_secondary"].assert_not_called()
 
     def test_connection_stop_reason_survives_a_new_role_or_scene(self):
         state = driver_functions()
