@@ -1053,6 +1053,39 @@ def stop_motion():
     RESULT["motion"]["stopped_seconds"] = time.perf_counter()
 
 
+def cache_panel_state():
+    return {"status": gui.control(PANEL, "cacheStatus").text(),
+            "mode": CONTROLLER.snapshot()["mode"],
+            "capture_enabled": gui.control(PANEL, "captureButton").isEnabled(),
+            "time": cmds.currentTime(query=True)}
+
+
+def capture_over_limit():
+    from unittest.mock import patch
+    from mtou_livelink.config import MAX_CACHE_FRAME_COUNT
+
+    gui.set_capture_range(PANEL, 0, MAX_CACHE_FRAME_COUNT)
+    probe = RESULT["capture_limit"] = {"before": cache_panel_state()}
+    scene = CONTROLLER._scene
+    with patch.object(scene, "sample_world", wraps=scene.sample_world) as sample:
+        gui.click(PANEL, "captureButton")
+        probe["samples"] = sample.call_count
+
+
+def check_capture_recovery():
+    from mtou_livelink.strings import text
+
+    probe = RESULT["capture_limit"]
+    probe["after"] = cache_panel_state()
+    codes = [(item["diagnostic"] or {}).get("code") for item in RESULT["dialogs"]
+             if item["stage"] == "cache-limit"]
+    if (codes != ["CACHED_PLAYBACK_FRAME_LIMIT"] or PANEL._message_boxes
+            or probe["samples"] or probe["after"] != probe["before"]
+            or not probe["after"]["capture_enabled"]
+            or text("cache_preparing") in probe["after"]["status"]):
+        raise AssertionError(f"Over-limit cache did not recover: {codes}, {probe}")
+
+
 def run_command(command):
     global SWAP_STOP
     action = command.get("action")
@@ -1163,6 +1196,10 @@ def run_command(command):
         gui.page(PANEL, gui.PREVIEW)
         target = command["target"]
         gui.click(PANEL, "cachedMode" if target == "cached" else "realtimeMode")
+    elif action == "capture_over_limit":
+        capture_over_limit()
+    elif action == "check_capture_recovery":
+        check_capture_recovery()
     elif action == "capture":
         start, end = command["range"]
         gui.set_capture_range(PANEL, start, end)

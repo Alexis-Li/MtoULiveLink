@@ -320,7 +320,7 @@ private:
         const int32 First = static_cast<int32>(Range[0]->AsNumber());
         const int32 Last = static_cast<int32>(Range[1]->AsNumber());
         const int32 Seek = static_cast<int32>(Fixture->GetNumberField(TEXT("cache_seek")));
-        AddCacheCapture(First, Last);
+        AddCacheCapture(First, Last, Reconnect.IsValid());
         AddShots(TEXT("cache-ready"));
         if (bCheckCharacterSpace)
         {
@@ -525,13 +525,32 @@ private:
         return true;
     }
 
-    void AddCacheCapture(int32 First, int32 Last)
+    void AddCacheCapture(int32 First, int32 Last, bool bCheckLimit = false)
     {
         Add(TEXT("Maya selects 缓存播放"), 30.0, [this]()
         {
             return SendOnce(TEXT("mode"), Field(TEXT("target"), MakeShared<FJsonValueString>(TEXT("cached"))))
                 && PanelField(TEXT("mode")) == TEXT("cached");
         });
+        if (bCheckLimit)
+        {
+            AddStage(TEXT("cache-limit"));
+            Add(TEXT("reject an over-limit range before sampling"), 30.0, [this]()
+            {
+                return SendOnce(TEXT("capture_over_limit"));
+            });
+            Add(TEXT("dismiss the frame limit error and restore the idle cache UI"), 30.0, [this]()
+            {
+                if (!SendOnce(TEXT("check_capture_recovery")))
+                {
+                    return false;
+                }
+                const auto Cache = Actor->GetCachePlaybackView();
+                return (Connected() && Cache.State == EMtoUCacheState::Entered && Cache.FrameCount == 0)
+                    || Abort(TEXT("Rejected capture changed the connection or cache"));
+            });
+            AddStage(TEXT("cache-retry"));
+        }
         Add(TEXT("捕获并上传 a custom range"), 30.0, [this, First, Last]()
         {
             return SendOnce(TEXT("capture"), Field(TEXT("range"), MakeShared<FJsonValueArray>(
@@ -1143,6 +1162,10 @@ private:
             {TEXT("model"), TEXT("BLENDSHAPE_MISMATCH")},
             // Refresh Preview ends the session Maya was connected through.
             {TEXT("refresh"), TEXT("STREAM_INTERRUPTED")}};
+        if (Reconnect)
+        {
+            Allowed.Add({TEXT("cache-limit"), TEXT("CACHED_PLAYBACK_FRAME_LIMIT")});
+        }
         Allowed.Add({Reconnect ? TEXT("manual-connect") : TEXT("animation-again"),
             TEXT("BLENDSHAPE_MISMATCH")});
         if (bCheckCharacterSpace)

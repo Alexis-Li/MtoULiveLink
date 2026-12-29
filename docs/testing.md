@@ -279,7 +279,7 @@ To change character space during Sequence follow, run ProductionSequence with a 
 ### Rendering and expected dialogs
 
 - **Rendering**: Binding Actor Details render at `details_widths` only with `-RenderOffscreen` (instead of `-NullRHI`), plus `-nocef` when a production level starts the web browser. Every MtoU group expands so all rows are checked.
-- **Expected dialogs**: The driver tags each dialog with the active `stage`; expected codes per stage are `BLENDSHAPE_MISMATCH` on manual initial connects and `STREAM_INTERRUPTED` on `destroy_target`, `close_world` and Refresh Preview in `GuiRegression`. Automatic input-change negotiation must have an empty expected-dialog list.
+- **Expected dialogs**: The driver tags each dialog with the active `stage`; expected codes per stage are `BLENDSHAPE_MISMATCH` on manual initial connects and `STREAM_INTERRUPTED` on `destroy_target`, `close_world` and Refresh Preview in `GuiRegression`. The reconnect fixture also requires exactly one `CACHED_PLAYBACK_FRAME_LIMIT` at `cache-limit`, with no sampling and the prior panel status restored before the valid capture. Automatic input-change negotiation must have an empty expected-dialog list.
 
 ### Input-change acceptance
 
