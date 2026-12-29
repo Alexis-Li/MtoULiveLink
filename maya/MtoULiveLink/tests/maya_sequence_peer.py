@@ -215,32 +215,59 @@ def exercise(fixture, result, result_path):
             # UE has granted permission, but Maya has not consumed it yet. Expiry
             # must keep the paused cache, including when the permission is replayed.
             phase("cancel_grant")
-            queued.clear()
+            delayed = []
+            # First wait for UE to observe the disposition. Then keep it in
+            # flight until Maya receives a fresh intent on the same upload.
+            for expected_mode in (1, 2):
+                result["expired_grant"] = False
+                queued.clear()
 
-            def hold_grant(body):
-                if body["event"] == "confirmed":
-                    queued.append(body)
-                    phase("grant_held")
-                elif body["event"] == "cancel" and queued:
-                    controller._sequence.switch_deadline = 0
-                    notice(queued[0])
-                    notice(body)
-                    result["expired_grant"] = True
-                else:
-                    notice(body)
+                def hold_grant(body):
+                    if body["event"] == "confirmed":
+                        queued.append(body)
+                        phase("grant_held")
+                    elif body["event"] == "cancel" and queued:
+                        controller._sequence.switch_deadline = 0
+                        notice(queued[0])
+                        notice(body)
+                        result["expired_grant"] = True
+                    else:
+                        notice(body)
 
-            with patch.object(controller, "_switch_notice", side_effect=hold_grant):
-                wait(lambda state: result.get("expired_grant") and state["mode_revision"] == 1,
-                     allowed=("SEQUENCE_UNAVAILABLE",))
-            assert cached.view == held and cached._clear_id == clear_id
-            assert not controller._sequence.switch
-            assert "保留缓存" in controller.snapshot()["sequence"]["message"]
-            notice(queued[0])
+                submit = controller._session.submit_sequence
+
+                def hold_disposition(row):
+                    if expected_mode == 2 and row.get("payload", {}).get("event") == "cancel":
+                        delayed.append(row)
+                    else:
+                        submit(row)
+
+                with patch.object(controller._session, "submit_sequence", side_effect=hold_disposition), \
+                        patch.object(controller, "_switch_notice", side_effect=hold_grant):
+                    wait(lambda state: result.get("expired_grant") and state["mode_revision"] == expected_mode,
+                         allowed=("SEQUENCE_UNAVAILABLE",))
+                assert cached.view == held and cached._clear_id == clear_id
+                assert not controller._sequence.switch
+                assert "保留缓存" in controller.snapshot()["sequence"]["message"]
+                notice(queued[0])
+                if expected_mode == 1:
+                    phase("grant_retired")
             result["before_change"] = controller._sequence.scene["selection_revision"]
-            phase("change_target")
-            wait(lambda state: cached.view.state == cached.REALTIME and not state["enabled"]
-                 and state["selection_revision"] > result["before_change"],
-                 allowed=("SEQUENCE_RATE_MISMATCH", "SEQUENCE_UNAVAILABLE"))
+            assert len(delayed) == 1
+
+            def retry_before_disposition(body):
+                notice(body)
+                if body["event"] == "intent":
+                    assert controller._sequence.switch["intent_id"] == body["intent_id"]
+                    submit(delayed.pop())
+                    result["retry_before_disposition"] = True
+
+            with patch.object(controller, "_switch_notice", side_effect=retry_before_disposition):
+                phase("change_target")
+                wait(lambda state: cached.view.state == cached.REALTIME and not state["enabled"]
+                     and state["selection_revision"] > result["before_change"],
+                     allowed=("SEQUENCE_RATE_MISMATCH", "SEQUENCE_UNAVAILABLE"))
+            assert not delayed
             assert not controller._sequence.pending and cached._clear_id == clear_id + 1
             controller.set_mode(config.CACHED_MODE)
             controller.upload_cache()
