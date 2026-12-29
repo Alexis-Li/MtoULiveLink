@@ -354,6 +354,7 @@ bool ExerciseWindow(FAutomationTestBase& Test, bool bDesktop)
         Test.TestEqual(TEXT("Exported FBX polygon count matches the refreshed manifest"),
             static_cast<int64>(FbxMesh->GetPolygonCount()), Data.Scene.TriangleCount);
     }
+    Reader->Destroy(); // Release the FBX before exercising camera-only replacement.
     Test.TestEqual(TEXT("Original Sequencer time"), Sequencer->GetGlobalTime().Time, OriginalTime);
     Test.TestEqual(TEXT("Original playback state"), Sequencer->GetPlaybackStatus(), OriginalStatus);
     Test.TestTrue(TEXT("Previous actor remains selected"), Prop->IsSelectedInEditor());
@@ -427,6 +428,17 @@ bool ExerciseWindow(FAutomationTestBase& Test, bool bDesktop)
                 OriginalIntact() && Status->GetText().ToString().Contains(TEXT("已变化")));
             Camera->GetCameraComponent()->SetFieldOfView(PriorFov);
         }
+#if PLATFORM_WINDOWS
+        else
+        {
+            TUniquePtr<FArchive> LockedScene(Files.CreateFileReader(*FBX));
+            Test.TestTrue(TEXT("Lock the original scene for replacement"), LockedScene.IsValid());
+            Publish->SimulateClick();
+            Replace->SimulateClick();
+            Test.TestTrue(TEXT("A blocked replacement reports the write failure and preserves both files"),
+                Status->GetText().ToString().Contains(TEXT("无法写入相机包目录")) && OriginalIntact());
+        }
+#endif
         Publish->SimulateClick();
         (bSaveAs ? SaveAs : Replace)->SimulateClick();
         const FString Published = bSaveAs ? CopyManifest : Manifest;

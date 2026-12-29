@@ -5266,9 +5266,12 @@ bool FMtoUDetailsRefreshClickTest::RunTest(const FString& Parameters)
         FromUtf8(Payload).Contains(TEXT("\"type\":\"ready\""))
             && Actor->GetDisplayTarget() == EMtoUDisplayTarget::Driver
             && Actor->GetConnectionState() == EMtoUConnectionState::Connected);
+    // The peer enables expressions but sends no curves for the five Driver Morphs.
+    const FString ConnectedStatus = TEXT("已连接\n连接期间 UE 在后台保持更新\n")
+        TEXT("表情未完全匹配：已匹配 0 个，仅 Maya 有 0 个，仅 UE 有 5 个。请复制完整诊断核对名称。");
     TestEqual(TEXT("a negotiated session reads as connected"),
         FMtoULiveLinkActorDetails::MakeStatusView(Actor).Connection.ToString(),
-        FString(TEXT("已连接\n连接期间 UE 在后台保持更新")));
+        ConnectedStatus);
     const auto Row = MtoUEditorPoseTest::Row(*TestSkeleton, 9, FVector(11.0, 12.0, 13.0));
     const TArray<uint8> AnimFrame = MtoUPoseTestPackets::Realtime(
         MtoUEditorPoseTest::Sample(*Source), MakeArrayView(&Row, 1));
@@ -5332,7 +5335,7 @@ bool FMtoUDetailsRefreshClickTest::RunTest(const FString& Parameters)
             && Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset() == Driver);
     TestEqual(TEXT("the reconnected session reads as connected again"),
         FMtoULiveLinkActorDetails::MakeStatusView(Actor).Connection.ToString(),
-        FString(TEXT("已连接\n连接期间 UE 在后台保持更新")));
+        ConnectedStatus);
     // A peer that simply closes the socket is the same interruption, produced
     // by the worker's own disconnect detection.
     DestroySocket(ReconnectClient);
