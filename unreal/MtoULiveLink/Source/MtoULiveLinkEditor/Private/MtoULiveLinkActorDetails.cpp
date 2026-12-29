@@ -171,22 +171,7 @@ TSharedRef<IDetailCustomization> FMtoULiveLinkActorDetails::MakeInstance()
     return MakeShared<FMtoULiveLinkActorDetails>();
 }
 
-FText FMtoULiveLinkActorDetails::FormatCacheSummary(const FMtoUCachePlaybackView& View)
-{
-    return MtoUDiagnostics::CacheSummaryText(View);
-}
-
-FText FMtoULiveLinkActorDetails::FormatCacheState(const FMtoUCachePlaybackView& View)
-{
-    return MtoUDiagnostics::CacheStateText(View);
-}
-
 bool FMtoULiveLinkActorDetails::bExpandAllGroups = false;
-
-bool FMtoULiveLinkActorDetails::ParseSeekSourceFrame(const FString& Input, int32& OutFrame)
-{
-    return MtoUDiagnostics::ParseSeekSourceFrame(Input, OutFrame);
-}
 
 void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBuilder)
 {

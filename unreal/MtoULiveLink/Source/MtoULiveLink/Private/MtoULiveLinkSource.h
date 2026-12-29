@@ -176,7 +176,6 @@ public:
     virtual ~FMtoULiveLinkSource() override;
 
     void Update();
-    FText GetSourceStatus() const;
 
     virtual uint32 Run() override;
     virtual void Stop() override;
@@ -232,6 +231,7 @@ public:
     void NotePairingChangedOnGameThread();
 
 #if WITH_DEV_AUTOMATION_TESTS
+    bool IsSessionReleasedForTest(uint64 SessionId, const TCHAR* Reason) const;
     int32 GetQueuedControlMessageCount() const;
     // Automation-only gauges for the explicit-refresh critical window
     // (Issue #39): fully published queued cache commands and the transient cache
@@ -341,7 +341,6 @@ private:
     // display is replaced, so old queued frames and cached commands fail this
     // gate synchronously without waiting for the worker to close.
     bool IsSessionPublishableOnGameThread(uint64 SessionId) const;
-    void SetStatus(const FString& InStatus);
     void SetListenerState(EMtoUListenerState State, uint16 Port, const FString& Error = FString());
     void BeginPanelSession(uint64 SessionId, bool bReconnecting);
     void NotePanelMayaVersion(uint64 SessionId, const FString& Version);
@@ -412,9 +411,6 @@ private:
     FMtoUDiagnosticRecord LastEndReason;
     uint64 LastEndReasonSessionId = 0;
     bool bLastEndReasonExplicit = false;
-
-    mutable FCriticalSection StatusMutex;
-    FString Status;
 
     mutable FCriticalSection PendingMutex;
     uint64 CurrentWorkerSession = 0;

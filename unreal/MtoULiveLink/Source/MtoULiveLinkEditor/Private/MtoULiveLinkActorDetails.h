@@ -13,23 +13,11 @@ class FMtoULiveLinkActorDetails final : public IDetailCustomization
 public:
     static TSharedRef<IDetailCustomization> MakeInstance();
 
-    /** Cache summary shared with the standalone panel, also used to verify source-frame display. */
-    static FText FormatCacheSummary(const FMtoUCachePlaybackView& View);
-
-    /**
-     * Cache state headline shared with the standalone panel, also used to verify that pause,
-     * seek, loop, stop, and completion stay distinguishable.
-     */
-    static FText FormatCacheState(const FMtoUCachePlaybackView& View);
-
     /**
      * Acceptance renders open every MtoU group, so the check sees rows that
      * start collapsed. Panels built while this is set start expanded.
      */
     static bool bExpandAllGroups;
-
-    /** Parse the exact integer accepted by the source-frame seek field. */
-    static bool ParseSeekSourceFrame(const FString& Input, int32& OutFrame);
 
     virtual void CustomizeDetails(IDetailLayoutBuilder& DetailBuilder) override;
 

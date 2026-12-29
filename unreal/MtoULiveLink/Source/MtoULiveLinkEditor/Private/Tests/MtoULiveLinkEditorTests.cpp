@@ -80,6 +80,7 @@
 #include "Input/Reply.h"
 #include "Misc/ScopeExit.h"
 #include "MtoULiveLinkActorDetails.h"
+#include "MtoUDiagnostics.h"
 
 #include <limits>
 
@@ -119,6 +120,12 @@ public:
 
 namespace
 {
+bool SessionReleased(FMtoULiveLinkSource& Source, uint64 SessionId, const TCHAR* Code)
+{
+    Source.Update();
+    return Source.IsSessionReleasedForTest(SessionId, Code);
+}
+
 UStaticMesh* MakePreview(
     USkeletalMesh& Driver,
     UObject& Outer,
@@ -466,11 +473,11 @@ USkeletalMesh* MakeMorphDriver(UObject& Outer, bool bSplitMissingSurface = false
 // the actor's public state and its existing Refresh/Delete/Display actions.
 // The status vocabulary is asserted through that readout instead of through
 // control text snapshots.
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUDetailsNegativeSourceFrameTest,
-    "MtoULiveLink.Editor.DetailsNegativeSourceFrame",
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUPanelNegativeSourceFrameTest,
+    "MtoULiveLink.Editor.Panel.NegativeSourceFrame",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
-bool FMtoUDetailsNegativeSourceFrameTest::RunTest(const FString& Parameters)
+bool FMtoUPanelNegativeSourceFrameTest::RunTest(const FString& Parameters)
 {
     (void)Parameters;
     FMtoUCachePlaybackView View;
@@ -481,14 +488,14 @@ bool FMtoUDetailsNegativeSourceFrameTest::RunTest(const FString& Parameters)
     View.FrameCount = 1;
     View.Fps = 24.0;
     TestTrue(TEXT("unplayed single frame shows no applied frame"),
-        FMtoULiveLinkActorDetails::FormatCacheSummary(View).ToString()
+        MtoUDiagnostics::CacheSummaryText(View).ToString()
             .Contains(TEXT("当前已应用帧 —")));
     View.State = EMtoUCacheState::Completed;
     View.bHasAppliedSourceFrame = true;
     View.CurrentSourceFrame = -1;
     View.AppliedFrames = 1;
     TestTrue(TEXT("completed -1 source frame is displayed"),
-        FMtoULiveLinkActorDetails::FormatCacheSummary(View).ToString()
+        MtoUDiagnostics::CacheSummaryText(View).ToString()
             .Contains(TEXT("当前已应用帧 -1")));
 
     View.StartFrame = -2;
@@ -497,26 +504,26 @@ bool FMtoUDetailsNegativeSourceFrameTest::RunTest(const FString& Parameters)
     View.State = EMtoUCacheState::Stopped;
     View.CurrentSourceFrame = -2;
     TestTrue(TEXT("stopped negative source frame is displayed"),
-        FMtoULiveLinkActorDetails::FormatCacheSummary(View).ToString()
+        MtoUDiagnostics::CacheSummaryText(View).ToString()
             .Contains(TEXT("源帧 -2–0 · 24 fps · 当前已应用帧 -2")));
     View.State = EMtoUCacheState::Playing;
     View.AppliedFrames = 0;
     TestTrue(TEXT("replay before a new tick still shows held pose"),
-        FMtoULiveLinkActorDetails::FormatCacheSummary(View).ToString()
+        MtoUDiagnostics::CacheSummaryText(View).ToString()
             .Contains(TEXT("当前已应用帧 -2")));
     View.CurrentSourceFrame = -1;
     View.AppliedFrames = 2;
     TestTrue(TEXT("negative source frame -1 is displayed mid-range"),
-        FMtoULiveLinkActorDetails::FormatCacheSummary(View).ToString()
+        MtoUDiagnostics::CacheSummaryText(View).ToString()
             .Contains(TEXT("当前已应用帧 -1")));
     return true;
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUDetailsInteractiveStateTextTest,
-    "MtoULiveLink.Editor.DetailsInteractiveStateText",
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUPanelInteractiveStateTextTest,
+    "MtoULiveLink.Editor.Panel.InteractiveStateText",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
-bool FMtoUDetailsInteractiveStateTextTest::RunTest(const FString& Parameters)
+bool FMtoUPanelInteractiveStateTextTest::RunTest(const FString& Parameters)
 {
     (void)Parameters;
     FMtoUCachePlaybackView View;
@@ -531,57 +538,57 @@ bool FMtoUDetailsInteractiveStateTextTest::RunTest(const FString& Parameters)
     View.bHasAppliedSourceFrame = true;
     View.AppliedFrames = 7;
     TestTrue(TEXT("playing names its own state"),
-        FMtoULiveLinkActorDetails::FormatCacheState(View).ToString()
+        MtoUDiagnostics::CacheStateText(View).ToString()
             .Contains(TEXT("正在播放")));
 
     View.bLoopEnabled = true;
     View.LoopRound = 1;
     TestTrue(TEXT("a looping attempt names its round"),
-        FMtoULiveLinkActorDetails::FormatCacheState(View).ToString()
+        MtoUDiagnostics::CacheStateText(View).ToString()
             .Contains(TEXT("正在循环播放（第 2 轮）")));
     View.bLoopEnabled = false;
     View.LoopRound = 0;
 
     View.State = EMtoUCacheState::Paused;
     TestTrue(TEXT("pause names the held source frame"),
-        FMtoULiveLinkActorDetails::FormatCacheState(View).ToString()
+        MtoUDiagnostics::CacheStateText(View).ToString()
             .Contains(TEXT("已暂停于源帧 7，姿势保留")));
     View.bPositionedBySeek = true;
     View.CurrentSourceFrame = 12;
     TestTrue(TEXT("a seek names its target and stays paused"),
-        FMtoULiveLinkActorDetails::FormatCacheState(View).ToString()
+        MtoUDiagnostics::CacheStateText(View).ToString()
             .Contains(TEXT("已定位到源帧 12，已暂停")));
     View.bPositionedBySeek = false;
     View.bHasAppliedSourceFrame = false;
     TestTrue(TEXT("a pause before its first pose still reads as paused"),
-        FMtoULiveLinkActorDetails::FormatCacheState(View).ToString()
+        MtoUDiagnostics::CacheStateText(View).ToString()
             .Contains(TEXT("已暂停，姿势保留")));
     View.bHasAppliedSourceFrame = true;
 
     View.State = EMtoUCacheState::Stopped;
     TestTrue(TEXT("stop keeps its own state"),
-        FMtoULiveLinkActorDetails::FormatCacheState(View).ToString()
+        MtoUDiagnostics::CacheStateText(View).ToString()
             .Contains(TEXT("已停止，缓存保留")));
     View.State = EMtoUCacheState::Completed;
     TestTrue(TEXT("completion keeps its own state"),
-        FMtoULiveLinkActorDetails::FormatCacheState(View).ToString()
+        MtoUDiagnostics::CacheStateText(View).ToString()
             .Contains(TEXT("已结束，停在最后一帧")));
     View.State = EMtoUCacheState::Ready;
     TestTrue(TEXT("ready keeps its own state"),
-        FMtoULiveLinkActorDetails::FormatCacheState(View).ToString()
+        MtoUDiagnostics::CacheStateText(View).ToString()
             .Contains(TEXT("已就绪，等待播放")));
     View.State = EMtoUCacheState::Failed;
     TestTrue(TEXT("a failed attempt keeps its own state"),
-        FMtoULiveLinkActorDetails::FormatCacheState(View).ToString()
+        MtoUDiagnostics::CacheStateText(View).ToString()
             .Contains(TEXT("播放失败，缓存保留")));
     return true;
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUDetailsSeekInputTest,
-    "MtoULiveLink.Editor.DetailsSeekInput",
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUPanelSeekInputTest,
+    "MtoULiveLink.Editor.Panel.SeekInput",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
-bool FMtoUDetailsSeekInputTest::RunTest(const FString& Parameters)
+bool FMtoUPanelSeekInputTest::RunTest(const FString& Parameters)
 {
     (void)Parameters;
     const TCHAR* InvalidInputs[] = {
@@ -592,7 +599,7 @@ bool FMtoUDetailsSeekInputTest::RunTest(const FString& Parameters)
     {
         int32 Frame = 123;
         TestFalse(*FString::Printf(TEXT("reject invalid seek input '%s'"), Input),
-            FMtoULiveLinkActorDetails::ParseSeekSourceFrame(Input, Frame));
+            MtoUDiagnostics::ParseSeekSourceFrame(Input, Frame));
         TestEqual(TEXT("rejected input leaves the frame untouched"), Frame, 123);
     }
 
@@ -605,7 +612,7 @@ bool FMtoUDetailsSeekInputTest::RunTest(const FString& Parameters)
     {
         int32 Frame = 123;
         TestTrue(*FString::Printf(TEXT("accept integer seek input '%s'"), Input.Text),
-            FMtoULiveLinkActorDetails::ParseSeekSourceFrame(Input.Text, Frame));
+            MtoUDiagnostics::ParseSeekSourceFrame(Input.Text, Frame));
         TestEqual(TEXT("accepted input preserves its exact frame"), Frame, Input.Frame);
     }
     return true;
@@ -3962,8 +3969,7 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
     bool bLatentCleanup = false;
     ON_SCOPE_EXIT { if (!bLatentCleanup) { MtoUSetActiveSource(PreviousActiveSource); } };
     TestTrue(TEXT("source reaches listening state"),
-        PollUntil([&]() { return (Source->GetSourceStatus().ToString().Contains(TEXT("Listening on"))
-            || Source->GetSourceStatus().ToString().Contains(TEXT("RESTART_CANCELLED"))); }));
+        PollUntil([&]() { return Source->GetPanelSessionView().ListenerState == EMtoUListenerState::Listening; }));
     auto ReceiveOne = [&](FSocket& Socket, TArray<uint8>& OutPayload, TFunctionRef<void()> Pump)
     {
         // Minimal length-prefix framing without depending on Runtime Private
@@ -4180,8 +4186,10 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
     TestFalse(TEXT("animation refresh releases the replaced preview"), AnimReplaced.IsValid());
     TestTrue(TEXT("animation refresh closes the old socket"), AnimClient && WaitForClose(*AnimClient));
     TestTrue(TEXT("animation refresh returns source to listening"),
-        PollUntil([&]() { return (Source->GetSourceStatus().ToString().Contains(TEXT("Listening on"))
-            || Source->GetSourceStatus().ToString().Contains(TEXT("RESTART_CANCELLED"))); }));
+        PollUntil([&]()
+        {
+            return SessionReleased(*Source, AnimSession, TEXT("PREVIEW_REFRESH_STOPPED"));
+        }));
     TestTrue(TEXT("animation refresh requires explicit reconnection"),
         PollUntil([&]()
         {
@@ -4227,13 +4235,12 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
             MtoUEditorPoseTest::Tick(*World);
             return EvaluateRoot(AnimAfterRoot) && AnimAfterRoot.Equals(FVector(31.0, 32.0, 33.0));
         }));
+    const uint64 AnimReconnectSession = Source->GetPanelSessionView().PrimarySessionId;
     DestroySocket(AnimReconnect);
     TestTrue(TEXT("source returns to listening after animation disconnect"),
         PollUntil([&]()
         {
-            Source->Update();
-            return (Source->GetSourceStatus().ToString().Contains(TEXT("Listening on"))
-            || Source->GetSourceStatus().ToString().Contains(TEXT("RESTART_CANCELLED")));
+            return SessionReleased(*Source, AnimReconnectSession, TEXT("STREAM_INTERRUPTED"));
         }));
     FSocket* ModelClient = ConnectClient();
     TestNotNull(TEXT("model client connects"), ModelClient);
@@ -4438,8 +4445,10 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
     TestFalse(TEXT("model refresh releases the replaced preview"), ModelReplaced.IsValid());
     TestTrue(TEXT("model refresh closes the old socket"), ModelClient && WaitForClose(*ModelClient));
     TestTrue(TEXT("model refresh returns source to listening"),
-        PollUntil([&]() { return (Source->GetSourceStatus().ToString().Contains(TEXT("Listening on"))
-            || Source->GetSourceStatus().ToString().Contains(TEXT("RESTART_CANCELLED"))); }));
+        PollUntil([&]()
+        {
+            return SessionReleased(*Source, ModelSession, TEXT("PREVIEW_REFRESH_STOPPED"));
+        }));
     TestTrue(TEXT("stale model frame and cached upload never publish after refresh"),
         PollUntil([&]()
         {
@@ -4466,6 +4475,7 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
     TStrongObjectPtr<UStaticMesh> MisalignedGuard(MisalignedPreview);
     UStaticMesh* AlignedPreview = Preview;
     TStrongObjectPtr<UStaticMesh> AlignedGuard(AlignedPreview);
+    const uint64 FailingSession = Source->GetPanelSessionView().PrimarySessionId;
     Binding->PreviewStaticMesh = MisalignedPreview;
     const FMtoUPreviewReadiness Failed = FMtoUPreviewPreparation::RefreshActor(*Actor);
     TestTrue(TEXT("failed Refresh keeps Error readiness and restores the Driver"),
@@ -4476,8 +4486,10 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
             && Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset() == Driver);
     TestTrue(TEXT("failed refresh terminates the Model session"), FailingClient && WaitForClose(*FailingClient));
     TestTrue(TEXT("failed refresh returns source to listening"),
-        PollUntil([&]() { return (Source->GetSourceStatus().ToString().Contains(TEXT("Listening on"))
-            || Source->GetSourceStatus().ToString().Contains(TEXT("RESTART_CANCELLED"))); }));
+        PollUntil([&]()
+        {
+            return SessionReleased(*Source, FailingSession, TEXT("PREVIEW_REFRESH_STOPPED"));
+        }));
     TestTrue(TEXT("failed refresh keeps Error and Driver for inspection"),
         PollUntil([&]()
         {
@@ -4503,15 +4515,14 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
         ModelReconnectReady.Contains(TEXT("\"accepted_morph_count\":1"))
             && Actor->GetDisplayTarget() == EMtoUDisplayTarget::GeneratedPreview
             && Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset() == RecoveredMesh);
+    const uint64 ModelReconnectSession = Source->GetPanelSessionView().PrimarySessionId;
     DestroySocket(ModelReconnect);
     // The previous socket close is observed asynchronously: a new client
     // connecting first would be rejected as a second client.
     TestTrue(TEXT("source returns to listening before the animation failure session"),
         PollUntil([&]()
         {
-            Source->Update();
-            return (Source->GetSourceStatus().ToString().Contains(TEXT("Listening on"))
-            || Source->GetSourceStatus().ToString().Contains(TEXT("RESTART_CANCELLED")));
+            return SessionReleased(*Source, ModelReconnectSession, TEXT("STREAM_INTERRUPTED"));
         }));
     // Failed refresh during an active Animation session: the same
     // termination applies, Error readiness keeps the Driver for inspection,
@@ -4530,6 +4541,7 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
     UStaticMesh* AnimMisalignedPreview = MakePreview(*Driver, *WorldPackage, false, false, false, true);
     TestNotNull(TEXT("misaligned animation-failure preview is created"), AnimMisalignedPreview);
     TStrongObjectPtr<UStaticMesh> AnimMisalignedGuard(AnimMisalignedPreview);
+    const uint64 AnimFailSession = Source->GetPanelSessionView().PrimarySessionId;
     Binding->PreviewStaticMesh = AnimMisalignedPreview;
     const FMtoUPreviewReadiness AnimFailed = FMtoUPreviewPreparation::RefreshActor(*Actor);
     TestTrue(TEXT("failed Refresh during Animation keeps Error readiness and restores the Driver"),
@@ -4540,8 +4552,10 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
             && Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset() == Driver);
     TestTrue(TEXT("failed Animation refresh terminates the session"), AnimFailClient && WaitForClose(*AnimFailClient));
     TestTrue(TEXT("failed Animation refresh returns source to listening"),
-        PollUntil([&]() { return (Source->GetSourceStatus().ToString().Contains(TEXT("Listening on"))
-            || Source->GetSourceStatus().ToString().Contains(TEXT("RESTART_CANCELLED"))); }));
+        PollUntil([&]()
+        {
+            return SessionReleased(*Source, AnimFailSession, TEXT("PREVIEW_REFRESH_STOPPED"));
+        }));
     DestroySocket(AnimFailClient);
     Binding->PreviewStaticMesh = AlignedPreview;
     const FMtoUPreviewReadiness AnimRecovered = FMtoUPreviewPreparation::RefreshActor(*Actor);
@@ -4551,9 +4565,7 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("source returns to listening after final disconnect"),
         PollUntil([&]()
         {
-            Source->Update();
-            return (Source->GetSourceStatus().ToString().Contains(TEXT("Listening on"))
-            || Source->GetSourceStatus().ToString().Contains(TEXT("RESTART_CANCELLED")));
+            return SessionReleased(*Source, AnimFailSession, TEXT("PREVIEW_REFRESH_STOPPED"));
         }));
 
     FSocket* ReentrantClient = ConnectClient();
@@ -4829,6 +4841,7 @@ bool FMtoUMayaRefreshPeerTest::RunTest(const FString& Parameters)
         nullptr, 0, nullptr, nullptr);
     PeerProcess = Process;
     TestTrue(TEXT("real Maya process starts"), Process.IsValid());
+    uint64 RefreshSession = 0;
     int32 Stage = 0;
     bool bSawFirstPose = false;
     bool bSawSecondPose = false;
@@ -4861,6 +4874,7 @@ bool FMtoUMayaRefreshPeerTest::RunTest(const FString& Parameters)
                 if (bEvaluated && FMath::IsNearlyEqual(RootX, 20.0, 0.1))
                 {
                     bSawSecondPose = true;
+                    RefreshSession = Source->GetPanelSessionView().PrimarySessionId;
                     const FMtoUPreviewReadiness Readiness =
                         FMtoUPreviewPreparation::RefreshActor(*Actor);
                     bRefreshed = Readiness.IsUsable() && Readiness.GeneratedPreview != nullptr
@@ -4877,12 +4891,8 @@ bool FMtoUMayaRefreshPeerTest::RunTest(const FString& Parameters)
                 }
                 break;
             case 3:
-                if ((Source->GetSourceStatus().ToString().Contains(TEXT("Listening on"))
-            || Source->GetSourceStatus().ToString().Contains(TEXT("RESTART_CANCELLED"))))
+                if (Source->IsSessionReleasedForTest(RefreshSession, TEXT("PREVIEW_REFRESH_STOPPED")))
                 {
-                    // The actor's Disconnected status lands on the Update that
-                    // drains the ended session, after the refresh itself.
-                    Source->Update();
                     MtoUEditorPoseTest::Tick(*World);
                     bPeerDisconnected = Actor->GetConnectionState() == EMtoUConnectionState::Disconnected;
                     WriteCommand(TEXT("reconnect"), 0);
@@ -5087,6 +5097,7 @@ bool FMtoUDetailsRefreshClickTest::RunTest(const FString& Parameters)
             AddError(PairError);
         }
     }
+    ON_SCOPE_EXIT { MtoUClearTarget(*Actor); };
     // Nothing has streamed to this actor yet, so it reads as not connected
     // rather than as a link that was lost.
     TestEqual(TEXT("a fresh actor reads as not connected"),
@@ -5149,8 +5160,7 @@ bool FMtoUDetailsRefreshClickTest::RunTest(const FString& Parameters)
     const TSharedPtr<FMtoULiveLinkSource> PreviousActiveSource = MtoUSetActiveSource(Source);
     ON_SCOPE_EXIT { MtoUSetActiveSource(PreviousActiveSource); };
     TestTrue(TEXT("source reaches listening state"),
-        PollUntil([&]() { return (Source->GetSourceStatus().ToString().Contains(TEXT("Listening on"))
-            || Source->GetSourceStatus().ToString().Contains(TEXT("RESTART_CANCELLED"))); }));
+        PollUntil([&]() { return Source->GetPanelSessionView().ListenerState == EMtoUListenerState::Listening; }));
     auto ReceiveOne = [&](FSocket& Socket, TArray<uint8>& OutPayload, TFunctionRef<void()> Pump)
     {
         TArray<uint8> Pending;
@@ -5260,15 +5270,14 @@ bool FMtoUDetailsRefreshClickTest::RunTest(const FString& Parameters)
     const FString StatusBeforeRefresh = StatusPresenter.Get().State.ToString();
     // Execute the exact code the Details button invokes, including the
     // FScopedSlowTask/stage-callback path a direct RefreshActor call skips.
+    const uint64 ClickSession = Source->GetPanelSessionView().PrimarySessionId;
     FMtoULiveLinkActorDetails::HandleRefreshPreviewClicked(Actor);
     TestTrue(TEXT("Details click terminates the Animation session"), AnimClient && WaitForClose(*AnimClient));
     DestroySocket(AnimClient);
     TestTrue(TEXT("Details click returns source to listening"),
         PollUntil([&]()
         {
-            Source->Update();
-            return (Source->GetSourceStatus().ToString().Contains(TEXT("Listening on"))
-            || Source->GetSourceStatus().ToString().Contains(TEXT("RESTART_CANCELLED")));
+            return SessionReleased(*Source, ClickSession, TEXT("PREVIEW_REFRESH_STOPPED"));
         }));
     TestTrue(TEXT("Details click shows Generated Preview while disconnected"),
         PollUntil([&]()
@@ -6055,8 +6064,7 @@ bool FMtoUPreviewComparisonNaturalTickTest::RunTest(const FString& Parameters)
         State->PreviousActiveSource = MtoUSetActiveSource(Source);
         State->bActiveSourceSet = true;
         Self->TestTrue(TEXT("source reaches listening state"), ComparisonPollUntil(
-            [Source]() { return (Source->GetSourceStatus().ToString().Contains(TEXT("Listening on"))
-            || Source->GetSourceStatus().ToString().Contains(TEXT("RESTART_CANCELLED"))); }));
+            [Source]() { return Source->GetPanelSessionView().ListenerState == EMtoUListenerState::Listening; }));
 
         FSocket* Client = ComparisonConnect(*SocketSubsystem, Port, *Source);
         Self->TestNotNull(TEXT("Maya Model client connects"), Client);
@@ -6526,8 +6534,7 @@ bool FMtoUBackgroundUpdatesTest::RunTest(const FString& Parameters)
     FMtoUBackgroundUpdatesTestAccess::BeginFrame();
     TestEqual(TEXT("listener alone has no CPU registration"), FMtoUBackgroundUpdatesTestAccess::RegistrationCount(), 0);
     if (!TestTrue(TEXT("listener is ready"), ComparisonPollUntil([&]()
-        { return (Source->GetSourceStatus().ToString().Contains(TEXT("Listening on"))
-            || Source->GetSourceStatus().ToString().Contains(TEXT("RESTART_CANCELLED"))); })))
+        { return Source->GetPanelSessionView().ListenerState == EMtoUListenerState::Listening; })))
     {
         return false;
     }
