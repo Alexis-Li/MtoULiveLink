@@ -1,14 +1,11 @@
 # MtoU 产品范围与下一阶段
 
-当前正式发布为 [1.0.0](https://github.com/Alexis-Li/MtoULiveLink/releases/tag/v1.0.0)
-（2026-10-30）。该版本的用法和协议见
-[发布版手册](https://github.com/Alexis-Li/MtoULiveLink/blob/v1.0.0/README_CN.md)及
-[协议 v11](https://github.com/Alexis-Li/MtoULiveLink/blob/v1.0.0/protocol/README.md)。
-1.1 已验收并合入 `main`，跳过单独发布。1.2 从该里程碑继续，开发分支为
-`dev/maya-led-preview`。当前用法、未发布变更和文档索引分别见
-[手册](../README_CN.md)、[CHANGELOG](../CHANGELOG.md#unreleased)和[文档目录](README.md)。
+当前正式版为 [1.2.0](https://github.com/Alexis-Li/MtoULiveLink/releases/tag/v1.2.0)
+（2026-12-29）。1.1 里程碑已合入 `main`，未单独发布。
+从 1.0.0 升级请参阅[升级说明](../CHANGELOG.md#120---2026-12-29)和[手册](../README_CN.md)。
+其他资料见[文档目录](README.md)。
 
-## 1.2 当前范围（尚未发布）
+## 1.2 当前范围
 
 - **实时预览**：Animation 与 Model 两种工作流，单角色或主角色加一个独立
   骨骼对象（道具或副角色），Additional Parts 属于同一角色的组成。
@@ -32,7 +29,7 @@
   性能和两端版本的诊断信息（[#47](https://github.com/Alexis-Li/MtoULiveLink/issues/47)）。
 
 宿主为 Windows 64 位、Maya 2024 和官方原版 UE 5.7.4，仅编辑器内使用。
-开发版使用[协议 v12](../protocol/README.md)，两端须来自同一构建。
+1.2.0 使用[协议 v12](../protocol/README.md)，两端须来自同一发布版本或同一次开发构建。
 Unreal 压缩包包含官方原版编辑器的预编译插件和源码，纯蓝图项目无需编译即可安装
 （[#52](https://github.com/Alexis-Li/MtoULiveLink/issues/52)）。
 
@@ -57,8 +54,8 @@ Unreal 压缩包包含官方原版编辑器的预编译插件和源码，纯蓝�
 
 ## 下一阶段候选
 
-[直接驱动关卡角色 #51](https://github.com/Alexis-Li/MtoULiveLink/issues/51) 属于 1.2 之后的调研。
-各项需求与依赖见[产品方向总工单 #43](https://github.com/Alexis-Li/MtoULiveLink/issues/43)。
+[直接驱动关卡角色 #51](https://github.com/Alexis-Li/MtoULiveLink/issues/51) 作为独立候选，暂缓调研，不影响
+[1.2 交付 #43](https://github.com/Alexis-Li/MtoULiveLink/issues/43)。
 以下方向尚未立项，排序和取舍由下一阶段的需求讨论决定：
 
 - 多对象缓存播放，以及由 Sequencer 时间驱动的缓存；
