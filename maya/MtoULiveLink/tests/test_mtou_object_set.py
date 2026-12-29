@@ -288,7 +288,7 @@ class _FakeOpenMaya(object):
 class FakeWorker(object):
     """The sender worker surface a streaming session drives."""
 
-    def __init__(self, init_messages, hello_message=None, on_reply=None):
+    def __init__(self, init_messages, hello_message, on_reply=None):
         self.init_messages = init_messages
         self.hello_message = hello_message
         self.frames = []

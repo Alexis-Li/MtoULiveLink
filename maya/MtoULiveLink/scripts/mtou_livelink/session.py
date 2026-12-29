@@ -250,7 +250,7 @@ class _DeadlineReader(object):
 
 
 class SenderWorker(threading.Thread):
-    def __init__(self, init_message, hello_message=None, on_reply=None,
+    def __init__(self, init_message, hello_message, on_reply=None,
                  restart=None, expected_source=None, expected_targets=None,
                  permit_session_id=None):
         threading.Thread.__init__(self, name="MtoULiveLinkSender")
@@ -440,7 +440,7 @@ class SenderWorker(threading.Thread):
             self._require_capability(capability)
 
     def _require_capability(self, capability):
-        if self._hello_message is not None and not self.supports(capability):
+        if not self.supports(capability):
             raise StreamingSessionError(
                 CAPABILITY_NOT_NEGOTIATED, text("capability_unavailable"), capability)
 
@@ -664,11 +664,10 @@ class SenderWorker(threading.Thread):
         deadline = self._init_deadline
         with self._lock:
             messages = self._init_messages
-            space = self._space
+            space_revision = self._space.revision
         for message in messages:
             self._require_message_capability(message)
-            if space is not None:
-                message = dict(message, space_revision=space.revision)
+            message = dict(message, space_revision=space_revision)
             if not self._send_packet(sock, encode_message(message), deadline,
                                      "sending init message", initial=messages):
                 return False
@@ -772,18 +771,18 @@ class SenderWorker(threading.Thread):
 
     def _identity_mismatch(self, reply, init_message):
         """Describe the first field the Ready reply fails to echo."""
-        greeting = self._hello_reply or {}
-        space = greeting.get("space", init_message)
+        greeting = self._hello_reply
+        space = greeting["space"]
         for field, source in (("object_id", init_message), ("session_id", greeting),
                               ("set_revision", init_message), ("space_revision", space),
                               ("revision", init_message), ("workflow", init_message)):
-            expected = source.get(field)
-            actual = reply.get(field)
-            if field in ("session_id", "set_revision", "space_revision", "revision"):
+            expected = source[field]
+            actual = reply[field]
+            if field == "revision":
                 actual = exact_int(actual)
-            if expected is not None and actual != expected:
+            if actual != expected:
                 return "{0}: expected {1!r}, ready reported {2!r}".format(
-                    field, expected, reply.get(field))
+                    field, expected, reply[field])
         return None
 
     def _negotiate_set(self, sock):
@@ -799,7 +798,7 @@ class SenderWorker(threading.Thread):
             warnings.append(blendshape_warning_from_reply(
                 filter_bone_driven_differences(init_message, reply)))
             replies.append(reply)
-        objects = self._init_messages[0].get("set_objects", [CHARACTER_OBJECT_ID])
+        objects = self._init_messages[0]["set_objects"]
         targets = validate_ready_identities(replies, objects)
         if self._expected_targets is not None and targets != self._expected_targets:
             self._fail(make_diagnostic("SUBJECT_CHANGED", details="Unreal actual target set changed"))
@@ -811,7 +810,7 @@ class SenderWorker(threading.Thread):
             if self._restart is not None and self._restart.failure is not None:
                 raise _RestartInterrupted()
             self._target_identities = targets
-            self._metrics_set_revision = self._init_messages[0].get("set_revision")
+            self._metrics_set_revision = self._init_messages[0]["set_revision"]
             self._restart = None
             self._init_started = True
             self._state = "ready"
@@ -1034,7 +1033,7 @@ class SenderWorker(threading.Thread):
             sock = self._connect()
             if sock is None or self._stop_event.is_set():
                 return
-            if self._hello_message is not None and not self._greet(sock):
+            if not self._greet(sock):
                 return
             self._init_deadline = time.monotonic() + HANDSHAKE_PHASE_SECONDS
             while not self._restart_phase:

@@ -15,6 +15,7 @@ from unittest import mock
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
+from sender_fixture import sender
 from mtou_livelink.controller import Controller
 from mtou_livelink.config import CACHED_MODE, CONTROL_MAYA, CONTROL_UNREAL
 from mtou_livelink.diagnostics import make_diagnostic
@@ -246,11 +247,11 @@ class PanelRulesTests(unittest.TestCase):
         self.assertEqual("Live Binding removed", state["diagnostic"]["details"])
 
     def test_terminal_realtime_error_keeps_its_origin_before_deferred_delivery(self):
-        from mtou_livelink.session import SenderWorker, StreamingSession
+        from mtou_livelink.session import StreamingSession
         operations = Controller()
         operations._connection = "connected"
         session = StreamingSession(None, 24, None)
-        session._worker = worker = SenderWorker(None)
+        session._worker = worker = sender()
         session._on_statement = lambda reply: operations._on_session_statement(
             {"session": session}, reply)
         operations._session = session
@@ -270,14 +271,14 @@ class PanelRulesTests(unittest.TestCase):
         self.assertEqual(1, popup.call_count)
 
     def test_repeated_runtime_errors_refresh_diagnostics_even_when_eof_arrives_first(self):
-        from mtou_livelink.session import SenderWorker, StreamingSession
+        from mtou_livelink.session import StreamingSession
 
         for eof_first in (False, True):
             with self.subTest(eof_first=eof_first):
                 operations = Controller()
                 operations._connection = "connected"
                 operations._session = session = StreamingSession(None, 24, None)
-                session._worker = worker = SenderWorker(None)
+                session._worker = worker = sender()
                 holder = {"session": session}
                 session._on_statement = lambda reply: operations._on_session_statement(holder, reply)
                 deferred = []
@@ -305,12 +306,12 @@ class PanelRulesTests(unittest.TestCase):
                 self.assertEqual(2, popup.call_count)
 
     def test_terminal_runtime_error_does_not_replace_a_newer_operation(self):
-        from mtou_livelink.session import SenderWorker, StreamingSession
+        from mtou_livelink.session import StreamingSession
 
         operations = Controller()
         operations._connection = "connected"
         operations._session = session = StreamingSession(None, 24, None)
-        session._worker = worker = SenderWorker(None)
+        session._worker = worker = sender()
         holder = {"session": session}
         session._on_statement = lambda reply: operations._on_session_statement(holder, reply)
         deferred = []
