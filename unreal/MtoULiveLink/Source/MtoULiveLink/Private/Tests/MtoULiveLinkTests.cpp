@@ -4418,9 +4418,8 @@ bool FMtoUSourceSocketFlowTest::RunTest(const FString& Parameters)
     {
         FPlatformProcess::Sleep(0.05f);
         Source->Update();
-        // Wire silence is the wire-level guarantee; Live Link keeps older
-        // frames evaluable, so the actor-visible proof is that the intruding
-        // translation never appears while the cache owns playback.
+        // Check both wire silence and the displayed pose. The intruding
+        // translation must never appear while the cache owns playback.
         uint8 Buffer[4096];
         int32 Read = 0;
         const bool bSilent = !Primary->Recv(Buffer, sizeof(Buffer), Read) || Read <= 0;
@@ -4818,9 +4817,8 @@ bool FMtoUCacheClearRestoresLivePreviewTest::RunTest(const FString& Parameters)
             {
                 return false;
             }
-            // The transient test world tick does not drive skeletal animation;
-            // the explicit component animation tick is the per-frame editor
-            // path that evaluates the Live Link instance into bone transforms.
+            // The transient test world does not tick skeletal animation.
+            // Evaluate the displayed pose before reading the bone transforms.
             Display->TickAnimation(1.0f / 60.0f, false);
             Display->RefreshBoneTransforms();
             // World space is what the viewport shows: it follows the stream
@@ -5071,20 +5069,11 @@ bool FMtoUCacheClearRestoresLivePreviewTest::RunTest(const FString& Parameters)
     }
     return true;
 }
-// Natural-refresh proof for Issue #38. The simple CacheClear test above keeps
-// the connection/preference matrix with manually pumped Live Link and
-// component animation ticks. This latent test keeps the same cached
-// enter/clear and recoverable-error preconditions but proves the actual
-// editor refresh: the binding actor lives in the real viewport-driven editor
-// world, and every displayed-bone observation below reads
-// GetBoneTransform only. The observation lambdas never call
-// Source->Update, LiveLinkClient.ForceTick, TickAnimation, or
-// RefreshBoneTransforms; between the socket send and the bone read only the
-// editor main loop (LiveLinkClient::Tick -> Source::Update plus the natural
-// component tick behind the editor owner's realtime frame request) may advance the
-// pose. Control-plane steps (negotiation, cache_enter/clear, error acks)
-// still pump Source->Update for determinism; the display proof itself does
-// not.
+// Natural-refresh proof for Issue #38. The simple CacheClear test above
+// manually advances the source and components. Here only the editor main
+// loop advances the pose between the socket send and GetBoneTransform in
+// the viewport world. Control steps still pump Source->Update for negotiation,
+// cache entry, clear and error acknowledgements.
 struct FMtoUNaturalRefreshState
 {
     TSharedPtr<FMtoULiveLinkSource> PreviousSource;
@@ -11476,11 +11465,9 @@ bool FMtoUMayaCharacterPartsHostTest::RunTest(const FString& Parameters)
                 WorstPrimaryBone = BoneName.ToString();
             }
         }
-        // A part may keep its own reference pose and its own extra bones, so
-        // the displayed part is compared against what the stream dictates for
-        // the part's own hierarchy: the published local transform for a name
-        // the stream carries, and the part's own reference pose for every other
-        // bone, accumulated exactly like the Live Link pose node does.
+        // Accumulate local transforms in the part's own hierarchy. Use
+        // the streamed pose for matching names and the part's reference
+        // pose for extra bones.
         TMap<FName, FTransform> PublishedLocals;
         for (int32 Index = 0; Index < Animation->Transforms.Num(); ++Index)
         {
@@ -11717,9 +11704,8 @@ bool FMtoUMayaCharacterPartsHostTest::RunTest(const FString& Parameters)
     }
     const bool bRealtimeComposed = VerifyComposedPose(TEXT("realtime"));
 
-    // Real-time cost of the composed character on the Game Thread: retarget,
-    // Live Link publication and the animation evaluation of every displayed
-    // mesh, measured over the same scene and frame range for both configurations.
+    // Measure game-thread pose updates for every displayed mesh over the
+    // same scene and frame range for both configurations.
     FMtoUTimingSummary Realtime;
     for (int32 Frame = 0; Frame < RealtimeFrames; ++Frame)
     {
