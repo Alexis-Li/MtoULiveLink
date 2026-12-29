@@ -2193,7 +2193,6 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
     // so a name that only some meshes own still reaches the meshes that have it.
     USkeletalMesh* Mesh = bModelWorkflow ? Readiness.GeneratedPreview : DriverMesh;
     FMtoUTargetDescription Target;
-    Target.bAllowUnusedSourceBones = true;
     Target.BoneOwners = Composition.BoneOwners;
     const FReferenceSkeleton& Required = Composition.RequiredSkeleton;
     for (int32 Index = 0; Index < Required.GetNum(); ++Index)
