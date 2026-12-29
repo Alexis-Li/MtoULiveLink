@@ -143,15 +143,11 @@ struct FMtoUDirectFailure
 /** Everything one mapping pass produces. */
 struct FMtoUMappingPass
 {
-    TArray<int32> MayaToUnreal;
     TArray<bool> bMayaMappingFailed;
     TSet<int32> SkippedMaya;
     TSet<int32> UsedUnreal;
     TSet<int32> AccountedUnreal;
     TArray<int32> TargetBoneIndices;
-    TArray<FString> MissingBones;
-    TArray<FString> ExtraBones;
-    TArray<FString> UnreachedUnrealBones;
     TArray<FString> ParentMismatches;
     TArray<FString> MappingAmbiguities;
     TArray<FString> DescendantsBlockedByParent;
@@ -166,7 +162,6 @@ void MapScopeBone(
     int32 MayaIndex,
     int32 UnrealIndex)
 {
-    Pass.MayaToUnreal[MayaIndex] = UnrealIndex;
     Pass.UsedUnreal.Add(UnrealIndex);
     Pass.AccountedUnreal.Add(UnrealIndex);
     Pass.TargetBoneIndices[MayaIndex] = UnrealIndex;
@@ -581,8 +576,8 @@ void ResolveImportRenames(
     }
 }
 
-/** Children with no candidate at all: unused branches in a subset, otherwise a
-    reported failure. */
+/** A duplicate on an unused branch must not reject a required name
+    that another Maya branch can map correctly. */
 void ResolveUnmatchedSiblings(
     const FMtoUCharacterDescription& Character,
     const FMtoUTargetDescription& Target,
@@ -597,49 +592,14 @@ void ResolveUnmatchedSiblings(
         }
         Bone.bResolved = true;
         const FMtoUDescriptionBone& MayaBone = Character.Bones[Bone.MayaIndex];
-        if (Target.bAllowUnusedSourceBones)
+        for (int32 WrongParent : Bone.WrongParentExact)
         {
-            // A duplicate on an unused branch must not reject a required name
-            // that another Maya branch can map correctly.
-            for (int32 WrongParent : Bone.WrongParentExact)
-            {
-                Pass.ParentMismatches.Add(FString::Printf(TEXT("%s: Maya=%s, Unreal=%s"),
-                    *BonePath(Character.Bones, Bone.MayaIndex),
-                    *ParentName(Character.Bones, MayaBone.ParentIndex),
-                    *ParentName(Target.Bones, Target.Bones[WrongParent].ParentIndex)));
-            }
-            Pass.SkippedMaya.Add(Bone.MayaIndex);
-            continue;
-        }
-        if (Bone.WrongParentExact.Num() == 1)
-        {
-            const int32 UnrealIndex = Bone.WrongParentExact[0];
-            const FString UnrealParent = ParentName(Target.Bones, Target.Bones[UnrealIndex].ParentIndex);
-            Pass.AccountedUnreal.Add(UnrealIndex);
             Pass.ParentMismatches.Add(FString::Printf(TEXT("%s: Maya=%s, Unreal=%s"),
-                *MayaBone.Name.ToString(),
+                *BonePath(Character.Bones, Bone.MayaIndex),
                 *ParentName(Character.Bones, MayaBone.ParentIndex),
-                *UnrealParent));
-            FailScopeBone(Pass, Bone.MayaIndex, Scope.ExpectedUnrealParent,
-                FString::Printf(TEXT("the only Unreal bone with this name sits below %s"),
-                    *UnrealParent));
-            continue;
+                *ParentName(Target.Bones, Target.Bones[WrongParent].ParentIndex)));
         }
-        if (Bone.WrongParentExact.Num() > 1)
-        {
-            Pass.AccountedUnreal.Append(Bone.WrongParentExact);
-            Pass.MappingAmbiguities.Add(FString::Printf(
-                TEXT("%s has %d candidates under different Unreal parents"),
-                *MayaBone.Name.ToString(),
-                Bone.WrongParentExact.Num()));
-            FailScopeBone(Pass, Bone.MayaIndex, Scope.ExpectedUnrealParent,
-                FString::Printf(TEXT("%d Unreal bones with this name sit under different parents"),
-                    Bone.WrongParentExact.Num()));
-            continue;
-        }
-        Pass.MissingBones.Add(MayaBone.Name.ToString());
-        FailScopeBone(Pass, Bone.MayaIndex, Scope.ExpectedUnrealParent,
-            TEXT("no Unreal bone matches under the expected parent"));
+        Pass.SkippedMaya.Add(Bone.MayaIndex);
     }
 }
 
@@ -669,7 +629,6 @@ FMtoUMappingPass RunMappingPass(
     const TMap<FName, FMtoUSourceNameInfo>& SourceNames)
 {
     FMtoUMappingPass Pass;
-    Pass.MayaToUnreal.Init(INDEX_NONE, Character.Bones.Num());
     Pass.bMayaMappingFailed.Init(false, Character.Bones.Num());
     Pass.TargetBoneIndices.Init(INDEX_NONE, Character.Bones.Num());
 
@@ -718,7 +677,7 @@ FMtoUMappingPass RunMappingPass(
         }
         const int32 ExpectedUnrealParent = ScopeKey == RootScope
             ? INDEX_NONE
-            : Pass.MayaToUnreal[ScopeKey];
+            : Pass.TargetBoneIndices[ScopeKey];
         ResolveScope(Character, Target, SourceNames, Children[ScopeKey], ExpectedUnrealParent, Pass);
         PendingScopes.Append(Children[ScopeKey]);
     }
@@ -752,7 +711,6 @@ FString FMtoUNegotiationOutcome::TechnicalDetails() const
             Details += FString::Printf(TEXT("\n- Possible import rename: %s"), *Hint);
         }
     }
-    AppendSection(Details, TEXT("Missing in Unreal"), MissingBones);
     AppendSection(Details, TEXT("Extra in Unreal"), ExtraBones);
     AppendSection(Details, TEXT("Unreached in Unreal"), UnreachedUnrealBones);
     AppendSection(Details, TEXT("Parent mismatches"), ParentMismatches);
@@ -775,7 +733,6 @@ FMtoUNegotiationOutcome FMtoUConnectionNegotiator::Negotiate(
     FMtoUNegotiationOutcome Outcome;
     Outcome.TargetBoneIndices = MoveTemp(Pass.TargetBoneIndices);
     Outcome.BoneNameMappings = MoveTemp(Pass.BoneNameMappings);
-    Outcome.MissingBones = MoveTemp(Pass.MissingBones);
     Outcome.ParentMismatches = MoveTemp(Pass.ParentMismatches);
     Outcome.MappingAmbiguities = MoveTemp(Pass.MappingAmbiguities);
     Outcome.DescendantsBlockedByParent = MoveTemp(Pass.DescendantsBlockedByParent);
@@ -783,9 +740,7 @@ FMtoUNegotiationOutcome FMtoUConnectionNegotiator::Negotiate(
     // A bone is only ever considered while its parent is already mapped, so an
     // unmatched bone whose parent was never mapped was never examined. Reporting
     // it as extra would claim Maya lacks a bone that only sits behind the first
-    // failure; only an unmatched bone below a successfully mapped parent is
-    // confirmed extra. A parent that is accounted but unmapped - a parent
-    // mismatch or an ambiguity - does not make its children extra either, so
+    // failure. An ambiguous parent may be accounted for but unmapped, so
     // this test uses the mapped set rather than every explained Unreal bone.
     for (int32 UnrealIndex = 0; UnrealIndex < Target.Bones.Num(); ++UnrealIndex)
     {
@@ -801,8 +756,13 @@ FMtoUNegotiationOutcome FMtoUConnectionNegotiator::Negotiate(
         }
         else
         {
-            Outcome.ExtraBones.Add(Target.Bones[UnrealIndex].Name.ToString()
-                + (Target.BoneOwners.IsValidIndex(UnrealIndex) ? TEXT(" (required by ") + Target.BoneOwners[UnrealIndex] + TEXT(")") : FString()));
+            FString Required = Target.Bones[UnrealIndex].Name.ToString();
+            if (Target.BoneOwners.IsValidIndex(UnrealIndex))
+            {
+                Required += FString::Printf(TEXT(" (required by %s) [%s]"),
+                    *Target.BoneOwners[UnrealIndex], *BonePath(Target.Bones, UnrealIndex));
+            }
+            Outcome.ExtraBones.Add(MoveTemp(Required));
         }
     }
 
@@ -886,25 +846,22 @@ FMtoUNegotiationOutcome FMtoUConnectionNegotiator::Negotiate(
         Outcome.FirstFailure = MoveTemp(Failure);
     }
 
-    if (Target.bAllowUnusedSourceBones && Pass.UsedUnreal.Num() == Target.Bones.Num()
+    if (Pass.UsedUnreal.Num() == Target.Bones.Num()
         && Outcome.MappingAmbiguities.IsEmpty())
     {
         Outcome.ParentMismatches.Reset();
     }
-    Outcome.MissingBones.Sort();
     Outcome.ExtraBones.Sort();
     Outcome.UnreachedUnrealBones.Sort();
     Outcome.ParentMismatches.Sort();
     Outcome.MappingAmbiguities.Sort();
     Outcome.DescendantsBlockedByParent.Sort();
     Outcome.BoneNameMappings.Sort();
-    Outcome.bUsable = Outcome.MissingBones.IsEmpty()
-        && Outcome.ExtraBones.IsEmpty()
+    Outcome.bUsable = Outcome.ExtraBones.IsEmpty()
         && Outcome.UnreachedUnrealBones.IsEmpty()
         && Outcome.ParentMismatches.IsEmpty()
         && Outcome.MappingAmbiguities.IsEmpty()
         && Outcome.DescendantsBlockedByParent.IsEmpty()
-        && (Target.bAllowUnusedSourceBones || Pass.UsedUnreal.Num() == Character.Bones.Num())
         && Pass.UsedUnreal.Num() == Target.Bones.Num();
     if (!Outcome.bUsable)
     {

@@ -1489,7 +1489,6 @@ bool FMtoUConformanceCorpusTest::RunTest(const FString& Parameters)
                 const TSharedPtr<FJsonObject> Context = Case->GetObjectField(TEXT("context"));
                 FMtoUCharacterDescription Character;
                 FMtoUTargetDescription Target;
-                Target.bAllowUnusedSourceBones = true;
                 Character.Bones = {{TEXT("root"), INDEX_NONE}};
                 Target.Bones = Character.Bones;
                 if (Id == TEXT("ready-basic"))
@@ -3560,6 +3559,7 @@ bool FMtoUConnectionNegotiatorTest::RunTest(const FString& Parameters)
 
     FMtoUTargetDescription AmbiguousTarget = AutoRenamedTarget;
     AmbiguousTarget.Bones[6] = {FName(TEXT("tip_22")), 4};
+    AmbiguousTarget.Bones.Add({FName(TEXT("tip_31")), 5});
     const FMtoUNegotiationOutcome Ambiguous =
         FMtoUConnectionNegotiator::Negotiate(DuplicateCharacter, AmbiguousTarget);
     TestFalse(TEXT("multiple numeric-suffix candidates are blocking"), Ambiguous.bUsable);
@@ -3571,6 +3571,16 @@ bool FMtoUConnectionNegotiatorTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("ambiguity blocks its descendant instead of guessing"),
         Ambiguous.DescendantsBlockedByParent.Num() == 1
         && Ambiguous.DescendantsBlockedByParent[0].Contains(TEXT("tip_3")));
+
+    TestTrue(TEXT("the first blocking ambiguity reports its source path and impact before details"),
+        Ambiguous.FirstFailure.IsSet()
+        && Ambiguous.FirstFailure->MayaPath == TEXT("root/hair_7/tip_2")
+        && Ambiguous.FirstFailure->ExpectedParent == TEXT("hair_7")
+        && Ambiguous.FirstFailure->BlockedDescendants == 1
+        && Ambiguous.FirstFailure->UnreachedUnreal == 1
+        && Ambiguous.UnreachedUnrealBones == TArray<FString>({TEXT("tip_31")})
+        && Ambiguous.TechnicalDetails().StartsWith(TEXT("Root cause"))
+        && Ambiguous.TechnicalDetails().Contains(TEXT("Descendants blocked by parent")));
 
     // Hash-suffixed import renames: an Unreal import may rename a duplicated
     // short name with the complete short name plus a generated 32-digit hash.
@@ -3636,17 +3646,8 @@ bool FMtoUConnectionNegotiatorTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("the branch below it is unreached rather than extra"),
         UnmatchedHash.UnreachedUnrealBones == TArray<FString>(
             {TEXT("FACIAL_C_12IPV_NeckB2"), TEXT("neck_01")}));
-    TestTrue(TEXT("the root cause leads with the complete Maya path and parent"),
-        UnmatchedHash.FirstFailure.IsSet()
-        && UnmatchedHash.FirstFailure->MayaPath == TEXT("root/spine_02/joints_grp/spine_04")
-        && UnmatchedHash.FirstFailure->ExpectedParent == TEXT("joints_grp"));
-    TestTrue(TEXT("the root cause counts its blocked and unreached nodes"),
-        UnmatchedHash.FirstFailure->BlockedDescendants == 2
-        && UnmatchedHash.FirstFailure->UnreachedUnreal == 2);
-    TestTrue(TEXT("the root cause renders before the descendant lists"),
-        UnmatchedHash.TechnicalDetails().Find(TEXT("Root cause")) != INDEX_NONE
-        && UnmatchedHash.TechnicalDetails().Find(TEXT("Root cause"))
-            < UnmatchedHash.TechnicalDetails().Find(TEXT("Descendants blocked by parent")));
+    TestTrue(TEXT("skipping an unused source branch never invents a Maya failure"),
+        !UnmatchedHash.FirstFailure.IsSet() && UnmatchedHash.DescendantsBlockedByParent.IsEmpty());
 
     const FMtoUCharacterDescription DuplicateLeafCharacter = {
         {
@@ -3705,9 +3706,11 @@ bool FMtoUConnectionNegotiatorTest::RunTest(const FString& Parameters)
         TwoHashCandidates.MappingAmbiguities.Num() == 1
         && TwoHashCandidates.MappingAmbiguities[0].Contains(TEXT("tip")));
     TestTrue(TEXT("the sibling branch still maps"),
-        TwoHashCandidates.MissingBones.IsEmpty() && TwoHashCandidates.ExtraBones.Num() == 2);
+        TwoHashCandidates.ExtraBones.Num() == 2
+        && !TwoHashCandidates.ExtraBones.Contains(TEXT("tip")));
     TestTrue(TEXT("ambiguity hints list both competing candidates"),
         TwoHashCandidates.FirstFailure.IsSet()
+        && TwoHashCandidates.TechnicalDetails().Contains(TEXT("Possible import rename"))
         && TwoHashCandidates.FirstFailure->RenameHints == TArray<FString>(
             {HashRename(TEXT("tip"), HeadHash).ToString(),
                 HashRename(TEXT("tip"), LeafHash).ToString()}));
@@ -3736,8 +3739,8 @@ bool FMtoUConnectionNegotiatorTest::RunTest(const FString& Parameters)
             DuplicateLeafCharacter, DuplicateLeafTarget(FName(*RejectedName), FName(TEXT("tip2"))));
         TestFalse(FString::Printf(TEXT("'%s' is not accepted as an import rename"), *RejectedName),
             Rejected.bUsable);
-        TestTrue(FString::Printf(TEXT("'%s' leaves the Maya name missing"), *RejectedName),
-            Rejected.MissingBones.Contains(TEXT("tip")));
+        TestTrue(FString::Printf(TEXT("'%s' is the only unmatched required target"), *RejectedName),
+            Rejected.ExtraBones == TArray<FString>({RejectedName}));
     }
 
     // A rename never crosses parents: the hash-shaped Unreal bone stays below
@@ -3749,6 +3752,7 @@ bool FMtoUConnectionNegotiatorTest::RunTest(const FString& Parameters)
                 {FName(TEXT("left")), 0},
                 {FName(TEXT("tip")), 1},
                 {FName(TEXT("right")), 0},
+                {FName(TEXT("tip")), 0},
             },
             {},
         },
@@ -3762,13 +3766,7 @@ bool FMtoUConnectionNegotiatorTest::RunTest(const FString& Parameters)
             {},
         });
     TestFalse(TEXT("a hash rename below another parent stays unusable"), WrongParentRename.bUsable);
-    TestTrue(TEXT("the Maya branch finds no candidate below its own parent"),
-        WrongParentRename.MissingBones == TArray<FString>({TEXT("tip")}));
-    TestTrue(TEXT("the hint names the mismatching parent"),
-        WrongParentRename.FirstFailure.IsSet()
-        && WrongParentRename.FirstFailure->RenameHints.Num() == 1
-        && WrongParentRename.FirstFailure->RenameHints[0].Contains(TEXT("does not match")));
-    TestTrue(TEXT("the unmapped rename stays a confirmed extra bone"),
+    TestTrue(TEXT("the required hash target under the other parent stays unmatched"),
         WrongParentRename.ExtraBones == TArray<FString>(
             {HashRename(TEXT("tip"), LeafHash).ToString()}));
 
@@ -3794,11 +3792,9 @@ bool FMtoUConnectionNegotiatorTest::RunTest(const FString& Parameters)
         && ReusedTarget.MappingAmbiguities[0].Contains(TEXT("2 Maya bones"))
         && ReusedTarget.MappingAmbiguities[0].Contains(TEXT("root/tip")));
     TestTrue(TEXT("the contested target is explained instead of listed as missing or extra"),
-        ReusedTarget.MissingBones.IsEmpty()
-        && ReusedTarget.ExtraBones.IsEmpty() && ReusedTarget.UnreachedUnrealBones.IsEmpty());
+        ReusedTarget.ExtraBones.IsEmpty() && ReusedTarget.UnreachedUnrealBones.IsEmpty());
 
-    // A hash-shaped name for an unduplicated Maya name is a hint, never a
-    // mapping: the strict candidate rules still decide.
+    // A unique Maya short name cannot claim a hash-shaped target.
     const FMtoUNegotiationOutcome UniqueHashOnly = FMtoUConnectionNegotiator::Negotiate(
         FMtoUCharacterDescription{
             {
@@ -3815,16 +3811,8 @@ bool FMtoUConnectionNegotiatorTest::RunTest(const FString& Parameters)
             {},
         });
     TestFalse(TEXT("a hash rename never replaces an exact unique Maya name"), UniqueHashOnly.bUsable);
-    TestTrue(TEXT("the unique Maya name stays missing"),
-        UniqueHashOnly.MissingBones == TArray<FString>({TEXT("arm")}));
     TestTrue(TEXT("the hash-shaped Unreal bone is a confirmed extra"),
         UniqueHashOnly.ExtraBones == TArray<FString>({HashRename(TEXT("arm"), LeafHash).ToString()}));
-    TestTrue(TEXT("the hint explains why the candidate was not applied"),
-        UniqueHashOnly.FirstFailure.IsSet()
-        && UniqueHashOnly.FirstFailure->RenameHints.Num() == 1
-        && UniqueHashOnly.FirstFailure->RenameHints[0].Contains(TEXT("not duplicated")));
-    TestTrue(TEXT("hints are rendered behind the root cause"),
-        UniqueHashOnly.TechnicalDetails().Contains(TEXT("Possible import rename")));
 
     const FMtoUCharacterDescription BranchCharacter = {
         {
@@ -3849,13 +3837,9 @@ bool FMtoUConnectionNegotiatorTest::RunTest(const FString& Parameters)
     };
     const FMtoUNegotiationOutcome BrokenBranches =
         FMtoUConnectionNegotiator::Negotiate(BranchCharacter, BrokenBranchesTarget);
-    TestFalse(TEXT("missing and extra bones are blocking"), BrokenBranches.bUsable);
-    TestTrue(TEXT("independent branch failures are both reported"),
-        BrokenBranches.MissingBones.Contains(TEXT("left"))
-        && BrokenBranches.MissingBones.Contains(TEXT("right_child")));
-    TestTrue(TEXT("a failed parent records its blocked descendant"),
-        BrokenBranches.DescendantsBlockedByParent.Num() == 1
-        && BrokenBranches.DescendantsBlockedByParent[0].Contains(TEXT("left_child")));
+    TestFalse(TEXT("unmatched required targets block negotiation"), BrokenBranches.bUsable);
+    TestTrue(TEXT("unrelated Maya branches produce no false mapping failures"),
+        !BrokenBranches.FirstFailure.IsSet() && BrokenBranches.DescendantsBlockedByParent.IsEmpty());
     TestTrue(TEXT("unmatched target bones below a mapped parent are confirmed extra"),
         BrokenBranches.ExtraBones == TArray<FString>(
             {TEXT("extra"), TEXT("wrong_left"), TEXT("wrong_right_child")}));
@@ -3890,25 +3874,14 @@ bool FMtoUConnectionNegotiatorTest::RunTest(const FString& Parameters)
     TestFalse(TEXT("a parent mismatch below a mapped branch stays blocking"), MismatchedParent.bUsable);
     TestTrue(TEXT("the mismatching parent is reported once against both parents"),
         MismatchedParent.ParentMismatches.Num() == 1
-        && MismatchedParent.ParentMismatches[0].Contains(TEXT("arm"))
+        && MismatchedParent.ParentMismatches[0].Contains(TEXT("root/left/arm"))
         && MismatchedParent.ParentMismatches[0].Contains(TEXT("left"))
         && MismatchedParent.ParentMismatches[0].Contains(TEXT("right")));
-    TestTrue(TEXT("the branch below a mismatching parent is blocked, not published"),
-        MismatchedParent.DescendantsBlockedByParent.Num() == 1
-        && MismatchedParent.DescendantsBlockedByParent[0].Contains(TEXT("hand")));
-    TestTrue(TEXT("a child of a mismatching parent is not a confirmed extra bone"),
-        MismatchedParent.ExtraBones.IsEmpty()
+    TestTrue(TEXT("the wrong Maya path cannot supply the required arm or its descendants"),
+        MismatchedParent.ExtraBones == TArray<FString>({TEXT("arm")})
         && MismatchedParent.UnreachedUnrealBones == TArray<FString>({TEXT("hand")}));
-    TestTrue(TEXT("the root cause keeps the mismatch as the first failure"),
-        MismatchedParent.FirstFailure.IsSet()
-        && MismatchedParent.FirstFailure->MayaPath == TEXT("root/left/arm")
-        && MismatchedParent.FirstFailure->ExpectedParent == TEXT("left")
-        && MismatchedParent.FirstFailure->Reason.Contains(TEXT("below right"))
-        && MismatchedParent.FirstFailure->BlockedDescendants == 1
-        && MismatchedParent.FirstFailure->UnreachedUnreal == 1);
 
-    // Several same-named Unreal bones under different parents are explained as
-    // one ambiguity and are just as unmapped, so their children stay unreached.
+    // A wrong-parent source cannot supply either target, even if their names agree.
     const FMtoUCharacterDescription AmbiguousParentCharacter = {
         {
             {FName(TEXT("root")), INDEX_NONE},
@@ -3933,19 +3906,13 @@ bool FMtoUConnectionNegotiatorTest::RunTest(const FString& Parameters)
     const FMtoUNegotiationOutcome AmbiguousParent =
         FMtoUConnectionNegotiator::Negotiate(AmbiguousParentCharacter, AmbiguousParentTarget);
     TestFalse(TEXT("several mismatching parents stay blocking"), AmbiguousParent.bUsable);
-    TestTrue(TEXT("both mismatching parents are explained as one ambiguity"),
-        AmbiguousParent.MappingAmbiguities.Num() == 1
-        && AmbiguousParent.MappingAmbiguities[0].Contains(TEXT("arm")));
-    TestTrue(TEXT("the branch below them is unreached while the plain extras stay listed"),
-        AmbiguousParent.UnreachedUnrealBones == TArray<FString>({TEXT("hand")})
+    TestTrue(TEXT("both wrong parents are identified against the published path"),
+        AmbiguousParent.ParentMismatches == TArray<FString>({
+            TEXT("root/left/arm: Maya=left, Unreal=first"),
+            TEXT("root/left/arm: Maya=left, Unreal=second")}));
+    TestTrue(TEXT("neither arm nor the hand below it was reached"),
+        AmbiguousParent.UnreachedUnrealBones == TArray<FString>({TEXT("arm"), TEXT("arm"), TEXT("hand")})
         && AmbiguousParent.ExtraBones == TArray<FString>({TEXT("first"), TEXT("second")}));
-    TestTrue(TEXT("the root cause reports the first unmapped path and its impact"),
-        BrokenBranches.FirstFailure.IsSet()
-        && BrokenBranches.FirstFailure->MayaPath == TEXT("root/left")
-        && BrokenBranches.FirstFailure->ExpectedParent == TEXT("root")
-        && BrokenBranches.FirstFailure->Reason.Contains(TEXT("no Unreal bone"))
-        && BrokenBranches.FirstFailure->BlockedDescendants == 1
-        && BrokenBranches.FirstFailure->UnreachedUnreal == 1);
     TestTrue(TEXT("Morph comparison does not run for a blocking skeleton"),
         BrokenBranches.AcceptedCurveIndices.IsEmpty()
         && BrokenBranches.MayaOnlyMorphNames.IsEmpty()
@@ -3987,7 +3954,8 @@ bool FMtoUConnectionNegotiatorTest::RunTest(const FString& Parameters)
         FMtoUConnectionNegotiator::Negotiate(DuplicateRootName, SuffixedRoot);
     TestFalse(TEXT("numeric suffix remapping requires an already mapped parent"), RootRename.bUsable);
     TestTrue(TEXT("a root typo is reported as missing instead of fuzzy matched"),
-        RootRename.MissingBones.Contains(TEXT("root")));
+        RootRename.ExtraBones == TArray<FString>({TEXT("root1")})
+        && RootRename.UnreachedUnrealBones == TArray<FString>({TEXT("child")}));
 
     const FMtoUCharacterDescription SourceSiblingOrder = {
         {
@@ -9030,14 +8998,23 @@ bool FMtoUCharacterPartSourceMappingTest::RunTest(const FString& Parameters)
         Client && FinishGreeting(*Client, *Source) && SendBytes(*Client, AmbiguousPacket.GetData(), AmbiguousPacket.Num()));
     TestTrue(TEXT("a second source for one required target is refused"), Client && ReceivePacket(
         *Client, Payload, [&]() { Source->Update(); }));
-    const FString AmbiguousReply = FromUtf8(Payload);
-    AddInfo(FString::Printf(TEXT("ambiguity reply: %s"), *AmbiguousReply));
+    const auto RefusalDetails = [&]()
+    {
+        TSharedPtr<FJsonObject> Reply;
+        FString Details;
+        TestTrue(TEXT("negotiation reports a skeleton mismatch"),
+            JsonObjectFromBytes(Payload, Reply)
+            && Reply->GetStringField(TEXT("type")) == TEXT("error")
+            && Reply->GetStringField(TEXT("code")) == TEXT("SKELETON_MISMATCH")
+            && Reply->TryGetStringField(TEXT("details"), Details));
+        return Details;
+    };
+    const FString AmbiguousReply = RefusalDetails();
     TestTrue(TEXT("the refusal names the target and its competing sources"),
-        AmbiguousReply.Contains(TEXT("\"type\":\"error\""))
-        && AmbiguousReply.Contains(TEXT("SKELETON_MISMATCH"))
-        && AmbiguousReply.Contains(TEXT("Mapping ambiguities"))
+        AmbiguousReply.Contains(TEXT("Mapping ambiguities"))
         && AmbiguousReply.Contains(TEXT("'Cloth1' below"))
-        && AmbiguousReply.Contains(TEXT("2 Maya bones")));
+        && AmbiguousReply.Contains(FString::Printf(TEXT("2 Maya bones: %s/Cloth1, %s/Cloth1"),
+            *RootBoneName.ToString(), *RootBoneName.ToString())));
     DestroySocket(*SocketSubsystem, Client);
     TestTrue(TEXT("the refused connection returns the source to listening"),
         WaitForStatus(Source, TEXT("Listening on")));
@@ -9069,30 +9046,77 @@ bool FMtoUCharacterPartSourceMappingTest::RunTest(const FString& Parameters)
             TwoPartComposition.IsUsable()
             && TwoPartComposition.RequiredSkeleton.FindBoneIndex(TEXT("Cloth")) != INDEX_NONE
             && TwoPartComposition.RequiredSkeleton.FindBoneIndex(TEXT("Cloth1")) != INDEX_NONE);
-        Client = ConnectGreetedLoopback(*SocketSubsystem, Port);
-        const FString TwoTargetInit = FString::Printf(
-            TEXT("{\"type\":\"init\",\"revision\":23," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[%s,[\"Cloth\",0,%s],[\"Cloth\",0,%s]],\"curves\":[]}"),
-            *PrimaryBones, *ClothRawBind, *ClothRawBind);
-        const TArray<uint8> TwoTargetPacket = Packet(TwoTargetInit);
-        TestTrue(TEXT("two-target init is sent"),
-            Client && FinishGreeting(*Client, *Source) && SendBytes(*Client, TwoTargetPacket.GetData(), TwoTargetPacket.Num()));
-        Payload.Reset();
-        TestTrue(TEXT("two-target handshake replies"), Client && ReceivePacket(
-            *Client, Payload, [&]() { Source->Update(); }));
-        const FString CollisionReply = FromUtf8(Payload);
+        const auto ConnectWithBranches = [&](int32 Revision, const FString& Branches)
+        {
+            Client = ConnectGreetedLoopback(*SocketSubsystem, Port);
+            const TArray<uint8> Bytes = Packet(FString::Printf(
+                TEXT("{\"type\":\"init\",\"revision\":%d," MTOU_PROTOCOL_VERSION_FIELD ",\"object_id\":\"character\",\"set_revision\":1,\"space_revision\":1,\"set_objects\":[\"character\"],\"workflow\":\"animation\",\"blendshapes_enabled\":true,\"bones\":[%s,%s],\"curves\":[]}"),
+                Revision, *PrimaryBones, *Branches));
+            Payload.Reset();
+            TestTrue(TEXT("the two-part handshake replies"),
+                Client && FinishGreeting(*Client, *Source) && SendBytes(*Client, Bytes.GetData(), Bytes.Num())
+                && ReceivePacket(*Client, Payload, [&]() { Source->Update(); }));
+        };
+        const auto CheckRefusal = [&]()
+        {
+            Pump();
+            FObservedPose RejectedFrame;
+            TestFalse(TEXT("two-target refusal leaves no displayed pose"),
+                ObserveDisplayedPose(*Source, TEXT("character"), RejectedFrame));
+            DestroySocket(*SocketSubsystem, Client);
+            TestTrue(TEXT("two-target refusal resumes listening"), WaitForStatus(Source, TEXT("Listening on")));
+        };
+        const FString Cloth = FString::Printf(TEXT("[\"Cloth\",0,%s]"), *ClothRawBind);
+        ConnectWithBranches(23, Cloth + TEXT(",") + Cloth);
+        const FString CollisionReply = RefusalDetails();
         TestTrue(TEXT("public handshake rejects indistinguishable sources rather than publishing either motion"),
-            CollisionReply.Contains(TEXT("\"type\":\"error\""))
-            && CollisionReply.Contains(TEXT("SKELETON_MISMATCH"))
-            && CollisionReply.Contains(TEXT("Mapping ambiguities"))
-            && CollisionReply.Contains(TEXT("'Cloth' below"))
-            && CollisionReply.Contains(TEXT("2 Maya bones")));
+            CollisionReply.Contains(TEXT("Mapping ambiguities"))
+            && CollisionReply.Contains(FString::Printf(
+                TEXT("'Cloth' below %s is claimed by 2 Maya bones: %s/Cloth, %s/Cloth"),
+                *RootBoneName.ToString(), *RootBoneName.ToString(), *RootBoneName.ToString())));
+        CheckRefusal();
+
+        ConnectWithBranches(24, Cloth);
+        const FString MissingReply = RefusalDetails();
+        TestTrue(TEXT("missing required branch identifies the owning part and actual target path"),
+            MissingReply.Contains(TEXT("Extra in Unreal"))
+            && MissingReply.Contains(FString::Printf(TEXT("Cloth1 (required by Head) [%s/Cloth1]"),
+                *RootBoneName.ToString()))
+            && !MissingReply.Contains(TEXT("Mapping ambiguities")));
+        CheckRefusal();
+
+        ConnectWithBranches(25, Cloth
+            + FString::Printf(TEXT(",[\"Cloth1\",0,%s]"), *ClothRawBind));
+        if (TestTrue(TEXT("repairing both sources permits a new session"),
+            Client && FromUtf8(Payload).Contains(TEXT("\"type\":\"ready\""))))
+        {
+            const TArray<FTransform> Locals{FTransform(FVector(9, 0, 0)), PrimarySkeleton.GetRefBonePose()[1],
+                FTransform(FVector(12, 8, 0)), FTransform(FVector(22, 8, 0))};
+            const TArray<uint8> FirstFrame = LivePacket(*Source,
+                FRow{0, 25, MayaWorlds(Locals, {INDEX_NONE, 0, 0, 0}), {}});
+            TestTrue(TEXT("first corrected pose is sent"), SendBytes(*Client, FirstFrame.GetData(), FirstFrame.Num()));
+            TestTrue(TEXT("both parts display their distinct first corrected poses"), PollUntil([&]()
+            {
+                Pump();
+                bool bCloth = false;
+                bool bCloth1 = false;
+                for (const auto& Component : Actor->GetCharacterPartComponents())
+                {
+                    if (Component && Component->PartMesh == ExactPart)
+                    {
+                        bCloth = Component->GetBoneTransform(FName(TEXT("Cloth")), RTS_World)
+                            .GetLocation().Equals(FVector(21, 8, 0), 0.1);
+                    }
+                    if (Component && Component->PartMesh == Part)
+                    {
+                        bCloth1 = Component->GetBoneTransform(FName(TEXT("Cloth1")), RTS_World)
+                            .GetLocation().Equals(FVector(31, 8, 0), 0.1);
+                    }
+                }
+                return bCloth && bCloth1;
+            }));
+        }
         DestroySocket(*SocketSubsystem, Client);
-        TestTrue(TEXT("two-target refusal resumes listening"), WaitForStatus(Source, TEXT("Listening on")));
-        Source->Update();
-        TickPoseWorld(World);
-        FObservedPose RejectedFrame;
-        TestFalse(TEXT("two-target refusal leaves no displayed pose"),
-            ObserveDisplayedPose(*Source, TEXT("character"), RejectedFrame));
     }
 
     Source->StopListener();
@@ -9155,15 +9179,14 @@ bool FMtoUCharacterPartRenameProjectionTest::RunTest(const FString& Parameters)
         return false;
     }
     // Both parts skin a branch the Primary never had, so the composed character
-    // requires `Cloth11` and `Cloth2`: names only an importer rename of the
-    // duplicated Maya short names `Cloth1` and `Cloth` can reach.
+    // requires both a numeric and a hash rename of the duplicated short names.
     USkeleton* SharedSkeleton = DuplicateObject<USkeleton>(Primary->GetSkeleton(), Actor);
     Primary->SetSkeleton(SharedSkeleton);
     NarrowPart->SetSkeleton(SharedSkeleton);
     BroadPart->SetSkeleton(SharedSkeleton);
     const FReferenceSkeleton& PrimarySkeleton = Primary->GetRefSkeleton();
     const FName NarrowName(TEXT("Cloth11"));
-    const FName BroadName(TEXT("Cloth2"));
+    const FName BroadName(TEXT("Cloth_0123456789abcdef0123456789abcdef"));
     const FTransform BranchPose(FVector(0.0, 5.0, 0.0));
     const auto AddPartBranch = [&](USkeletalMesh& Part, FName BranchName)
     {
@@ -9297,7 +9320,7 @@ bool FMtoUCharacterPartRenameProjectionTest::RunTest(const FString& Parameters)
     AddInfo(TEXT("Rename-projection handshake: ") + ReadyReply);
     TestTrue(TEXT("both importer renames are negotiated in one session"),
         ReadyReply.Contains(TEXT("\"type\":\"ready\""))
-        && ReadyReply.Contains(TEXT("Cloth -> Cloth2"))
+        && ReadyReply.Contains(TEXT("Cloth -> ") + BroadName.ToString())
         && ReadyReply.Contains(TEXT("Cloth1 -> Cloth11")));
     if (!ReadyReply.Contains(TEXT("\"type\":\"ready\"")))
     {
@@ -9401,7 +9424,7 @@ bool FMtoUCharacterPartRenameProjectionTest::RunTest(const FString& Parameters)
     AddInfo(TEXT("Reversed-order handshake: ") + ReversedReply);
     TestTrue(TEXT("the reversed capture negotiates the same two renames"),
         ReversedReply.Contains(TEXT("\"type\":\"ready\""))
-        && ReversedReply.Contains(TEXT("Cloth -> Cloth2"))
+        && ReversedReply.Contains(TEXT("Cloth -> ") + BroadName.ToString())
         && ReversedReply.Contains(TEXT("Cloth1 -> Cloth11")));
     const TArray<uint8> ReversedFrameBytes = LivePacket(*Source, PoseAt(true, 10, 20));
     TestTrue(TEXT("the reversed-order frame is sent"),
@@ -9966,7 +9989,6 @@ bool FMtoURequiredBoneNegotiationTest::RunTest(const FString& Parameters)
     Maya.Bones = {{TEXT("root"), -1}, {TEXT("body"), 0}, {TEXT("unused"), 0},
         {TEXT("cloth"), 0}, {TEXT("tip"), 3}};
     FMtoUTargetDescription Target;
-    Target.bAllowUnusedSourceBones = true;
     Target.Bones = {{TEXT("root"), -1}, {TEXT("body"), 0}, {TEXT("cloth"), 0}, {TEXT("tip"), 2}};
     Target.BoneOwners = {TEXT("Body, Coat"), TEXT("Body"), TEXT("Coat (ancestor)"), TEXT("Coat")};
     auto Result = FMtoUConnectionNegotiator::Negotiate(Maya, Target);
@@ -9978,7 +10000,7 @@ bool FMtoURequiredBoneNegotiationTest::RunTest(const FString& Parameters)
     Result = FMtoUConnectionNegotiator::Negotiate(Missing, Target);
     TestFalse(TEXT("missing required branch rejects"), Result.bUsable);
     TestTrue(TEXT("missing and unreached dependencies name their owner"),
-        Result.ExtraBones.Contains(TEXT("cloth (required by Coat (ancestor))"))
+        Result.ExtraBones.Contains(TEXT("cloth (required by Coat (ancestor)) [root/cloth]"))
         && Result.UnreachedUnrealBones.Contains(TEXT("tip (required by Coat)")));
     auto WrongParent = Maya;
     WrongParent.Bones[4].ParentIndex = 1;
@@ -10007,7 +10029,6 @@ bool FMtoURequiredBoneSourceTest::RunTest(const FString& Parameters)
 {
     (void)Parameters;
     FMtoUTargetDescription JointTarget;
-    JointTarget.bAllowUnusedSourceBones = true;
     JointTarget.Bones = {{TEXT("root"), -1}, {TEXT("joint1"), 0}};
     JointTarget.BoneOwners = {TEXT("Body"), TEXT("Coat")};
 
@@ -10059,7 +10080,6 @@ bool FMtoURequiredBoneSourceTest::RunTest(const FString& Parameters)
         {},
     };
     FMtoUTargetDescription GroupTarget;
-    GroupTarget.bAllowUnusedSourceBones = true;
     GroupTarget.Bones = {{TEXT("root"), -1}, {TEXT("group"), 0}, {TEXT("joint"), 1}};
     GroupTarget.BoneOwners = {TEXT("Body"), TEXT("Body"), TEXT("Coat")};
     const FMtoUNegotiationOutcome AmbiguousJoint =
@@ -10079,7 +10099,6 @@ bool FMtoURequiredBoneSourceTest::RunTest(const FString& Parameters)
     // The same collision on the imported rename form: neither duplicate can be
     // preferred, so the suffix target is ambiguous as well.
     FMtoUTargetDescription RenamedGroupTarget;
-    RenamedGroupTarget.bAllowUnusedSourceBones = true;
     RenamedGroupTarget.Bones = {{TEXT("root"), -1}, {TEXT("group"), 0}, {TEXT("joint1"), 1}};
     const FMtoUNegotiationOutcome AmbiguousRename =
         FMtoUConnectionNegotiator::Negotiate(DuplicateShortName, RenamedGroupTarget);
@@ -10102,7 +10121,6 @@ bool FMtoURequiredBoneSourceTest::RunTest(const FString& Parameters)
         {},
     };
     FMtoUTargetDescription SplitTarget;
-    SplitTarget.bAllowUnusedSourceBones = true;
     SplitTarget.Bones = {
         {TEXT("root"), -1}, {TEXT("left"), 0}, {TEXT("joint"), 1},
         {TEXT("right"), 0}, {TEXT("joint"), 3}};
@@ -10137,7 +10155,6 @@ bool FMtoURequiredBoneSourceTest::RunTest(const FString& Parameters)
         {TEXT("joint"), 1}, {TEXT("body"), 0}, {TEXT("joint"), 3},
         {TEXT("joint1"), 3}};
     FMtoUTargetDescription ReservedTargets;
-    ReservedTargets.bAllowUnusedSourceBones = true;
     ReservedTargets.Bones = {{TEXT("root"), -1}, {TEXT("body"), 0},
         {TEXT("joint1"), 1}, {TEXT("joint2"), 1}};
     const FMtoUNegotiationOutcome RenameBeforeExactSibling =
@@ -10177,7 +10194,6 @@ bool FMtoURequiredBoneRenameOrderTest::RunTest(const FString& Parameters)
         {FName(TEXT("joint")), 4},
         {FName(TEXT("joint1")), 4}};
     FMtoUTargetDescription RenameChainTarget;
-    RenameChainTarget.bAllowUnusedSourceBones = true;
     RenameChainTarget.Bones = {
         {FName(TEXT("root")), INDEX_NONE},
         {FName(TEXT("body")), 0},
@@ -10218,7 +10234,6 @@ bool FMtoURequiredBoneRenameOrderTest::RunTest(const FString& Parameters)
         {FName(TEXT("joint")), 4},
         {FName(TEXT("joint")), 4}};
     FMtoUTargetDescription AmbiguousPairTarget;
-    AmbiguousPairTarget.bAllowUnusedSourceBones = true;
     AmbiguousPairTarget.Bones = {
         {FName(TEXT("root")), INDEX_NONE},
         {FName(TEXT("body")), 0},
@@ -10266,7 +10281,6 @@ bool FMtoURequiredBoneRenameOrderTest::RunTest(const FString& Parameters)
             Chain.Bones.Add({ChainSources[SourceIndex], 5});
         }
         FMtoUTargetDescription ChainTarget;
-        ChainTarget.bAllowUnusedSourceBones = true;
         ChainTarget.Bones = {
             {FName(TEXT("root")), INDEX_NONE},
             {FName(TEXT("body")), 0},
