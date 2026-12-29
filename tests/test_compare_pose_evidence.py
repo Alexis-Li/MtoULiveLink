@@ -25,7 +25,7 @@ def write(directory, filename, row):
 def display(frame):
     component = {
         "role": "primary", "name": "Mesh", "pose_source": "Mesh", "mesh": "/Game/Character",
-        "registered": True, "lod": 0, "render_lods": [{"required_bones": [0]}],
+        "registered": True, "visible": True, "lod": 0, "render_lods": [{"required_bones": [0]}],
         "bones": [{"name": "root", "parent": -1, "component": TRANSFORM, "world": TRANSFORM}],
         "morphs": {},
     }
@@ -53,6 +53,46 @@ class ComparePoseEvidenceTests(unittest.TestCase):
             write(directory, name.replace("ue-", "maya-", 1), source(120, bind))
         write(directory, "ue-run.json", {"log_0000": "done", "pose_display_samples": names})
         write(directory, "maya-result.json", {"phase": "quit"})
+
+    def live_pair(self, sequence=False, reuse=False):
+        label = "sequence-0" if sequence else "realtime-0"
+        frame = 119 if reuse else 120
+        metadata = {"mode_revision": 4} if sequence else {}
+        row = compare.pose_wire.PoseObject(0, 1, struct.pack("<16d", *MATRIX), b"")
+        payload = compare.pose_wire.encode_pose_packet(
+            compare.pose_wire.REALTIME, 3, 1, 1, frame, 30, (row,), metadata)[8:]
+        filename = f"maya-{label}-frame.m2up"
+        (self.root / filename).write_bytes(payload)
+        digest = hashlib.sha256(payload[8:20] + payload[44 if sequence else 40:]).hexdigest()
+        delivery = {"sent": 2, "frame": frame, "mode_revision": 4 if sequence else 0,
+                    "sha256": digest, "payload_sha256": hashlib.sha256(payload).hexdigest()}
+        maya, ue = source(120), display(120)
+        maya["objects"]["character"].update(
+            revision=1, bind_world_inputs=[[MATRIX, None]], sampled_curves_f32=[])
+        maya["wire"] = {"frame": {
+            "file": filename, "payload_bytes": len(payload), "payload_sha256": delivery["payload_sha256"],
+            "content_sha256": digest, "kind": compare.pose_wire.REALTIME, "session_id": 3,
+            "set_revision": 1, "space_revision": 1, "maya_frame": frame, "scene_fps": 30,
+            "metadata": metadata, "objects": [{"slot": 0, "snapshot_revision": 1,
+                                              "world_matrices": [MATRIX], "curves": []}]}}
+        if sequence:
+            ue.update(mode="sequence", mode_revision=4, sequence_sample={
+                "maya_frame": frame, "root_frame": frame + 0.00001, "session": 3,
+                "objects": 1, "applied": 1, "delivery": delivery})
+        else:
+            sent_before = 2 if reuse else 1
+            maya.update(realtime_delivery=delivery, realtime_pose={
+                "label": label, "frame": 120, "sent_before": sent_before, "reuse": reuse, "sha256": digest})
+            ue.update(mode="realtime", realtime={
+                "sha256": digest, "sent": 2, "sent_before": sent_before, "parsed": 2,
+                "retargeted": 2, "applied_to_all_components": 2, "applied_maya_frame": frame,
+                "generation": "3/1/2", "prior_generation": "3/1/2" if reuse else "3/1/1"})
+        return maya, ue
+
+    def compare_pair(self, label, maya, ue, required=()):
+        write(self.root, f"maya-{label}.json", maya)
+        write(self.root, f"ue-{label}.json", ue)
+        return compare.compare_runs(self.root, self.root, required)
 
     def write_cache(self, directory=None, binary=False):
         directory = directory or self.root
@@ -99,6 +139,75 @@ class ComparePoseEvidenceTests(unittest.TestCase):
         (self.root / "maya-realtime-1.json").unlink()
         with self.assertRaisesRegex(ValueError, "run summary"):
             compare.compare_runs(self.root, self.root)
+
+    def test_identical_runs_cannot_hide_mismatched_frame_pairs(self):
+        with self.assertRaisesRegex(ValueError, "source frame"):
+            self.compare_pair("realtime-0", source(121), display(120))
+
+    def test_archived_linkage_had_its_own_time_mapping(self):
+        result = self.compare_pair("linkage-0", source(121), dict(display(1), mode="linkage"))
+        self.assertEqual(result["display_samples"], 1)
+
+    def test_reused_display_must_match_the_packet_even_when_request_time_changes(self):
+        maya, ue = self.live_pair(reuse=True)
+        self.assertEqual(1, self.compare_pair("realtime-0", maya, ue)["display_samples"])
+        ue["realtime"]["applied_maya_frame"] = 120
+        with self.assertRaisesRegex(ValueError, "realtime"):
+            self.compare_pair("realtime-0", maya, ue)
+
+    def test_realtime_requires_completed_display_and_binary_record(self):
+        maya, ue = self.live_pair()
+        self.assertEqual(1, self.compare_pair("realtime-0", maya, ue)["display_samples"])
+        ue["realtime"]["applied_to_all_components"] = 1
+        with self.assertRaisesRegex(ValueError, "realtime"):
+            self.compare_pair("realtime-0", maya, ue)
+        ue["realtime"]["applied_to_all_components"] = 2
+        del maya["wire"]
+        with self.assertRaisesRegex(ValueError, "binary"):
+            self.compare_pair("realtime-0", maya, ue)
+
+    def test_realtime_display_cannot_belong_to_an_old_session(self):
+        maya, ue = self.live_pair()
+        ue["realtime"]["generation"] = "2/1/2"
+        with self.assertRaisesRegex(ValueError, "realtime"):
+            self.compare_pair("realtime-0", maya, ue)
+
+    def test_world_alignment_checks_the_applied_frame(self):
+        maya, _ = self.live_pair()
+        del maya["realtime_pose"], maya["realtime_delivery"]
+        with self.assertRaisesRegex(ValueError, "applied Maya frame"):
+            self.compare_pair("world-0", maya, dict(display(120), applied_maya_frame=119))
+
+    def test_sequence_checks_actual_sample_and_delivery(self):
+        maya, ue = self.live_pair(sequence=True)
+        self.assertEqual(1, self.compare_pair("sequence-0", maya, ue)["display_samples"])
+        sample = ue["sequence_sample"]
+        for record, key, value in ((sample, "maya_frame", 119), (sample, "root_frame", 119),
+                                   (sample, "session", 4), (sample, "applied", 0),
+                                   (sample["delivery"], "sent", 0), (ue, "mode_revision", 5),
+                                   (sample["delivery"], "payload_sha256", "stale"),
+                                   (maya["objects"]["character"], "revision", 2)):
+            with self.subTest(key=key):
+                original, record[key] = record[key], value
+                with self.assertRaisesRegex(ValueError, "ue-sequence-0"):
+                    self.compare_pair("sequence-0", maya, ue)
+                record[key] = original
+
+    def test_active_morph_must_be_present_on_the_requested_visible_component(self):
+        ue = display(120)
+        components = ue["objects"]["character"]["components"]
+        components[0]["morphs"] = {"smile": 1.0}
+        part = dict(components[0], role="part", part_index=0)
+        components.append(part)
+        target = "character/part/0"
+        for morphs, visible in (({}, True), ({"smile": 0}, True), ({"smile": 1}, False)):
+            part.update(morphs=morphs, visible=visible)
+            self.compare_pair("realtime-0", source(120), ue)
+            with self.assertRaisesRegex(ValueError, target):
+                self.compare_pair("realtime-0", source(120), ue, [target])
+        part.update(morphs={"smile": -0.5}, visible=True)
+        result = self.compare_pair("realtime-0", source(120), ue, [target])
+        self.assertEqual(1, result["active_morph_rows"][target])
 
     def test_whole_short_cache_checks_three_source_frames(self):
         self.write_cache()

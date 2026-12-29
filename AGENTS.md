@@ -54,7 +54,7 @@ Run commands from the repository root (`<mayapy>` = Maya 2024 `bin/mayapy.exe`; 
 | Maya, pure Python | `python -m unittest discover -s maya/MtoULiveLink/tests -p "test_*.py"` |
 | Maya, host | [Set `MTOU_MAYA_SCRIPTS` to the packaged scripts](docs/testing.md#mayapy-and-peers), then run `<mayapy> -m unittest discover -s maya/MtoULiveLink/tests -p maya_host_tests.py` |
 | Protocol corpus | `python protocol/generate_unreal_corpus.py --check` (when `protocol/` or the corpus changes) |
-| Unreal | Build stock UE 5.7.4, then `UnrealEditor-Cmd <project> -ExecCmds="Automation RunTests MtoULiveLink; Quit" -unattended -nopause -nosplash -NullRHI -ReportExportPath=<scratch>` |
+| Unreal | Build stock UE 5.7.4, then `UnrealEditor-Cmd <project> -ExecCmds="Automation RunTests MtoULiveLink; Quit" -unattended -nopause -nosplash -NullRHI -ReportExportPath=<scratch>`. Omit the startup map. The GUI fixture's `/Engine/Maps/Entry` prevents Geometry Script from creating test meshes. |
 | Project files | `python tools/validate_project.py` and `python -m unittest discover -s tests` (tools, versions, protocol, CI or repository layout) |
 
 Opt-in host tests (`MtoUOptIn.*`, `maya_gui_window_check.py`, etc.), preference templates, dedicated test ports and iteration rules live in [docs/testing.md](docs/testing.md). Run only the opt-in checks a task affects.
