@@ -180,6 +180,39 @@ class QtWindowTests(unittest.TestCase):
             self.assertIn(error_details, complete.toPlainText())
         self.assertEqual(2, popup.call_count)
 
+    def test_disconnect_during_error_render_matches_reopened_details(self):
+        from mtou_livelink.diagnostics import make_diagnostic
+        from mtou_livelink.qt_compat import QtWidgets
+        from mtou_livelink.session import StreamingSessionEvent
+
+        controller = self.controller
+        controller._interact = mock.Mock()
+        controller._connection = "connected"
+        controller._session = session = SimpleNamespace(
+            is_ready=True, set_objects=("character",), set_revision=1)
+        self.addCleanup(setattr, controller, "_session", None)
+        error = make_diagnostic("INVALID_BINDING", details="target A")
+        details = self.window.show_diagnostics()
+        complete = details.findChild(QtWidgets.QTextBrowser, "diagnosticDetails")
+        self.assertIn("character", complete.toPlainText())
+        recent = self.window.findChild(QtWidgets.QTextBrowser, "diagnosticLatest")
+
+        # Maya can process EOF while Qt is updating the main diagnostic card.
+        def disconnect():
+            controller._on_streaming_session_event(
+                session, StreamingSessionEvent("failed", diagnostic=error))
+
+        recent.textChanged.connect(disconnect)
+        controller._show_runtime_error(error, session, "preview", controller._diagnostics.stamp)
+        self.assertEqual("interrupted", controller.snapshot()["connection"])
+        opened = complete.toPlainText()
+        self.assertIn("target A", opened)
+        details.close()
+        reopened = self.window.show_diagnostics()
+        self.assertEqual(opened, reopened.findChild(
+            QtWidgets.QTextBrowser, "diagnosticDetails").toPlainText())
+        self.assertNotIn("character", opened)
+
     def test_outfit_attribute_picker_uses_segments_for_two_through_five_options(self):
         from mtou_livelink import qt_compat
         from mtou_livelink.qt_compat import QtCore, QtWidgets

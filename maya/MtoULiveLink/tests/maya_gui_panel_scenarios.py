@@ -1,5 +1,6 @@
 """Real Maya acceptance scenes for panel visuals, diagnostics and saved settings."""
 
+from difflib import unified_diff
 import hashlib
 import socket
 import threading
@@ -357,7 +358,10 @@ def panel_visuals(panel, listener, evidence, result, stage, wait):
                lambda: not gui.windows(gui.DIAGNOSTICS, visible_only=False))
     gui.click(panel, "diagnosticsButton")
     reopened, = gui.windows(gui.DIAGNOSTICS)
-    assert gui.control(reopened, "diagnosticDetails").toPlainText() == open_text
+    reopened_text = gui.control(reopened, "diagnosticDetails").toPlainText()
+    assert reopened_text == open_text, list(unified_diff(
+        open_text.splitlines(keepends=True), reopened_text.splitlines(keepends=True),
+        fromfile="already open", tofile="reopened", n=0))
     assert len(gui.windows(gui.DIAGNOSTICS, visible_only=False)) == 1
     result["latest_diagnostic"] = {
         "code": failure["code"], "operation": failure["operation"], "title": latest_title,
