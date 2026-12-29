@@ -100,7 +100,7 @@ struct FMtoURestartMessage
 /** One of the three optional controls sent by Maya to a Ready session. */
 struct FMtoUSequenceMessage
 {
-    enum class EKind : uint8 { Control, CameraReference, CameraRequest };
+    enum class EKind : uint8 { Control, CameraReference, CameraRequest, CacheSupport, CacheCheck, CacheCancel };
     EKind Kind = EKind::Control;
     int32 SessionId = 0;
     int32 SelectionRevision = 0;
@@ -109,6 +109,10 @@ struct FMtoUSequenceMessage
     double SceneFps = 0.0;
     FMtoUCameraReference Reference;
     int32 RequestId = 0;
+    int32 IntentId = 0;
+    int32 SetRevision = 0;
+    int32 UploadId = 0;
+    int32 PlayId = 0;
     FString SequencePath;
 };
 
@@ -261,6 +265,9 @@ public:
      * whatever state the connection is in.
      */
     static bool IsDefinedMessageType(const FString& Type);
+    static bool ReadCacheFollowNotice(const TArray<uint8>& Payload, FMtoUSequenceMessage& Out);
+    static TArray<uint8> EncodeCacheFollowNotice(const TCHAR* Event, const FMtoUSequenceMessage& Message,
+        const FString& Code = {}, const FString& Error = {});
     static bool ParseExtension(const TArray<uint8>& Payload, FString& OutCapability, FString& OutError);
     static bool ParseCapabilityDiagnostic(const TArray<uint8>& Payload,
         FString& OutMessage, FString& OutDetails, FString& OutError);

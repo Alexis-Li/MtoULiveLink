@@ -22,11 +22,11 @@ FMtoUTimeControlView MtoUGetTimeControlView()
     return {};
 }
 
-bool MtoURequestSequenceFollow(bool bEnabled, FString& OutError, FString& OutCode)
+bool MtoURequestSequenceFollow(bool bEnabled, FString& OutError, FString& OutCode, bool bExitCache)
 {
     if (const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveSource().Pin())
     {
-        return Source->RequestSequenceFollow(bEnabled, OutError, OutCode);
+        return Source->RequestSequenceFollow(bEnabled, OutError, OutCode, bExitCache);
     }
     OutError = TEXT("The MtoU_LiveLink listener is unavailable.");
     OutCode = TEXT("SOURCE_UNAVAILABLE");
@@ -64,6 +64,12 @@ FMtoUTimeControlView FMtoULiveLinkSource::GetTimeControlView() const
     if (CacheSession.GetState() != EMtoUCacheState::Idle)
     {
         View.Authority = EMtoUTimeAuthority::Cache;
+        const EMtoUCacheState State = CacheSession.GetState();
+        View.bCanSwitchFromCache = Sequence.bPeerSupportsSwitch && SequenceHooks.Preflight
+            && (State == EMtoUCacheState::Ready || State == EMtoUCacheState::Playing
+                || State == EMtoUCacheState::Paused || State == EMtoUCacheState::Completed
+                || State == EMtoUCacheState::Stopped);
+        View.bWaitingForCheck = Sequence.IntentDeadline > 0;
     }
     return View;
 }
@@ -159,6 +165,12 @@ void FMtoULiveLinkSource::RefreshSequenceScene()
     {
         return;
     }
+    if (Sequence.IntentDeadline > 0 && FPlatformTime::Seconds() >= Sequence.IntentDeadline)
+    {
+        Sequence.IntentDeadline = 0;
+        Sequence.Error = TEXT("Maya 未确认切换，请检查缓存状态并重试。");
+        Sequence.Code = TEXT("SEQUENCE_UNAVAILABLE");
+    }
     const FMtoUCameraReference& Reference = Sequence.Reference;
     FMtoUSequenceScene Scene = SequenceHooks.Scene
         ? SequenceHooks.Scene(Reference) : FMtoUSequenceScene();
@@ -180,6 +192,7 @@ void FMtoULiveLinkSource::RefreshSequenceScene()
             return;
         }
         ++Sequence.SelectionRevision;
+        Sequence.IntentDeadline = 0;
     }
     else if (Scene == Sequence.Scene)
     {
@@ -188,15 +201,30 @@ void FMtoULiveLinkSource::RefreshSequenceScene()
     Sequence.Scene = MoveTemp(Scene);
     EnqueueControlReplyOnGameThread(GameThreadSession, FMtoUProtocol::EncodeSequenceScene(
         static_cast<int32>(GameThreadSession), Sequence.SelectionRevision, Sequence.Scene));
+    if (!Sequence.bSupportSent && SequenceHooks.Preflight && NegotiatedHello.bCache)
+    {
+        Sequence.bSupportSent = true;
+        FMtoUSequenceMessage Offer;
+        Offer.SessionId = static_cast<int32>(GameThreadSession);
+        EnqueueControlReplyOnGameThread(GameThreadSession,
+            FMtoUProtocol::EncodeCacheFollowNotice(TEXT("support"), Offer));
+    }
 }
 
-bool FMtoULiveLinkSource::RequestSequenceFollow(bool bEnabled, FString& OutError, FString& OutCode)
+bool FMtoULiveLinkSource::RequestSequenceFollow(bool bEnabled, FString& OutError, FString& OutCode, bool bExitCache)
 {
     check(IsInGameThread());
     OutError.Reset();
     OutCode.Reset();
     if (!bEnabled)
     {
+        if (Sequence.IntentDeadline > 0)
+        {
+            Sequence.IntentDeadline = 0;
+            EnqueueControlReplyOnGameThread(GameThreadSession,
+                FMtoUProtocol::EncodeCacheFollowNotice(TEXT("cancel"), Sequence.Intent));
+            return true;
+        }
         // Cancel a pending prompt immediately, including a reply still in transit.
         StopSequenceFollow({}, {});
         return true;
@@ -218,7 +246,7 @@ bool FMtoULiveLinkSource::RequestSequenceFollow(bool bEnabled, FString& OutError
     {
         return Refuse(TEXT("CAPABILITY_NOT_NEGOTIATED"), TEXT("This connection cannot follow a sequence."));
     }
-    if (Time.Authority == EMtoUTimeAuthority::Cache)
+    if (Time.Authority == EMtoUTimeAuthority::Cache && (!bExitCache || !Time.bCanSwitchFromCache))
     {
         return Refuse(TEXT("CACHE_NOT_CLEARED"), TEXT("Return to realtime in Maya and wait for the cache to clear."));
     }
@@ -232,6 +260,27 @@ bool FMtoULiveLinkSource::RequestSequenceFollow(bool bEnabled, FString& OutError
     {
         return Refuse(TEXT("SEQUENCE_UNAVAILABLE"), TEXT("Open a Level Sequence before following."));
     }
+    if (bExitCache)
+    {
+        if (!Time.bCanSwitchFromCache || Sequence.LastIntent == MAX_int32)
+        {
+            return Refuse(TEXT("CACHE_NOT_CLEARED"), TEXT("缓存已变化，请重新检查。"));
+        }
+        if (Sequence.IntentDeadline > 0) { return true; }
+        FMtoUSequenceMessage& Intent = Sequence.Intent;
+        Intent.SessionId = static_cast<int32>(GameThreadSession);
+        Intent.SetRevision = NegotiatedSetRevision;
+        Intent.SelectionRevision = Sequence.SelectionRevision;
+        Intent.ModeRevision = Sequence.ModeRevision;
+        Intent.UploadId = CacheSession.GetActiveUploadId();
+        Intent.PlayId = CacheSession.GetActivePlayId();
+        Intent.SceneFps = CacheSession.GetView().Fps;
+        Intent.IntentId = ++Sequence.LastIntent;
+        Sequence.IntentDeadline = FPlatformTime::Seconds() + 5.0;
+        EnqueueControlReplyOnGameThread(GameThreadSession,
+            FMtoUProtocol::EncodeCacheFollowNotice(TEXT("intent"), Intent));
+        return true;
+    }
     // Only Maya can reserve time control. No editor resources are acquired here.
     Sequence.bPromptPending = true;
     EnqueueControlReplyOnGameThread(GameThreadSession, FMtoUProtocol::EncodeSequencePrompt(
@@ -244,6 +293,20 @@ void FMtoULiveLinkSource::HandleSequenceMessage(const FMtoUSequenceMessage& Mess
     if (!NegotiatedHello.bSequenceFollow || Message.SessionId != static_cast<int32>(GameThreadSession)
         || !GetTimeControlView().bConnected)
     {
+        return;
+    }
+    using EKind = FMtoUSequenceMessage::EKind;
+    if (Message.Kind == EKind::CacheSupport)
+    {
+        Sequence.bPeerSupportsSwitch = Sequence.bSupportSent;
+        return;
+    }
+    if (Message.Kind == EKind::CacheCancel)
+    {
+        if (Message.IntentId == Sequence.LastIntent && Message.RequestId == Sequence.LastCacheCheck)
+        {
+            Sequence.IntentDeadline = 0;
+        }
         return;
     }
     if (Message.Kind == FMtoUSequenceMessage::EKind::CameraReference)
@@ -262,6 +325,47 @@ void FMtoULiveLinkSource::HandleSequenceMessage(const FMtoUSequenceMessage& Mess
     const bool bCurrentSelection = Message.SelectionRevision == Sequence.SelectionRevision
         && !Sequence.Scene.SequencePath.IsEmpty();
     FString Error, Code;
+    if (Message.Kind == EKind::CacheCheck)
+    {
+        if (!Sequence.bPeerSupportsSwitch || Message.RequestId <= Sequence.LastCacheCheck
+            || (Message.IntentId && (Message.IntentId != Sequence.LastIntent || Sequence.IntentDeadline <= 0)))
+        {
+            return;
+        }
+        Sequence.LastCacheCheck = Message.RequestId;
+        Sequence.IntentDeadline = 0;
+        if (!bCurrentSelection || Message.ModeRevision != Sequence.ModeRevision
+            || Message.SetRevision != NegotiatedSetRevision || Message.UploadId != CacheSession.GetActiveUploadId()
+            || Message.PlayId != CacheSession.GetActivePlayId() || !GetTimeControlView().bCanSwitchFromCache
+            || !SequenceHooks.Begin || !SequenceHooks.End || !SequenceHooks.FollowFrame)
+        {
+            Error = TEXT("序列、对象或缓存已更改，请检查后重试。");
+            Code = TEXT("SEQUENCE_UNAVAILABLE");
+        }
+        else if (!ValidateCommonAnchor(Error))
+        {
+            Code = TEXT("ANCHOR_MISMATCH");
+        }
+        else if (!SequenceHooks.Preflight(Message.SceneFps, Error, Code))
+        {
+            if (Error.IsEmpty()) { Error = TEXT("当前序列无法联动，请检查后重试。"); }
+            if (Code.IsEmpty()) { Code = TEXT("SEQUENCE_UNAVAILABLE"); }
+        }
+        else
+        {
+            RefreshSequenceScene();
+            if (Message.SelectionRevision != Sequence.SelectionRevision)
+            {
+                Error = TEXT("序列或替换对象已更改，仍保留缓存。");
+                Code = TEXT("SEQUENCE_UNAVAILABLE");
+            }
+        }
+        Sequence.Error = Error;
+        Sequence.Code = Code;
+        EnqueueControlReplyOnGameThread(GameThreadSession,
+            FMtoUProtocol::EncodeCacheFollowNotice(TEXT("result"), Message, Code, Error));
+        return;
+    }
     if (Message.Kind == FMtoUSequenceMessage::EKind::CameraRequest)
     {
         FString Manifest;

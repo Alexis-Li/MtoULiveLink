@@ -203,7 +203,7 @@ public:
     int32 GetQueuedCacheFrameCount() const;
 
     void SetSequenceHooks(const FMtoUSequenceHooks& Hooks);
-    bool RequestSequenceFollow(bool bEnabled, FString& OutError, FString& OutCode);
+    bool RequestSequenceFollow(bool bEnabled, FString& OutError, FString& OutCode, bool bExitCache = false);
     void StopSequenceFollow(const FString& Error, const FString& Code);
     bool RequestRemoveObject(FString& OutError, FString& OutCode);
     /** Peak undelivered control messages in each direction. */
@@ -491,6 +491,12 @@ private:
         int32 ModeRevision = 0;
         bool bFollowing = false;
         bool bPromptPending = false;
+        bool bSupportSent = false;
+        bool bPeerSupportsSwitch = false;
+        int32 LastCacheCheck = 0;
+        int32 LastIntent = 0;
+        double IntentDeadline = 0;
+        FMtoUSequenceMessage Intent;
         FString Error;
         FString Code;
         int32 SelectionRevision = 0;

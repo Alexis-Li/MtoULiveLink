@@ -4,6 +4,7 @@
 """Four-page Maya window. All operations are supplied by the controller."""
 
 from .. import qt_compat
+from ..cache import CachedPlayback
 from ..config import CACHED_MODE, CONTROL_UNREAL, SEQUENCE_MODE, PLAYBACK_CAP_CHOICES
 from ..config import REALTIME_MODE, WORKFLOW_ANIMATION, WORKFLOW_MODEL, __version__
 from ..diagnostics import (
@@ -383,7 +384,7 @@ class PanelWindow(QtWidgets.QDialog):
 
     def _frame_field(self, name, accessible_name, start):
         field = numeric(named(QtWidgets.QSpinBox(), name))
-        field.setRange(-2147483647, 2147483647)
+        field.setRange(-2147483648, 2147483647)
         field.setButtonSymbols(QtWidgets.QAbstractSpinBox.NoButtons)
         field.setFixedWidth(70)
         field.setAlignment(Qt.AlignRight)
@@ -549,13 +550,17 @@ class PanelWindow(QtWidgets.QDialog):
             if not field.hasFocus() and self.focusWidget() is not field:
                 field.setValue(int(value))
         count = max(0, int(end) - int(start) + 1)
-        self._frames_count.setText(text("frames_count").format(count))
+        self._frames_count.setText(text("frames_count").format(count) if count else text("range_reversed"))
         view = state["cache"]
         progress = int(100 * view.current / view.total) if view and view.total else 0
         self._cache_progress.setValue(progress)
         summary = cache_summary_text(view.cache_summary) if view else ""
-        self._cache_status.setToolTip(summary)
-        self._cache_status.setText(state["cache_status"] or text("cache_empty"))
+        status = state["cache_status"] or ("" if summary else text("cache_empty"))
+        if actions["upload"][0]:
+            status = text("cache_retained") if not status else status + "\n" + text("cache_retained")
+        self._cache_status.setText("\n".join(filter(None, (status, summary))))
+        self._cancel.setText(text("cancel_upload" if view and view.state == CachedPlayback.UPLOADING
+                                  else "cancel_capture"))
         for widget, action in ((self._capture, "capture"), (self._upload, "upload"),
                                (self._cancel, "cancel")):
             self._enable(widget, actions[action])
@@ -618,7 +623,17 @@ class PanelWindow(QtWidgets.QDialog):
         self._ue_sequence.set_full_text(sequence["sequence_name"] or "—")
         self._ue_sequence.setToolTip(sequence["sequence_path"] or sequence["sequence_name"])
         self._stand_in.set_full_text(sequence["target"] or "—")
-        self._sequence_status.setText(sequence["message"])
+        switching = sequence.get("switching")
+        cached = state["mode"] == CACHED_MODE and sequence.get("cache_follow_supported")
+        self._start_sequence.setText(text("switch_sequence" if cached else "start_sequence"))
+        self._stop_sequence.setText(text("switch_cancel" if switching else "stop_sequence"))
+        status = sequence["message"]
+        if not sequence["pending"] and not sequence["enabled"]:
+            if not actions["start_sequence"][0]:
+                status = actions["start_sequence"][1]
+            elif cached:
+                status = status + "\n" + text("switch_before")
+        self._sequence_status.setText(status)
         refresh_style(self._sequence_status, "tone", "amber" if sequence["code"] else
                       "mint" if sequence["enabled"] else "dim")
         self._enable(self._start_sequence, actions["start_sequence"])

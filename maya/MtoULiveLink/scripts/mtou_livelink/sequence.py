@@ -61,6 +61,12 @@ class SequenceFollow:
         self.camera_request = None
         self.camera_preview = None
         self._next_request = 1
+        self.cache_follow_supported = False
+        self.last_intent = 0
+        self.next_check = 1
+        self.switch = None
+        self.switch_deadline = None
+        self.switch_clearing = False
 
     @property
     def reserved(self):
@@ -74,7 +80,8 @@ class SequenceFollow:
                        and reference["width"] == self.scene["digest_width"]
                        and reference["height"] == self.scene["digest_height"]
                        and reference["shots_digest"] != digest)
-        return dict(self.scene, enabled=self.enabled, pending=self.pending,
+        return dict(self.scene, enabled=self.enabled, pending=self.pending or self.switch is not None,
+                    switching=self.switch is not None, cache_follow_supported=self.cache_follow_supported,
                     mode_revision=self.revision, code=self.code, message=self.message,
                     camera_pending=self.camera_request is not None, camera_update_available=changed,
                     camera_preview=self.camera_preview.summary if self.camera_preview else "")

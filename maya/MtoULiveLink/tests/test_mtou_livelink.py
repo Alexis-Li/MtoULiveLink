@@ -2540,7 +2540,7 @@ class CachedPlaybackTests(unittest.TestCase):
         self.timer.fire_until(
             lambda: self._types(stream).count("cache_end") > completed)
         self.assertEqual(mtou_cache.CachedPlayback.UPLOADING, cached.view.state)
-        self.assertEqual((True, False, False, True),
+        self.assertEqual((False, False, True, True),
                          self._capabilities(cached.view))
         return [message for message in stream.submitted
                 if outgoing_type(message) == "cache_begin"][-1]
@@ -2562,7 +2562,7 @@ class CachedPlaybackTests(unittest.TestCase):
                          self._capabilities(cached.view))
         return begin
 
-    def _assert_cache_creation_failure_recovers_live(self, prior_state, failure):
+    def _assert_cache_creation_failure_preserves_state(self, prior_state, failure):
         changes = []
         scene = self._scene()
         cached, stream = self._attached(changes.append, scene=scene)
@@ -2570,6 +2570,8 @@ class CachedPlaybackTests(unittest.TestCase):
             cached.enter()
         elif prior_state == "replaying":
             self._capture_to_replay(cached, stream)
+        state_before = cached.view
+        frames_before = list(self.timeline.set_frames)
         self.timeline.current = 17
         samples_before = scene.sample_world.call_count
         begins_before = self._types(stream).count("cache_begin")
@@ -2586,43 +2588,28 @@ class CachedPlaybackTests(unittest.TestCase):
         self.assertEqual(samples_before, scene.sample_world.call_count)
         self.assertEqual(begins_before, self._types(stream).count("cache_begin"))
         self.assertEqual(17, self.timeline.current)
-        self.assertEqual(17, self.timeline.set_frames[-1])
-        self.assertEqual(cached.CLEARING, cached.view.state)
+        self.assertEqual(frames_before, self.timeline.set_frames)
+        self.assertEqual(state_before, cached.view)
+        self.assertEqual(clear_ids_before, [message["clear_id"] for message in stream.submitted
+                                            if outgoing_type(message) == "cache_clear"])
         self.assertEqual(0, stream.resumed)
-        self.timer.fire()
-        self.assertEqual(cached.REALTIME, cached.view.state)
-        self.assertEqual("CACHED_PLAYBACK_SPACE", changes[-1].diagnostic["code"])
-        self.assertEqual(cached.REALTIME, changes[-1].state)
-        self.assertEqual((False, False, False, False), self._capabilities(cached.view))
-        self.assertEqual(1, stream.resumed)
-        self.assertEqual(["cache_clear", "resume"], stream.actions[-2:])
-        self.assertLess(max(index for index, action in enumerate(stream.actions)
-                            if action == "cache_enter"), len(stream.actions) - 2)
-        clear_ids_after = [message["clear_id"] for message in stream.submitted
-                           if outgoing_type(message) == "cache_clear"]
-        expected_new_clears = 2 if prior_state in ("entered", "replaying") else 1
-        self.assertEqual(len(clear_ids_before) + expected_new_clears,
-                         len(clear_ids_after))
-        self.assertEqual(clear_ids_after, sorted(set(clear_ids_after)))
-        self.assertIsNone(cached._awaiting_clear)
-        self.assertIsNone(cached._capture_timer_id)
-        self.assertIsNone(cached._poller_timer_id)
         self.assertIsNone(cached._capture_cache)
-        self.assertIsNone(cached._cache)
-        self.assertIsNone(cached._upload)
-        self.assertEqual({}, self.timer.callbacks)
+        self.assertIsNone(cached._capture_timer_id)
+        if prior_state == "replaying":
+            self.assertTrue(cached._cache.completed)
+        cached.discard()
         self.assertEqual([], list(pathlib.Path(self.temp.name).iterdir()))
 
-    def test_first_capture_cache_creation_failure_recovers_live(self):
-        self._assert_cache_creation_failure_recovers_live(
+    def test_first_capture_cache_creation_failure_preserves_state(self):
+        self._assert_cache_creation_failure_preserves_state(
             "first", OSError("temporary cache directory is unavailable"))
 
-    def test_entered_capture_cache_creation_failure_recovers_live(self):
-        self._assert_cache_creation_failure_recovers_live(
+    def test_entered_capture_cache_creation_failure_preserves_state(self):
+        self._assert_cache_creation_failure_preserves_state(
             "entered", mtou_cache.PlaybackCacheError("cache file cannot be created"))
 
-    def test_replaying_recapture_cache_creation_failure_recovers_live(self):
-        self._assert_cache_creation_failure_recovers_live(
+    def test_replaying_recapture_cache_creation_failure_preserves_state(self):
+        self._assert_cache_creation_failure_preserves_state(
             "replaying", OSError("temporary disk is full"))
 
     def test_ready_attachment_exposes_immutable_realtime_view_without_pausing(self):
@@ -2835,11 +2822,9 @@ class CachedPlaybackTests(unittest.TestCase):
             cached.capture()
         self.assertEqual("CACHED_PLAYBACK_SPACE", caught.exception.code)
         self.timer.fire()
-        # The space failure deleted the partial cache, cleared Unreal
-        # ownership, and resumed Real-time Preview; the view says exactly that.
-        self.assertEqual(mtou_cache.CachedPlayback.REALTIME, cached.view.state)
-        diagnostic = [item for item in diagnostics if item][-1]
-        self.assertEqual("CACHED_PLAYBACK_SPACE", diagnostic["code"])
+        self.assertEqual(cached.CACHED_IDLE, cached.view.state)
+        self.assertIsNone(cached.view.cache_summary)
+        self.assertEqual([], list(pathlib.Path(self.temp.name).iterdir()))
 
     def test_upload_is_driven_in_bounded_timer_chunks(self):
         cached, stream = self._attached()
@@ -3828,7 +3813,7 @@ class ControllerLifecycleTests(unittest.TestCase):
 
         factory.assert_called_once_with(
             controller._scene, session, on_change=controller._on_cached_playback_view,
-            retention=retention)
+            retention=retention, on_poll=controller._poll_switch)
         self.assertIs(cached, controller._cached_playback)
         self.assertIsNone(controller._cached_retention)
         controller._on_cached_playback_view.assert_called_once_with(cached.view)

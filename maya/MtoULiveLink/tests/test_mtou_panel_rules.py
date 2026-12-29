@@ -343,6 +343,20 @@ class PanelRulesTests(unittest.TestCase):
         self.assertEqual("PREVIEW_BUILD_FAILED", operations.snapshot()["diagnostic"]["code"])
         self.assertEqual(1, popup.call_count)
 
+    def test_disconnected_range_matches_capture_including_half_even_and_custom(self):
+        from mtou_livelink.cache import capture_frame_range
+        controller = Controller()
+        controller._started = True
+        with mock.patch("mtou_livelink.controller.MayaTimeline") as timeline:
+            for raw, expected in (((-1.75, 9.75), (-2, 10)), ((-2.5, 2.5), (-2, 2)),
+                                  ((-1.5, -0.5), (-2, 0)), ((1.5, 2.5), (2, 2))):
+                timeline.return_value.playback_range.return_value = raw
+                self.assertEqual(expected, controller.snapshot()["frame_range"])
+                self.assertEqual(expected, capture_frame_range(raw))
+            self.assertTrue(controller.actions()["range"][0])
+            controller._settings = SceneSettings(custom_range=True, range_start=-7, range_end=-7)
+            self.assertEqual((-7, -7), controller.snapshot()["frame_range"])
+
     def test_single_character_cache_gives_time_control_to_unreal(self):
         operations = Controller()
         operations._session = SimpleNamespace(time_control=TimeControl())

@@ -10057,6 +10057,30 @@
       }
     },
     {
+      "id": "optional-cache-follow-support",
+      "operation": "extension",
+      "applies_to": ["maya", "unreal"],
+      "payload": {
+        "type": "extension", "capability": "sequence_follow", "name": "cache_follow_v1",
+        "payload": {"event": "support", "session_id": 1}
+      },
+      "expected": {"accepted": true, "close": false}
+    },
+    {
+      "id": "optional-cache-follow-read-only-check",
+      "operation": "extension",
+      "applies_to": ["maya", "unreal"],
+      "payload": {
+        "type": "extension", "capability": "sequence_follow", "name": "cache_follow_v1",
+        "payload": {
+          "event": "check", "session_id": 1, "set_revision": 1,
+          "selection_revision": 2, "mode_revision": 0, "upload_id": 3, "play_id": 0,
+          "intent_id": 0, "request_id": 4, "scene_fps": 24
+        }
+      },
+      "expected": {"accepted": true, "close": false}
+    },
+    {
       "id": "unknown-extension-shape-after-greeting",
       "operation": "extension",
       "applies_to": [
