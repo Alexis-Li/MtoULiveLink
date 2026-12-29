@@ -534,6 +534,8 @@ TEXT = {
     "bs_explanation": "用当前服装的 BlendShape 驱动 UE 中的同名表情",
     "bs_disabled": "已关闭传递 BS，仅看骨骼，不能用于模型验收。",
     "bs_no_curves": "当前服装没有表情曲线，正常使用骨骼驱动。",
+    "bs_primary": "主角色",
+    "bs_affected": "{0} · {1}",
     "bs_partial": "表情未完全匹配，请在「完整诊断」核对未参与的名称。",
     "close_disconnect": "关闭 Maya 工具会断开连接并释放临时资源。",
     "bs_always": "动画工作流始终传递 BlendShape",

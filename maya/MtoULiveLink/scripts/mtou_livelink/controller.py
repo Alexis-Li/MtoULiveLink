@@ -18,6 +18,7 @@ from .config import (
     CACHED_MODE,
     CONTROL_MAYA,
     CONTROL_UNREAL,
+    SECONDARY_OBJECT_ID,
     SEQUENCE_MODE,
     REALTIME_MODE,
     PROTOCOL_VERSION,
@@ -206,7 +207,7 @@ class Controller:
             "camera_diagnostic": diagnostic if self._show_camera_result else {},
             "diagnostic": diagnostic,
             "connection_difference": dict(self._difference) if self._difference else None,
-            "expression_feedback": self._expression_feedback(),
+            "expression_feedback": self._expression_feedback(objects["members"]),
             "versions": {
                 "maya_host": self._maya_version,
                 "maya_plugin": __version__,
@@ -1595,7 +1596,7 @@ class Controller:
             self._set_connected(False, status)
 
 
-    def _expression_feedback(self):
+    def _expression_feedback(self, members):
         model = self.settings.workflow == WORKFLOW_MODEL
         if model and not self.settings.blendshapes_enabled:
             return text("bs_disabled")
@@ -1603,7 +1604,18 @@ class Controller:
             warning = self._last_warning
             if model and warning.get("no_curves"):
                 return text("bs_no_curves")
-            if warning.get("missing_in_unreal") or warning.get("missing_in_maya"):
+            # The connection report stays historical. Only a confirmed removal
+            # changes which negotiated objects contribute to the live hint.
+            by_object = warning.get("by_object")
+            if by_object:
+                affected = []
+                for object_id in members:
+                    item = by_object[object_id]
+                    if item["missing_in_unreal"] or item["missing_in_maya"]:
+                        affected.append(text("secondary" if object_id == SECONDARY_OBJECT_ID else "bs_primary"))
+                if affected:
+                    return text("bs_affected").format("、".join(affected), text("bs_partial"))
+            elif warning.get("missing_in_unreal") or warning.get("missing_in_maya"):
                 return text("bs_partial")
         return text("bs_explanation" if model else "bs_always")
 
