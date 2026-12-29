@@ -74,10 +74,16 @@ time-control lease as described in
 
 The protocol uses Character, `upload_id`, `play_id` and `clear_id` as the
 authoritative identities for `init`, uploads, UE play attempts, pause, resume,
-seek, loop selection and clear requests. Unreal sends `cache_playing` with
-the attempt's loop selection before reporting progress, pause, seek, loop,
-completion or stop. Every later outcome for that attempt carries the same
-`play_id`. Maya ignores older identities.
+seek, loop selection and clear requests. A play attempt can start in two ways.
+
+- Clicking Play starts an attempt with `cache_playing`, which includes the
+  loop selection and precedes progress, pause, seek, loop, completion or stop.
+- If no attempt is active, a successful seek opens one with a new `play_id`.
+  Unreal reports `cache_seeked` directly, without a preceding `cache_playing`,
+  and leaves playback paused at the selected frame.
+
+In either case, all later outcomes carry the same `play_id`, including seeks
+during the active attempt. Maya ignores older identities.
 
 Each `cache_clear` request carries a positive session-scoped `clear_id`.
 Unreal echoes it in `cache_cleared` and rejects reused clear IDs. Maya waits

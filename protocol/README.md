@@ -211,8 +211,9 @@ numeric quota beyond complete fitting records and the negotiated manifests.
    Editor and the loaded plugin for display.
 2. Maya validates the greeting and sends one `init` per object in `set_objects`
    order. Each carries the acknowledged space revision, selected `workflow`
-   (`animation` or `model`), whether BlendShapes are transmitted, the
-   parent-first bone list with the [bind matrix records](#bind-pose) and ordered curves.
+   (`animation` or `model`), `blendshapes_enabled`, the parent-first bone list
+   with the [bind matrix records](#bind-pose) and the complete ordered
+   `curves` manifest.
 3. Unreal validates the acknowledged space revision, the actual targets, the
    workflow's readiness and the skeleton and Morph pairing. It answers each
    `init` with `ready` (including the acknowledged space revision, accepted
@@ -220,9 +221,11 @@ numeric quota beyond complete fitting records and the negotiated manifests.
    A failed object ends the whole set. Maya checks the space revision on every
    `ready` before starting the stream.
 
-With `blendshapes_enabled: false`, Maya still sends the complete `curves`
-manifest and all curve values in poses. `ready.accepted_morph_count` stays
-zero and Unreal applies no transferred curves.
+In both workflows Maya sends all curve values in every pose, regardless of
+`blendshapes_enabled`. In Animation, Unreal counts and applies matching curves
+even with `blendshapes_enabled: false`. Only in Model does that setting force
+`ready.accepted_morph_count` to zero and prevent Unreal from applying any
+transferred curves.
 
 With BlendShape transfer enabled in the Model workflow, Unreal matches the
 Maya manifest against the union of Morph names on the Generated Preview,
@@ -465,9 +468,14 @@ playback-segment semantics are in
    panel in Unreal. Unreal applies at most one pose per game-thread update
    on its own monotonic clock, never bursts overdue frames, and stops with
    `CACHED_PLAYBACK_PERFORMANCE` instead of skipping or stretching.
-   It reports `cache_playing` before an attempt's progress, pause, seek,
-   loop, completion or stop, and every later outcome carries the same
-   `play_id`.
+   When Play starts an attempt, Unreal sends `cache_playing` before any
+   progress, pause, seek, loop, completion or stop for that attempt.
+
+   A successful seek displays the sampled frame and holds it paused. During
+   an active attempt, `cache_seeked` carries the current `play_id`. Otherwise
+   the seek opens an attempt with a new `play_id` and Unreal sends
+   `cache_seeked` directly, without `cache_playing`. Whether Play or a seek
+   starts the attempt, all later outcomes for it carry the same `play_id`.
 5. `cache_clear` with a new `clear_id` releases the cache; Unreal echoes the
    identities it dropped in `cache_cleared`. Maya waits for the matching
    acknowledgement before resuming realtime, starting another capture or
@@ -832,7 +840,7 @@ Other Unreal errors use the row below.
 | --- | --- | --- |
 | `hello` | `version`, `host`, `maya_version`, `scene{linear_unit, unit_scale_cm, fps}`, `capabilities`, `maya_subject_id`, `space_contract`, `pose_contract`; optional `plugin_version`, `restart_token` | first message of a connection; `plugin_version` is the Maya component's release, shown when a protocol version is refused |
 | `restart_request`, `restart_prepared`, `restart_cancel` | see [Coordinated restart](#coordinated-restart-after-an-input-change) | old-session coordination only |
-| `init` | `version`, `revision`, `workflow`, `blendshapes_enabled`, `bones[[name, parent_index, bind]]` (see [Bind pose](#bind-pose)), `curves[name]`, `object_id`, `set_revision`, `space_revision`, `set_objects` | one per object of the set, in `set_objects` order; an existing pairing must name the placed Binding Actor |
+| `init` | `version`, `revision`, `workflow`, `blendshapes_enabled`, `bones[[name, parent_index, bind]]` (see [Bind pose](#bind-pose)), `curves[name]`, `object_id`, `set_revision`, `space_revision`, `set_objects` | One per object in `set_objects` order. Both workflows send the [complete curve manifest](#connection-and-negotiation). An existing pairing must name the placed Binding Actor. |
 | `cache_enter` | — | the connection enters cached ownership before capture |
 | `cache_begin` | `upload_id`, `revision`, `fps`, `start_frame`, `end_frame`, `frame_count`, `payload_size` | starts one upload |
 | `cache_end` | — | finishes the upload |
@@ -852,10 +860,10 @@ Other Unreal errors use the row below.
 | `ready` | `revision`, `workflow`, `missing_in_unreal`, `missing_in_maya`, `bone_name_remaps`, `target_morph_count`, `accepted_morph_count`, `session_id`, `object_id`, `set_revision`, `space_revision`, `target_instance_id` | negotiation result for one object |
 | `error` | `code`, `message`, `details`, optional `kind` (`failure`) | Recoverable cache errors carry `upload_id` and/or `play_id` when applicable. `PROTOCOL_VERSION_MISMATCH` carries `protocol_version` and `plugin_version` as described in [Version pairing](#version-pairing). |
 | `cache_ready` | `upload_id`, `revision`, `frame_count` | the complete upload was accepted |
-| `cache_playing` | `upload_id`, `play_id`, `loop` | an attempt started; precedes its other outcomes |
+| `cache_playing` | `upload_id`, `play_id`, `loop` | Play started an attempt. This precedes its other outcomes. |
 | `cache_progress` | `play_id`, `applied` | bounded progress of applied poses |
 | `cache_paused`, `cache_resumed` | `play_id`, `applied_frames`, `source_frame` (omitted before the first applied pose) | |
-| `cache_seeked` | `play_id`, `source_frame`, `applied_frames` | a sampled source frame is shown and held paused |
+| `cache_seeked` | `play_id`, `source_frame`, `applied_frames` | The sampled frame is held paused. A seek reuses the active `play_id` or opens a new attempt without a preceding `cache_playing`. |
 | `cache_looped` | `play_id`, `round`, `source_frame` | a loop round wrapped |
 | `cache_loop_changed` | `play_id`, `loop` | the loop selection changed |
 | `cache_complete` | `play_id`, `applied_frame_count`, `elapsed_seconds`, `scope` (`cache` or `segment`), `start_frame`, `end_frame` | |
@@ -888,7 +896,7 @@ is `INVALID_MESSAGE` and closes the connection.
 | `INVALID_BINDING` | the selected Actor lacks a usable Binding or character composition, such as an enabled Additional Part with no Skeletal Mesh; the diagnostic identifies the invalid input |
 | `SKELETON_MISMATCH` | the Maya bones cannot drive the required Unreal bones of every enabled display |
 | `BIND_POSE_INVALID` | the Maya bind pose or Unreal target reference pose fails [bind validation](#bind-pose), or a singular source or target pose ends [realtime evaluation](#validation-order) |
-| `PREVIEW_NOT_READY`, `PREVIEW_MORPH_MISMATCH` | Model needs a ready generated preview; a non-empty BlendShape manifest shares no name with the Morphs of the Generated Preview, Primary Driver and enabled Additional Parts together |
+| `PREVIEW_NOT_READY`, `PREVIEW_MORPH_MISMATCH` | Model needs a ready generated preview. Model reports a mismatch only when BlendShape transfer is enabled and a non-empty manifest shares no name with the combined Morphs of the Generated Preview, Primary Driver and enabled Additional Parts. |
 | `PAIRING_REQUIRED` | an object needs an explicit target pairing |
 | `TARGET_UNKNOWN` | paired target no longer resolves (destroyed, level unloaded) |
 | `TARGET_ALREADY_PAIRED` | a second object claims one target |

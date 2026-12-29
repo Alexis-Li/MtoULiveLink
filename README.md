@@ -137,9 +137,9 @@ names in sorted order.
 - For garment preview, prepare a **Preview Static Mesh** aligned with the
   Primary Driver garment. Keep garment and non-garment geometry in separate
   imported material slots.
-- To preview BlendShapes, use matching Maya BlendShape and Unreal Morph Target
-  names. **动画** always sends BlendShapes. For **模型**, enable **传递 BS** in
-  Maya's **连接** page.
+- To preview BlendShapes, match the Maya BlendShape names to the Unreal Morph
+  Target names. **动画** applies matching BlendShapes automatically. For **模型**,
+  enable **传递 BS** on Maya's **连接** page.
 
 ### Separate character parts
 
@@ -530,7 +530,7 @@ but cannot compare the two garments.
 | An Additional Part is rejected | **复制完整诊断** captures the part and the reason. Check the shared **Skeleton** asset, the reported required bones and their parent chains in Maya, and the shared reference poses. If skin weights cannot be read, rebuild or reimport the mesh with CPU skin data available. |
 | Preview refresh fails | Check mesh alignment and separate garment/body material slots. Correct the reported issue and refresh again. |
 | Auto garment selection rejects an intentionally reduced mesh | Inspect the source for duplicates or mixed garment/body slots. If the reduction is intentional, set **Driver Garment Slot Override** on the Binding to the garment's separate slots, then refresh and inspect the result. |
-| BlendShapes do not appear | Check **传递 BS** on Maya's **连接** page, matching names, the selected outfit, and **诊断**. Refresh the Model preview after changing its source assets. |
+| BlendShapes do not appear | Check that the Maya BlendShape and Unreal Morph Target names match. Check the current outfit and the results on **诊断**. **动画** applies matching BlendShapes automatically. Only **模型** needs **传递 BS** enabled on Maya's **连接** page. Click **刷新预览** after changing the Model preview's source assets. |
 | The sequence cannot start following Maya or stops on one frame | Match the frame rates, allow cinematic control in a perspective level viewport and confirm the sequence has a camera at this frame. Check the Camera Cuts track and camera binding, then click **开始联动** again. |
 | The camera package is too large for **更新相机** | Use **导出相机到 Maya** in Unreal, then [import the package from a file](#import-from-a-file) in Maya. |
 | The same character appears twice in Unreal | Choose the original character to replace under **Maya 对象配对** on the Binding Actor, then start following again. See [Drive a Level Sequence from Maya](#drive-a-level-sequence-from-maya). |

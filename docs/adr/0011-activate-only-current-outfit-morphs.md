@@ -6,14 +6,14 @@ equivalent garment-only mesh. Maya discovers BlendShapes only from the
 effectively visible character and selected outfit context.
 
 Connection negotiation combines the Morph names on the Generated Preview,
-Primary Driver and enabled Additional Parts. The Accepted Preview Morph set
-is the intersection of that union and the Maya manifest. No outfit-name or
-node-prefix filter applies. Comparing the original and generated garments
-does not renegotiate the accepted set.
+Primary Driver and enabled Additional Parts. With BS transmission enabled,
+the Accepted Preview Morph set is the intersection of that union and the
+Maya manifest. No outfit-name or node-prefix filter applies. Comparing the
+original and generated garments does not renegotiate the accepted set.
 
-Only accepted names receive streamed values. An accepted name found on just one
-mesh still drives that mesh. Generated Morphs outside the Accepted Preview
-Morph set remain at zero.
+Unreal applies streamed values only to Morph Targets with accepted names.
+An accepted name found on just one mesh still drives that mesh. Generated
+Morphs outside the Accepted Preview Morph set remain at zero.
 A partial intersection produces a visible warning listing Maya-only and
 Unreal-only names and counts.
 

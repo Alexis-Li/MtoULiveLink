@@ -183,9 +183,9 @@ also remains visible behind it with the resolved garment material slots hidden,
 preserving body, face, hair, and other non-garment parts without extra inputs;
 enabled Additional Parts stay displayed beside them. Garment comparison can
 instead display the original outfit while hiding the Generated Preview, keeping
-the same Streaming session and Preview readiness. Matching live curves drive
-Morph Targets on the Generated Preview, the Primary Driver, and every part that
-owns the name in either display selection.
+the same Streaming session and Preview readiness. With BS transmission enabled,
+matching live curves drive Morph Targets on the Generated Preview, the Primary
+Driver and every part that owns the name in either display selection.
 _Avoid_: Model mode, Preview mode, static mode
 
 **Preview revision**:
@@ -217,24 +217,27 @@ _Avoid_: Auto rebuild, reconnect refresh, preview update
 During Preview refresh, the builder projects Driver Skeletal Mesh Morph Targets
 onto the different topology of the Preview Static Mesh for preview only.
 If the corresponding local surface is absent, the builder omits that Driver
-Morph and issues a quality warning. Maya streams only the selected outfit's
-BlendShape values to drive the generated Morph Targets. It sends no garment
+Morph and issues a quality warning. Maya supplies the selected outfit's
+BlendShape values for the generated Morph Targets. It sends no garment
 geometry or Morph deltas.
 _Avoid_: BS streaming, runtime wrap, Maya mesh transfer
 
 **BS transmission**:
-The Model preview choice to include the selected Maya outfit's BlendShape names
-and values in a streaming session. It drives an existing Preview Morph library
-and is distinct from Preview Morph transfer.
+The Model preview setting that controls whether Unreal applies the selected
+Maya outfit's BlendShape values to the existing Preview Morph library.
+Maya sends the complete BlendShape manifest and values in either setting.
+The switch affects neither Animation preview nor Preview Morph transfer.
 _Avoid_: BS build, Morph transfer button, live Morph generation
 
 **Accepted Preview Morph set**:
-The BlendShape names on the selected Maya outfit that also occur as Morph
-Targets on at least one Model preview mesh (the Generated Preview Skeletal
-Mesh, the Primary Driver or any enabled Additional Part). Only these names
-receive streamed values. Each drives the meshes that own it.
-An outfit with no BlendShape names has a valid empty accepted set. Pairing
-fails on an empty intersection only when the manifest is non-empty.
+The names Unreal accepts to drive Morph Targets in Model preview. Disabling
+BS transmission leaves this set empty. With BS transmission enabled, the set
+contains the selected Maya outfit's BlendShape names that match Morph Targets
+on the Generated Preview Skeletal Mesh, the Primary Driver or any enabled
+Additional Part. Each accepted name drives only the meshes that own it.
+An outfit with no BlendShape names has a valid empty accepted set. With BS
+transmission enabled, an empty intersection fails pairing only when the
+manifest is non-empty.
 _Avoid_: Full Morph stream, active Morph library, transferred BS list
 
 **Bone-only comparison**:
