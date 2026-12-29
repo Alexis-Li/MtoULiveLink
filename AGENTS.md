@@ -94,10 +94,11 @@ Keep work resumable at all times from the repository and `HANDOFF.md`:
   releases. Never publish machine-specific paths, credentials or private assets
   (use `<Maya2024>`, `<Project.uproject>`, `<scratch>`). Report exact state:
   implemented, reviewed, merged, host-verified or released.
-- Keep task scratch under the actual Git root's parent `.tmp/` (fallback:
-  ignored `.tmp/` here) and remove it when done. Shared opt-in fixtures live in
-  `<fixtures>` (parent's `.tmp/mtou-acceptance-fixtures/`), are never deleted
-  as scratch, and are built on demand with templates in `docs/acceptance-fixtures/`.
+- Group local acceptance work under the Git root's parent `.tmp/mtou/`
+  (fallback: ignored `.tmp/mtou/` here). Keep task output in
+  `scratch/<task>/` and remove it after verification. Protect shared inputs,
+  the test project and retained evidence. Follow the
+  [local layout and retention rules](docs/testing.md#acceptance-fixtures).
 
 ## Checks
 

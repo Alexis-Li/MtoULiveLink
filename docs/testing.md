@@ -632,12 +632,29 @@ reopen, restart and path-matched rig replacement without modifying scene files.
 
 ## Acceptance fixtures
 
-Keep shared JSON inputs and [Maya preference templates](#maya-preferences) in
-`<fixtures>` as defined in [AGENTS.md](../AGENTS.md#documentation-and-delivery).
-See the [template index](acceptance-fixtures/README.md). Build a fixture on demand when a
-change needs host acceptance not covered by existing fixtures, and add or
-update its placeholder template (no machine paths or private assets) under
-`docs/acceptance-fixtures/` in the same change.
+Use the [local MtoU directory](../AGENTS.md#documentation-and-delivery)
+for the following folders. Keep all four outside version control.
+
+| Folder | Contents |
+| --- | --- |
+| `fixtures/` (`<fixtures>`) | Shared JSON inputs and [Maya preference templates](#maya-preferences). Preserve the original scene references. |
+| `host/` | Isolated stock UE test project, including its content, configuration and required plugins. |
+| `evidence/<issue>-<topic>/` | Final local comparisons and measurements needed to reproduce a finding or verify a regression. |
+| `scratch/<task>/` (`<scratch>`) | Temporary builds, fixture copies, logs and a fresh `<evidence>` output directory for each run. |
+
+Create missing inputs from the [templates](acceptance-fixtures/README.md)
+on demand. Update the matching placeholder template in the same change,
+without private assets or machine paths. Set paths in the run copy for the
+checkout and package under test. Keep the original project untouched.
+
+At closeout, retain only the files needed to interpret or repeat the check.
+For example, keep matched frames when they show framing, occlusion or
+character restoration that numerical checks cannot establish. Preserve the
+comparison page's relative links and the relevant measurements. Check that
+the page and inputs still resolve before removing superseded captures, test
+copies and build caches. Check directory junctions before cleanup and keep
+their shared targets intact. Record the conclusion in the issue. Keep private
+evidence local.
 
 ## mayapy and peers
 

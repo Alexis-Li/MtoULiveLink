@@ -1,5 +1,5 @@
 {
-  "evidence": "<scratch>/mtou-acceptance-runs/production-sequence",
+  "evidence": "<scratch>/production-sequence",
   "level": "<Level>",
   "main_sequence": "<MainSequence>",
   "shot_sequence": "<ShotSequence>",
