@@ -15,7 +15,6 @@
 #include "Engine/SkeletalMesh.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
-#include "MtoULiveLinkSource.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
 #include "ScopedTransaction.h"
@@ -688,12 +687,6 @@ private:
         return Id;
     }
 
-    FString SourceStatus() const
-    {
-        const TSharedPtr<FMtoULiveLinkSource> Source = MtoUGetActiveSource().Pin();
-        return Source ? Source->GetSourceStatus().ToString() : TEXT("Listener unavailable");
-    }
-
     void ObserveUnreal()
     {
         if (MonitoredStage.IsEmpty())
@@ -706,9 +699,10 @@ private:
         const bool bReconnecting = Actor.IsValid()
             && Actor->GetConnectionState() == EMtoUConnectionState::Reconnecting;
         bUnrealReconnecting |= bReconnecting;
-        const FString Source = SourceStatus();
+        const FMtoUDiagnosticRecord& End = View.LastEndReason;
+        const FString EndReason = End.Code + TEXT(" ") + End.RawMessage + TEXT(" ") + End.RawDetails;
         const FString Observation = FString::Printf(TEXT("%s | %d | %s | %s | %s"), *State,
-            int32(View.PrimarySessionId), *Detail, *View.LastDiagnostic.Code, *Source);
+            int32(View.PrimarySessionId), *Detail, *View.LastDiagnostic.Code, *EndReason);
         if (Observation == LastUnrealState)
         {
             return;
@@ -719,7 +713,8 @@ private:
         Row->SetNumberField(TEXT("seconds"), FPlatformTime::Seconds());
         Row->SetNumberField(TEXT("session_id"), int32(View.PrimarySessionId));
         Row->SetStringField(TEXT("state"), State);
-        Row->SetStringField(TEXT("source_status"), Source);
+        Row->SetStringField(TEXT("end_reason"), EndReason);
+        Row->SetNumberField(TEXT("ended_session_id"), double(End.SessionId));
         Row->SetStringField(TEXT("detail"), Detail);
         Row->SetStringField(TEXT("diagnostic_code"), View.LastDiagnostic.Code);
         UnrealHistory.Add(MakeShared<FJsonValueObject>(Row));
@@ -1004,7 +999,10 @@ private:
             Connection->TryGetStringField(TEXT("code"), MayaCode);
             Connection->TryGetStringField(TEXT("status"), MayaStatus);
             const FString ActorDetail = Actor.IsValid() ? Actor->GetConnectionDetail() : FString();
-            const bool bHasReason = MayaCode == Code && !MayaStatus.IsEmpty() && SourceStatus().Contains(Code)
+            const FMtoUDiagnosticRecord& End = View.LastEndReason;
+            const bool bHasReason = MayaCode == Code && !MayaStatus.IsEmpty()
+                && End.SessionId == View.PrimarySessionId && End.Code == Code
+                && (NewAttempts ? End.SessionId > uint64(OldSession) : End.SessionId == uint64(OldSession))
                 && (!bActorReason || ActorDetail.Contains(Code));
             if (ExpectedDetail.IsEmpty() && !bHasReason)
             {
@@ -1034,14 +1032,15 @@ private:
                 }
                 if (!bHasReason || !MayaLatest.Contains(Code) || !MayaLatest.Contains(ExpectedDetail)
                     || !MayaDiagnostic.Contains(Code) || !MayaDiagnostic.Contains(ExpectedDetail)
-                    || !ActorDetail.Contains(ExpectedDetail) || !SourceStatus().Contains(ExpectedDetail))
+                    || !ActorDetail.Contains(ExpectedDetail)
+                    || (!End.RawMessage.Contains(ExpectedDetail) && !End.RawDetails.Contains(ExpectedDetail)))
                 {
                     return Abort(FString::Printf(TEXT("%s: expected %s and '%s' on both hosts; Maya diagnostics:\n%s"),
                         *Stage, *Code, *ExpectedDetail, *MayaDiagnostic));
                 }
             }
-            Log(FString::Printf(TEXT("%s: Maya %s (%s), Source '%s', Actor '%s', attempts %d -> %d"),
-                *Stage, *MayaCode, *MayaStatus, *SourceStatus(), *ActorDetail, OldAttempts, AttemptCount()));
+            Log(FString::Printf(TEXT("%s: Maya %s (%s), UE end '%s %s %s', Actor '%s', attempts %d -> %d"),
+                *Stage, *MayaCode, *MayaStatus, *End.Code, *End.RawMessage, *End.RawDetails, *ActorDetail, OldAttempts, AttemptCount()));
             return true;
         });
     }
