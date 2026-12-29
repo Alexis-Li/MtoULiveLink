@@ -3761,8 +3761,42 @@ class CachedPlaybackTests(unittest.TestCase):
                 self.assertEqual(code, caught.exception.code)
                 self.assertFalse(stream.time_control.cache_holds_connection())
                 self.assertEqual([], list(pathlib.Path(self.temp.name).iterdir()))
+                controller = mtou_controller.Controller()
+                controller._session = stream
+                controller._scene = scene
+                controller._cached_playback = cached
+                controller._interact = mock.Mock()
+                cached.enter()
+                self.timeline.ranges = invalid
+                before = list(self.timeline.set_frames)
+                for custom in (True, False):
+                    with self.subTest(custom=custom):
+                        controller.set_capture_range(custom, *invalid)
+                        controller.capture_cache()
+                        kind, diagnostic = controller._interact.call_args.args
+                        self.assertEqual("error", kind)
+                        self.assertEqual(code, diagnostic["code"])
+                        scene.sample_world.assert_not_called()
+                        self.assertEqual(before, self.timeline.set_frames)
+                        dialog = mtou_diagnostics.diagnostic_dialog_text(diagnostic)
+                        if count == 1:
+                            self.assertEqual((262143, 17), (bones, len(snapshot.curve_names)))
+                            self.assertIn("33554436", diagnostic["details"])
+                            self.assertIn("32 MiB", dialog)
+                            self.assertIn("骨骼", dialog)
+                            self.assertIn("BlendShape", dialog)
+                            self.assertNotIn("1 GiB", dialog)
+                            self.assertNotIn("缩短", dialog)
+                        else:
+                            self.assertIn("20,000 帧" if count == 20000 else "1 GiB", dialog)
+                            self.assertIn("缩短捕获范围", dialog)
+                            self.assertNotIn("32 MiB", dialog)
+                        self.assertIn("尚未采样", dialog)
+                self.assertEqual(2, controller._interact.call_count)
                 snapshot.curve_names = range(curves)
-                cached.capture(capture_range=(-count, -1))
+                controller.set_capture_range(True, -count, -1)
+                controller.capture_cache()
+                self.assertEqual(2, controller._interact.call_count)
                 self.assertEqual(cached.CAPTURING, cached.view.state)
                 scene.sample_world.assert_not_called()
                 cached.discard()

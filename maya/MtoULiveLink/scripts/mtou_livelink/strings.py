@@ -15,6 +15,11 @@ REALTIME_STAGE_LABELS = (
 )
 
 
+CACHE_SINGLE_FRAME_LIMIT = (
+    "单帧缓存数据超过 32 MiB，尚未采样",
+    "请减少传输的骨骼或 BlendShape 数量后重新捕获。")
+
+
 DIAGNOSTICS = {
     "PROTOCOL_VERSION_MISMATCH": (
         "连接失败 · 插件协议版本不匹配",
@@ -190,11 +195,11 @@ DIAGNOSTICS = {
         "缓存上传未能完成",
         "已恢复实时预览，连接保持。请再次切换到“缓存播放”并点击“捕获并上传”。"),
     "CACHED_PLAYBACK_FRAME_LIMIT": (
-        "缓存帧数超过 20,000 上限，捕获已提前停止",
-        "请缩短 Playback Range 后重新捕获。"),
+        "捕获范围超过 20,000 帧，尚未采样",
+        "请缩短捕获范围后重试。"),
     "CACHED_PLAYBACK_PAYLOAD_LIMIT": (
-        "缓存编码体积超过 1 GiB 上限，捕获已提前停止",
-        "请缩短 Playback Range 或减少 BlendShape 数量后重新捕获。"),
+        "缓存数据总量超过 1 GiB，尚未采样",
+        "请缩短捕获范围后重试。"),
     "CACHED_PLAYBACK_PERFORMANCE": (
         "缓存回放跟不上捕获帧率，已停止",
         "已完整保留缓存；请关闭占用性能的程序后在 UE 中再次播放。"),

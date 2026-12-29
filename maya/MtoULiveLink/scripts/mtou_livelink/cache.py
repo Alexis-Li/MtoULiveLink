@@ -44,7 +44,7 @@ from .pose_wire import (
     CACHE, CURVE_BYTES, MATRIX_BYTES, PoseObject, cache_payload_size, encode_pose_packet,
 )
 from .scene import CharacterSceneError
-from .strings import text
+from .strings import CACHE_SINGLE_FRAME_LIMIT, text
 from .session import StreamingSessionError, copy_session_payload
 from .space import validate_frame_rate
 from .timecontrol import TimeControlRefused
@@ -575,7 +575,8 @@ class CachedPlaybackView(object):
 
 
 class CachedPlaybackError(RuntimeError):
-    def __init__(self, code, message="", details=""):
+    def __init__(self, code, message="", details="", *, display_text=None):
+        self.display_text = display_text
         self._code = code
         self._message = message or code
         self._details = details or self._message
@@ -1157,10 +1158,12 @@ class CachedPlayback(object):
         bones, curves = len(snapshot.bones), len(snapshot.curve_names)
         total_frames = end_frame - start_frame + 1
         payload_bytes = cache_payload_size(bones, curves)
-        if payload_bytes > MAX_MESSAGE_BYTES or total_frames * payload_bytes > MAX_CACHE_PAYLOAD_BYTES:
+        frame_too_large = payload_bytes > MAX_MESSAGE_BYTES
+        if frame_too_large or total_frames * payload_bytes > MAX_CACHE_PAYLOAD_BYTES:
             raise CachedPlaybackError(
                 "CACHED_PLAYBACK_PAYLOAD_LIMIT", "The capture exceeds the fixed cache payload limit.",
-                "frame {0} bytes, total {1} bytes".format(payload_bytes, total_frames * payload_bytes))
+                "frame {0} bytes, total {1} bytes".format(payload_bytes, total_frames * payload_bytes),
+                display_text=CACHE_SINGLE_FRAME_LIMIT if frame_too_large else None)
         had_cached_ownership = self._paused_streaming
         self.enter()
         if had_cached_ownership:

@@ -856,6 +856,8 @@ class Controller:
             diagnostic = make_diagnostic(
                 error.code if error.code in DIAGNOSTICS else "INTERNAL_ERROR",
                 error.message, details=error.details)
+            if error.display_text:
+                diagnostic["summary"], diagnostic["solution"] = error.display_text
             self._show_error(diagnostic)
         except (RuntimeError, ValueError) as error:
             diagnostic = make_diagnostic("INTERNAL_ERROR", str(error), details=str(error))
