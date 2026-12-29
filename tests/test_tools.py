@@ -1,6 +1,8 @@
 # ruff: noqa: E402
 
+import contextlib
 import importlib.util
+import io
 import json
 import pathlib
 import re
@@ -307,7 +309,7 @@ class ProjectToolTests(unittest.TestCase):
         self.assertGreater(maya_result["file_count"], 0)
         self.assertGreater(unreal_result["file_count"], 0)
 
-    def test_packages_contain_only_component_files(self):
+    def test_maya_package_contains_only_component_files(self):
         with tempfile.TemporaryDirectory() as directory:
             output = pathlib.Path(directory)
             installer = package.load_installer()
@@ -316,7 +318,6 @@ class ProjectToolTests(unittest.TestCase):
                            sources=package.build_inputs_sha256())
             maya_result = package.package_maya(output, apply=True, native_stage=stage,
                                                preview=True)
-            unreal_result = package.package_unreal("5.7", output, apply=True)
 
             with zipfile.ZipFile(output / pathlib.Path(maya_result["archive"]).name) as archive:
                 names = archive.namelist()
@@ -334,25 +335,6 @@ class ProjectToolTests(unittest.TestCase):
             self.assertFalse([name for name in names if name.startswith("tests/")])
             self.assertFalse(
                 [name for name in names if "__pycache__" in name or name.endswith(".pyc")]
-            )
-
-            with zipfile.ZipFile(output / pathlib.Path(unreal_result["archive"]).name) as archive:
-                names = archive.namelist()
-            self.assertIn("MtoULiveLink/MtoULiveLink.uplugin", names)
-            self.assertIn(
-                "MtoULiveLink/Source/MtoULiveLink/Private/Tests/MtoULiveLinkTests.cpp", names
-            )
-            self.assertIn("MtoULiveLink/LICENSE", names)
-            self.assertIn("MtoULiveLink/NOTICE", names)
-            forbidden_names = {
-                "README.md", "README_CN.md", "CHANGELOG.md", "AGENTS.md", ".gitkeep",
-            }
-            self.assertFalse(
-                [name for name in names if pathlib.PurePosixPath(name).name in forbidden_names]
-            )
-            self.assertFalse(
-                [name for name in names
-                 if {"Binaries", "Intermediate", "Saved"} & set(pathlib.PurePosixPath(name).parts)]
             )
 
     def test_maya_package_requires_a_sampler_built_from_the_current_sources(self):
@@ -424,6 +406,124 @@ class ProjectToolTests(unittest.TestCase):
                     package.package_maya(pathlib.Path(directory))
                 with self.assertRaisesRegex(ValueError, "LICENSE, NOTICE"):
                     package.package_unreal("5.7", pathlib.Path(directory))
+
+
+class UnrealPackageTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.output = pathlib.Path(temp.name)
+        self.root = self.output / "UE_5.7"
+        self.engine = self.root / "Engine"
+        self.version = self.engine / "Build/Build.version"
+        self.version.parent.mkdir(parents=True)
+        self.version.write_text(json.dumps({
+            "MajorVersion": 5, "MinorVersion": 7, "PatchVersion": 4,
+            "Changelist": 51494982, "IsLicenseeVersion": 0, "BranchName": "++UE5+Release-5.7",
+        }))
+        self.version.with_name("InstalledBuild.txt").touch()
+        editor = self.engine / "Binaries/Win64/UnrealEditor.modules"
+        editor.parent.mkdir(parents=True)
+        editor.write_text('{"BuildId":"47537391"}')
+        self.modules = {
+            "MtoULiveLink": "UnrealEditor-MtoULiveLink.dll",
+            "MtoULiveLinkEditor": "UnrealEditor-MtoULiveLinkEditor.dll",
+        }
+        self.manifest = {"BuildId": "47537391", "Modules": self.modules.copy()}
+        self.files = {name: b"compiled" for name in self.modules.values()}
+
+    def compile_fixture(self, engine, project, descriptor):
+        self.assertEqual(self.engine, engine)
+        self.assertEqual(project.parent / "Plugins/MtoULiveLink", descriptor.parent)
+        self.inputs = {p.relative_to(project.parent / "Plugins").as_posix(): p.read_bytes()
+                       for p in descriptor.parent.rglob("*") if p.is_file()}
+        binaries = descriptor.parent / "Binaries/Win64"
+        binaries.mkdir(parents=True)
+        (binaries / "UnrealEditor.modules").write_text(json.dumps(self.manifest))
+        (binaries / "local.pdb").touch()
+        (descriptor.parent / "Source/generated.cpp").touch()
+        for name, content in self.files.items():
+            (binaries / name).write_bytes(content)
+
+    def run_package(self):
+        return package.package_unreal("5.7", self.output, apply=True, ue_root=self.root)
+
+    def test_archive_contains_exact_build_inputs_release_binaries_and_license(self):
+        with mock.patch("build_unreal_plugin.compile_editor", self.compile_fixture):
+            result = self.run_package()
+        self.assertIn("MtoULiveLink/MtoULiveLink.uplugin", self.inputs)
+        self.assertIn("MtoULiveLink/Source/MtoULiveLink/Private/Tests/MtoULiveLinkTests.cpp",
+                      self.inputs)
+        self.assertFalse([name for name in self.inputs if not (
+            name == "MtoULiveLink/MtoULiveLink.uplugin" or name.startswith("MtoULiveLink/Source/")
+        )])
+        expected = dict(self.inputs)
+        for name in ("LICENSE", "NOTICE"):
+            expected["MtoULiveLink/" + name] = (ROOT / name).read_bytes()
+        prefix = "MtoULiveLink/Binaries/Win64/"
+        expected.update({prefix + name: data for name, data in self.files.items()})
+        expected[prefix + "UnrealEditor.modules"] = json.dumps(self.manifest).encode()
+        with zipfile.ZipFile(self.output / result["archive"]) as archive:
+            self.assertCountEqual(expected, archive.namelist())
+            for name, data in expected.items():
+                self.assertEqual(data, archive.read(name), name)
+        self.assertEqual(len(expected), result["file_count"])
+
+    def test_engine_must_match_official_editor_before_compiling(self):
+        version = json.loads(self.version.read_text())
+        with mock.patch("build_unreal_plugin.compile_editor") as compile_editor:
+            for key, value in (("Changelist", 1), ("BranchName", "custom"), ("PatchVersion", 3)):
+                self.version.write_text(json.dumps({**version, key: value}))
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    self.run_package()
+            self.version.write_text(json.dumps(version))
+            (self.engine / "Binaries/Win64/UnrealEditor.modules").write_text('{"BuildId":"other"}')
+            with self.assertRaises(ValueError):
+                self.run_package()
+            compile_editor.assert_not_called()
+
+    def test_build_must_match_engine_and_both_modules(self):
+        dll = next(iter(self.files))
+        with mock.patch("build_unreal_plugin.compile_editor", self.compile_fixture):
+            for change in ({"BuildId": "other"}, {"Modules": {}},
+                           {"Modules": dict(self.modules, MtoULiveLink="other.dll")}):
+                with self.subTest(change=change), mock.patch.dict(self.manifest, change), \
+                        self.assertRaises(ValueError):
+                    self.run_package()
+            self.files[dll] = b""
+            with self.assertRaises(ValueError):
+                self.run_package()
+            del self.files[dll]
+            with self.assertRaises((ValueError, OSError)):
+                self.run_package()
+        self.assertFalse(list(self.output.glob("*.zip")))
+
+    def test_default_command_leaves_existing_pair_intact_on_failure(self):
+        stage = self.output / "native"
+        sampler_bundle(stage, package.load_installer(), _project_tools.maya_version(),
+                       sources=package.build_inputs_sha256())
+        archives = [self.output / pathlib.Path(result["archive"]).name for result in (
+            package.package_maya(self.output), package.package_unreal("5.7", self.output))]
+        for archive in archives:
+            archive.write_bytes(b"previous")
+        args = ["--apply", "--json", "--output-dir", str(self.output),
+                "--maya-native-stage", str(stage), "--maya-preview"]
+        for extra in ([], ["--ue-root", str(self.root)]):
+            out = io.StringIO()
+            with mock.patch("build_unreal_plugin.compile_editor", side_effect=OSError("failed")), \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual(2, package.main(args + extra))
+            self.assertFalse(json.loads(out.getvalue())["ok"])
+            for archive in archives:
+                self.assertEqual(b"previous", archive.read_bytes())
+
+        # A locked destination must not leave the Maya half upgraded on its own.
+        archives[1].rename(self.output / "previous.zip")
+        archives[1].mkdir()
+        with mock.patch("build_unreal_plugin.compile_editor", self.compile_fixture), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(2, package.main(args + ["--ue-root", str(self.root)]))
+        self.assertEqual(b"previous", archives[0].read_bytes())
 
 
 if __name__ == "__main__":

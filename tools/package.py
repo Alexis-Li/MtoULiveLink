@@ -4,25 +4,31 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
+import tempfile
 import zipfile
 from pathlib import Path
 
+import build_unreal_plugin
 from _project_tools import (
     MAYA_COMPONENT,
     ROOT,
-    UNREAL_COMPONENT,
     display_path,
     emit,
     maya_version,
-    unreal_version,
+    require_semver,
 )
-from build_maya_sampler import (NATIVE_SOURCE, build_inputs_sha256, load_installer,
-                                read_build_inputs, revision_matches_inputs)
+from build_maya_sampler import (
+    NATIVE_SOURCE,
+    build_inputs_sha256,
+    load_installer,
+    read_build_inputs,
+    revision_matches_inputs,
+)
 
 PRODUCT = "MtoULiveLink"
 MAYA_INCLUDED = ("scripts", "plug-ins", "icons", "presets", "install.mel")
 LEGAL_FILES = ("LICENSE", "NOTICE")
-UNREAL_EXCLUDED_DIRS = {"Binaries", "DerivedDataCache", "Intermediate", "Saved", ".vs", ".git"}
 
 
 def _write_archive(archive: Path, entries: list[tuple[str, Path | bytes]]) -> None:
@@ -92,7 +98,8 @@ def package_maya(output_dir: Path, apply: bool = False,
                 raise ValueError("Maya release requires a sampler built from committed sources; "
                                  "use --maya-preview for local testing")
         elif not revision_matches_inputs(revision, inputs):
-            raise ValueError("staged Maya sampler source commit does not match the packaged sources")
+            raise ValueError("staged Maya sampler source commit does not match "
+                             "the packaged sources")
         binary_folder = "scripts/" + installer.PACKAGE_DIR + "/"
         entries += [(binary_folder + installer.SAMPLER_FILE, image),
                     (binary_folder + installer.SAMPLER_BUILD_FILE, receipt)]
@@ -105,28 +112,66 @@ def package_maya(output_dir: Path, apply: bool = False,
     return result
 
 
-def package_unreal(engine: str, output_dir: Path, apply: bool = False) -> dict:
-    files = [
-        path for path in UNREAL_COMPONENT.rglob("*")
-        if path.is_file()
-        and not any(part in UNREAL_EXCLUDED_DIRS
-                    for part in path.relative_to(UNREAL_COMPONENT).parts)
-    ]
-    entries: list[tuple[str, Path | bytes]] = [
-        ((Path(PRODUCT) / path.relative_to(UNREAL_COMPONENT)).as_posix(), path)
-        for path in files
-    ]
-    entries += _legal_entries(PRODUCT + "/")
-    archive = output_dir / "{0}-{1}-UE{2}.zip".format(PRODUCT, unreal_version(), engine)
+def package_unreal(engine: str, output_dir: Path, apply: bool = False,
+                   ue_root: Path | None = None) -> dict:
+    legal = _legal_entries(PRODUCT + "/")
+    files = build_unreal_plugin.sources()
+    if apply:
+        if ue_root is None or engine != "5.7":
+            raise ValueError("Unreal packaging requires --ue-root for official UE 5.7.4")
+        files.update(build_unreal_plugin.build(ue_root, files))
+    entries = [(PRODUCT + "/" + name, data) for name, data in files.items()] + legal
+    descriptor = json.loads(files[PRODUCT + ".uplugin"])
+    version = require_semver(str(descriptor.get("VersionName") or ""))
+    archive = output_dir / f"{PRODUCT}-{version}-UE{engine}.zip"
     if apply:
         _write_archive(archive, entries)
-    return _result(archive, entries, apply)
+    result = _result(archive, entries, apply)
+    if not apply:
+        result["file_count"] += 1 + len(build_unreal_plugin.MODULES)
+    return result
+
+
+def _package(args, output: Path) -> list[dict]:
+    results = []
+    if args.host in ("all", "maya"):
+        results.append(package_maya(output, args.apply, args.maya_native_stage,
+                                    preview=args.maya_preview))
+    if args.host in ("all", "unreal"):
+        results.append(package_unreal(args.engine, output, args.apply, args.ue_root))
+    return results
+
+
+def _package_pair(args, output: Path) -> list[dict]:
+    # Finish both builds and archive writes before replacing either previous zip.
+    output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output) as directory:
+        stage = Path(directory)
+        results = _package(args, stage)
+        maya, unreal = (output / Path(result["archive"]).name for result in results)
+        backup = stage / "previous-maya.zip"
+        if maya.exists():
+            shutil.copyfile(maya, backup)
+        (stage / maya.name).replace(maya)
+        try:
+            (stage / unreal.name).replace(unreal)
+        except OSError:
+            if backup.exists():
+                backup.replace(maya)
+            else:
+                maya.replace(stage / maya.name)
+            raise
+        for result, archive in zip(results, (maya, unreal)):
+            result["archive"] = display_path(archive)
+        return results
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("host", choices=("all", "maya", "unreal"), nargs="?", default="all")
     parser.add_argument("--engine", default="5.7", help="Engine version used in the archive name.")
+    parser.add_argument("--ue-root", type=Path,
+                        help="Official UE 5.7.4 installation root for the Win64 editor build.")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "releases")
     parser.add_argument("--maya-native-stage", type=Path,
                         help="Verified sampler output from build_maya_sampler.py.")
@@ -140,12 +185,10 @@ def main(argv=None) -> int:
     output_dir = args.output_dir if args.output_dir.is_absolute() else ROOT / args.output_dir
     output_dir = output_dir.resolve()
     try:
-        results = []
-        if args.host in ("all", "maya"):
-            results.append(package_maya(output_dir, args.apply, args.maya_native_stage,
-                                        preview=args.maya_preview))
-        if args.host in ("all", "unreal"):
-            results.append(package_unreal(args.engine, output_dir, args.apply))
+        if args.apply and args.host == "all":
+            results = _package_pair(args, output_dir)
+        else:
+            results = _package(args, output_dir)
     except (ValueError, OSError, json.JSONDecodeError) as exc:
         emit({"ok": False, "error": str(exc)}, args.json)
         return 2
