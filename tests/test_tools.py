@@ -53,6 +53,38 @@ class ProjectToolTests(unittest.TestCase):
         ))
         self.assertTrue(any("invalid JSON docs/broken.json" in error for error in errors))
 
+    def test_validate_rejects_machine_paths_in_archived_comment_bodies(self):
+        relative = "docs/history/issue-1-comment-archive.json"
+        issue = "https://github.com/example/project/issues/1"
+        archive = {
+            "schema": "github-issue-comment-archive/1",
+            "issue": issue,
+            "archived_on": "2025-01-01",
+            "purpose": "Test",
+            "current_status_comment": issue + "#issuecomment-2",
+            "comments": [{
+                "id": 1,
+                "author": "tester",
+                "created_at": "2025-01-01T00:00:00Z",
+                "updated_at": "2025-01-01T00:00:00Z",
+                "original_url": issue + "#issuecomment-1",
+                "body": "workspace/evidence",
+            }],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            path = root / relative
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps(archive), encoding="utf-8")
+            errors = []
+            validate_project._validate_files(root, errors)
+            self.assertEqual([], errors)
+
+            archive["comments"][0]["body"] = "Z" + ":/workspace/evidence"
+            path.write_text(json.dumps(archive), encoding="utf-8")
+            validate_project._validate_files(root, errors)
+            self.assertIn(f"machine-specific absolute path in {relative}", errors)
+
     def test_file_scan_skips_nested_checkouts(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
