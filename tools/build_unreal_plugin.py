@@ -42,14 +42,26 @@ def compile_editor(engine: Path, project: Path, descriptor: Path) -> None:
     binaries = engine / "Binaries"
     dotnet = binaries / "ThirdParty/DotNet/8.0.412/win-x64/dotnet.exe"
     ubt = binaries / "DotNET/UnrealBuildTool/UnrealBuildTool.dll"
+    # UBT uses /FC. Trim __FILE__ in this build's MSVC processes only, keeping
+    # relative paths for diagnostics without changing the installed editor target.
+    trim = subprocess.list2cmdline([f"/d1trimfile:{root}\\"
+                                   for root in (project.parent, engine.parent)])
     result = subprocess.run([
         dotnet, ubt, "UnrealEditor", "Win64", "Development", f"-Project={project}",
         f"-Plugin={descriptor}", "-WaitMutex", "-NoHotReloadFromIDE", "-UsePrecompiled",
-        f"-Log={project.parent / 'ubt.log'}",
+        f"-CompilerArguments={trim}", f"-Log={project.parent / 'ubt.log'}",
     ], cwd=engine / "Source", stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if result.returncode:
         detail = result.stdout.decode(errors="replace").strip()
         raise ValueError(f"UnrealBuildTool failed ({result.returncode}): {detail[-3000:]}")
+
+
+def _contains_build_path(data: bytes, *roots: Path) -> bool:
+    # Fail closed if a compiler ignores the trim switches. Check narrow and wide strings.
+    data = data.lower()
+    return any(path.encode(encoding).lower() in data
+               for root in roots for path in {str(root), root.as_posix()}
+               for encoding in ("utf-8", "utf-16-le"))
 
 
 def build(root: Path, inputs: dict[str, bytes]) -> dict[str, bytes]:
@@ -79,5 +91,7 @@ def build(root: Path, inputs: dict[str, bytes]) -> dict[str, bytes]:
             data = (binaries / name).read_bytes()
             if not data:
                 raise ValueError("empty plugin build output: " + name)
+            if _contains_build_path(data, project.parent, engine.parent):
+                raise ValueError("local build path in " + name)
             outputs["Binaries/Win64/" + name] = data
         return outputs
