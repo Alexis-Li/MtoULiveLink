@@ -2389,6 +2389,18 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
     Object.AcceptedCurveNames = bBoneOnlySession
         ? TArray<FName>()
         : Outcome.AcceptedCurveNames;
+    if (!bBoneOnlySession)
+    {
+        auto Coverage = MakeShared<FMtoUExpressionCoverage>();
+        Coverage->MayaCount = Message.Curves.Num();
+        Coverage->AcceptedCount = Object.AcceptedCurveNames.Num();
+        if (!bZeroMorphManifest)
+        {
+            Coverage->MayaOnly = Outcome.MayaOnlyMorphNames;
+            Coverage->UnrealOnly = Outcome.UnrealOnlyMorphNames;
+        }
+        Object.Expressions = Coverage;
+    }
     Object.NegotiatedState = bBoneOnlySession
         ? EMtoUConnectionState::ConnectedBoneOnly
         : bPartialMorphCoverage

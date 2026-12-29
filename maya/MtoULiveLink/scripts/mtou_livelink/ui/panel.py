@@ -214,7 +214,7 @@ class PanelWindow(QtWidgets.QDialog):
 
         self._blendshapes = self._checkbox(text("pass_bs"), "blendshapesCheck")
         self._blendshapes.toggled.connect(c.set_blendshapes)
-        self._bs_explanation = label(tone="dim", wrap=True)
+        self._bs_explanation = named(label(tone="dim", wrap=True), "expressionFeedback")
         explanation = row(self._blendshapes, self._bs_explanation)
         explanation.setStretch(1, 1)
         page.addLayout(explanation)
@@ -440,7 +440,8 @@ class PanelWindow(QtWidgets.QDialog):
         }[connection]
         self._connection_status.setText("●  " + badge)
         refresh_style(self._connection_status, "tone", tone)
-        self._connection_status.setToolTip(state["status"])
+        self._connection_status.setToolTip("\n".join(filter(None, (
+            state["status"], text("close_disconnect") if connection == "connected" else ""))))
         driving = state["authority"]
         time_mode = {
             REALTIME_MODE: text("realtime"),
@@ -503,9 +504,7 @@ class PanelWindow(QtWidgets.QDialog):
         self._enable(self._select_duplicates, actions["select_duplicates"])
         self._check(self._blendshapes, settings.blendshapes_enabled or settings.workflow == WORKFLOW_ANIMATION)
         self._enable(self._blendshapes, actions["blendshapes"])
-        self._bs_explanation.setText(text("bs_explanation")
-                                     if settings.workflow == WORKFLOW_MODEL
-                                     else text("bs_always"))
+        self._bs_explanation.setText(state["expression_feedback"])
         self._secondary_path.set_full_text(secondary or "")
         self._secondary_path.setVisible(bool(secondary))
         self._secondary_note.setVisible(bool(secondary))
@@ -545,7 +544,9 @@ class PanelWindow(QtWidgets.QDialog):
         for field, value in ((self._range_start, start), (self._range_end, end)):
             self._enable(field, actions["range"] if settings.custom_range else
                          (False, text("custom_range_help")))
-            if not field.hasFocus():
+            # Qt remembers the editor while Maya is inactive (for example when
+            # checking UE). hasFocus() alone becomes false during that interval.
+            if not field.hasFocus() and self.focusWidget() is not field:
                 field.setValue(int(value))
         count = max(0, int(end) - int(start) + 1)
         self._frames_count.setText(text("frames_count").format(count))

@@ -22,6 +22,7 @@ from .config import (
     PROTOCOL_VERSION,
     __version__,
     WORKFLOW_ANIMATION,
+    WORKFLOW_MODEL,
     WORKFLOWS,
 )
 from .diagnostics import (
@@ -204,6 +205,7 @@ class Controller:
             "camera_diagnostic": diagnostic if self._show_camera_result else {},
             "diagnostic": diagnostic,
             "connection_difference": dict(self._difference) if self._difference else None,
+            "expression_feedback": self._expression_feedback(),
             "versions": {
                 "maya_host": self._maya_version,
                 "maya_plugin": __version__,
@@ -1501,6 +1503,7 @@ class Controller:
                 self._on_cached_playback_view(cached_playback.view)
             warning = event.warning or {}
             self._last_warning = warning
+            self._difference = None
             self._hello = dict(getattr(session, "hello_reply", None) or {})
             self._connection = "connected"
             if self._supports_sequence():
@@ -1576,6 +1579,18 @@ class Controller:
             self._connection = "idle"
             self._set_connected(False, status)
 
+
+    def _expression_feedback(self):
+        model = self.settings.workflow == WORKFLOW_MODEL
+        if model and not self.settings.blendshapes_enabled:
+            return text("bs_disabled")
+        if self._connection == "connected" and self._restart is None:
+            warning = self._last_warning
+            if model and warning.get("no_curves"):
+                return text("bs_no_curves")
+            if warning.get("missing_in_unreal") or warning.get("missing_in_maya"):
+                return text("bs_partial")
+        return text("bs_explanation" if model else "bs_always")
 
     def _warning_diagnostic(self, warning):
         has_blendshape_warning = bool(

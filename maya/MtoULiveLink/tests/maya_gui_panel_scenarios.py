@@ -139,6 +139,7 @@ def panel_visuals(panel, listener, evidence, result, stage, wait):
         "root": _elision(panel, "rootPath", root),
         "outfit": _elision(panel, "outfitName", outfit),
     }
+    assert "未完全匹配" in gui.control(panel, "expressionFeedback").text()
     shot("01-connection")
 
     stage("system animation disabled and reenabled")
@@ -156,6 +157,21 @@ def panel_visuals(panel, listener, evidence, result, stage, wait):
     gui.page(panel, gui.PREVIEW)
     yield wait("preview page layout", lambda: gui.control(panel, "captureButton").isVisible())
     shot("02-preview")
+
+    stage("keep the in-progress frame edit during background updates")
+    gui.set_checked(panel, "rangeCustom", True)
+    field = gui.control(panel, "rangeStart")
+    field.setFocus()
+    yield wait("frame editor owns focus", field.hasFocus)
+    editor = field.findChild(QtWidgets.QLineEdit)
+    original = editor.text()
+    editor.setText("-")
+    panel.render(controller.snapshot())
+    assert field.hasFocus() and editor.text() == "-"
+    result["frame_edit_retained"] = True
+    editor.setText(original)
+    field.clearFocus()
+    gui.set_checked(panel, "rangePlayback", True)
 
     stage("read Unreal scene and explicitly import cameras")
     gui.page(panel, gui.CAMERA)
@@ -398,6 +414,7 @@ def scene_settings(evidence, step, result, stage, wait, until_idle, open_panel, 
         assert panel.controller.settings.secondary_root == secondary
         gui.set_checked(panel, "workflowModel", True)
         gui.set_checked(panel, "blendshapesCheck", False)
+        assert "不能用于模型验收" in gui.control(panel, "expressionFeedback").text()
         gui.page(panel, gui.DIAGNOSTIC_PAGE)
         gui.set_checked(panel, "popupCheck", False)
         gui.page(panel, gui.PREVIEW)

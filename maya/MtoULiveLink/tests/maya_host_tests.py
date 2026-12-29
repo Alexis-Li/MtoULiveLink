@@ -1870,7 +1870,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
             mtou_mayaapi.drain_deferred()
         return hello, mtou_protocol.recv_message(peer)
 
-    def _ready_restart_peer(self, active, peer, session_id, init, missing_in_unreal=(),
+    def _ready_restart_peer(self, active, peer, session_id, init, missing_in_maya=(),
                             secondary_init=None):
         init_rows = (init,) if secondary_init is None else (init, secondary_init)
         for row in init_rows:
@@ -1878,8 +1878,9 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
                 "type": "ready", "revision": row["revision"], "workflow": row["workflow"],
                 "session_id": session_id, "target_instance_id": row["object_id"] + "-target",
                 "object_id": row["object_id"], "set_revision": 1, "space_revision": 1,
-                "missing_in_unreal": list(missing_in_unreal), "missing_in_maya": [],
-                "bone_name_remaps": [], "target_morph_count": 0, "accepted_morph_count": 0,
+                "missing_in_unreal": [], "missing_in_maya": list(missing_in_maya),
+                "bone_name_remaps": [], "target_morph_count": len(row["curves"]) + len(missing_in_maya),
+                "accepted_morph_count": len(row["curves"]),
             })
         deadline = time.monotonic() + 3
         while not active.is_ready:
@@ -1896,10 +1897,8 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
 
     def test_workflow_and_evaluated_outfit_restart_once_on_a_fresh_tcp(self):
         unused_group, root, unused_display = self._create_character_group()
-        body = cmds.polyCube(name="body")[0]
-        garment = cmds.polyCube(name="coat")[0]
-        cmds.skinCluster(root, body)
-        cmds.skinCluster(root, garment)
+        body = self._skinned_outfit(root, "body")
+        garment = self._skinned_outfit(root, "coat", "Smile")
         cmds.setAttr(garment + ".visibility", False)
         controller = mtou_controller.Controller()
         character = controller._capture_scene(root)
@@ -1950,7 +1949,8 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
                 self.assertEqual(("|coat",), character.snapshot().mesh_paths)
                 self.assertGreater(new_init["revision"], init["revision"])
                 self.assertEqual("model", new_init["workflow"])
-                self._ready_restart_peer(fresh, new_peer, 20, new_init, ["MayaOnly"])
+                self.assertEqual(["Smile"], new_init["curves"])
+                self._ready_restart_peer(fresh, new_peer, 20, new_init, ["UnrealOnly"])
                 fresh._sample_and_submit(force=True)
                 self.assertEqual(mtou_protocol.make_camera_reference(20),
                                  mtou_protocol.recv_message(new_peer))

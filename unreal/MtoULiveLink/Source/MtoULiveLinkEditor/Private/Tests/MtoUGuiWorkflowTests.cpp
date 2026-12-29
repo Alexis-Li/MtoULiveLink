@@ -8,6 +8,7 @@
 #include "MtoULiveLinkActor.h"
 #include "MtoULiveLinkBinding.h"
 #include "MtoULiveLinkPreview.h"
+#include "MtoULiveLinkActorDetails.h"
 #include "MtoUPanelState.h"
 
 #include "Components/SkeletalMeshComponent.h"
@@ -419,6 +420,11 @@ private:
                 || Abort(TEXT("Refresh did not reach a usable Generated Preview: ") + Ready.Diagnostics);
         });
         Add(TEXT("Refresh ends the session in Maya"), 60.0, [this]() { return !MayaConnected(); });
+        Add(TEXT("Refresh completion guides manual reconnect"), 30.0, [this]()
+        {
+            const auto Status = FMtoULiveLinkActorDetails::MakeStatusView(Actor.Get());
+            return Status.NextStep.ToString().Contains(TEXT("回到 Maya 点击「连接」"));
+        });
         AddStage(TEXT("model"));
         Add(TEXT("Maya selects 模型"), 30.0, [this]()
         {

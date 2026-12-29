@@ -189,6 +189,14 @@ class PanelRulesTests(unittest.TestCase):
         self.assertEqual("preferences_save", state["diagnostic"]["operation"])
         self.assertTrue(state["diagnostic"]["solution"])
 
+    def test_disabled_bs_feedback_is_model_only(self):
+        operations = Controller()
+        operations.set_workflow("model")
+        operations.set_blendshapes(False)
+        self.assertIn("不能用于模型验收", operations.snapshot()["expression_feedback"])
+        operations.set_workflow("animation")
+        self.assertIn("始终传递", operations.snapshot()["expression_feedback"])
+
     def test_new_failure_keeps_earlier_difference_and_fences_late_results(self):
         operations = Controller()
         received = []
@@ -220,6 +228,11 @@ class PanelRulesTests(unittest.TestCase):
         self.assertEqual("PREVIEW_BUILD_FAILED", after["diagnostic"]["code"])
         self.assertEqual("latest operation", after["diagnostic"]["details"])
         self.assertIn("Smile", after["connection_difference"]["details"])
+        self.assertIn("未完全匹配", after["expression_feedback"])
+        operations._on_streaming_session_event(
+            session, StreamingSessionEvent("ready", warning={"no_curves": True}))
+        self.assertIn("没有表情曲线", received[-1]["expression_feedback"])
+        self.assertIsNone(received[-1]["connection_difference"])
         self.assertTrue(after["diagnostic"]["solution"])
 
     def test_realtime_disconnect_with_an_attached_cache_keeps_the_realtime_failure(self):

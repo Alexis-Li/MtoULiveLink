@@ -126,19 +126,16 @@ def blendshape_warning_from_reply(reply):
     }
 
 
-def filter_bone_driven_differences(init_message, reply):
-    """Drop UE-only Morph differences for outfits that declare no BlendShapes.
-
-    A bone-driven outfit declares zero BlendShape names, so generated Morph
-    Targets missing in Maya are expected and are not an expression-coverage
-    warning.
-    """
-    if (init_message.get("workflow") == WORKFLOW_MODEL
-            and init_message.get("blendshapes_enabled")
-            and not init_message.get("curves")):
-        reply = dict(reply)
-        reply["missing_in_maya"] = []
-    return reply
+def negotiated_warning(init_message, reply):
+    """Only warn about expression coverage when curves can participate."""
+    warning = blendshape_warning_from_reply(reply)
+    if init_message.get("workflow") == WORKFLOW_MODEL:
+        enabled = init_message.get("blendshapes_enabled", True)
+        if not enabled or not init_message.get("curves"):
+            warning.update(missing_in_maya=[], missing_in_unreal=[],
+                           has_warning=bool(warning["bone_name_remaps"]),
+                           no_curves=enabled)
+    return warning
 
 
 class DiagnosticHistory:
