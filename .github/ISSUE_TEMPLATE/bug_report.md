@@ -17,5 +17,4 @@ labels: bug
 
 ## Expected and actual behavior
 
-Describe what should happen and what happened instead. Include concise logs,
-but remove credentials and private file paths.
+Describe what should happen and what happened instead. Include concise logs, but remove credentials and private file paths.

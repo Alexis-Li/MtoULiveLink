@@ -33,8 +33,7 @@ Maya 入口以 `maya/MtoULiveLink/scripts/` 为基准。
 | `mtou_livelink/diagnostics.py`、`strings.py` | 最近操作结果和中文界面、诊断与恢复文案 |
 | `mtou_livelink/ui/`、`qt_compat.py` | 原生 Qt 四页主窗和完整诊断窗口，Qt 绑定和 Maya 主窗包装集中在兼容层 |
 
-控制器在换场景前释放旧资源，换完后恢复设置。连接和相机导入变化时向 UE 提供当前来源与摘要。
-关闭面板会移除窗口、回调和 scriptJob。导入的相机、附带场景和显示层随 Maya 场景保存。
+控制器在换场景前释放旧资源，换完后恢复设置。连接和相机导入变化时向 UE 提供当前来源与摘要。关闭面板会移除窗口、回调和 scriptJob。导入的相机、附带场景和显示层随 Maya 场景保存。
 
 ## Unreal 入口与状态
 
@@ -64,11 +63,8 @@ Maya 入口以 `maya/MtoULiveLink/scripts/` 为基准。
 | `MtoULiveLinkEditor` / `MtoUDiagnostics.*` | 共享状态显示、错误码中文词典、界面操作诊断与完整诊断复制 |
 | `MtoULiveLinkEditor` / `MtoULiveLinkActorDetails.*` | Actor 资产配置、角色组成、角色坐标、预览操作、对象配对与替换选择 |
 
-同一角色的输入变化结束旧会话。两端都准备好后才允许新连接。显示层负责归还
-Binding 组件原有的动画驱动和更新设置。结束跟随时 Editor 释放视口过滤和借用的锁镜，
-保持原轨道和角色资产不变。面板和 Actor Details 共读会话状态，关闭 UE 面板不结束连接。
+同一角色的输入变化结束旧会话。两端都准备好后才允许新连接。显示层负责归还 Binding 组件原有的动画驱动和更新设置。结束跟随时 Editor 释放视口过滤和借用的锁镜，保持原轨道和角色资产不变。面板和 Actor Details 共读会话状态，关闭 UE 面板不结束连接。
 
 ## 设计与验证入口
 
-默认检查见 [AGENTS](../AGENTS.md)，真实宿主与生产夹具验收见
-[testing](testing.md)，完整文档与 ADR 索引见 [docs/README](README.md)。
+默认检查见 [AGENTS](../AGENTS.md)，真实宿主与生产夹具验收见 [testing](testing.md)，完整文档与 ADR 索引见 [docs/README](README.md)。
