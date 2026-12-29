@@ -468,37 +468,17 @@ def fail(message):
     write_result()
 
 
-class DialogObserver(QtCore.QObject):
-    """Record the visible Qt dialog before returning it to its default action."""
-
-    def eventFilter(self, dialog, event):
-        if (event.type() != QtCore.QEvent.Show
-                or not isinstance(dialog, QtWidgets.QDialog)
-                or dialog.objectName() in (gui.MAIN, gui.DIAGNOSTICS)
-                or not (isinstance(dialog, QtWidgets.QMessageBox) or dialog.isModal())):
-            return False
-        code = dialog.property("diagnosticCode")
-        diagnostic = CONTROLLER.snapshot().get("diagnostic") if code and CONTROLLER else None
-        if code and (not diagnostic or diagnostic.get("code") != code):
-            diagnostic = {"code": code}
-        message = dialog.text() if isinstance(dialog, QtWidgets.QMessageBox) else "\n".join(
-            label.text() for label in dialog.findChildren(QtWidgets.QLabel) if label.isVisible())
-        RESULT["dialogs"].append({
-            "title": dialog.windowTitle(), "message": message,
-            "diagnostic": diagnostic, "stage": RESULT.get("stage", "startup")})
-        write_result()
-
-        def answer():
-            if not dialog.isVisible():
-                return
-            button = dialog.defaultButton() if isinstance(dialog, QtWidgets.QMessageBox) else None
-            if button is not None:
-                button.click()
-            else:
-                dialog.reject()
-
-        QtCore.QTimer.singleShot(0, answer)
-        return False
+def record_dialog(dialog):
+    code = dialog.property("diagnosticCode")
+    diagnostic = CONTROLLER.snapshot().get("diagnostic") if code and CONTROLLER else None
+    if code and (not diagnostic or diagnostic.get("code") != code):
+        diagnostic = {"code": code}
+    message = dialog.text() if isinstance(dialog, QtWidgets.QMessageBox) else "\n".join(
+        label.text() for label in dialog.findChildren(QtWidgets.QLabel) if label.isVisible())
+    RESULT["dialogs"].append({
+        "title": dialog.windowTitle(), "message": message,
+        "diagnostic": diagnostic, "stage": RESULT.get("stage", "startup")})
+    write_result()
 
 
 def open_scene():
@@ -1104,28 +1084,42 @@ def cancel_cache_at(stage, first):
     from mtou_livelink.strings import text
 
     gui.set_capture_range(PANEL, first, first + 2)
+    original = cmds.currentTime(query=True)
+
+    def at_stage(view):
+        if not view:
+            return False
+        if stage == "upload":
+            return view.state == CachedPlayback.UPLOADING
+        return (view.state == CachedPlayback.CAPTURING and
+                (view.waiting_clear if stage == "clear" else view.current == 1))
 
     def observe(snapshot):
-        view = snapshot["cache"]
-        if not view:
-            return
-        if stage == "upload":
-            if view.state != CachedPlayback.UPLOADING:
-                return
-        elif (view.state != CachedPlayback.CAPTURING or
-              (not view.waiting_clear if stage == "clear" else view.current != 1)):
+        if not at_stage(snapshot["cache"]):
             return
         unsubscribe()
+        # A real click runs outside the Maya timer publishing the first sample.
+        QtCore.QTimer.singleShot(0, cancel)
+
+    def cancel():
         try:
+            current = CONTROLLER.snapshot()["cache"]
+            if not at_stage(current):
+                raise AssertionError(f"Missed cancellation phase: {stage}")
+            if stage in RESULT.get("cancel_cache", {}):
+                raise AssertionError(f"Repeated cancellation: {stage}")
             before = cache_panel_state()
             if before["capture_enabled"]:
                 raise AssertionError("Another capture is available while busy")
             gui.click(PANEL, "cancelCaptureButton")
             after = cache_panel_state()
             expected = text("cache_clear_unconfirmed" if stage == "upload" else "cache_cancelling")
-            if expected not in after["status"]:
+            if expected not in after["status"] or after["capture_enabled"]:
                 raise AssertionError(f"Cancellation feedback missing: {after}")
-            RESULT.setdefault("cancel_cache", {})[stage] = {"before": before, "after": after}
+            RESULT.setdefault("cancel_cache", {})[stage] = {
+                "original": original,
+                "before": before, "after": after, "state": current.state,
+                "waiting_clear": current.waiting_clear, "current": current.current}
         except Exception:
             fail(traceback.format_exc()[-1500:])
 
@@ -1407,6 +1401,12 @@ def tick():
         if FIXTURE.get("legacy_display"):
             RESULT["capture"] = capture_record()
         RESULT["maya_time"] = cmds.currentTime(query=True)
+        if ui_state["mode"] == "realtime":
+            for stage, probe in RESULT.get("cancel_cache", {}).items():
+                if "restored" not in probe:
+                    probe["restored"] = RESULT["maya_time"]
+                    if probe["restored"] != probe["original"]:
+                        fail(f"Wrong frame after cancelling {stage}: {probe}")
         if FIXTURE.get("pose_evidence") is True:
             RESULT["pose_delivery"] = POSE_DELIVERY
         RESULT["panel_camera"] = panel_camera()
@@ -1431,6 +1431,10 @@ def quit_maya():
     try:
         if gui.windows(gui.MAIN):
             PANEL.close()
+        if "cancel_cache" in RESULT:
+            resources = RESULT["cancel_cleanup"] = census()
+            if any(resources[key] for key in ("callbacks", "script_jobs", "windows", "session_open")):
+                fail(f"Cache workflow did not close cleanly: {resources}")
     except Exception:
         RESULT["errors"].append("close: " + traceback.format_exc()[-800:])
     if SWAP_EXPECTED:
@@ -1453,8 +1457,7 @@ def quit_maya():
 def start():
     global CALLBACKS, DIALOG_OBSERVER
     try:
-        DIALOG_OBSERVER = DialogObserver()
-        QtWidgets.QApplication.instance().installEventFilter(DIALOG_OBSERVER)
+        DIALOG_OBSERVER = gui.observe_dialogs(record_dialog)
         RESULT["phase"] = "loading"
         write_result()
         open_scene()

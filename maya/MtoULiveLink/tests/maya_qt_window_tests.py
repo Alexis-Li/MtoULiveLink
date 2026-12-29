@@ -28,6 +28,57 @@ class QtWindowTests(unittest.TestCase):
         self.window = PanelWindow(self.controller, lambda _: None)
         self.addCleanup(self.window.close)
 
+    def test_dialog_observer_reports_each_show_and_only_acknowledges_our_notifications(self):
+        import maya_gui_controls as gui
+        from mtou_livelink.qt_compat import QtCore, QtWidgets
+
+        self.window.setObjectName(gui.MAIN)
+        seen = []
+        observer = gui.observe_dialogs(lambda dialog: seen.append(dialog.windowTitle()))
+        self.addCleanup(self.app.removeEventFilter, observer)
+
+        def show(dialog, title):
+            self.addCleanup(dialog.close)
+            dialog.setAttribute(QtCore.Qt.WA_DontShowOnScreen)
+            dialog.setWindowTitle(title)
+            dialog.show()
+            dialog.show()  # Repeated calls while visible must not duplicate the report.
+            self.app.processEvents()
+
+        box = QtWidgets.QMessageBox
+        notice = box(self.window)
+        notice.setProperty("diagnosticCode", "BLENDSHAPE_MISMATCH")
+        notice.setDefaultButton(notice.addButton("OK", box.AcceptRole))
+        notice.setModal(True)
+        show(notice, "expected")
+        self.assertFalse(notice.isVisible())
+        self.app.processEvents()
+        notice.setModal(False)
+        show(notice, "expected nonmodal")
+        self.assertFalse(notice.isVisible())
+
+        native = QtWidgets.QDialog()
+        native.setModal(True)
+        show(native, "recovery")
+        self.assertTrue(native.isVisible())
+        native.hide()
+        self.app.processEvents()
+        native.show()
+        self.app.processEvents()
+        self.assertTrue(native.isVisible())
+
+        warning = box()
+        warning.setModal(False)
+        warning.setDefaultButton(warning.addButton("Proceed", box.AcceptRole))
+        show(warning, "unexpected")
+        self.assertTrue(warning.isVisible())
+        destructive = box(self.window)
+        destructive.setProperty("diagnosticCode", "UNEXPECTED")
+        destructive.setDefaultButton(destructive.addButton("Delete", box.DestructiveRole))
+        show(destructive, "destructive")
+        self.assertTrue(destructive.isVisible())
+        self.assertEqual(["expected", "expected nonmodal", "recovery", "recovery", "unexpected", "destructive"], seen)
+
     def test_replace_role_is_opt_in_and_names_both_targets(self):
         from mtou_livelink import qt_compat
 

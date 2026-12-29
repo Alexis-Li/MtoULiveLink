@@ -2786,6 +2786,47 @@ class CachedPlaybackTests(unittest.TestCase):
         self.assertEqual(1, stream.resumed)
         self.assertEqual(before + 1, len(self.timeline.set_frames))
 
+    def test_retiring_native_timers_cannot_advance_or_remove_the_next_capture(self):
+        cached, stream = self._attached()
+        deferred = []
+        self.timer.currentCallbackId = mock.Mock()
+
+        def fire(timer_id):
+            self.timer.currentCallbackId.return_value = timer_id
+            self.timer.callbacks[timer_id]()
+            self.timer.currentCallbackId.return_value = None
+
+        with mock.patch.object(mtou_cache, "cmds"), mock.patch.object(
+                mtou_mayaapi, "run_deferred", lambda action, fallback: deferred.append(action)):
+            cached.capture()
+            capture, poll = cached._capture_timer_id, cached._poller_timer_id
+            cached.cancel_capture()
+            fire(capture)
+            self.assertIn(capture, self.timer.callbacks)
+            self.assertNotIn(poll, self.timer.callbacks)
+            clearing = cached._poller_timer_id
+            fire(clearing)
+            self.assertEqual(cached.REALTIME, cached.view.state)
+            self.assertIn(clearing, self.timer.callbacks)
+
+            cached.enter()
+            cached.capture(capture_range=(10, 12))
+            before = list(self.timeline.set_frames)
+            fire(clearing)
+            self.assertTrue(cached.view.waiting_clear)
+            fire(cached._poller_timer_id)
+            fire(capture)
+            self.assertEqual(before, self.timeline.set_frames)
+            for release in reversed(deferred):
+                release()
+            self.assertEqual({cached._capture_timer_id, cached._poller_timer_id},
+                             set(self.timer.callbacks))
+            self.timer.fire_until(lambda: cached.view.current == 1)
+            self.assertEqual(10, self.timeline.current)
+            self.assertEqual(1, stream.resumed)
+            cached.discard()
+            self.assertFalse(self.timer.callbacks)
+
     def test_cancel_restores_frame_deletes_partial_cache_and_clears_before_resume(self):
         changes = []
         cached, stream = self._attached(changes.append)

@@ -13,6 +13,7 @@ import tempfile
 import time
 import uuid
 
+from . import mayaapi
 from .config import (
     CACHED_MODE,
     CACHE_FILE_PREFIX,
@@ -1146,11 +1147,26 @@ class CachedPlayback(object):
         remove = getattr(self._timer_api, "removeCallback", None)
         if remove is None:
             remove = getattr(getattr(om, "MMessage", None), "removeCallback", None)
-        if remove is not None:
+        if remove is None:
+            return
+
+        def release():
             try:
                 remove(timer_id)
             except RuntimeError:
                 pass
+
+        # Maya 2024 can reuse a timer ID before its idle action unwinds.
+        # The generation has already expired, so late ticks are inert.
+        current = getattr(self._timer_api, "currentCallbackId", None)
+        try:
+            running = current is not None and current() == timer_id
+        except RuntimeError:  # Maya raises outside a callback.
+            running = False
+        if running:
+            mayaapi.run_deferred(release, cmds.evalDeferred)
+        else:
+            release()
 
     def _restore_capture_frame(self, verify=False):
         original_frame = self._capture_original_frame
