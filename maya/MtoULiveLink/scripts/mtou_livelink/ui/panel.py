@@ -92,6 +92,7 @@ class PanelWindow(QtWidgets.QDialog):
         self._message_boxes = set()
         self._closing = False
         self._recent_data = None
+        self._render_state = None
         self.setStyleSheet(style.STYLESHEET)
         font = QtGui.QFont("Microsoft YaHei UI")
         font.setPixelSize(13)
@@ -422,6 +423,22 @@ class PanelWindow(QtWidgets.QDialog):
     def render(self, state):
         if self._closing:
             return
+        # Maya may dispatch a disconnect inside a Qt signal. Finish the
+        # current pass, then apply the newest snapshot before returning.
+        if self._render_state is not None:
+            self._render_state = state
+            return
+        self._render_state = state
+        try:
+            while not self._closing:
+                state = self._render_state
+                self._render_snapshot(state)
+                if self._render_state is state:
+                    break
+        finally:
+            self._render_state = None
+
+    def _render_snapshot(self, state):
         self._render_header(state)
         self._render_connection(state)
         self._render_preview(state)
