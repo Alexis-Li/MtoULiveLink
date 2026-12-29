@@ -8,6 +8,7 @@
 #include "MtoULiveLinkActor.h"
 #include "MtoULiveLinkBinding.h"
 #include "MtoULiveLinkPreview.h"
+#include "MtoULiveLinkActorDetails.h"
 #include "MtoUPanelState.h"
 
 #include "Components/SkeletalMeshComponent.h"
@@ -419,6 +420,11 @@ private:
                 || Abort(TEXT("Refresh did not reach a usable Generated Preview: ") + Ready.Diagnostics);
         });
         Add(TEXT("Refresh ends the session in Maya"), 60.0, [this]() { return !MayaConnected(); });
+        Add(TEXT("Refresh completion guides manual reconnect"), 30.0, [this]()
+        {
+            const auto Status = FMtoULiveLinkActorDetails::MakeStatusView(Actor.Get());
+            return Status.NextStep.ToString().Contains(TEXT("回到 Maya 点击「连接」"));
+        });
         AddStage(TEXT("model"));
         Add(TEXT("Maya selects 模型"), 30.0, [this]()
         {
@@ -550,6 +556,32 @@ private:
                     || Abort(TEXT("Rejected capture changed the connection or cache"));
             });
             AddStage(TEXT("cache-retry"));
+            for (const FString& Stage : {FString(TEXT("clear")), FString(TEXT("capture")), FString(TEXT("upload"))})
+            {
+                Add(TEXT("cancel cache during ") + Stage, 60.0, [this, First, Stage]()
+                {
+                    auto Fields = Field(TEXT("stage_name"), MakeShared<FJsonValueString>(Stage));
+                    Fields->SetNumberField(TEXT("first"), First);
+                    return SendOnce(TEXT("cancel_cache"), Fields)
+                        && PanelField(TEXT("mode")) == TEXT("realtime")
+                        && Actor->GetCachePlaybackView().State == EMtoUCacheState::Idle && Connected()
+                        && MayaResult->HasField(TEXT("cancel_cache"))
+                        && MayaResult->GetObjectField(TEXT("cancel_cache"))->HasField(Stage);
+                });
+                Add(TEXT("re-enter cache after ") + Stage, 30.0, [this]()
+                {
+                    return SendOnce(TEXT("mode"), Field(TEXT("target"), MakeShared<FJsonValueString>(TEXT("cached"))))
+                        && PanelField(TEXT("mode")) == TEXT("cached")
+                        && Actor->GetCachePlaybackView().State == EMtoUCacheState::Entered;
+                });
+            }
+            Add(TEXT("explicitly retry only the completed upload"), 60.0, [this, First]()
+            {
+                if (!SendOnce(TEXT("retry_cache"))) { return false; }
+                const auto Cache = Actor->GetCachePlaybackView();
+                return Cache.State == EMtoUCacheState::Ready && PanelField(TEXT("cached_state")) == TEXT("READY")
+                    && Cache.StartFrame == First && Cache.EndFrame == First + 2 && Cache.FrameCount == 3 && Connected();
+            });
         }
         Add(TEXT("捕获并上传 a custom range"), 30.0, [this, First, Last]()
         {

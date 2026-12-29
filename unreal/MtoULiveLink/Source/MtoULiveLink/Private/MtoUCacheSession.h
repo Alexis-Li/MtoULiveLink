@@ -140,6 +140,7 @@ public:
     // Frames applied in the current segment; reset by a new segment.
     int32 GetAppliedFrameCount() const { return ScheduleSlots - SegmentStartSlot; }
     int32 GetLastAppliedIndex() const { return LastAppliedIndex; }
+    int32 GetActivePlayId() const { return ActivePlayId; }
     int32 GetActiveUploadId() const { return ActiveUploadId; }
     int32 GetLoopRound() const { return LoopRound; }
     bool IsLoopEnabled() const { return bLoopEnabled; }

@@ -462,7 +462,7 @@ class CameraUpdateTests(ConnectionHarness):
         self.host = camera_import
         self.apply_package = camera_import.apply_shot_package
         for name in ("read_imported_camera_state", "imported_camera_identity",
-                     "apply_shot_package", "import_shot_package"):
+                     "apply_shot_package", "preview_shot_package", "apply_preview"):
             patcher = mock.patch.object(self.host, name)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -470,11 +470,11 @@ class CameraUpdateTests(ConnectionHarness):
         self.host.imported_camera_identity.return_value = ()
         self.imported = dict(self.source, camera_count=3)
         self.host.apply_shot_package.return_value = types.SimpleNamespace(
-            state=self.imported, previous_time_unit="film", time_unit="23.976fps", scene_replaced=False,
+            state=self.imported, previous_time_unit="film", time_unit="23.976fps", scene_replaced=False, scene_skipped=False,
             retained_shots=(), previous_resolution=(640, 480), resolution=(1920, 1080))
-        self.unit = "film"
-        self.output = {"width": 640, "height": 480, "pixelAspect": 1.0,
-                       "deviceAspectRatio": 4 / 3, "lockDeviceAspectRatio": False}
+        self.unit = "23.976fps"
+        self.output = {"width": 1920, "height": 1080, "pixelAspect": 1.0,
+                       "deviceAspectRatio": 16 / 9, "lockDeviceAspectRatio": False}
         self.locked = set()
         super().setUp()
         self.fake_cmds.currentUnit.side_effect = lambda **kw: "cm" if kw.get("linear") else self.unit
@@ -579,7 +579,10 @@ class CameraUpdateTests(ConnectionHarness):
         self.describe_camera(self.imported)
         self.assertFalse(self.view()["camera_update_available"])
         result = self.host.apply_shot_package.return_value
-        self.host.import_shot_package.return_value = types.SimpleNamespace(
+        self.host.preview_shot_package.return_value = types.SimpleNamespace(
+            package=types.SimpleNamespace(scene_path=None, source=self.source), redo=False,
+            settings=("film", "film", (640, 480, 1), (640, 480, 1)))
+        self.host.apply_preview.return_value = types.SimpleNamespace(
             **dict(vars(result), state=large, resolution=(3840, 2160)))
         self.controller.import_shot_package("large")
         self.assertFalse(self.view()["camera_update_available"])
@@ -677,10 +680,35 @@ class CameraUpdateTests(ConnectionHarness):
                 self.host.apply_shot_package.assert_not_called()
         # A deliberate retry may replace the settings the animator just chose.
         self.host.apply_shot_package.side_effect = None
-        self.socket.push(self.request(len(fields) + 1))
-        self.wait_until(lambda: not self.view()["camera_pending"], "retry completed")
+        reply = self.request(len(fields) + 1)
+        self.socket.push(reply)
+        self.wait_until(lambda: self.view()["camera_preview"], "changed settings shown")
+        self.controller.apply_camera_update()
+        self.wait_until(lambda: self.socket.types().count("camera_request") == len(fields) + 2,
+                        "fresh camera request")
+        self.respond(dict(reply, request_id=len(fields) + 2), None)
         self.assertEqual("success", self.controller.snapshot()["diagnostic"]["outcome"])
         self.assertEqual(1, self.host.apply_shot_package.call_count)
+
+    def test_camera_confirmation_rechecks_target_and_fences_late_reply(self):
+        self.unit = "film"
+        reply = self.request()
+        self.socket.push(reply)
+        self.wait_until(lambda: self.view()["camera_preview"], "preview before confirmation")
+        self.controller.apply_camera_update()
+        self.controller.apply_camera_update()
+        self.wait_until(lambda: self.socket.types().count("camera_request") == 2, "one verification")
+        self.output["width"] += 1
+        self.respond(dict(reply, request_id=2), "CAMERA_UPDATE_EXPIRED")
+        self.host.apply_shot_package.assert_not_called()
+        self.socket.push(self.request(3))
+        self.wait_until(lambda: self.view()["camera_preview"], "new preview")
+        self.controller.apply_camera_update()
+        self.wait_until(lambda: self.socket.types().count("camera_request") == 4, "new verification")
+        self.controller.disconnect()
+        self.controller._receive_sequence(self.session, dict(reply, request_id=4))
+        self.host.apply_shot_package.assert_not_called()
+        self.assertFalse(self.view()["camera_pending"])
 
     def test_locked_or_driven_resolution_blocks_the_request_and_any_late_reply(self):
         self.locked.add("width")
@@ -726,10 +754,10 @@ class CameraUpdateTests(ConnectionHarness):
         self.assertTrue(self.controller.actions()["update_camera"][0])
 
     def test_selection_reopened_while_building_camera_keys_cannot_start_an_edit(self):
+        self.fake_cmds.upAxis.return_value = "y"
+        self.fake_cmds.undoInfo.side_effect = lambda **kw: bool(kw.get("redoQueueEmpty"))
         reply = self.request()
         self.host.apply_shot_package.side_effect = self.apply_package
-        self.fake_cmds.upAxis.return_value = "y"
-        self.fake_cmds.undoInfo.return_value = False
         self.fake_cmds.objExists.return_value = False
         self.fake_cmds.ls.return_value = []
         self.fake_om.MGlobal = mock.Mock()
@@ -795,9 +823,9 @@ class CameraUpdateTests(ConnectionHarness):
         self.mode(mtou_config.CACHED_MODE)
         assert_blocked()
         self.assertTrue(self.controller.actions()["import_camera"][0])
-        self.host.import_shot_package.side_effect = ShotPackageError("SHOT_PACKAGE_INVALID_FIELD", "invalid")
+        self.host.preview_shot_package.side_effect = ShotPackageError("SHOT_PACKAGE_INVALID_FIELD", "invalid")
         self.controller.import_shot_package("offline")
-        self.host.import_shot_package.assert_called_once_with("offline")
+        self.host.preview_shot_package.assert_called_once_with("offline")
         self.socket.held_clears = []
         self.mode(mtou_config.REALTIME_MODE)
         self.wait_until(lambda: self.socket.held_clears, "the pending cache clear")
@@ -969,6 +997,227 @@ class DuringUploadTests(ConnectionHarness):
         self.assertEqual("uploading", cached._phase)
         return len(self.socket.types())
 
+    def ready_switch(self):
+        self.start_upload()
+        self.make_ready()
+        self.assertFalse(self.start_enabled()[0])
+        self.socket.push(mtou_protocol.cache_follow_notice("support", SESSION_ID))
+        self.wait_until(lambda: self.start_enabled()[0] and self.socket.types()[-1] == "extension",
+                        "both hosts support cache checks")
+        self.socket.held_clears = []
+        return self.controller._cached_playback
+
+    def switch_check(self, intent=0):
+        mark = len(self.socket.types())
+        if intent:
+            self.socket.push(mtou_protocol.cache_follow_notice(
+                "intent", SESSION_ID, selection_revision=1, mode_revision=0, set_revision=1,
+                upload_id=1, play_id=0, intent_id=intent, request_id=0, scene_fps=24))
+        else:
+            self.controller.start_sequence()
+        self.wait_for_sent(mark, ["extension"], "read-only check")
+        check = self.socket.sent[mark]["payload"]
+        self.assertEqual("check", check["event"])
+        self.assertEqual(intent, check["intent_id"])
+        return dict(self.socket.sent[mark], payload=dict(check, event="result", code="", message=""))
+
+    def approve_switch(self, result):
+        mark = len(self.socket.types())
+        self.socket.push(result)
+        self.wait_for_sent(mark, ["extension"], "Maya accepts the check")
+        self.assertEqual("accept", self.socket.sent[mark]["payload"]["event"])
+        self.socket.push(dict(result, payload=dict(result["payload"], event="confirmed")))
+        return mark + 1
+
+    def test_switch_v1_peer_keeps_manual_exit_path(self):
+        self.start_upload()
+        self.make_ready()
+        self.socket.push(dict(mtou_protocol.cache_follow_notice("support", SESSION_ID), name="cache_follow_v1"))
+        self.socket.push(dict(sequence_scene(), level="Marker"))
+        self.wait_until(lambda: self.view()["level"] == "Marker", "legacy notice")
+        self.assertFalse(self.start_enabled()[0])
+        self.assertNotIn("extension", self.socket.types())
+        self.mode(mtou_config.REALTIME_MODE)
+        self.wait_until(lambda: self.socket.types()[-1] == "realtime_pose", "manual exit")
+        self.enter_sequence()
+
+    def test_switch_stale_grant_and_cancel_cannot_retire_a_retry(self):
+        cache = self.ready_switch()
+        first = self.switch_check()
+        mark = len(self.socket.types())
+        self.socket.push(first)
+        self.wait_for_sent(mark, ["extension"], "accept")
+        self.controller.stop_sequence()
+        self.wait_for_sent(mark + 1, ["extension"], "cancel")
+        second = self.switch_check()
+        self.socket.push(second)
+        self.socket.push(dict(first, payload=dict(first["payload"], event="confirmed")))
+        self.socket.push(dict(first, payload=dict(first["payload"], event="cancel")))
+        self.socket.push(dict(sequence_scene(), level="Marker"))
+        self.wait_until(lambda: self.view()["level"] == "Marker", "old notices")
+        self.assertEqual(cache.READY, cache.view.state)
+        self.assertTrue(self.view()["pending"])
+        self.assertIn("否则保留缓存", self.view()["message"])
+        self.socket.push(dict(second, payload=dict(second["payload"], event="confirmed")))
+        self.wait_until(lambda: self.socket.held_clears, "fresh exit")
+
+    def test_switch_result_queued_before_ue_cancel_does_not_clear(self):
+        cache = self.ready_switch()
+        result = self.switch_check(intent=1)
+        mark = len(self.socket.types())
+        self.socket.push(result)
+        self.socket.push(dict(result, payload=dict(result["payload"], event="cancel")))
+        self.socket.push(dict(sequence_scene(), level="Marker"))
+        self.wait_until(lambda: self.view()["level"] == "Marker", "queued cancellation")
+        self.assertNotIn("cache_clear", self.sent_after(mark))
+        self.assertEqual(cache.READY, cache.view.state)
+        self.assertFalse(self.view()["pending"])
+
+    def test_switch_from_unreal_waits_for_matching_clear_and_publishes_first_pose(self):
+        cache = self.ready_switch()
+        result = self.switch_check(intent=1)
+        self.controller.start_sequence()
+        mark = self.approve_switch(result)
+        self.wait_for_sent(mark, ["cache_clear"], "approved cache exit")
+        clear = self.socket.held_clears.pop()
+        self.socket.confirm_clear(clear + 1)
+        self.socket.push(result)
+        self.socket.push(sequence_scene())
+        self.fire_timers()
+        self.assertEqual(["cache_clear"], self.sent_after(mark))
+        self.socket.push(dict(type="cache_cleared", clear_id=clear, upload_id=1, play_id=0))
+        self.wait_until(lambda: "sequence_control" in self.sent_after(mark), "start after clear")
+        self.assertEqual(cache.REALTIME, cache.view.state)
+        control = next(row for row in self.socket.sent[mark:] if isinstance(row, dict)
+                       and row["type"] == "sequence_control")
+        self.assertEqual(mtou_protocol.make_sequence_control(SESSION_ID, 1, 0, True, 24), control)
+        mark = len(self.socket.types())
+        self.socket.push(sequence_state(1, True))
+        self.wait_until(lambda: any(getattr(row, "metadata", None) == {"mode_revision": 1}
+                                    for row in self.socket.sent[mark:]), "first follow pose")
+        first = next(row for row in self.socket.sent[mark:] if getattr(row, "metadata", None))
+        self.assertEqual((1, {"mode_revision": 1}), (first.maya_frame, first.metadata))
+
+    def test_switch_cancellation_rejection_expiry_and_stale_result_keep_position(self):
+        cache = self.ready_switch()
+        self.socket.push(dict(type="cache_playing", upload_id=1, play_id=1, loop=True))
+        self.socket.push(dict(type="cache_paused", play_id=1, source_frame=2, applied_frames=2))
+        self.wait_until(lambda: cache.view.state == cache.PAUSED, "pause")
+        held = cache.view
+        mark = len(self.socket.types())
+        old = self.switch_check()
+        self.controller.stop_sequence()
+        self.wait_until(lambda: self.socket.types().count("extension") == 3, "cancel notification")
+        second = self.switch_check()
+        self.assertNotEqual(old["payload"]["request_id"], second["payload"]["request_id"])
+        self.socket.push(old)
+        second["payload"].update(code="SEQUENCE_RATE_MISMATCH", message="wrong fps")
+        self.socket.push(second)
+        self.wait_until(lambda: self.view()["message"] == "wrong fps", "refusal")
+        self.wait_until(lambda: self.socket.types().count("extension") == 5, "check retired")
+        late = self.switch_check()
+        self.controller._sequence.switch_deadline = 0
+        self.fire_timers()
+        self.socket.push(late)
+        self.socket.push(sequence_scene(2))
+        self.wait_until(lambda: self.view()["selection_revision"] == 2, "late answer drained")
+        self.assertEqual(held, cache.view)
+        self.assertNotIn("cache_clear", self.sent_after(mark))
+        self.assertNotIn("sequence_control", self.sent_after(mark))
+        self.assertTrue(self.start_enabled()[0])
+
+    def test_switch_after_clear_selection_change_does_not_follow_and_can_retry(self):
+        self.ready_switch()
+        approval = self.switch_check()
+        mark = self.approve_switch(approval)
+        self.wait_for_sent(mark, ["cache_clear"], "approved cache exit")
+        self.socket.push(sequence_scene(2, "/Game/Other.Other"))
+        self.wait_until(lambda: self.view()["selection_revision"] == 2, "new selection")
+        self.socket.push(dict(type="cache_cleared", clear_id=self.socket.held_clears[0], upload_id=1, play_id=0))
+        self.wait_until(lambda: not self.session.time_control.cache_holds_connection(), "clear")
+        self.assertNotIn("sequence_control", self.sent_after(mark))
+        self.wait_until(lambda: self.socket.types()[-1] == "realtime_pose", "resume")
+        self.enter_sequence()
+
+    def test_switch_ignores_unknown_notification_bad_result_and_repeated_intent(self):
+        cache = self.ready_switch()
+        approval = self.switch_check(intent=1)
+        mark = len(self.socket.types())
+        self.socket.push(dict(approval, name="future_follow_notice"))
+        self.socket.push(dict(approval, payload=dict(approval["payload"], request_id=True)))
+        self.socket.push(dict(approval, payload=dict(approval["payload"], set_revision=2)))
+        self.socket.push(dict(approval, payload=dict(approval["payload"], event="cancel", request_id=0)))
+        self.socket.push(dict(approval, payload=dict(approval["payload"], event="intent", request_id=0)))
+        self.socket.push(sequence_scene(2))
+        self.wait_until(lambda: self.view()["selection_revision"] == 2, "all notices drained")
+        self.assertFalse(self.view()["pending"])
+        self.assertEqual(cache.READY, cache.view.state)
+        self.assertNotIn("cache_clear", self.sent_after(mark))
+        self.assertFalse(any(row.get("payload", {}).get("event") == "check"
+                             for row in self.socket.sent[mark:] if isinstance(row, dict)))
+
+    def test_switch_cancel_after_submission_and_wrong_release_identity_return_to_realtime(self):
+        cache = self.ready_switch()
+        approval = self.switch_check()
+        self.approve_switch(approval)
+        self.wait_until(lambda: self.socket.held_clears, "cache exit")
+        self.controller.stop_sequence()
+        self.socket.push(dict(type="cache_cleared", clear_id=self.socket.held_clears.pop(), upload_id=1, play_id=0))
+        self.wait_until(lambda: self.socket.types()[-1] == "realtime_pose", "cancelled exit")
+        self.assertNotIn("sequence_control", self.socket.types())
+        self.mode(mtou_config.CACHED_MODE)
+        self.controller.upload_cache()
+        self.wait_until(lambda: self.socket.types().count("cache_end") == 2, "second upload")
+        self.make_ready()
+        self.approve_switch(self.switch_check())
+        self.wait_until(lambda: self.socket.held_clears, "second exit")
+        self.socket.push(dict(type="cache_cleared", clear_id=self.socket.held_clears.pop(), upload_id=1, play_id=0))
+        self.wait_until(lambda: cache.view.state == cache.REALTIME, "wrong cache identity")
+        self.assertNotIn("sequence_control", self.socket.types())
+        self.assertTrue(self.start_enabled()[0])
+
+    def test_switch_unconfirmed_clear_disconnects_without_a_start(self):
+        cache = self.ready_switch()
+        approval = self.switch_check()
+        mark = self.approve_switch(approval)
+        self.wait_for_sent(mark, ["cache_clear"], "approved cache exit")
+        cache._clear_wait_deadline = 0
+        self.wait_until(lambda: self.socket.closed and self.controller._session is None, "disconnect")
+        self.assertNotIn("sequence_control", self.sent_after(mark))
+
+    def test_cancel_upload_then_explicit_retry_ignores_old_ready_and_clear(self):
+        mark = self.start_upload()
+        cache = self.controller._cached_playback
+        previous = cache._active_upload_id
+        summary = cache.view.cache_summary
+        self.assertFalse(self.controller.actions()["capture"][0])
+        self.assertTrue(self.controller.actions()["cancel"][0])
+        self.controller.capture_cache()
+        self.controller.upload_cache()
+        self.socket.held_clears = []
+        self.controller.cancel_capture()
+        self.controller.cancel_capture()
+        self.assertEqual(cache.CLEARING, cache.view.state)
+        self.wait_for_sent(mark, ["cache_clear"], "one cancellation")
+        self.assertEqual(1, len(self.socket.held_clears))
+        clear = self.socket.held_clears.pop()
+        self.socket.confirm_clear(clear)
+        self.wait_for_sent(mark + 1, ["realtime_pose"], "realtime restored")
+        self.assertEqual(summary, cache.view.cache_summary)
+        self.mode(mtou_config.CACHED_MODE)
+        self.assertTrue(self.controller.actions()["upload"][0])
+        self.controller.upload_cache()
+        self.wait_until(lambda: self.socket.types().count("cache_end") == 2, "retry")
+        self.assertGreater(cache._active_upload_id, previous)
+        self.socket.confirm_clear(clear)
+        self.socket.push({"type": "cache_ready", "upload_id": previous,
+                          "revision": REVISION, "frame_count": summary.frame_count})
+        self.socket.push(sequence_scene(2))
+        self.wait_until(lambda: self.view()["selection_revision"] == 2, "late messages drained")
+        self.assertEqual(cache.UPLOADING, cache.view.state)
+        self.make_ready()
+        self.assertEqual(summary, cache.view.cache_summary)
+
     def test_failed_and_cancelled_capture_restore_first_pose_and_allow_retry(self):
         cached = self.controller._cached_playback
         for failure, weight in (("space", 0.25), ("cancel", 0.75)):
@@ -979,6 +1228,10 @@ class DuringUploadTests(ConnectionHarness):
                     with self.assertRaises(mtou_cache.CachedPlaybackError) as caught:
                         cached.capture(capture_range=(-3, -1))
                 self.assertEqual("CACHED_PLAYBACK_SPACE", caught.exception.code)
+                self.assertEqual([], self.sent_after(mark))
+                self.assertFalse(self.session.time_control.cache_holds_connection())
+                self.assertEqual(1, cached._timeline.current_frame())
+                continue
             else:
                 cached.capture(capture_range=(-3, -1))
                 self.fire_timers()

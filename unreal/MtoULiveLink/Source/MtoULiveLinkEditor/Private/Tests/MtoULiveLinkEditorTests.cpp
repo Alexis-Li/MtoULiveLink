@@ -1187,11 +1187,12 @@ bool FMtoUPreviewLifecycleTest::RunTest(const FString& Parameters)
         Actor->GetPreviewReadiness().IsUsable());
     const FMtoUPreviewReadiness Failed =
         FMtoUPreviewPreparation::RefreshActor(*Actor);
-    TestTrue(TEXT("failed Refresh is transactional"),
+    TestTrue(TEXT("preflight rejects missing inputs without changing readiness or the Driver display"),
         !Failed.IsUsable()
         && Failed.GeneratedPreview == nullptr
         && Failed.State == EMtoUPreviewState::Error
-        && Actor->GetPreviewReadiness().State == EMtoUPreviewState::Error
+        && Failed.Stage == EMtoUPreviewBuildStage::Preflight
+        && Actor->GetPreviewReadiness().State == EMtoUPreviewState::None
         && Actor->GetDisplayTarget() == EMtoUDisplayTarget::Driver
         && Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset() == Driver);
 
@@ -4116,6 +4117,20 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
         Actor->GetDisplayTarget() == EMtoUDisplayTarget::Driver
             && Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset() == Driver
             && Actor->GetConnectionState() == EMtoUConnectionState::Connected);
+    // Simulate an input going missing between Details layout and the click,
+    // without a property-change notification that itself ends the session.
+    const uint64 SessionBeforeClick = FMtoURefreshEndsSessionTestAccess::Session(*Source);
+    Binding->PreviewStaticMesh = nullptr;
+    FMtoULiveLinkActorDetails::HandleRefreshPreviewClicked(Actor);
+    const FMtoUPreviewReadiness Refused = FMtoUPreviewPreparation::RefreshActor(*Actor);
+    Binding->PreviewStaticMesh = Preview;
+    TestTrue(TEXT("invalid click and explicit refresh both preserve the live session and existing preview"),
+        Refused.Stage == EMtoUPreviewBuildStage::Preflight
+            && Refused.Summary.Contains(TEXT("预览静态网格"))
+            && Actor->GetPreviewReadiness().GeneratedPreview == SecondMesh
+            && Actor->GetDisplayTarget() == EMtoUDisplayTarget::Driver
+            && FMtoURefreshEndsSessionTestAccess::Session(*Source) == SessionBeforeClick
+            && FMtoURefreshEndsSessionTestAccess::IsPublishable(*Source, SessionBeforeClick));
     const TArray<uint8> AnimFrame = Realtime(FVector(11.0, 12.0, 13.0));
     TestTrue(TEXT("animation frame is sent"), AnimClient && SendBytes(*AnimClient, AnimFrame.GetData(), AnimFrame.Num()));
     FVector AnimRoot = FVector::ZeroVector;
@@ -4258,6 +4273,8 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
             MtoUEditorPoseTest::Tick(*World);
             return EvaluateRoot(AnimAfterRoot) && AnimAfterRoot.Equals(FVector(31.0, 32.0, 33.0));
         }));
+    TestTrue(TEXT("the refreshed session no longer asks a connected user to reconnect"),
+        Source->GetPanelSessionView().LastDiagnostic.Code != TEXT("PREVIEW_REFRESH_STOPPED"));
     const uint64 AnimReconnectSession = Source->GetPanelSessionView().PrimarySessionId;
     DestroySocket(AnimReconnect);
     TestTrue(TEXT("source returns to listening after animation disconnect"),
@@ -4525,6 +4542,9 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
             return Actor->GetPreviewReadiness().State == EMtoUPreviewState::Error
                 && Actor->GetDisplayTarget() == EMtoUDisplayTarget::Driver;
         }));
+    const FString RetryGuidance = FMtoULiveLinkActorDetails::MakeStatusView(Actor).NextStep.ToString();
+    TestTrue(TEXT("failed refresh explains how to retry before reconnecting"),
+        RetryGuidance.Contains(TEXT("重新刷新预览")) && RetryGuidance.Contains(TEXT("回到 Maya 点击「连接」")));
     DestroySocket(FailingClient);
     Binding->PreviewStaticMesh = AlignedPreview;
     const FMtoUPreviewReadiness Recovered = FMtoUPreviewPreparation::RefreshActor(*Actor);
@@ -4534,6 +4554,8 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
             && Actor->GetConnectionState() == EMtoUConnectionState::Disconnected
             && !Source->GetPanelSessionView().bConnected
             && Actor->GetDisplayTarget() == EMtoUDisplayTarget::GeneratedPreview);
+    TestTrue(TEXT("successful recovery requests a manual reconnect in Maya"),
+        FMtoULiveLinkActorDetails::MakeStatusView(Actor).NextStep.ToString().Contains(TEXT("回到 Maya 点击「连接」")));
     FSocket* ModelReconnect = ConnectClient();
     TestNotNull(TEXT("model reconnects explicitly after recovery"), ModelReconnect);
     TestTrue(TEXT("model reconnect init is sent"),
@@ -5289,9 +5311,12 @@ bool FMtoUDetailsRefreshClickTest::RunTest(const FString& Parameters)
         FromUtf8(Payload).Contains(TEXT("\"type\":\"ready\""))
             && Actor->GetDisplayTarget() == EMtoUDisplayTarget::Driver
             && Actor->GetConnectionState() == EMtoUConnectionState::Connected);
+    // The peer enables expressions but sends no curves for the five Driver Morphs.
+    const FString ConnectedStatus = TEXT("已连接\n连接期间 UE 在后台保持更新\n")
+        TEXT("表情未完全匹配：已匹配 0 个。\n仅 Maya 有 0 个，仅 UE 有 5 个。\n请复制完整诊断核对名称。");
     TestEqual(TEXT("a negotiated session reads as connected"),
         FMtoULiveLinkActorDetails::MakeStatusView(Actor).Connection.ToString(),
-        FString(TEXT("已连接\n连接期间 UE 在后台保持更新")));
+        ConnectedStatus);
     const auto Row = MtoUEditorPoseTest::Row(*TestSkeleton, 9, FVector(11.0, 12.0, 13.0));
     const TArray<uint8> AnimFrame = MtoUPoseTestPackets::Realtime(
         MtoUEditorPoseTest::Sample(*Source), MakeArrayView(&Row, 1));
@@ -5355,7 +5380,7 @@ bool FMtoUDetailsRefreshClickTest::RunTest(const FString& Parameters)
             && Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset() == Driver);
     TestEqual(TEXT("the reconnected session reads as connected again"),
         FMtoULiveLinkActorDetails::MakeStatusView(Actor).Connection.ToString(),
-        FString(TEXT("已连接\n连接期间 UE 在后台保持更新")));
+        ConnectedStatus);
     // A peer that simply closes the socket is the same interruption, produced
     // by the worker's own disconnect detection.
     DestroySocket(ReconnectClient);

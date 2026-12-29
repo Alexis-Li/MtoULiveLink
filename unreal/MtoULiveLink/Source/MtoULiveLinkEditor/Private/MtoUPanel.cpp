@@ -137,6 +137,8 @@ public:
             ]
         ];
         BuildActorRows();
+        UpdateSequenceButton();
+        MtoUOnCacheSwitchChanged().AddSP(this, &SMtoUPanel::ReadState);
         RegisterActiveTimer(0.25f, FWidgetActiveTimerDelegate::CreateSP(this, &SMtoUPanel::OnRefresh));
     }
 
@@ -214,41 +216,51 @@ private:
             [EndReasonLine]);
     }
 
+    void UpdateSequenceButton()
+    {
+        // Slate skips bound enabled and text attributes on collapsed widgets.
+        // Apply all three values together, including when an action disappears.
+        const FMtoUTimeControlView& Time = Inputs.Session.TimeControl;
+        const bool bPending = Time.bTransitioning || Time.bWaitingForCheck;
+        const bool bAvailable = Time.bFollowing || bPending || Time.bCanSwitchFromCache
+            || (Time.bConnected && Time.bSequenceSupported && Time.Authority == EMtoUTimeAuthority::Maya);
+        SequenceButton->SetEnabled(bAvailable);
+        SequenceButton->SetVisibility(bAvailable ? EVisibility::Visible : EVisibility::Collapsed);
+        SequenceLabel->SetText(bPending ? LOCTEXT("CancelFollow", "取消联动请求")
+            : Time.bCanSwitchFromCache ? LOCTEXT("SwitchFollow", "退出缓存并开始联动")
+            : Time.bFollowing ? LOCTEXT("StopFollow", "结束联动") : LOCTEXT("StartFollow", "开始联动"));
+    }
+
     TSharedRef<SWidget> BuildSequenceSection()
     {
+        SequenceLabel = WrappedText(FText::GetEmpty());
         return Section(SNew(SVerticalBox)
             + SVerticalBox::Slot().AutoHeight()
-            [WrappedText(LOCTEXT("Sequence", "序列跟随"), true)]
+            [WrappedText(LOCTEXT("Sequence", "序列联动"), true)]
             + SVerticalBox::Slot().AutoHeight().Padding(0, 4, 0, 0)
             [LiveText([this]() { return SequenceStatus; })]
             + SVerticalBox::Slot().AutoHeight().Padding(0, 6, 0, 0)
             [
-                SNew(SButton)
+                SAssignNew(SequenceButton, SButton)
                 .Tag("MtoUSequenceFollow")
-                .IsEnabled_Lambda([this]()
-                {
-                    const FMtoUTimeControlView& Time = Inputs.Session.TimeControl;
-                    return Time.bFollowing || Time.bTransitioning
-                        || (Time.bConnected && Time.bSequenceSupported && Time.Authority == EMtoUTimeAuthority::Maya);
-                })
                 .OnClicked_Lambda([this]()
                 {
                     const FMtoUTimeControlView& Time = Inputs.Session.TimeControl;
                     FString Error, Code;
-                    const bool bSucceeded = MtoURequestSequenceFollow(!Time.bFollowing && !Time.bTransitioning, Error, Code);
-                    MtoUReportEditorActionResult(bSucceeded, Code, Error);
+                    const bool bSucceeded = MtoURequestSequenceFollow(
+                        !Time.bFollowing && !Time.bTransitioning && !Time.bWaitingForCheck,
+                        Error, Code, Time.bCanSwitchFromCache);
+                    MtoUReportSequenceActionResult(bSucceeded, Code, Error);
                     ReadState();
                     return FReply::Handled();
                 })
-                [
-                    LiveText([this]()
-                    {
-                        const FMtoUTimeControlView& Time = Inputs.Session.TimeControl;
-                        if (Time.bTransitioning) { return LOCTEXT("CancelFollow", "取消跟随请求"); }
-                        return Time.bFollowing ? LOCTEXT("StopFollow", "停止跟随") : LOCTEXT("StartFollow", "开始跟随 Maya");
-                    })
-                ]
+                [SequenceLabel.ToSharedRef()]
             ]);
+    }
+
+    bool ShowCache() const
+    {
+        return MtoUDiagnostics::ShowCache(Inputs.Session, Cache);
     }
 
     TSharedRef<SButton> CacheButton(const TAttribute<FText>& Label,
@@ -262,6 +274,10 @@ private:
                 Latest.ErrorDetails.IsEmpty() ? FString(RawFailure) : Latest.ErrorDetails);
             ReadState();
             return FReply::Handled();
+        }));
+        Button->SetVisibility(TAttribute<EVisibility>::CreateLambda([this, CanRun]()
+        {
+            return ShowCache() && (Cache.*CanRun)() ? EVisibility::Visible : EVisibility::Collapsed;
         }));
         Button->SetEnabled(TAttribute<bool>::CreateLambda([this, CanRun]() { return (Cache.*CanRun)(); }));
         return Button;
@@ -282,22 +298,37 @@ private:
                 return Reply;
             }));
         EndButton->SetEnabled(TAttribute<bool>::CreateLambda([this]() { return CanEndPreview(); }));
-        EndButton->SetToolTipText(TAttribute<FText>::CreateLambda([this]()
+        EndButton->SetVisibility(TAttribute<EVisibility>::CreateLambda([this]()
         {
-            return CanEndPreview() ? LOCTEXT("EndReady", "结束当前 Maya 预览，恢复被替换角色的显示。")
-                : LOCTEXT("EndUnavailable", "当前没有可以结束的预览，请先在 Maya 中连接。");
+            return CanEndPreview() ? EVisibility::Visible : EVisibility::Collapsed;
         }));
+        EndButton->SetToolTipText(LOCTEXT("EndReady", "断开当前 Maya 连接，恢复被替换角色的显示。"));
+        const auto CacheLine = LiveText([this]() { return CacheStatus; });
+        CacheLine->SetVisibility(TAttribute<EVisibility>::CreateLambda([this]()
+        {
+            return ShowCache() ? EVisibility::Visible : EVisibility::Collapsed;
+        }));
+        const auto SummaryLine = LiveText([this]() { return CacheSummary; });
+        SummaryLine->SetVisibility(TAttribute<EVisibility>::CreateLambda([this]()
+        {
+            return ShowCache() && !CacheSummary.IsEmpty() ? EVisibility::Visible : EVisibility::Collapsed;
+        }));
+        const auto PlaybackVisibility = [this]()
+        {
+            return ShowCache() && Cache.CanSeek() ? EVisibility::Visible : EVisibility::Collapsed;
+        };
 
         return Section(SNew(SVerticalBox)
             + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 6.0f)
             [WrappedText(LOCTEXT("Actions", "常用操作"), true)]
             + SVerticalBox::Slot().AutoHeight()
-            [LiveText([this]() { return CacheStatus; })]
+            [CacheLine]
             + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 3.0f, 0.0f, 0.0f)
-            [LiveText([this]() { return CacheSummary; })]
+            [SummaryLine]
             + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 6.0f, 0.0f, 0.0f)
             [
                 SNew(SHorizontalBox)
+                .Visibility_Lambda(PlaybackVisibility)
                 + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 4.0f, 0.0f)
                 [
                     CacheButton(TAttribute<FText>::CreateLambda([this]()
@@ -314,12 +345,13 @@ private:
                 [CacheButton(LOCTEXT("Resume", "继续"), &FMtoUCachePlaybackView::CanResume,
                     &MtoUResumeSessionCachedPlayback, TEXT("Cached playback resume was refused."))]
                 + SHorizontalBox::Slot().FillWidth(1.0f)
-                [CacheButton(LOCTEXT("Stop", "停止"), &FMtoUCachePlaybackView::CanStop,
+                [CacheButton(LOCTEXT("Stop", "停止播放"), &FMtoUCachePlaybackView::CanStop,
                     &MtoUStopSessionCachedPlayback, TEXT("Cached playback stop was refused."))]
             ]
             + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 6.0f, 0.0f, 0.0f)
             [
                 SNew(SCheckBox)
+                .Visibility_Lambda(PlaybackVisibility)
                 .IsEnabled_Lambda([this]() { return Cache.CanSeek(); })
                 .IsChecked_Lambda([this]() { return Cache.bLoopEnabled ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
                 .OnCheckStateChanged_Lambda([this](ECheckBoxState State)
@@ -333,6 +365,7 @@ private:
             + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 6.0f, 0.0f, 0.0f)
             [
                 SNew(SHorizontalBox)
+                .Visibility_Lambda(PlaybackVisibility)
                 + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 6.0f, 0.0f)
                 [
                     SAssignNew(SeekBox, SEditableTextBox)
@@ -519,6 +552,10 @@ private:
         {
             BuildActorRows();
         }
+        if (SequenceButton)
+        {
+            UpdateSequenceButton();
+        }
         Connection = MtoUDiagnostics::SessionConnection(Inputs.Session);
         Authority = FText::Format(LOCTEXT("Authority", "时间控制方：{0}"), MtoUDiagnostics::TimeAuthority(Inputs.Session.TimeControl));
         Objects = MtoUDiagnostics::SessionObjects(Inputs.Session);
@@ -532,24 +569,54 @@ private:
         {
             SequenceStatus = LOCTEXT("FollowUnsupported", "当前连接不支持序列跟随，请更新两端插件。");
         }
-        else if (Time.bTransitioning)
+        else if (Time.bExitPermitted)
+        {
+            SequenceStatus = Time.bSwitchCancelled
+                ? LOCTEXT("CheckExit", "已取消联动。若已开始清除，成功后返回实时，否则保留缓存。")
+                : LOCTEXT("PermitExit", "已请求退出缓存。取消后不会开始联动，若已开始清除，成功后返回实时，否则保留缓存。");
+        }
+        else if (Time.bTransitioning || Time.bWaitingForCheck)
         {
             SequenceStatus = LOCTEXT("WaitingForMaya", "正在等待 Maya 确认…");
         }
-        else if (Time.Authority == EMtoUTimeAuthority::Cache)
-        {
-            SequenceStatus = LOCTEXT("CacheActive", "请先在 Maya 返回实时预览。");
-        }
-        else if (!Time.bFollowing && Time.ErrorCode == TEXT("SEQUENCE_USER_CONTROL"))
-        {
-            SequenceStatus = LOCTEXT("ManualControl", "已停止跟随，UE 正在控制序列");
-        }
         else
         {
-            const TSharedPtr<ISequencer> Editor = FMtoUSequenceEditor::CurrentSequencer();
-            const UMovieSceneSequence* Root = Editor ? Editor->GetRootMovieSceneSequence() : nullptr;
-            SequenceStatus = Root ? FText::Format(LOCTEXT("SequenceName", "当前序列：{0}"), FText::FromString(Root->GetName()))
-                : LOCTEXT("OpenSequence", "请先打开关卡序列。");
+            // A completed request can outlive the active Sequencer selection.
+            FText Result;
+            if (Time.bSwitchCancelled)
+            {
+                Result = Time.Authority == EMtoUTimeAuthority::Cache
+                    ? LOCTEXT("SwitchRetained", "未开始联动，保留缓存。")
+                    : LOCTEXT("SwitchRealtime", "未开始联动，已返回实时预览。");
+            }
+            if (!Time.bFollowing && Time.ErrorCode == TEXT("SEQUENCE_USER_CONTROL"))
+            {
+                Result = LOCTEXT("ManualControl", "已停止跟随，UE 正在控制序列");
+            }
+            else if (Time.bCanSwitchFromCache && !Time.Error.IsEmpty())
+            {
+                const FText Error = FText::FromString(Time.Error);
+                Result = Result.IsEmpty() ? Error
+                    : FText::Format(LOCTEXT("SwitchResultDetail", "{0}{1}"), Result, Error);
+            }
+
+            if (Time.Authority == EMtoUTimeAuthority::Cache && !Time.bCanSwitchFromCache)
+            {
+                SequenceStatus = LOCTEXT("CacheActive", "请先在 Maya 返回实时预览。");
+            }
+            else
+            {
+                const TSharedPtr<ISequencer> Editor = FMtoUSequenceEditor::CurrentSequencer();
+                const UMovieSceneSequence* Root = Editor ? Editor->GetRootMovieSceneSequence() : nullptr;
+                SequenceStatus = !Root ? LOCTEXT("OpenSequence", "请先打开关卡序列。")
+                    : Time.bCanSwitchFromCache
+                    ? LOCTEXT("ExitCache", "退出后将放弃暂停位置和循环，由 Maya 时间轴控制 UE 序列。")
+                    : FText::Format(LOCTEXT("SequenceName", "当前序列：{0}"), FText::FromString(Root->GetName()));
+            }
+            if (!Result.IsEmpty())
+            {
+                SequenceStatus = FText::Format(LOCTEXT("SequenceWithResult", "上次联动：{0}\n{1}"), Result, SequenceStatus);
+            }
         }
         if (FPlatformTime::Seconds() >= FeedbackUntil)
         {
@@ -585,6 +652,8 @@ private:
     FText Feedback;
     double FeedbackUntil = 0.0;
     TSharedPtr<SExpandableArea> SetupArea;
+    TSharedPtr<SButton> SequenceButton;
+    TSharedPtr<STextBlock> SequenceLabel;
     TSharedPtr<SEditableTextBox> SeekBox;
     TSharedPtr<SVerticalBox> ActorRows;
 #if WITH_DEV_AUTOMATION_TESTS

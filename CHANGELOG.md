@@ -2,6 +2,24 @@
 
 Linked issues belong to the [collection tracker](https://github.com/Alexis-Li/Alexis_Script_Plugin_Package/issues) used until 2026-10-30. Bare numbers refer to this repository.
 
+## Unreleased
+
+### Upgrade notes
+
+- Update both components together for **退出缓存并开始联动**. Without support on both sides, return to **实时** in Maya before starting follow. (#88)
+
+### Changed
+
+- Select one deformation root to connect for the first time. Maya asks before replacing a missing saved character. **只看主角色** keeps the second object's preset for later. (#88)
+- Check **上次捕获** before retrying an upload. You can cancel during transfer. Capture again to see edits made since that take. (#88)
+- Review camera settings before import. Choose whether to replace geometry and clear Maya history. A camera-only export can keep the previous package with **另存新包**. (#88)
+- **刷新预览** shows missing inputs and warns about disconnection. Reconnect manually after refreshing. Check which expressions participate before judging the result. (#88)
+
+### Fixed
+
+- The Maya installer stops before replacing shared or unrecognized module configurations. (#88)
+- The displayed frame range now matches capture at fractional endpoints, including negative frames. Status updates preserve frame edits. (#88)
+
 ## 1.2.1 - 2026-12-29 (unreleased)
 
 ### Fixed

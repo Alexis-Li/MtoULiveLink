@@ -238,7 +238,7 @@ FPreview::FPreview(const FTargets& InTargets, FStop InStop) : Targets(InTargets)
 FPreview::~FPreview() { End(); }
 
 bool FPreview::Begin(ISequencer& Sequencer, UWorld& World, FBindings Bindings, double SceneFps,
-    FString& Error, FString& Code)
+    FString& Error, FString& Code, bool bCheckOnly)
 {
     auto* Root = Cast<ULevelSequence>(Sequencer.GetRootMovieSceneSequence());
     if (!Root || !Root->GetMovieScene() || World.bIsTearingDown || !Sequencer.GetPlaybackContext()
@@ -263,6 +263,7 @@ bool FPreview::Begin(ISequencer& Sequencer, UWorld& World, FBindings Bindings, d
         return false;
     }
 
+    if (bCheckOnly) { return true; }
     State = MakeUnique<FState>();
     State->World = &World;
     State->Root = Root;

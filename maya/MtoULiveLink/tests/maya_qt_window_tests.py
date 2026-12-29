@@ -28,6 +28,77 @@ class QtWindowTests(unittest.TestCase):
         self.window = PanelWindow(self.controller, lambda _: None)
         self.addCleanup(self.window.close)
 
+    def test_dialog_observer_reports_each_show_and_only_acknowledges_our_notifications(self):
+        import maya_gui_controls as gui
+        from mtou_livelink.qt_compat import QtCore, QtWidgets
+
+        self.window.setObjectName(gui.MAIN)
+        seen = []
+        observer = gui.observe_dialogs(lambda dialog: seen.append(dialog.windowTitle()))
+        self.addCleanup(self.app.removeEventFilter, observer)
+
+        def show(dialog, title):
+            self.addCleanup(dialog.close)
+            dialog.setAttribute(QtCore.Qt.WA_DontShowOnScreen)
+            dialog.setWindowTitle(title)
+            dialog.show()
+            dialog.show()  # Repeated calls while visible must not duplicate the report.
+            self.app.processEvents()
+
+        box = QtWidgets.QMessageBox
+        notice = box(self.window)
+        notice.setProperty("diagnosticCode", "BLENDSHAPE_MISMATCH")
+        notice.setDefaultButton(notice.addButton("OK", box.AcceptRole))
+        notice.setModal(True)
+        show(notice, "expected")
+        self.assertFalse(notice.isVisible())
+        self.app.processEvents()
+        notice.setModal(False)
+        show(notice, "expected nonmodal")
+        self.assertFalse(notice.isVisible())
+
+        native = QtWidgets.QDialog()
+        native.setModal(True)
+        show(native, "recovery")
+        self.assertTrue(native.isVisible())
+        native.hide()
+        self.app.processEvents()
+        native.show()
+        self.app.processEvents()
+        self.assertTrue(native.isVisible())
+
+        warning = box()
+        warning.setModal(False)
+        warning.setDefaultButton(warning.addButton("Proceed", box.AcceptRole))
+        show(warning, "unexpected")
+        self.assertTrue(warning.isVisible())
+        destructive = box(self.window)
+        destructive.setProperty("diagnosticCode", "UNEXPECTED")
+        destructive.setDefaultButton(destructive.addButton("Delete", box.DestructiveRole))
+        show(destructive, "destructive")
+        self.assertTrue(destructive.isVisible())
+        self.assertEqual(["expected", "expected nonmodal", "recovery", "recovery", "unexpected", "destructive"], seen)
+
+    def test_replace_role_is_opt_in_and_names_both_targets(self):
+        from mtou_livelink import qt_compat
+
+        answers = []
+
+        def choose(dialog):
+            answers.append((dialog.text(), dialog.defaultButton().text()))
+            if len(answers) == 1:
+                dialog.defaultButton().click()
+            else:
+                next(b for b in dialog.buttons() if "改用 B" in b.text()).click()
+
+        for expected in (False, True):
+            with mock.patch.object(qt_compat, "dialog_exec", choose):
+                changed = self.window._interact("replace_role", ("|rig|A", "|rig|B"))
+            self.assertEqual(expected, changed)
+            self.assertEqual("取消", answers[-1][1])
+            for name in ("|rig|A", "|rig|B"):
+                self.assertIn(name, answers[-1][0])
+
     def test_header_switches_authority_without_restyling_visible_marks(self):
         import maya_gui_controls as gui
 
@@ -108,6 +179,39 @@ class QtWindowTests(unittest.TestCase):
             self.assertIn(error_details, recent.toPlainText())
             self.assertIn(error_details, complete.toPlainText())
         self.assertEqual(2, popup.call_count)
+
+    def test_disconnect_during_error_render_matches_reopened_details(self):
+        from mtou_livelink.diagnostics import make_diagnostic
+        from mtou_livelink.qt_compat import QtWidgets
+        from mtou_livelink.session import StreamingSessionEvent
+
+        controller = self.controller
+        controller._interact = mock.Mock()
+        controller._connection = "connected"
+        controller._session = session = SimpleNamespace(
+            is_ready=True, set_objects=("character",), set_revision=1)
+        self.addCleanup(setattr, controller, "_session", None)
+        error = make_diagnostic("INVALID_BINDING", details="target A")
+        details = self.window.show_diagnostics()
+        complete = details.findChild(QtWidgets.QTextBrowser, "diagnosticDetails")
+        self.assertIn("character", complete.toPlainText())
+        recent = self.window.findChild(QtWidgets.QTextBrowser, "diagnosticLatest")
+
+        # Maya can process EOF while Qt is updating the main diagnostic card.
+        def disconnect():
+            controller._on_streaming_session_event(
+                session, StreamingSessionEvent("failed", diagnostic=error))
+
+        recent.textChanged.connect(disconnect)
+        controller._show_runtime_error(error, session, "preview", controller._diagnostics.stamp)
+        self.assertEqual("interrupted", controller.snapshot()["connection"])
+        opened = complete.toPlainText()
+        self.assertIn("target A", opened)
+        details.close()
+        reopened = self.window.show_diagnostics()
+        self.assertEqual(opened, reopened.findChild(
+            QtWidgets.QTextBrowser, "diagnosticDetails").toPlainText())
+        self.assertNotIn("character", opened)
 
     def test_outfit_attribute_picker_uses_segments_for_two_through_five_options(self):
         from mtou_livelink import qt_compat

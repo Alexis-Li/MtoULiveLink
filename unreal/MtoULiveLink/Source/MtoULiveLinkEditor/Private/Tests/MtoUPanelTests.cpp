@@ -7,12 +7,17 @@
 #include "MtoUEditorPoseTest.h"
 #include "MtoUGuiAcceptance.h"
 #include "MtoUSequenceFollow.h"
+#include "MtoUSequenceEditor.h"
 #include "MtoULiveLinkBinding.h"
+#include "MtoULiveLinkPreviewDetail.h"
+#include "Framework/Application/SlateApplication.h"
 #include "MtoULiveLinkSource.h"
 #include "MtoUPanel.h"
 #include "MtoUSetupCheck.h"
 
 #include "Editor.h"
+#include "LevelSequence.h"
+#include "Subsystems/AssetEditorSubsystem.h"
 #include "Engine/Selection.h"
 #include "Engine/World.h"
 #include "Framework/Docking/LayoutService.h"
@@ -95,6 +100,17 @@ TSharedPtr<STextBlock> FindText(const TSharedRef<SWidget>& Root, const FString& 
         }
     }
     return nullptr;
+}
+
+bool ShownInPanel(TSharedPtr<SWidget> Widget)
+{
+    if (!Widget) { return false; }
+    while (Widget)
+    {
+        if (!Widget->GetVisibility().IsVisible()) { return false; }
+        Widget = Widget->GetParentWidget();
+    }
+    return true;
 }
 
 TSharedPtr<SButton> FindButton(const TSharedRef<SWidget>& Root, const FString& Label, FName Tag = NAME_None)
@@ -437,8 +453,11 @@ bool FMtoUPanelSetupCheck::RunTest(const FString&)
     Input.BindingActors[0].bHasIncompatibleParts = false;
     Check(1, ESetup::Ready, TEXT("Binding Actor 可用"));
     Input.BindingActors.AddDefaulted();
-    Check(1, ESetup::Warning, TEXT("单角色自动发现会被拒绝"));
-    Check(1, ESetup::Warning, TEXT("配对主角色"));
+    Check(1, ESetup::Warning, TEXT("Maya 对象配对"));
+    Check(1, ESetup::Warning, TEXT("配对为主角色"));
+    const FString Guidance = MtoUEvaluateSetupChecks(Input).Items[1].NextStep.ToString();
+    TestFalse(TEXT("pairing never asks artists to remove other actors"),
+        Guidance.Contains(TEXT("删除")) || Guidance.Contains(TEXT("只保留")));
     Input.bPrimaryPaired = true;
     Input.PairedPrimaryPath = TEXT("Gone");
     Check(1, ESetup::Missing, TEXT("主角色"));
@@ -469,7 +488,7 @@ bool FMtoUPanelSetupCheck::RunTest(const FString&)
     Check(1, ESetup::Missing, TEXT("副对象："));
     Input.BindingActors = {ValidEntry(TEXT("Hero")), ValidEntry(TEXT("Prop"))};
 
-    Check(2, ESetup::Missing, TEXT("设置角色并点击“连接”"));
+    Check(2, ESetup::Missing, TEXT("首次连接只需选中一个变形根骨骼"));
     Input.Session.Phase = EMtoUSessionPhase::Validating;
     Check(2, ESetup::InProgress, TEXT("连接中"));
     Input.Session.Phase = EMtoUSessionPhase::Reconnecting;
@@ -581,6 +600,18 @@ bool FMtoUPanelSessionLifecycle::RunTest(const FString&)
             && FindText(Panel.ToSharedRef(), TEXT("主角色 · 动画预览")).IsValid()
             && FindText(Panel.ToSharedRef(), TEXT("Panel Hero")).IsValid());
 
+    const uint64 SessionBeforeRefresh = MtoUGetPanelSessionView().PrimarySessionId;
+    const FMtoUPreviewReadiness BeforeRefresh = Hero->GetPreviewReadiness();
+    TestTrue(TEXT("animation is not blocked on an optional model preview"),
+        FindText(Panel.ToSharedRef(), TEXT("动画预览跟随 Maya")).IsValid());
+    const FMtoUPreviewReadiness Rejected = FMtoUPreviewPreparation::RefreshActor(*Hero);
+    TestTrue(TEXT("missing preview mesh rejects refresh but preserves readiness and live session"),
+        Rejected.State == EMtoUPreviewState::Error && Rejected.Stage == EMtoUPreviewBuildStage::Preflight
+            && Rejected.Summary.Contains(TEXT("预览静态网格"))
+            && Hero->GetPreviewReadiness().State == BeforeRefresh.State
+            && Hero->GetPreviewReadiness().GeneratedPreview == BeforeRefresh.GeneratedPreview
+            && MtoUGetPanelSessionView().PrimarySessionId == SessionBeforeRefresh
+            && MtoUGetPanelSessionView().bConnected);
     TestTrue(TEXT("realtime frame sent"), Fixture.SendRealtime());
     TestTrue(TEXT("the source measures and shows the realtime pose"), Fixture.Wait([&Fixture, Hero]()
     {
@@ -640,6 +671,18 @@ bool FMtoUPanelSessionLifecycle::RunTest(const FString&)
         TestTrue(TEXT("the session is playing"), MtoUGetSessionCachePlaybackView().State == EMtoUCacheState::Playing);
 
         const TSharedRef<SEditableTextBox> SeekInput = StaticCastSharedRef<SEditableTextBox>(*SeekField);
+        SeekInput->SetText(FText::FromString(TEXT("-")));
+        if (bCanUseLiveTab)
+        {
+            FSlateApplication::Get().SetKeyboardFocus(SeekInput, EFocusCause::SetDirectly);
+        }
+        Refresh();
+        TestEqual(TEXT("refresh preserves an incomplete frame edit"), SeekInput->GetText().ToString(), FString(TEXT("-")));
+        if (bCanUseLiveTab)
+        {
+            TestTrue(TEXT("refresh leaves keyboard focus in the frame field"),
+                SeekInput->HasKeyboardFocus() || SeekInput->HasFocusedDescendants());
+        }
         SeekInput->SetText(FText::FromString(TEXT("999")));
         Seek->SimulateClick();
         Panel->SlatePrepass(1.0f);
@@ -820,6 +863,10 @@ bool FMtoUPanelConsistency::RunTest(const FString&)
         };
         CheckTooltip(Panel, TEXT("Standalone panel"));
         CheckTooltip(DetailsView, TEXT("Details view"));
+        const TSharedPtr<SButton> RefreshButton = FindButton(DetailsView, TEXT("刷新预览"));
+        TestTrue(TEXT("missing model input is explained beside a disabled refresh"),
+            RefreshButton && !RefreshButton->IsEnabled()
+            && FindText(DetailsView, TEXT("请在绑定资产中指定预览静态网格")));
 
         const TSharedPtr<SButton> Unpair = FindButton(DetailsView, TEXT("解除配对"));
         const TSharedPtr<IToolTip> UnpairTip = Unpair ? Unpair->GetToolTip() : nullptr;
@@ -947,6 +994,18 @@ bool FMtoUPanelDiagnosticsLocalization::RunTest(const FString&)
     {
         TestTrue(FString::Printf(TEXT("clipboard preserves '%s'"), *Expected), Report.Contains(Expected));
     }
+    const FString Missing = TEXT("Open a Level Sequence before following.");
+    Fixture.Source->RecordSequenceRefusal(TEXT("SEQUENCE_UNAVAILABLE"), Missing);
+    MtoUReportSequenceActionResult(false, TEXT("SEQUENCE_UNAVAILABLE"), Missing);
+    TestTrue(TEXT("a source-owned refusal has one current record and retains editor history"),
+        MtoUGetLastEditorActionDiagnostic().ActiveRecord.IsEmpty()
+        && MtoUGetLastEditorActionDiagnostic().LastRefusalRecord.RawDetails == Missing
+        && MtoUDiagnostics::Current(MtoUGetPanelSessionView(), {}).ToString().Contains(TEXT("[SEQUENCE_UNAVAILABLE]")));
+    TestTrue(TEXT("retiring the source result clears current text but preserves the copied refusal"),
+        !MtoUDiagnostics::Current({}, {}).ToString().Contains(TEXT("[SEQUENCE_UNAVAILABLE]"))
+        && MtoUBuildFullDiagnosticsReport(State->Inputs, State->Cache, State->Metrics).Contains(Missing));
+    MtoUReportSequenceActionResult(false, TEXT("SEQUENCE_UNAVAILABLE"), Raw);
+    TestEqual(TEXT("a distinct editor refusal stays active"), MtoUGetLastEditorActionDiagnostic().ActiveRecord.RawDetails, Raw);
     return true;
 }
 
@@ -1122,26 +1181,156 @@ bool FMtoUPanelSequenceStatus::RunTest(const FString&)
         FMtoUPanel::RefreshWidgetForTesting(*Panel);
         Panel->SlatePrepass(1.0f);
         const auto Button = FindButton(Panel, Label, TEXT("MtoUSequenceFollow"));
-        return Button && Button->IsEnabled() == bEnabled;
+        return Button && Button->IsEnabled() == bEnabled && ShownInPanel(Button) == bEnabled;
     };
-    TestTrue(TEXT("disconnected"), Check(TEXT("开始跟随 Maya"), false));
+    TestTrue(TEXT("disconnected"), Check(TEXT("开始联动"), false)
+        && ShownInPanel(FindText(Panel, TEXT("连接 Maya 后"))));
     Time.bConnected = true;
-    TestTrue(TEXT("no optional capability"), Check(TEXT("开始跟随 Maya"), false));
+    TestTrue(TEXT("no optional capability"), Check(TEXT("开始联动"), false)
+        && ShownInPanel(FindText(Panel, TEXT("当前连接不支持序列跟随"))));
     Time.bSequenceSupported = true;
-    TestTrue(TEXT("ready"), Check(TEXT("开始跟随 Maya"), true));
+    TestTrue(TEXT("ready"), Check(TEXT("开始联动"), true));
     Time.Authority = EMtoUTimeAuthority::Cache;
-    TestTrue(TEXT("cache owns time"), Check(TEXT("开始跟随 Maya"), false));
+    TestTrue(TEXT("cache owns time"), Check(TEXT("开始联动"), false)
+        && ShownInPanel(FindText(Panel, TEXT("请先在 Maya 返回实时预览"))));
+    Time.bCanSwitchFromCache = true;
+    TestTrue(TEXT("switch names the loss of cache"), Check(TEXT("退出缓存并开始联动"), true));
+    Time.bCanSwitchFromCache = false;
+    TestTrue(TEXT("losing switch capability disables and resets the hidden action"), Check(TEXT("开始联动"), false));
+    Time.bCanSwitchFromCache = true;
+    TestTrue(TEXT("switch recovers on the same panel"), Check(TEXT("退出缓存并开始联动"), true));
+    Time.bWaitingForCheck = true;
+    TestTrue(TEXT("cancel before clearing"), Check(TEXT("取消联动请求"), true));
+    Time.bExitPermitted = true;
+    MtoUOnCacheSwitchChanged().Broadcast();
+    Panel->SlatePrepass(1.0f);
+    TestTrue(TEXT("grant refreshes immediately without promising a clear"),
+        ShownInPanel(FindText(Panel, TEXT("否则保留缓存"))));
+    Time.bSwitchCancelled = true;
+    Time.bWaitingForCheck = false;
+    TestTrue(TEXT("unresolved cancellation explains both outcomes"), Check(TEXT("退出缓存并开始联动"), true)
+        && ShownInPanel(FindText(Panel, TEXT("否则保留缓存"))));
+    Time.bExitPermitted = false;
+    TestTrue(TEXT("failed final check retains cache"), Check(TEXT("退出缓存并开始联动"), true)
+        && ShownInPanel(FindText(Panel, TEXT("未开始联动，保留缓存"))));
+    const bool bOpen = FMtoUSequenceEditor::CurrentSequencer().IsValid();
+    TestTrue(TEXT("cancellation does not obscure the next action"),
+        ShownInPanel(FindText(Panel, bOpen ? TEXT("放弃暂停位置和循环") : TEXT("请先打开关卡序列"))));
     Time.Authority = EMtoUTimeAuthority::Maya;
+    Time.bCanSwitchFromCache = false;
+    TestTrue(TEXT("cleared cancellation reports realtime"), Check(TEXT("开始联动"), true)
+        && ShownInPanel(FindText(Panel, TEXT("已返回实时预览"))));
+    TestTrue(TEXT("realtime cancellation still provides sequence guidance"),
+        ShownInPanel(FindText(Panel, bOpen ? TEXT("当前序列：") : TEXT("请先打开关卡序列"))));
+    Time.bSwitchCancelled = false;
     Time.bTransitioning = true;
-    TestTrue(TEXT("can cancel pending prompt"), Check(TEXT("取消跟随请求"), true));
+    TestTrue(TEXT("can cancel pending prompt"), Check(TEXT("取消联动请求"), true));
     Time.bTransitioning = false;
     Time.bFollowing = true;
-    TestTrue(TEXT("Maya stays in charge"), Check(TEXT("停止跟随"), true)
+    TestTrue(TEXT("Maya stays in charge"), Check(TEXT("结束联动"), true)
         && FindText(Panel, TEXT("Maya 控制时间")).IsValid());
     Time.bFollowing = false;
     Time.ErrorCode = TEXT("SEQUENCE_USER_CONTROL");
     TestTrue(TEXT("manual control explains the interruption and offers restart"),
-        Check(TEXT("开始跟随 Maya"), true) && FindText(Panel, TEXT("已停止跟随，UE 正在控制序列")).IsValid());
+        Check(TEXT("开始联动"), true) && FindText(Panel, TEXT("已停止跟随，UE 正在控制序列")).IsValid());
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUPanelExpressionFeedback, "MtoULiveLink.Editor.Panel.ExpressionFeedback",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUPanelExpressionFeedback::RunTest(const FString&)
+{
+    FMtoUSetupCheckInput Inputs;
+    Inputs.Session.bConnected = true;
+    auto& Object = Inputs.Session.Objects.AddDefaulted_GetRef();
+    Object.Workflow = TEXT("model");
+    Object.ConnectionState = EMtoUConnectionState::ConnectedBoneOnly;
+    const auto Read = [&Inputs]() { return MtoUDiagnostics::SessionObjects(Inputs.Session).ToString(); };
+    TestTrue(TEXT("BS disabled excludes model acceptance"), Read().Contains(TEXT("不能用于模型验收")));
+    Object.ConnectionState = EMtoUConnectionState::Connected;
+    auto Coverage = MakeShared<FMtoUExpressionCoverage>();
+    Object.Expressions = Coverage;
+    TestTrue(TEXT("a bone-driven outfit has no false warning"),
+        Read().Contains(TEXT("没有表情曲线")) && !Read().Contains(TEXT("未完全匹配")));
+    Coverage->MayaCount = 2;
+    Coverage->AcceptedCount = 1;
+    Coverage->MayaOnly.Add(FName(TEXT("Blink")));
+    Coverage->UnrealOnly.Add(FName(TEXT("Jaw")));
+    TestTrue(TEXT("partial coverage links to missing names"),
+        Read().Contains(TEXT("未完全匹配")) && Read().Contains(TEXT("复制完整诊断")));
+    Object.Workflow = TEXT("animation");
+    const FString Report = MtoUBuildFullDiagnosticsReport(Inputs, {}, {});
+    TestTrue(TEXT("animation differences survive in the report for this object"),
+        Read().Contains(TEXT("未完全匹配")) && Report.Contains(TEXT("仅 Maya 有：Blink"))
+        && Report.Contains(TEXT("仅 UE 有：Jaw")));
+    Inputs.Session.bConnected = false;
+    TestFalse(TEXT("disconnect clears current coverage"), Read().Contains(TEXT("未完全匹配")));
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUPanelPlaybackVisibility, "MtoULiveLink.Editor.Panel.PlaybackVisibility",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUPanelPlaybackVisibility::RunTest(const FString&)
+{
+    const auto State = MakeShared<FMtoUPanel::FTestState>();
+    auto& Session = State->Inputs.Session;
+    auto& Cache = State->Cache;
+    const auto Panel = FMtoUPanel::CreateWidgetForTesting(State);
+    const auto Refresh = [&]()
+    {
+        FMtoUPanel::RefreshWidgetForTesting(*Panel);
+        Panel->SlatePrepass(1.0f);
+    };
+    const auto Visible = [&](const TCHAR* Label) { return ShownInPanel(FindButton(Panel, Label)); };
+    const auto SeekVisible = [&]() { return ShownInPanel(FindButton(Panel, TEXT("定位"), TEXT("MtoUCacheSeek"))); };
+    const auto CacheVisible = [&]() { return ShownInPanel(FindText(Panel, TEXT("缓存播放："))); };
+    Refresh();
+    TestTrue(TEXT("no session keeps diagnostics without playback or upload prompts"),
+        Visible(TEXT("复制完整诊断")) && !Visible(TEXT("结束预览")) && !SeekVisible() && !CacheVisible()
+        && !MtoUBuildFullDiagnosticsReport(State->Inputs, Cache, {}).Contains(TEXT("捕获并上传")));
+    Session.Phase = EMtoUSessionPhase::Validating;
+    Refresh();
+    TestTrue(TEXT("validation can still be ended"), Visible(TEXT("结束预览")));
+    Session.Phase = EMtoUSessionPhase::Connected;
+    Session.bConnected = Cache.bConnected = true;
+    Session.Objects.AddDefaulted_GetRef().Workflow = TEXT("animation");
+    Refresh();
+    TestTrue(TEXT("realtime hides cache actions"), Visible(TEXT("结束预览")) && !CacheVisible() && !SeekVisible());
+    Cache.State = EMtoUCacheState::Entered;
+    Refresh();
+    TestTrue(TEXT("waiting explains the Maya action without unusable controls"),
+        CacheVisible() && ShownInPanel(FindText(Panel, TEXT("捕获并上传"))) && !SeekVisible());
+    Cache.State = EMtoUCacheState::Receiving;
+    Cache.FrameCount = 2;
+    Refresh();
+    TestTrue(TEXT("receiving shows progress without offering playback"),
+        CacheVisible() && !Visible(TEXT("播放")) && !SeekVisible());
+    Cache.State = EMtoUCacheState::Ready;
+    Refresh();
+    TestTrue(TEXT("complete cache offers play, loop and seek"),
+        Visible(TEXT("播放")) && ShownInPanel(FindText(Panel, TEXT("循环播放"))) && SeekVisible()
+        && !Visible(TEXT("继续")) && !Visible(TEXT("停止播放")));
+    Cache.State = EMtoUCacheState::Playing;
+    Refresh();
+    TestTrue(TEXT("playing offers pause and stop"), Visible(TEXT("暂停")) && Visible(TEXT("停止播放"))
+        && SeekVisible() && !Visible(TEXT("播放")));
+    Cache.State = EMtoUCacheState::Paused;
+    Refresh();
+    TestTrue(TEXT("paused offers resume and stop"), Visible(TEXT("继续")) && Visible(TEXT("停止播放"))
+        && SeekVisible() && !Visible(TEXT("暂停")));
+    Cache.State = EMtoUCacheState::Failed;
+    Refresh();
+    TestTrue(TEXT("retained failed playback can retry"), Visible(TEXT("再次播放")) && SeekVisible());
+    Session.Objects[0].Workflow = TEXT("model");
+    Refresh();
+    TestTrue(TEXT("model cannot offer stale animation actions"), !CacheVisible() && !SeekVisible());
+    Session.bConnected = false;
+    Session.Phase = EMtoUSessionPhase::Ended;
+    Refresh();
+    TestTrue(TEXT("end clears actions and preserves copy"), !Visible(TEXT("结束预览"))
+        && !SeekVisible() && Visible(TEXT("复制完整诊断")));
     return true;
 }
 
@@ -1196,9 +1385,154 @@ bool FMtoUPanelVisualRender::RunTest(const FString&)
     Active->Metrics->EditorFrames = 60;
     Active->Metrics->EditorFPS = 60;
     const TSharedRef<SWidget> ActivePanel = FMtoUPanel::CreateWidgetForTesting(Active);
-    TestTrue(TEXT("connected fixture shows real-time preview"), FindText(ActivePanel, TEXT("缓存播放：实时预览")).IsValid());
-    return RenderPanel(*this, ActivePanel,
-        FPaths::Combine(Directory, TEXT("panel-connected-diagnostic-420.png")));
+    ActivePanel->SlatePrepass(1.0f);
+    TestTrue(TEXT("connected fixture shows real-time ownership without cache actions"),
+        ShownInPanel(FindText(ActivePanel, TEXT("Maya 实时")))
+        && !ShownInPanel(FindText(ActivePanel, TEXT("缓存播放：")))
+        && !ShownInPanel(FindButton(ActivePanel, TEXT("定位"), TEXT("MtoUCacheSeek"))));
+    RenderPanel(*this, ActivePanel, FPaths::Combine(Directory, TEXT("panel-connected-diagnostic-420.png")));
+
+    Session.TimeControl.Authority = EMtoUTimeAuthority::Cache;
+    Session.LastDiagnostic = {};
+    Entry.StatusView.Summary = FText::GetEmpty();
+    Entry.StatusView.NextStep = FText::GetEmpty();
+    Active->Metrics.Reset();
+    Active->Cache.State = EMtoUCacheState::Ready;
+    Active->Cache.StartFrame = -2;
+    Active->Cache.EndFrame = 10;
+    Active->Cache.FrameCount = 13;
+    Active->Cache.Fps = 24;
+    FMtoUPanel::RefreshWidgetForTesting(*ActivePanel);
+    ActivePanel->SlatePrepass(1.0f);
+    TestTrue(TEXT("the same panel exposes the completed cache"),
+        ShownInPanel(FindButton(ActivePanel, TEXT("播放")))
+        && ShownInPanel(FindButton(ActivePanel, TEXT("定位"), TEXT("MtoUCacheSeek"))));
+    RenderPanel(*this, ActivePanel, FPaths::Combine(Directory, TEXT("panel-cache-ready-420.png")));
+
+    // Exercise the same Slate instance across actual editor close and reopen.
+    UAssetEditorSubsystem* Editors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
+    TStrongObjectPtr<ULevelSequence> Sequence(NewObject<ULevelSequence>(
+        CreatePackage(*(TEXT("/Temp/MtoUPanelRetry_") + FGuid::NewGuid().ToString())), TEXT("MtoUPanelRetry"), RF_Transient));
+    Sequence->Initialize();
+    ON_SCOPE_EXIT { Editors->CloseAllEditorsForAsset(Sequence.Get()); };
+    if (!TestTrue(TEXT("open temporary sequence"), Editors->OpenEditorForAsset(Sequence.Get()))) { return false; }
+    auto& Time = Session.TimeControl;
+    Time.bCanSwitchFromCache = true;
+    Active->Cache.State = EMtoUCacheState::Paused;
+    Active->Cache.bLoopEnabled = true;
+    Active->Cache.CurrentSourceFrame = 2;
+    Active->Cache.AppliedFrames = 5;
+    Active->Cache.bHasAppliedSourceFrame = true;
+    const auto CheckRetry = [&](const TCHAR* File, const TCHAR* Result, bool bOpen)
+    {
+        FMtoUPanel::RefreshWidgetForTesting(*ActivePanel);
+        ActivePanel->SlatePrepass(1.0f);
+        const auto Button = FindButton(ActivePanel, TEXT("退出缓存并开始联动"), TEXT("MtoUSequenceFollow"));
+        TestTrue(TEXT("retry remains available"), Button && ShownInPanel(Button) && Button->IsEnabled());
+        const auto Feedback = FindText(ActivePanel, TEXT("上次联动"));
+        TestTrue(TEXT("prior result is visible"), ShownInPanel(Feedback) && Feedback->GetText().ToString().Contains(Result));
+        TestTrue(TEXT("loss of pause and loop is clear when open"),
+            ShownInPanel(FindText(ActivePanel, TEXT("放弃暂停位置和循环"))) == bOpen);
+        TestTrue(TEXT("guide to open only when closed"),
+            ShownInPanel(FindText(ActivePanel, TEXT("请先打开关卡序列"))) == !bOpen);
+        RenderPanel(*this, ActivePanel, FPaths::Combine(Directory, File));
+    };
+    Time.bWaitingForCheck = Time.bExitPermitted = true;
+    FMtoUPanel::RefreshWidgetForTesting(*ActivePanel);
+    ActivePanel->SlatePrepass(1.0f);
+    TestTrue(TEXT("no completed result before the disposition"),
+        ShownInPanel(FindButton(ActivePanel, TEXT("取消联动请求"), TEXT("MtoUSequenceFollow")))
+        && ShownInPanel(FindText(ActivePanel, TEXT("否则保留缓存")))
+        && !ShownInPanel(FindText(ActivePanel, TEXT("上次联动"))));
+    RenderPanel(*this, ActivePanel, FPaths::Combine(Directory, TEXT("panel-cancel-pending-420.png")));
+    Time.bWaitingForCheck = Time.bExitPermitted = false;
+    Time.bSwitchCancelled = true;
+    CheckRetry(TEXT("panel-cancel-420.png"), TEXT("未开始联动，保留缓存"), true);
+    Editors->CloseAllEditorsForAsset(Sequence.Get());
+    CheckRetry(TEXT("panel-cancel-closed-420.png"), TEXT("未开始联动，保留缓存"), false);
+    if (!TestTrue(TEXT("reopen temporary sequence"), Editors->OpenEditorForAsset(Sequence.Get()))) { return false; }
+    CheckRetry(TEXT("panel-cancel-reopened-420.png"), TEXT("未开始联动，保留缓存"), true);
+    Time.ErrorCode = TEXT("SEQUENCE_UNAVAILABLE");
+    Time.Error = TEXT("Maya 未确认切换，请检查缓存状态并重试。");
+    CheckRetry(TEXT("panel-timeout-420.png"), *Time.Error, true);
+    TestTrue(TEXT("timeout keeps both the outcome and reason"),
+        ShownInPanel(FindText(ActivePanel, TEXT("未开始联动，保留缓存"))));
+    Time.bSwitchCancelled = false;
+    Time.ErrorCode = TEXT("SEQUENCE_RATE_MISMATCH");
+    Time.Error = TEXT("Maya 帧率 24 与序列显示帧率 30 不一致，请统一后再跟随。");
+    CheckRetry(TEXT("panel-refused-420.png"), *Time.Error, true);
+    Editors->CloseAllEditorsForAsset(Sequence.Get());
+    CheckRetry(TEXT("panel-refused-closed-420.png"), *Time.Error, false);
+    Time.ErrorCode = TEXT("SEQUENCE_UNAVAILABLE");
+    Time.Error = TEXT("Maya 未确认切换，请检查缓存状态并重试。");
+    CheckRetry(TEXT("panel-timeout-closed-420.png"), *Time.Error, false);
+
+    Time.Error.Reset();
+    Time.ErrorCode.Reset();
+    Time.bWaitingForCheck = true;
+    if (!TestTrue(TEXT("reopen for a fresh check"), Editors->OpenEditorForAsset(Sequence.Get()))) { return false; }
+    FMtoUPanel::RefreshWidgetForTesting(*ActivePanel);
+    ActivePanel->SlatePrepass(1.0f);
+    TestTrue(TEXT("the pending retry hides the old reason and offers cancellation"),
+        ShownInPanel(FindText(ActivePanel, TEXT("正在等待 Maya 确认")))
+        && ShownInPanel(FindButton(ActivePanel, TEXT("取消联动请求"), TEXT("MtoUSequenceFollow")))
+        && !FindText(ActivePanel, TEXT("上次联动")).IsValid());
+    Time.bWaitingForCheck = false;
+    Time.bSwitchCancelled = true;
+    CheckRetry(TEXT("panel-retry-cancel-420.png"), TEXT("未开始联动，保留缓存"), true);
+    TestTrue(TEXT("this cancellation has no stale rate, timeout or takeover"),
+        !FindText(ActivePanel, TEXT("帧率")).IsValid() && !FindText(ActivePanel, TEXT("未确认切换")).IsValid()
+        && !FindText(ActivePanel, TEXT("已停止跟随")).IsValid());
+    Editors->CloseAllEditorsForAsset(Sequence.Get());
+    Time.Authority = EMtoUTimeAuthority::Maya;
+    Time.bCanSwitchFromCache = false;
+    Active->Cache = FMtoUCachePlaybackView();
+    if (!TestTrue(TEXT("open temporary sequence in realtime"), Editors->OpenEditorForAsset(Sequence.Get()))) { return false; }
+    FMtoUPanel::RefreshWidgetForTesting(*ActivePanel);
+    ActivePanel->SlatePrepass(1.0f);
+    TestTrue(TEXT("cancel after clearing names the current sequence"),
+        ShownInPanel(FindText(ActivePanel, TEXT("已返回实时预览")))
+        && ShownInPanel(FindText(ActivePanel, TEXT("当前序列：MtoUPanelRetry")))
+        && !ShownInPanel(FindText(ActivePanel, TEXT("放弃暂停位置和循环"))));
+    RenderPanel(*this, ActivePanel, FPaths::Combine(Directory, TEXT("panel-cancel-realtime-420.png")));
+    Editors->CloseAllEditorsForAsset(Sequence.Get());
+
+    UWorld* World = UWorld::CreateWorld(EWorldType::EditorPreview, false);
+    if (!TestNotNull(TEXT("preview feedback fixture world"), World)) { return false; }
+    ON_SCOPE_EXIT { World->DestroyWorld(false); };
+    AMtoULiveLinkActor* Actor = World->SpawnActor<AMtoULiveLinkActor>();
+    if (!TestNotNull(TEXT("preview feedback fixture actor"), Actor)) { return false; }
+    Session = FMtoUPanelSessionView();
+    Session.bSourceActive = Session.bEverConnected = true;
+    Session.Port = 54321;
+    Session.Phase = EMtoUSessionPhase::Ended;
+    Session.ListenerState = EMtoUListenerState::Listening;
+    Session.LastEndReason = {3, TEXT("PREVIEW_REFRESH_STOPPED"), {}, {},
+        EMtoUDiagnosticSeverity::Info, TEXT("Disconnect")};
+    Active->Cache = FMtoUCachePlaybackView();
+    Actor->SetConnectionState(EMtoUConnectionState::Disconnected, {}, Session.LastEndReason.Code);
+    FMtoUPreviewReadiness Readiness;
+    const auto RenderState = [&](EMtoUPreviewState State, const TCHAR* Expected, const TCHAR* File)
+    {
+        Readiness.State = State;
+        Entry.StatusView = MtoUDiagnostics::BuildStatusView(*Actor, Readiness, Session);
+        const TSharedRef<SWidget> Panel = FMtoUPanel::CreateWidgetForTesting(Active);
+        Panel->SlatePrepass(1.0f);
+        TestTrue(TEXT("refresh leaves listener ready without disconnected cache or end controls"),
+            ShownInPanel(FindText(Panel, TEXT("正在监听端口 54321")))
+            && !ShownInPanel(FindButton(Panel, TEXT("结束预览")))
+            && !ShownInPanel(FindText(Panel, TEXT("捕获并上传")))
+            && !ShownInPanel(FindButton(Panel, TEXT("定位"), TEXT("MtoUCacheSeek"))));
+        TestTrue(TEXT("refresh result has relevant guidance"),
+            Entry.StatusView.NextStep.ToString().Contains(Expected) && FindText(Panel, Expected));
+        RenderPanel(*this, Panel, FPaths::Combine(Directory, File));
+    };
+    Readiness.Stage = EMtoUPreviewBuildStage::WeightTransfer;
+    RenderState(EMtoUPreviewState::Building, TEXT("正在刷新预览"), TEXT("panel-refreshing-420.png"));
+    RenderState(EMtoUPreviewState::Error, TEXT("修正输入"), TEXT("panel-refresh-failed-420.png"));
+    Readiness.Stage = EMtoUPreviewBuildStage::Validation;
+    RenderState(EMtoUPreviewState::Ready, TEXT("回到 Maya 点击「连接」"), TEXT("panel-refresh-ready-420.png"));
+    return true;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUPanelLayoutPersistSave, "MtoUOptIn.Editor.Panel.LayoutPersistSave",

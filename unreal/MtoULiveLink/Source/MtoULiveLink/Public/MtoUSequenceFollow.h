@@ -20,6 +20,10 @@ struct MTOULIVELINK_API FMtoUTimeControlView
     EMtoUTimeAuthority Authority = EMtoUTimeAuthority::Maya;
     bool bFollowing = false;
     bool bSequenceSupported = false;
+    bool bCanSwitchFromCache = false;
+    bool bWaitingForCheck = false;
+    bool bExitPermitted = false;
+    bool bSwitchCancelled = false;
     /** An editor request is waiting for Maya to reserve time control. */
     bool bTransitioning = false;
     int32 ModeRevision = 0;
@@ -54,6 +58,7 @@ struct MTOULIVELINK_API FMtoUSequenceScene
 /** All calls run on the game thread. A failed Begin leaves no resources held. */
 struct MTOULIVELINK_API FMtoUSequenceHooks
 {
+    TFunction<bool(double SceneFps, FString& OutError, FString& OutCode)> Preflight;
     TFunction<bool(double SceneFps, FString& OutError, FString& OutCode)> Begin;
     TFunction<void()> End;
     /** Called after all characters have been displayed, in that same update. */
@@ -63,10 +68,12 @@ struct MTOULIVELINK_API FMtoUSequenceHooks
         FString& OutManifest, FString& OutError, FString& OutCode)> ExportCamera;
 };
 
+/** Refresh cancellation consequences on the same game-thread turn as the decision. */
+MTOULIVELINK_API FSimpleMulticastDelegate& MtoUOnCacheSwitchChanged();
 /** Register editor callbacks. An empty struct releases and detaches them. */
 MTOULIVELINK_API void MtoUSetSequenceHooks(const FMtoUSequenceHooks& Hooks);
 MTOULIVELINK_API FMtoUTimeControlView MtoUGetTimeControlView();
-MTOULIVELINK_API bool MtoURequestSequenceFollow(bool bEnabled, FString& OutError, FString& OutCode);
+MTOULIVELINK_API bool MtoURequestSequenceFollow(bool bEnabled, FString& OutError, FString& OutCode, bool bExitCache = false);
 /** The editor interrupted following, e.g. because a user scrubbed Sequencer. */
 MTOULIVELINK_API void MtoUStopSequenceFollow(const FString& Error, const FString& Code);
 

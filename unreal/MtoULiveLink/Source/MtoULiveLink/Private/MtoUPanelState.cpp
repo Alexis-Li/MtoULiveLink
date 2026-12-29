@@ -143,6 +143,7 @@ FMtoUPanelSessionView FMtoULiveLinkSource::GetPanelSessionView() const
             FMtoUSessionObjectSummary& Summary = View.Objects.AddDefaulted_GetRef();
             Summary.ObjectId = Object.ObjectId;
             Summary.Workflow = Object.Workflow;
+            Summary.Expressions = Object.Expressions;
             Summary.Actor = Object.Actor;
             if (const AMtoULiveLinkActor* Actor = Object.Actor.Get())
             {
@@ -235,7 +236,8 @@ void FMtoULiveLinkSource::NotePanelConnected(uint64 SessionId, const FMtoUDiagno
             LastDiagnostic = Warning;
         }
         else if (LastDiagnostic.SessionId < SessionId
-            && LastDiagnostic.Severity == EMtoUDiagnosticSeverity::Error)
+            && (LastDiagnostic.Severity == EMtoUDiagnosticSeverity::Error
+                || LastDiagnostic.Source == TEXT("Disconnect")))
         {
             LastDiagnostic = {};
         }
@@ -325,7 +327,8 @@ void FMtoULiveLinkSource::ClearSequenceDiagnostic(uint64 SessionId)
     FScopeLock Lock(&DiagnosticMutex);
     if (SessionId == LatestSessionId && LastDiagnostic.SessionId == SessionId
         && LastDiagnostic.Source == TEXT("Sequence")
-        && LastDiagnostic.Code.StartsWith(TEXT("SEQUENCE_")))
+        && (LastDiagnostic.Code.StartsWith(TEXT("SEQUENCE_")) || LastDiagnostic.Code == TEXT("CACHE_NOT_CLEARED")
+            || LastDiagnostic.Code == TEXT("ANCHOR_MISMATCH")))
     {
         LastDiagnostic = {};
         ++DiagnosticRevision;

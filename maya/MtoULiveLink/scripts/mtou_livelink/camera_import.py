@@ -3,21 +3,24 @@
 # Licensed under the GPL with additional terms; see NOTICE.
 """Import a shot package as persistent Maya cameras and optional geometry."""
 
+import hashlib
 import json
 import math
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from itertools import count
 
 from . import camera
 from .mayaapi import cmds, om, oma
 from .shot_package import (
+    ShotPackage,
     CheckpointReport,
     ShotPackageError,
     build_import_plan,
     compare_checkpoint_projections,
     load_and_validate_shot_package,
+    resolve_maya_time_unit,
 )
 
 try:
@@ -116,6 +119,16 @@ class ShotImportResult:
     scene_replaced: bool
     previous_resolution: tuple
     resolution: tuple
+    scene_skipped: bool = False
+
+
+@dataclass(frozen=True)
+class ImportPreview:
+    package: ShotPackage
+    target: tuple
+    settings: tuple
+    redo: bool
+    scene_digest: bytes
 
 
 @dataclass(frozen=True)
@@ -946,6 +959,56 @@ def _restore_interaction(interaction, before, curves=()):
         cmds.undoInfo(stateWithoutFlush=enabled)
 
 
+def camera_settings_change(package):
+    current, values, _ = camera_update_settings()
+    size = package.source["output_resolution"]
+    return (current, resolve_maya_time_unit(package.source["display_rate"]),
+            values, (size["width"], size["height"], package.frames[0]["gate"]["pixel_aspect_ratio"]))
+
+
+def _scene_digest(path):
+    if path is None:
+        return b""
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError as error:
+        raise ShotPackageError(_FBX_FAILED, str(error)) from error
+    return digest.digest()
+
+
+def _import_target(package):
+    layer = _owned_layer() if package.scene_path else None
+    return (imported_camera_identity(), camera_update_settings(), cmds.upAxis(query=True, axis=True),
+            _text(_GROUP, _SUMMARY) if _owned_group() else None,
+            (_id(layer.object()), frozenset(_layer_members(layer))) if layer else None)
+
+
+def preview_shot_package(path):
+    package = load_and_validate_shot_package(path)
+    return ImportPreview(package, _import_target(package), camera_settings_change(package),
+                         not cmds.undoInfo(query=True, redoQueueEmpty=True), _scene_digest(package.scene_path))
+
+
+def apply_preview(path, preview, include_scene, require_current):
+    """Only apply the package and target the artist saw in the picker."""
+    package = preview.package
+
+    def check():
+        if (load_and_validate_shot_package(path) != package
+                or (include_scene and _scene_digest(package.scene_path) != preview.scene_digest)
+                or _import_target(package) != preview.target
+                or (not cmds.undoInfo(query=True, redoQueueEmpty=True)) != preview.redo):
+            raise ShotPackageError("SHOT_IMPORT_CHANGED", "")
+        require_current()
+
+    skipped = package.scene_path is not None and not include_scene
+    selected = replace(package, scene_path=None) if skipped else package
+    return apply_shot_package(selected, before_edit=check)
+
+
 def import_shot_package(package_or_json_path):
     """Apply the cameras and optional FBX, restoring scene contents on failure."""
     return apply_shot_package(load_and_validate_shot_package(package_or_json_path))
@@ -1017,6 +1080,7 @@ def apply_shot_package(package, *, before_edit=None):
     # it before even opening the undo chunk or entering the rollback path.
     if before_edit is not None:
         before_edit()
+    had_redo = not cmds.undoInfo(query=True, redoQueueEmpty=True)
     try:
         if package.scene_path is not None:
             with _fbx_defaults():
@@ -1029,12 +1093,13 @@ def apply_shot_package(package, *, before_edit=None):
         try:
             _restore_interaction(interaction, before, retimed_curves)
         except Exception as rollback:
-            raise ShotPackageError(
-                _ROLLBACK_FAILED, f"{error}; recovery failed: {rollback}"
-            ) from rollback
-        if isinstance(error, ShotPackageError):
-            raise
-        raise ShotPackageError(_APPLY_FAILED, str(error)) from error
+            error = ShotPackageError(_ROLLBACK_FAILED, f"{error}; recovery failed: {rollback}")
+        if not isinstance(error, ShotPackageError):
+            error = ShotPackageError(_APPLY_FAILED, str(error))
+        error.history_lost = ("camera_history_cleared" if before is not None else
+                              "camera_redo_cleared" if had_redo and cmds.undoInfo(
+                                  query=True, redoQueueEmpty=True) else "")
+        raise error
     finally:
         if before is not None:
             # Maya's FBX translation already clears the prior undo history.
@@ -1049,6 +1114,7 @@ def apply_shot_package(package, *, before_edit=None):
         bool(scene_members),
         interaction.resolution[:2],
         plan.resolution,
+        package.scene_path is None,
     )
 
 

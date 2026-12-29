@@ -305,18 +305,52 @@ def component_version(root):
     return version
 
 
-def declared_module(mod_text):
-    """Names of the modules a `.mod` file declares."""
-    names = []
-    for line in mod_text.splitlines():
-        tokens = line.split()
-        if not tokens or tokens[0] != "+":
-            continue
-        # Conditions such as MAYAVERSION:2024 precede the module name.
-        name = next((token for token in tokens[1:] if ":" not in token), None)
-        if name:
-            names.append(name)
-    return names
+# Only retire files made entirely of recognized MtoU registrations. A Maya
+# module file can also contain other modules or custom environment settings.
+_REGISTRATION = re.compile(
+    r"\+\s+(?:(?:MAYAVERSION|PLATFORM|LOCALE):\S+\s+)*"
+    r"(?P<name>\S+)\s+\S+\s+.+"
+)
+
+
+def _registrations(mod_path, module_dirs):
+    paths = []
+    for folder in module_dirs:
+        if os.path.isdir(folder):
+            paths.extend(os.path.join(folder, name) for name in sorted(os.listdir(folder))
+                         if name.lower().endswith(".mod"))
+    owned = {}
+    for path in _unique(paths):
+        try:
+            with open(path, "rb") as handle:
+                data = handle.read()
+        except OSError as error:
+            raise InstallError(
+                "无法检查模块配置 {0}。请确认文件可读后重新拖入 install.mel。\n"
+                "Check read access to {0}, then retry install.mel.\n{1}".format(path, error))
+        text = data.decode("utf-8-sig", errors="replace")
+        lines = [line.strip() for line in text.splitlines()
+                 if line.strip() and not line.lstrip().startswith("#")]
+        matches = [_REGISTRATION.fullmatch(line) for line in lines]
+        names = {match["name"] for match in matches if match}
+        if _norm(path) != _norm(mod_path) and MODULE_NAME not in names:
+            # An incomplete declaration cannot be safely removed either.
+            if not any(not match and line.startswith(("+", "-")) and MODULE_NAME in line.split()
+                       for line, match in zip(lines, matches)):
+                continue
+        if (names != {MODULE_NAME} or not all(matches) or "\ufffd" in text
+                or "\x00" in text or os.path.islink(path)):
+            others = ", ".join(sorted(names - {MODULE_NAME}))
+            details = "\n其他工具 / Other tools: " + others if others else ""
+            raise InstallError(
+                "无法确认以下配置仅供 MtoULiveLink 使用，已停止安装。\n{0}{1}\n"
+                "请保留其他工具的配置，只移出旧的 MtoULiveLink 注册，并为其他工具使用"
+                "不同于 MtoULiveLink.mod 的文件名。确认后重新拖入 install.mel。\n"
+                "Cannot verify exclusive MtoULiveLink ownership. Keep other tools in a "
+                "separate .mod file, remove only the old MtoULiveLink registration, "
+                "then retry install.mel.".format(path, details))
+        owned[path] = data
+    return owned
 
 
 def _is_managed_copy(folder):
@@ -356,21 +390,9 @@ def plan_install(root, modules_dir, script_dirs, module_dirs):
             if (os.path.exists(path) and not _inside(path, root) and not _inside(path, module_dir)
                     and not (managed_copy and _inside(path, copy_target))):
                 conflicts.append(path)
-    mod_path = os.path.join(modules_dir, MOD_FILE)
-    for folder in module_dirs:
-        if not os.path.isdir(folder):
-            continue
-        for name in sorted(os.listdir(folder)):
-            path = os.path.join(folder, name)
-            if not name.lower().endswith(".mod") or _norm(path) == _norm(mod_path):
-                continue
-            try:
-                with open(path, encoding="utf-8", errors="replace") as handle:
-                    declared = declared_module(handle.read())
-            except OSError:
-                continue
-            if MODULE_NAME in declared:
-                conflicts.append(path)
+    plan.module_dirs = _unique([modules_dir] + list(module_dirs))
+    plan.registrations = _registrations(plan.mod_path, plan.module_dirs)
+    conflicts.extend(path for path in plan.registrations if _norm(path) != _norm(plan.mod_path))
     if copy_dir and os.path.exists(copy_dir) and not _is_managed_copy(copy_dir):
         conflicts.append(copy_dir)
     plan.conflicts = _unique(conflicts)
@@ -480,6 +502,14 @@ def apply_install(plan):
         retired = list(plan.conflicts)
         if plan.remove_copy or replace_copy:
             retired.append(os.path.join(modules_dir, MODULE_NAME))
+        # Confirmation and copying may take time. Recheck even the default
+        # registration and newly created files before moving any old entries.
+        current = _registrations(plan.mod_path, plan.module_dirs)
+        for path in plan.registrations.keys() | current.keys():
+            if plan.registrations.get(path) != current.get(path):
+                raise InstallError(
+                    "安装期间模块配置发生变化，请检查 {0} 后重新拖入 install.mel。\n"
+                    "Module configuration changed. Check {0}, then retry install.mel.".format(path))
         _commit_install(plan, staged_copy if replace_copy else None, staged_mod, retired)
     return list(plan.conflicts)
 
@@ -686,7 +716,10 @@ def install_from_maya(root, delete_conflicts=False):
     except NativeInUseError as error:
         return blocked(error)
     except (InstallError, OSError) as error:
-        message = "安装失败：{0}\nInstallation failed: {0}".format(error)
+        message = "安装失败 / Installation failed\n{0}".format(error)
+        if isinstance(error, OSError):
+            message += ("\n请检查目录写入权限和文件占用情况，再重新拖入 install.mel。"
+                        "\nCheck write access and file locks, then retry install.mel.")
         tell(message)
         return {"installed": False, "error": message}
     restart_file = activate(plan)

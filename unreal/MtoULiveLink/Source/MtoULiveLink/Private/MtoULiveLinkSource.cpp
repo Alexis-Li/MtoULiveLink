@@ -1693,7 +1693,9 @@ uint32 FMtoULiveLinkSource::Run()
                             Details, EMtoUDiagnosticSeverity::Warning, TEXT("Connection")});
                         continue;
                     }
-                    if (MessageType == TEXT("extension"))
+                    FMtoUSequenceMessage Notice;
+                    const bool bNotice = MessageType == TEXT("extension");
+                    if (bNotice)
                     {
                         FString Capability;
                         if (!bHelloReplySent || !FMtoUProtocol::ParseExtension(Payload, Capability, Error))
@@ -1705,8 +1707,13 @@ uint32 FMtoULiveLinkSource::Run()
                         if (!Allows(Capability))
                         {
                             RefuseCapability(Capability);
+                            continue;
                         }
-                        continue;
+                        if (!bReady || Capability != TEXT("sequence_follow")
+                            || !FMtoUProtocol::ReadCacheFollowNotice(Payload, Notice))
+                        {
+                            continue;
+                        }
                     }
                     if (bHelloReplySent)
                     {
@@ -1870,7 +1877,7 @@ uint32 FMtoULiveLinkSource::Run()
                         continue;
                     }
 
-                    if (FMtoUProtocol::IsSequenceMessageType(MessageType) || MessageType == TEXT("remove_object"))
+                    if (bNotice || FMtoUProtocol::IsSequenceMessageType(MessageType) || MessageType == TEXT("remove_object"))
                     {
                         FMtoUPendingControl Control;
                         Control.SessionId = ActiveSession;
@@ -1883,6 +1890,7 @@ uint32 FMtoULiveLinkSource::Run()
                                 continue;
                             }
                         }
+                        else if (bNotice) { Control.Sequence = MoveTemp(Notice); }
                         else if (!FMtoUProtocol::ParseSequenceMessage(Payload, MessageType, Control.Sequence, Error))
                         {
                             SendErrorAndDisconnect(TEXT("INVALID_MESSAGE"), Error);
@@ -2389,6 +2397,18 @@ bool FMtoULiveLinkSource::HandleInitOnGameThread(FMtoUInitMessage&& Message)
     Object.AcceptedCurveNames = bBoneOnlySession
         ? TArray<FName>()
         : Outcome.AcceptedCurveNames;
+    if (!bBoneOnlySession)
+    {
+        auto Coverage = MakeShared<FMtoUExpressionCoverage>();
+        Coverage->MayaCount = Message.Curves.Num();
+        Coverage->AcceptedCount = Object.AcceptedCurveNames.Num();
+        if (!bZeroMorphManifest)
+        {
+            Coverage->MayaOnly = Outcome.MayaOnlyMorphNames;
+            Coverage->UnrealOnly = Outcome.UnrealOnlyMorphNames;
+        }
+        Object.Expressions = Coverage;
+    }
     Object.NegotiatedState = bBoneOnlySession
         ? EMtoUConnectionState::ConnectedBoneOnly
         : bPartialMorphCoverage

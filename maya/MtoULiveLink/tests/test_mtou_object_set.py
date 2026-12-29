@@ -742,13 +742,15 @@ class PanelObjectTests(unittest.TestCase):
         self.assertIs(captured, self.controller._secondary_scene)
         self.assertTrue(capture.call_args[1]["display_optional"])
 
-    def test_connecting_the_model_workflow_with_a_second_object_is_refused(self):
+    def test_model_workflow_requires_explicit_primary_only_choice(self):
         self.controller._secondary_scene = secondary_scene()
         self.controller.set_workflow(mtou_config.WORKFLOW_MODEL)
-        with mock.patch.object(mtou_controller.StreamingSession, "start") as start:
-            self.controller.connect()
-        start.assert_not_called()
+        self.assertEqual(mtou_config.WORKFLOW_ANIMATION, self.controller.settings.workflow)
         self.assertEqual("OBJECT_SET_UNSUPPORTED", self.errors[-1]["code"])
+        self.assertTrue(self.controller.objects_state()["requested"])
+        self.controller.remove_secondary_object()
+        self.controller.set_workflow(mtou_config.WORKFLOW_MODEL)
+        self.assertEqual(mtou_config.WORKFLOW_MODEL, self.controller.settings.workflow)
 
     def test_cached_playback_is_unavailable_for_a_two_object_set(self):
         self.controller._session = PanelSession(secondary_scene())
@@ -761,6 +763,7 @@ class PanelObjectTests(unittest.TestCase):
         session = PanelSession(secondary)
         self.controller._session = session
         self.controller._secondary_scene = secondary
+        self.controller._save_settings(secondary_root="|Sword|root")
         self.controller.remove_secondary_object()
         self.assertEqual([(4242, "removed in the Maya connection page")], session.requests)
         self.assertEqual("正在移除副对象，等待 Unreal 确认",
@@ -773,9 +776,91 @@ class PanelObjectTests(unittest.TestCase):
         with mock.patch.object(mtou_controller, "CachedPlayback"):
             self.flush()
         self.assertEqual([reply], session.adopted)
+        self.assertEqual("|Sword|root", self.controller.settings.secondary_root)
+        self.assertFalse(self.controller.objects_state()["participating"])
+        self.assertFalse(self.controller.objects_state()["requested"])
+        self.assertTrue(self.controller.object_actions()["join"][0])
+        self.assertEqual((CHARACTER,), session.set_objects)
+        self.assertFalse(session.stopped)
         self.assertIsNone(self.controller._secondary_scene)
         self.assertTrue(secondary.closed)
         self.assertIn("已移除副对象", self.controller._object_set_detail)
+
+    def deliver_pair_warning(self, session, primary=False, secondary=False):
+        session.submit_sequence = mock.Mock()
+        _, status = run_worker(init_pair(), [
+            GREETING, ready(CHARACTER, missing_in_maya=["Blink"] if primary else [],
+                            target_morph_count=2 if primary else 1),
+            ready(SECONDARY, missing_in_unreal=["Smile"] if secondary else [],
+                  accepted_morph_count=0 if secondary else 1, target_morph_count=0 if secondary else 1)])
+        self.assertEqual("ready", status[0])
+        self.controller._on_streaming_session_event(
+            session, mtou_session.StreamingSessionEvent("ready", warning=status[2]))
+
+    def test_expression_feedback_tracks_confirmed_members_without_rewriting_history(self):
+        for maya_request in (True, False):
+            for primary, secondary in ((False, True), (True, True), (True, False)):
+                with self.subTest(maya_request=maya_request, primary=primary, secondary=secondary):
+                    controller = self.controller = mtou_controller.Controller()
+                    controller._scene = primary_scene()
+                    controller._save_settings(secondary_root="|Sword|root", show_popups=False)
+                    controller._secondary_scene = secondary_scene()
+                    session = controller._session = PanelSession(controller._secondary_scene)
+                    self.deliver_pair_warning(session, primary, secondary)
+                    before = controller.snapshot()
+                    self.assertIn("未完全匹配", before["expression_feedback"])
+                    self.assertEqual(primary, "主角色" in before["expression_feedback"])
+                    self.assertEqual(secondary, "副对象" in before["expression_feedback"])
+                    history = before["connection_difference"]
+                    self.assertEqual(primary, "Blink" in history["details"])
+                    self.assertEqual(secondary, "副对象 · Smile" in history["details"])
+                    if maya_request:
+                        controller.remove_secondary_object()
+                    self.assertTrue(self.route(session, {
+                        "type": "object_removed", "session_id": 4242, "object_id": SECONDARY,
+                        "set_revision": 2, "detail": ""}))
+                    self.assertEqual(before["expression_feedback"], controller.snapshot()["expression_feedback"])
+                    with mock.patch.object(mtou_controller, "CachedPlayback"):
+                        self.flush()
+                    after = controller.snapshot()
+                    self.assertFalse(after["objects"]["participating"])
+                    self.assertEqual(primary, "未完全匹配" in after["expression_feedback"])
+                    self.assertNotIn("副对象", after["expression_feedback"])
+                    self.assertEqual(history, after["connection_difference"])
+                    self.assertEqual("secondary_remove", after["diagnostic"]["operation"])
+                    self.assertEqual("success", after["diagnostic"]["outcome"])
+                    self.assertFalse(self.errors)
+
+    def test_rejoined_object_uses_new_negotiation_instead_of_the_previous_difference(self):
+        controller = self.controller
+        controller._save_settings(secondary_root="|Sword|root", show_popups=False)
+        controller._secondary_scene = secondary_scene()
+        original = controller._session = PanelSession(controller._secondary_scene)
+        self.deliver_pair_warning(original, secondary=True)
+        reply = {"type": "object_removed", "session_id": 4242, "object_id": SECONDARY,
+                 "set_revision": 2, "detail": ""}
+        self.route(original, reply)
+        with mock.patch.object(mtou_controller, "CachedPlayback"):
+            self.flush()
+        self.assertNotIn("未完全匹配", controller.snapshot()["expression_feedback"])
+
+        original.stop = lambda: controller._on_streaming_session_event(
+            original, mtou_session.StreamingSessionEvent("stopped"))
+        self.select("|Sword|root")
+        secondary = secondary_scene()
+        secondary.refresh_for_restart = secondary.snapshot
+        joined = PanelSession(secondary)
+        with mock.patch.object(controller, "_capture_secondary", return_value=secondary), \
+                mock.patch.object(mtou_controller.StreamingSession, "start", return_value=joined):
+            controller.join_secondary_object()
+        self.assertIs(joined, controller._session)
+        self.deliver_pair_warning(joined, primary=True)
+        current = controller.snapshot()
+        self.assertTrue(current["objects"]["participating"])
+        self.assertIn("主角色", current["expression_feedback"])
+        self.assertNotIn("副对象", current["expression_feedback"])
+        self.assertIn("Blink", current["connection_difference"]["details"])
+        self.assertNotIn("Smile", current["connection_difference"]["details"])
 
     def connect_delivering(self, session, *early):
         """connect() whose sender reports ``early`` before start() returns."""
@@ -792,6 +877,51 @@ class PanelObjectTests(unittest.TestCase):
                                side_effect=start):
             self.controller.connect()
         return handlers[0]
+
+    def test_rejoin_validates_before_ending_the_primary_session(self):
+        primary = PanelSession()
+        controller = self.controller
+        controller._session = primary
+        controller._save_settings(secondary_root="|Sword|root")
+        self.select()
+        controller.join_secondary_object()
+        self.assertIs(controller._session, primary)
+        self.assertFalse(primary.stopped)
+        self.assertFalse(controller.objects_state()["requested"])
+
+        self.select("|Sword|root")
+        secondary = secondary_scene()
+        secondary.refresh_for_restart = secondary.snapshot
+
+        def stop():
+            controller._on_streaming_session_event(
+                primary, mtou_session.StreamingSessionEvent("stopped"))
+
+        primary.stop = mock.Mock(side_effect=stop)
+        joined = PanelSession(secondary)
+        with mock.patch.object(controller, "_capture_secondary", return_value=secondary), \
+                mock.patch.object(mtou_controller.StreamingSession, "start",
+                                  return_value=joined) as start:
+            controller.join_secondary_object()
+        primary.stop.assert_called_once()
+        self.assertIs(secondary, start.call_args.kwargs["secondary_scene"])
+        self.assertTrue(controller.objects_state()["participating"])
+
+    def test_connection_loss_respects_the_requested_set(self):
+        for removing in (False, True):
+            with self.subTest(removing=removing):
+                secondary = secondary_scene()
+                self.controller._save_settings(secondary_root="|Sword|root")
+                self.controller._secondary_scene = secondary
+                session = PanelSession(secondary)
+                self.controller._session = session
+                if removing:
+                    self.controller.remove_secondary_object()
+                self.controller._on_streaming_session_event(
+                    session, mtou_session.StreamingSessionEvent("failed"))
+                self.assertEqual("|Sword|root", self.controller.settings.secondary_root)
+                self.assertEqual(not removing, self.controller.objects_state()["requested"])
+                self.assertEqual(removing, secondary.closed)
 
     def test_a_removal_confirmed_before_start_returns_is_adopted(self):
         secondary = secondary_scene()
@@ -830,7 +960,7 @@ class PanelObjectTests(unittest.TestCase):
         self.assertIs(secondary, self.controller._secondary_scene)
         self.assertFalse(secondary.closed)
 
-    def test_removing_without_a_connection_only_forgets_the_object(self):
+    def test_removing_without_a_connection_releases_the_live_capture(self):
         secondary = secondary_scene()
         self.controller._secondary_scene = secondary
         self.controller.remove_secondary_object()
@@ -876,6 +1006,8 @@ class PanelObjectTests(unittest.TestCase):
         self.assertEqual("|Sword|root", state["secondary"])
         self.assertIn("无 Display 控制器", state["secondary_detail"])
         self.assertIn("连接后", state["state"])
+        self.controller._save_settings(secondary_root="|Sword|root")
+        self.controller.remove_secondary_object()
         self.controller.set_workflow(mtou_config.WORKFLOW_MODEL)
         self.assertIn("模型工作流只支持单个角色",
                       self.controller.objects_state()["state"])

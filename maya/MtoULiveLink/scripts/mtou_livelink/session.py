@@ -26,9 +26,8 @@ from .config import (
 )
 from .diagnostics import (
     DIAGNOSTICS,
-    blendshape_warning_from_reply,
     error_reply_diagnostic,
-    filter_bone_driven_differences,
+    negotiated_warning,
     make_diagnostic,
     version_mismatch_diagnostic,
 )
@@ -50,6 +49,7 @@ from .protocol import (
     make_restart_prepared_message,
     make_restart_request_message,
     SEQUENCE_REPLIES,
+    cache_follow_payload,
     negotiated_capabilities,
     recv_message,
     required_capability,
@@ -125,7 +125,7 @@ def route_reply(reply, time_control, on_statement=None, note_reason=None):
             if reported is not False and note_reason is not None:
                 note_reason(error_reply_diagnostic(reply))
         return True
-    route = REPLY_ROUTES.get(kind)
+    route = STATEMENTS if kind == "extension" and cache_follow_payload(reply) else REPLY_ROUTES.get(kind)
     if route is None:
         return False
     if kind == "cache_cleared":
@@ -143,11 +143,15 @@ SECONDARY_WARNING_PREFIX = text("secondary_warning_prefix")
 
 
 def merge_object_warnings(warnings):
-    """One warning for the whole set; the second object's entries are prefixed."""
+    """Keep the original connection report and its per-object inputs separate."""
     merged = {"missing_in_unreal": [], "missing_in_maya": [],
               "bone_name_remaps": [], "has_warning": False}
-    for index, warning in enumerate(warnings):
-        prefix = "" if index == 0 else SECONDARY_WARNING_PREFIX
+    if len(warnings) > 1:
+        merged["by_object"] = warnings
+    for object_id, warning in warnings.items():
+        if warning.get("no_curves"):
+            merged["no_curves"] = True
+        prefix = SECONDARY_WARNING_PREFIX if object_id == SECONDARY_OBJECT_ID else ""
         for key in ("missing_in_unreal", "missing_in_maya", "bone_name_remaps"):
             merged[key].extend(prefix + str(value) for value in warning.get(key) or ())
         merged["has_warning"] = merged["has_warning"] or bool(warning.get("has_warning"))
@@ -692,7 +696,7 @@ class SenderWorker(threading.Thread):
             self._send_packet(sock, encode_message(capability_error(capability)), deadline,
                               "responding to an unnegotiated capability")
             return None
-        if kind == "extension":
+        if kind == "extension" and (not stream or cache_follow_payload(reply) is None):
             return None
         return reply
 
@@ -786,7 +790,7 @@ class SenderWorker(threading.Thread):
         return None
 
     def _negotiate_set(self, sock):
-        warnings, replies = [], []
+        warnings, replies = {}, []
         for init_message in self._init_messages:
             reply = self._read_handshake_reply(sock, "ready")
             if reply is None:
@@ -795,8 +799,7 @@ class SenderWorker(threading.Thread):
             if identity_error is not None:
                 raise ValueError("The Ready reply does not echo the negotiated identity. "
                                  + identity_error)
-            warnings.append(blendshape_warning_from_reply(
-                filter_bone_driven_differences(init_message, reply)))
+            warnings[init_message["object_id"]] = negotiated_warning(init_message, reply)
             replies.append(reply)
         objects = self._init_messages[0]["set_objects"]
         targets = validate_ready_identities(replies, objects)

@@ -136,7 +136,15 @@ def main():
         assert second.view.cache_summary._values() == cache_summary
         assert Path(second._cache._frames_path) == cache_path
         # A different current animation makes an accidental recapture visible.
+        revision = controller._scene.snapshot().revision
         cmds.setKeyframe(joints[0], attribute="translateX", time=4, value=999)
+        cmds.currentTime(4)
+        assert controller._scene.snapshot().revision == revision
+        assert cmds.getAttr(joints[0] + ".translateX") == 999
+        from mtou_livelink.diagnostics import cache_summary_text
+        result["previous_capture"] = cache_summary_text(second.view.cache_summary)
+        assert "上次捕获" in result["previous_capture"] and second.view.cache_summary.capture_time > 0
+        assert second.view.can_upload and second._upload_id == 0
         controller.upload_cache()
         pump_until(lambda: second.view.state == second.READY, "B retained upload ready")
         announce("b_ready")

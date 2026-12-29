@@ -5,6 +5,7 @@
 
 import logging
 import threading
+import time
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
@@ -12,16 +13,18 @@ from types import MappingProxyType
 from uuid import uuid4
 
 from . import mayaapi
-from .cache import CachedPlayback, CachedPlaybackError
+from .cache import CachedPlayback, CachedPlaybackError, playback_frames
 from .config import (
     CACHED_MODE,
     CONTROL_MAYA,
     CONTROL_UNREAL,
+    SECONDARY_OBJECT_ID,
     SEQUENCE_MODE,
     REALTIME_MODE,
     PROTOCOL_VERSION,
     __version__,
     WORKFLOW_ANIMATION,
+    WORKFLOW_MODEL,
     WORKFLOWS,
 )
 from .diagnostics import (
@@ -30,12 +33,13 @@ from .diagnostics import (
     error_reply_diagnostic,
     make_diagnostic,
     shot_import_diagnostic,
+    camera_settings_text,
 )
 from .mayaapi import cmds, om
-from .protocol import SEQUENCE_REPLIES, exact_int
+from .protocol import SEQUENCE_REPLIES, cache_follow_notice, cache_follow_payload, exact_int
 from .scene import CharacterScene, CharacterSceneError, long_transform, require_maya, selected_root
 from .session import StreamingSession, StreamingSessionError, bind_conflict_status
-from .sequence import SequenceFollow
+from .sequence import CameraPreview, SequenceFollow
 from .shot_package import ShotPackageError, validate_camera_manifest
 from .timecontrol import TimeControlRefused
 from .space import centimeters_per_unit, frames_per_second, validate_frame_rate
@@ -82,6 +86,7 @@ class Controller:
         self._reported_errors = set()
         self._runtime_error_origin = None
         self._secondary_scene = None
+        self._secondary_invalid = False
         self._object_set_detail = ""
         self._observers = []
         self._interact = None
@@ -179,8 +184,8 @@ class Controller:
                 timeline = MayaTimeline()
                 scene_frame = timeline.current_frame()
                 if not self.settings.custom_range:
-                    frame_range = timeline.playback_range()
-            except (RuntimeError, ValueError, TypeError):
+                    frame_range = playback_frames(timeline.playback_range())
+            except (RuntimeError, ValueError, TypeError, OverflowError):
                 pass
         mode = self._mode
         diagnostic = self._diagnostics.latest
@@ -202,6 +207,7 @@ class Controller:
             "camera_diagnostic": diagnostic if self._show_camera_result else {},
             "diagnostic": diagnostic,
             "connection_difference": dict(self._difference) if self._difference else None,
+            "expression_feedback": self._expression_feedback(objects["members"]),
             "versions": {
                 "maya_host": self._maya_version,
                 "maya_plugin": __version__,
@@ -222,9 +228,14 @@ class Controller:
         connection_reason = (text("role_and_connection_required") if not ready else
                              text("capability_unavailable") if not self._supports_sequence() else
                              text("sequence_requires_scene") if not sequence.scene["sequence_path"] else "")
+        switching = sequence.switch is not None
+        can_switch = (cached_owner and sequence.cache_follow_supported and self._cached_view
+                      and self._cached_view.state in (CachedPlayback.READY, CachedPlayback.REPLAYING,
+                                                      CachedPlayback.PAUSED, CachedPlayback.SEEKED,
+                                                      CachedPlayback.COMPLETED, CachedPlayback.STOPPED))
         start_reason = (connection_reason or
-                        (text("sequence_cache_busy") if cached_owner else
-                         text("sequence_wait") if sequence.pending else
+                        (text("sequence_cache_busy") if cached_owner and not can_switch else
+                         text("sequence_wait") if sequence.pending or switching else
                          text("sequence_already_active") if active else ""))
         update_reason = connection_reason or (text("camera_waiting") if sequence.camera_request
                                               else self._camera_update_block()[1])
@@ -232,7 +243,7 @@ class Controller:
         realtime = self._mode != CACHED_MODE
         view = self._cached_view
         clearing_cache = bool(view and view.state == CachedPlayback.CLEARING)
-        can_capture = bool(view and view.can_capture)
+        can_capture = bool(view and view.can_capture and not switching)
         can_upload = bool(view and view.can_upload)
         can_cancel = bool(view and view.can_cancel)
         can_leave = bool(view and view.can_leave)
@@ -248,15 +259,15 @@ class Controller:
             "select_duplicates": (bool(self._duplicate_paths()), text("no_duplicate_bones")),
             "blendshapes": (not animation, text("animation_always_passes_blendshapes")),
             "cap": (realtime and not can_cancel, text("cap_requires_realtime")),
-            "realtime": (realtime or can_leave, text("realtime_unavailable")),
-            "cached": (animation and ready and not (can_cancel or active or two_objects or clearing_cache),
+            "realtime": ((realtime or can_leave) and not switching, text("realtime_unavailable")),
+            "cached": (animation and ready and not (can_cancel or active or two_objects or clearing_cache or switching),
                        cached_reason),
             "range": (animation and not can_cancel, text("range_unavailable")),
             "capture": (not realtime and can_capture, text("capture_requires_cached")),
             "upload": (not realtime and can_upload, text("upload_requires_retention")),
             "cancel": (not realtime and can_cancel, text("cancel_requires_capture")),
             "start_sequence": (not start_reason, start_reason),
-            "stop_sequence": (ready and sequence.enabled and not sequence.pending,
+            "stop_sequence": (ready and (switching or sequence.enabled and not sequence.pending),
                               text("sequence_wait" if sequence.pending else "sequence_inactive")),
             "update_camera": (not update_reason, update_reason),
             "disconnecting": (busy, ""),
@@ -265,6 +276,7 @@ class Controller:
         scene_imported = bool(self._camera_import.get("has_imported_scene"))
         state.update(
             set_secondary=objects["set"], remove_secondary=objects["remove"],
+            join_secondary=objects["join"], clear_secondary=objects["clear"],
             import_camera=(not can_cancel, text("cache_wait_capture")),
             imported_scene=(scene_imported, ""),
         )
@@ -272,6 +284,9 @@ class Controller:
 
     def set_workflow(self, workflow):
         if workflow == self.settings.workflow or workflow not in WORKFLOWS:
+            return
+        if workflow != WORKFLOW_ANIMATION and (self._secondary_scene or self._secondary_invalid):
+            self._show_error(make_diagnostic("OBJECT_SET_UNSUPPORTED"))
             return
         self._save_settings(workflow=workflow)
         self._restart_for_input_change()
@@ -408,6 +423,7 @@ class Controller:
         if self.closed:
             return
         self._scene_generation += 1
+        self._object_set_detail = ""
         self._reference_refresh_pending = False
         self._clear_role("Maya scene was opened or replaced")
         self._clear_secondary()
@@ -484,9 +500,10 @@ class Controller:
         from .camera_import import camera_update_settings, imported_camera_identity
 
         camera = self._camera_import
-        return (imported_camera_identity(), camera.get("sequence_path"),
+        return (self._scene_generation, imported_camera_identity(), camera.get("sequence_path"),
                 camera.get("shots_digest"), camera.get("last_imported_at"),
-                camera.get("output_resolution"), camera_update_settings())
+                camera.get("output_resolution"), camera_update_settings(),
+                not cmds.undoInfo(query=True, redoQueueEmpty=True), cmds.upAxis(query=True, axis=True))
 
     def update_camera(self):
         """Request the current sequence's cameras only on the animator's explicit action."""
@@ -511,6 +528,7 @@ class Controller:
     def _invalidate_camera_request(self):
         if self._sequence.camera_request is not None:
             self._sequence.camera_request = None
+            self._sequence.camera_preview = None
             self._show_camera_result = True
             self._diagnostics.record(make_diagnostic("CAMERA_UPDATE_EXPIRED"), "camera_import")
 
@@ -533,40 +551,123 @@ class Controller:
             raise ShotPackageError("CAMERA_UPDATE_EXPIRED", "")
 
     def _receive_camera(self, session, reply):
-        from .camera_import import apply_shot_package
+        from .camera_import import apply_shot_package, camera_settings_change
 
         request = self._sequence.camera_request
-        if request is None or reply["request_id"] != request.request_id:
+        if request is None or self._sequence.camera_preview or reply["request_id"] != request.request_id:
             return
-
-        def require_current():
-            self._require_camera_request(session, request, reply)
-
         self._show_camera_result = True
         try:
             if reply["code"]:
                 self._diagnostics.record(error_reply_diagnostic(reply), "camera_import")
                 return
             package = validate_camera_manifest(reply["manifest"], request.sequence_path)
-            require_current()
+            self._require_camera_request(session, request, reply)
+            digest = package.source["shots_digest"]
+            if request.confirmed_digest:
+                # This validated fingerprint covers all camera keys, rate and gate.
+                if digest != request.confirmed_digest:
+                    raise ShotPackageError("CAMERA_UPDATE_EXPIRED", "")
+            else:
+                changes = camera_settings_text(camera_settings_change(package))
+                redo = not cmds.undoInfo(query=True, redoQueueEmpty=True)
+                if changes or redo:
+                    title = text("camera_preview").format(package.source["sequence_name"])
+                    warning = text("camera_redo_warning") if redo else ""
+                    self._sequence.camera_preview = CameraPreview(
+                        digest, {key: reply[key] for key in ("session_id", "selection_revision", "sequence_path")},
+                        self._sequence.scene["shots_digest"], "\n".join(filter(None, (title, changes, warning))))
+                    return
+
+            source_digest = self._sequence.scene["shots_digest"]
+
+            def require_current():
+                self._require_camera_request(session, request, reply)
+                if self._sequence.scene["shots_digest"] != source_digest:
+                    raise ShotPackageError("CAMERA_UPDATE_EXPIRED", "")
+
             self._import_cameras(lambda: apply_shot_package(package, before_edit=require_current))
         except ShotPackageError as error:
             self._diagnostics.record(make_diagnostic(error.code, details=error.detail), "camera_import")
         finally:
-            if self._sequence.camera_request is request:
+            if self._sequence.camera_request is request and not self._sequence.camera_preview:
                 self._sequence.camera_request = None
 
-    def import_shot_package(self, path):
+    def cancel_camera_update(self):
+        if self._sequence.camera_preview:
+            self._sequence.camera_preview = None
+            self._sequence.camera_request = None
+            self._show_camera_result = False
+            self._publish()
+
+    def apply_camera_update(self):
+        sequence, session = self._sequence, self._session
+        request, preview = sequence.camera_request, sequence.camera_preview
+        if self.closed or not request or not preview:
+            return
+        sequence.camera_preview = None
+        try:
+            self._require_camera_request(session, request, preview.reply)
+            if sequence.scene["shots_digest"] != preview.source_digest:
+                raise ShotPackageError("CAMERA_UPDATE_EXPIRED", "")
+            # UE cannot report a comparison digest before the first import.
+            # Ask for a fresh sample on consent, with a distinct request ID.
+            sequence.camera_request = None
+            sequence.request_camera(session, request.camera_identity,
+                                    confirmed_digest=preview.package_digest)
+        except ShotPackageError as error:
+            self._diagnostics.record(make_diagnostic(error.code, details=error.detail), "camera_import")
+        except StreamingSessionError as error:
+            self._diagnostics.record(make_diagnostic(error.code, error.message, details=error.details),
+                                     "camera_import")
+        finally:
+            if sequence.camera_request is request:
+                sequence.camera_request = None
+            self._publish()
+
+    def preview_shot_package(self, path):
+        from .camera_import import preview_shot_package
+
+        preview = preview_shot_package(path)
+        lines = [text("camera_preview").format(preview.package.source["sequence_name"]),
+                 camera_settings_text(preview.settings) or text("camera_settings_unchanged")]
+        if preview.redo:
+            lines.append(text("camera_redo_warning"))
+        return self._scene_generation, preview, "\n".join(lines)
+
+    def import_shot_package(self, path, prepared=None):
         """Import an offline camera package into the current Maya scene."""
         if self.closed:
             return
         if self._cached_view and self._cached_view.can_cancel:
             self._show_error(make_diagnostic("CAMERA_UPDATE_BUSY"), operation="camera_import")
             return
-        from .camera_import import import_shot_package
+        from .camera_import import apply_preview
+
+        try:
+            generation, preview, summary = prepared or self.preview_shot_package(path)
+        except ShotPackageError as error:
+            self._show_camera_result = True
+            self._show_error(make_diagnostic(error.code, details=error.detail), operation="camera_import")
+            return
+        include_scene = False
+        if preview.package.scene_path is not None:
+            choice = self._request("import_camera_scene", summary)
+            if choice not in ("camera", "scene"):
+                return
+            include_scene = choice == "scene"
+        if self.closed:
+            return
+
+        def require_current():
+            if self.closed or self._scene_generation != generation:
+                raise ShotPackageError("SHOT_IMPORT_CHANGED", "")
+            if self._cached_view and self._cached_view.can_cancel:
+                raise ShotPackageError("CAMERA_UPDATE_BUSY", "")
 
         def import_offline():
-            result = import_shot_package(path)
+            require_current()
+            result = apply_preview(path, preview, include_scene, require_current)
             self._invalidate_camera_request()
             return result
 
@@ -582,7 +683,10 @@ class Controller:
             if error.code == "SHOT_IMPORT_ROLLBACK_FAILED":
                 self._refresh_camera_import()
                 self._refresh_fps()
-            self._show_error(make_diagnostic(error.code, details=error.detail), operation="camera_import")
+            diagnostic = make_diagnostic(error.code, details=error.detail)
+            if getattr(error, "history_lost", ""):
+                diagnostic["summary"] += "\n" + text(error.history_lost)
+            self._show_error(diagnostic, operation="camera_import")
             return
         self._camera_import = result.state
         diagnostic, outcome = shot_import_diagnostic(result)
@@ -638,7 +742,8 @@ class Controller:
                 (settings.root, settings.display, settings.display_attribute, False),
                 (settings.secondary_root, settings.secondary_display,
                  settings.secondary_display_attribute, True)):
-            if not root:
+            if not root or (secondary and self._secondary_scene is None):
+                # A saved secondary is a preset. Only an explicit join captures it.
                 continue
             root_exists = self._exact_scene_path(root)
             scene = self._secondary_scene if secondary else self._scene
@@ -651,9 +756,9 @@ class Controller:
                     if secondary:
                         self.disconnect(
                             status="Maya secondary object changed", code="SUBJECT_CHANGED")
-                        self._clear_secondary()
-                    else:
-                        self._clear_role("Maya character changed")
+                        self._clear_secondary(invalid=True)
+                        continue
+                    self._clear_role("Maya character changed")
                     scene = None
             if not root_exists or (secondary and roots_overlap(self._primary_root(), root)):
                 missing.append(root)
@@ -685,11 +790,9 @@ class Controller:
                             display_uuid = cmds.ls(display, uuid=True)[0] if display else None
                             self._capture_args = (root, display_uuid, attribute, discover_display)
                     continue
-                capture = self._capture_secondary if secondary else self._capture_scene
-                scene = capture(root, display or None, attribute or None,
-                                restoring=True, discover_display=discover_display)
-                if secondary:
-                    self._secondary_scene = scene
+                if not secondary:
+                    self._capture_scene(root, display or None, attribute or None,
+                                        restoring=True, discover_display=discover_display)
             except (RuntimeError, ValueError) as error:
                 diagnostic = self._scene_diagnostic(error)
                 details = diagnostic["details"] or diagnostic["summary"]
@@ -800,6 +903,8 @@ class Controller:
         return self._cached_playback
 
     def set_mode(self, mode):
+        if self._sequence.switch is not None:
+            return
         if mode == CACHED_MODE and self.settings.workflow != WORKFLOW_ANIMATION:
             return
         if mode == CACHED_MODE:
@@ -843,7 +948,7 @@ class Controller:
         self._publish()
 
     def capture_cache(self):
-        if self._mode != CACHED_MODE:
+        if self._mode != CACHED_MODE or self._sequence.switch is not None:
             return
         self._diagnostics.begin("cache")
         self._cache_attempt = self._diagnostics.stamp
@@ -888,6 +993,9 @@ class Controller:
     def cancel_capture(self):
         if self._cached_playback is not None:
             self._cached_playback.cancel_capture()
+            if self._cached_view and self._cached_view.state == CachedPlayback.CAPTURING:
+                self._cache_status = text("cache_cancelling")
+                self._publish()
 
     def _on_cached_playback_view(self, view):
         previous = self._cached_view
@@ -907,6 +1015,8 @@ class Controller:
         }.get(state, "")
         if state == CachedPlayback.CAPTURING:
             self._invalidate_camera_request()
+            if view.waiting_clear:
+                status = text("cache_waiting_clear")
         if state == CachedPlayback.REPLAYING and not view.current:
             status = text("cache_local_playback")
         elif state == CachedPlayback.REPLAYING and view.loop_round:
@@ -937,6 +1047,8 @@ class Controller:
         elif state == CachedPlayback.REALTIME and previous is not None and previous.state == CachedPlayback.CLEARING:
             self._operation_succeeded("realtime_mode")
             self._set_connected(True, text("connected_realtime"))
+            if self._sequence.switch_clearing:
+                self._finish_switch()
         self._publish()
 
     def _selected_display(self):
@@ -991,25 +1103,58 @@ class Controller:
                     error.context.get("attribute_candidates", ()))
                 return self._capture_scene(root, display, attribute)
             raise
+        self._adopt_scene(scene, root, saved_display_uuid, display, display_attribute,
+                          discover_display)
+        return scene
+
+    def _adopt_scene(self, scene, root, saved_display_uuid=None, display=None,
+                     display_attribute=None, discover_display=True):
         self._scene = scene
         self._pending_root = None
         if display is not None:
             saved_display_uuid = cmds.ls(display, uuid=True)[0]
         self._capture_args = (root, saved_display_uuid, display_attribute, discover_display)
         self._publish()
-        return scene
 
     def set_role(self):
+        self._set_selected_role(connecting=False)
+
+    def _check_primary_root(self, root):
+        configured = self.settings.secondary_root
+        live = self._secondary_scene.snapshot().root if self._secondary_scene else None
+        if any(path and roots_overlap(path, root) for path in (configured, live)):
+            raise CharacterSceneError("PRIMARY_ROOT_OVERLAP")
+
+    def _set_selected_role(self, connecting):
         require_maya()
-        self._diagnostics.begin("role")
-        replaced = self._clear_role("Maya character was explicitly set again")
+        self._diagnostics.begin("connect" if connecting else "role")
         try:
             root = selected_root()
-            secondary = self._secondary_scene
-            if secondary is not None and roots_overlap(secondary.snapshot().root, root):
-                raise CharacterSceneError("PRIMARY_ROOT_OVERLAP")
-            self._pending_root = root
-            snapshot = self._capture_scene(root).snapshot()
+            self._check_primary_root(root)
+            if connecting and self.settings.root and root != self.settings.root:
+                # Validate without leaving live callbacks on a candidate during a modal dialog.
+                CharacterScene.capture(root).close()
+                generation, settings = self._scene_generation, self.settings
+                identity = cmds.ls(root, uuid=True)
+                if not self._request("replace_role", (settings.root, root)):
+                    return
+                if (self.closed or generation != self._scene_generation
+                        or settings is not self.settings
+                        or self._scene is not None or self._session is not None):
+                    return
+                if (selected_root() != root or not identity
+                        or cmds.ls(root, uuid=True) != identity):
+                    raise CharacterSceneError("SUBJECT_CHANGED")
+                self._restore_saved_roles(references=True)
+                if self._scene is not None:
+                    self._set_connected(False, text("role_restored"))
+                    return
+                self._check_primary_root(root)
+            scene = CharacterScene.capture(
+                root, on_event=self._scene_event_sink(self._on_character_scene_event))
+            snapshot = scene.snapshot()
+            replaced = self._clear_role("Maya character was explicitly set again")
+            self._adopt_scene(scene, root)
             status = text("role_captured")
             if snapshot.duplicate_paths:
                 status += text("duplicate_bones_found").format(
@@ -1019,10 +1164,10 @@ class Controller:
                 status = self._last_diagnostic.get("summary", status) + " · " + status
             self._save_settings(operation="role", root=snapshot.root, display="", display_attribute="")
             self._set_connected(False, status)
+            return True
         except (RuntimeError, ValueError) as error:
-            self._pending_root = None
             diagnostic = self._scene_diagnostic(error)
-            self._set_connected(False, diagnostic["summary"])
+            self._set_connected(self._session_ready(), diagnostic["summary"])
             self._show_error(diagnostic)
 
     def set_display_controller(self):
@@ -1231,13 +1376,17 @@ class Controller:
             if self._scene is None:
                 if self._capture_args is not None:
                     root, display_uuid, attribute, discover_display = self._capture_args
-                    self._capture_scene(root, display_attribute=attribute,
-                                        saved_display_uuid=display_uuid,
-                                        discover_display=discover_display)
-                else:
-                    self.set_role()
-            if self._scene is None:
-                return
+                    try:
+                        self._capture_scene(root, display_attribute=attribute,
+                                            saved_display_uuid=display_uuid,
+                                            discover_display=discover_display)
+                    except CharacterSceneError:
+                        if not self.settings.root:
+                            raise
+                elif self.settings.root:
+                    self._restore_saved_roles(references=True)
+                if self._scene is None and not self._set_selected_role(connecting=True):
+                    return
             self._diagnostics.begin("connect")
             fps = validate_frame_rate(frames_per_second(cmds.currentUnit(query=True, time=True)))
         except CharacterSceneError as error:
@@ -1258,6 +1407,21 @@ class Controller:
         self._connection_stop_diagnostic = None
         self._pending_connect_attempt = self._diagnostics.stamp
         secondary = self._secondary_scene
+        if secondary is not None and self.settings.secondary_root:
+            try:
+                root = secondary.refresh_for_restart().root
+                self._check_secondary_root(root)
+                if root != self.settings.secondary_root or not self._exact_scene_path(root):
+                    raise CharacterSceneError("INVALID_SECONDARY_ROOT")
+            except (RuntimeError, ValueError) as error:
+                self._clear_secondary(invalid=True)
+                self._report_connect_failure(self._scene_diagnostic(error), automatic_restart)
+                return
+        if self._secondary_invalid:
+            self._report_connect_failure(
+                make_diagnostic("INVALID_SECONDARY_ROOT", solution=text("secondary_invalid")),
+                automatic_restart)
+            return
         if secondary is not None and self.settings.workflow != WORKFLOW_ANIMATION:
             diagnostic = make_diagnostic(
                 "OBJECT_SET_UNSUPPORTED",
@@ -1352,7 +1516,7 @@ class Controller:
                 try:
                     cached_playback = CachedPlayback(
                         self._scene, session, on_change=self._on_cached_playback_view,
-                        retention=self._cached_retention)
+                        retention=self._cached_retention, on_poll=self._poll_switch)
                 except CachedPlaybackError as error:
                     diagnostic = make_diagnostic(
                         error.code if error.code in DIAGNOSTICS else "INTERNAL_ERROR",
@@ -1369,6 +1533,7 @@ class Controller:
                 self._on_cached_playback_view(cached_playback.view)
             warning = event.warning or {}
             self._last_warning = warning
+            self._difference = None
             self._hello = dict(getattr(session, "hello_reply", None) or {})
             self._connection = "connected"
             if self._supports_sequence():
@@ -1397,6 +1562,11 @@ class Controller:
             self._cached_retention = cached_playback.detach(event)
             self._cached_view = cached_playback.view
         self._session = None
+        if getattr(session, "removal_pending", False) and self._secondary_scene is not None:
+            # The connection ended before its acknowledgement. Keep the user's
+            # primary-only choice for the next negotiation.
+            self._maya_subject_id = uuid4().hex
+            self._clear_secondary()
         origin, self._runtime_error_origin = self._runtime_error_origin, None
         self._sequence = SequenceFollow()
         self._clear_restart()
@@ -1439,6 +1609,29 @@ class Controller:
             self._connection = "idle"
             self._set_connected(False, status)
 
+
+    def _expression_feedback(self, members):
+        model = self.settings.workflow == WORKFLOW_MODEL
+        if model and not self.settings.blendshapes_enabled:
+            return text("bs_disabled")
+        if self._connection == "connected" and self._restart is None:
+            warning = self._last_warning
+            if model and warning.get("no_curves"):
+                return text("bs_no_curves")
+            # The connection report stays historical. Only a confirmed removal
+            # changes which negotiated objects contribute to the live hint.
+            by_object = warning.get("by_object")
+            if by_object:
+                affected = []
+                for object_id in members:
+                    item = by_object[object_id]
+                    if item["missing_in_unreal"] or item["missing_in_maya"]:
+                        affected.append(text("secondary" if object_id == SECONDARY_OBJECT_ID else "bs_primary"))
+                if affected:
+                    return text("bs_affected").format("、".join(affected), text("bs_partial"))
+            elif warning.get("missing_in_unreal") or warning.get("missing_in_maya"):
+                return text("bs_partial")
+        return text("bs_explanation" if model else "bs_always")
 
     def _warning_diagnostic(self, warning):
         has_blendshape_warning = bool(
@@ -1530,11 +1723,148 @@ class Controller:
 
     def start_sequence(self):
         if self.actions()["start_sequence"][0]:
-            self._request_sequence(True)
+            if self._cached_owns_session():
+                self._begin_switch()
+            else:
+                self._request_sequence(True)
 
     def stop_sequence(self):
-        if self.actions()["stop_sequence"][0]:
+        if self._sequence.switch is not None:
+            self._cancel_switch(text("switch_cancelled"))
+        elif self.actions()["stop_sequence"][0]:
             self._request_sequence(False)
+
+    def _cancel_switch(self, message, code=""):
+        seq = self._sequence
+        switch, seq.switch = seq.switch, None
+        seq.switch_accepted = False
+        seq.code = code
+        seq.message = text("switch_cancel_pending") if seq.switch_clearing else message
+        if switch and self._session_ready():
+            try:
+                self._session.submit_sequence(cache_follow_notice("cancel", **switch))
+            except StreamingSessionError:
+                pass  # Optional notification. The local request is already retired.
+        self._publish()
+
+    def _poll_switch(self):
+        seq = self._sequence
+        if seq.switch and not seq.switch_clearing and time.monotonic() >= seq.switch_deadline:
+            self._cancel_switch(text("switch_timeout"), "SEQUENCE_UNAVAILABLE")
+
+    def _switch_context(self):
+        session = self._session
+        seq = self._sequence
+        if (not self._session_ready() or self._restart or not self._cached_playback
+                or not seq.scene["sequence_path"] or self._session_has_secondary()
+                or seq.scene["selection_revision"] < session.latest_selection_revision
+                or session.revision != self._scene.snapshot().revision):
+            return None
+        session_id, set_revision, unused = session.pose_identity
+        fps = validate_frame_rate(frames_per_second(cmds.currentUnit(query=True, time=True)))
+        return dict(session_id=session_id, set_revision=set_revision, selection_revision=seq.scene["selection_revision"],
+                    mode_revision=seq.revision, scene_fps=fps)
+
+    def _begin_switch(self, intent=None):
+        seq = self._sequence
+        try:
+            context = self._switch_context()
+            cache = self._cached_playback.switch_identity() if context else None
+            if not cache:
+                self._cancel_switch(text("switch_changed"), "SEQUENCE_UNAVAILABLE")
+                return
+            upload, play, cache_fps = cache
+            context.update(upload_id=upload, play_id=play)
+            if intent and any(intent[key] != value for key, value in dict(context, scene_fps=cache_fps).items()):
+                self._cancel_switch(text("switch_changed"), "SEQUENCE_UNAVAILABLE")
+                return
+            context.update(intent_id=intent["intent_id"] if intent else 0, request_id=seq.next_check)
+            seq.next_check += 1
+            self._session.submit_sequence(cache_follow_notice("check", **context))
+            seq.switch = context
+            seq.switch_deadline = time.monotonic() + 5.0
+            seq.message, seq.code = text("switch_checking"), ""
+        except (RuntimeError, ValueError) as error:
+            self._cancel_switch(str(error), "SEQUENCE_UNAVAILABLE")
+        self._publish()
+
+    def _switch_matches(self, cleared=False):
+        seq = self._sequence
+        try:
+            current = self._switch_context()
+            cache = self._cached_playback
+            ids = cache.cleared_identity if cleared else cache.switch_identity()
+            return (current and ids and ids[:2] == (seq.switch["upload_id"], seq.switch["play_id"])
+                    and all(seq.switch[key] == value for key, value in current.items()))
+        except (RuntimeError, ValueError):
+            return False
+
+    def _finish_switch(self):
+        # Only the cache owner's matching clear acknowledgement reaches this callback.
+        seq = self._sequence
+        seq.switch_clearing = False
+        if not seq.switch or not self._switch_matches(cleared=True):
+            self._cancel_switch(text("switch_realtime"), "SEQUENCE_UNAVAILABLE" if seq.switch else "")
+            return
+        seq.switch = None
+        self._request_sequence(True)
+
+    def _switch_notice(self, body):
+        seq = self._sequence
+        event = body["event"]
+        if event == "support":
+            if (not seq.cache_follow_supported
+                    and self._session.hello_reply.get("capabilities", {}).get("cache")):
+                try:
+                    self._session.submit_sequence(cache_follow_notice("support", body["session_id"]))
+                    seq.cache_follow_supported = True
+                except StreamingSessionError:
+                    return
+        elif not seq.cache_follow_supported:
+            return
+        elif event == "intent":
+            if body["intent_id"] <= seq.last_intent:
+                return
+            seq.last_intent = body["intent_id"]
+            if self._cached_owns_session() and self.actions()["start_sequence"][0]:
+                self._begin_switch(body)
+        elif event == "cancel":
+            seq.last_intent = max(seq.last_intent, body["intent_id"])
+            if seq.switch and seq.switch["intent_id"] == body["intent_id"]:
+                # Before receiving the check UE only knows the original intent
+                # and captured rate. Later cancellations echo the exact check.
+                if body["request_id"]:
+                    matches = all(body[key] == value for key, value in seq.switch.items())
+                else:
+                    matches = all(body[key] == value for key, value in seq.switch.items()
+                                  if key not in ("scene_fps", "request_id"))
+                if matches:
+                    self._cancel_switch(text("switch_cancelled"))
+        elif (event == ("confirmed" if seq.switch_accepted else "result")
+              and seq.switch and not seq.switch_clearing
+              and all(body[key] == value for key, value in seq.switch.items())):
+            self._poll_switch()
+            if not seq.switch:
+                return
+            if body["code"]:
+                self._cancel_switch(body["message"], body["code"])
+            elif not self._switch_matches():
+                self._cancel_switch(text("switch_changed"), "SEQUENCE_UNAVAILABLE")
+            elif event == "result":
+                # A successful check can already be queued ahead of UE's cancel.
+                # Only a second, still-live decision can authorize leaving.
+                try:
+                    self._session.submit_sequence(cache_follow_notice("accept", **seq.switch))
+                except StreamingSessionError as error:
+                    self._cancel_switch(str(error), "SEQUENCE_UNAVAILABLE")
+                    return
+                seq.switch_accepted = True
+                seq.message = text("switch_accepted")
+            else:
+                seq.switch_accepted = False
+                seq.switch_clearing = True
+                seq.message = text("switch_clearing")
+                self._cached_playback.leave()
 
     def _request_sequence(self, enabled, prompt=None):
         try:
@@ -1549,13 +1879,19 @@ class Controller:
         self._publish()
 
     def _receive_sequence(self, session, reply):
-        if (session is None or session is not self._session or not self._session_ready()
-                or reply["session_id"] != self._session_id_of(session)
+        kind = reply["type"]
+        body = cache_follow_payload(reply) if kind == "extension" else reply
+        if (not body or session is None or session is not self._session or not self._session_ready()
+                or body["session_id"] != self._session_id_of(session)
                 or not self._supports_sequence()):
             return
-        kind = reply["type"]
-        if kind == "sequence_scene":
+        if kind == "extension":
+            self._switch_notice(body)
+        elif kind == "sequence_scene":
             self._sequence.describe(reply)
+            switch = self._sequence.switch
+            if switch and switch["selection_revision"] != self._sequence.scene["selection_revision"]:
+                self._cancel_switch(text("switch_changed"), "SEQUENCE_UNAVAILABLE")
             request = self._sequence.camera_request
             if request and (self._sequence.scene["selection_revision"] != request.selection_revision
                             or self._sequence.scene["sequence_path"] != request.sequence_path):
@@ -1566,6 +1902,8 @@ class Controller:
         elif kind == "camera_package":
             self._receive_camera(session, reply)
         elif self._sequence.confirm(session, reply):
+            if self._sequence.switch:
+                self._cancel_switch(text("switch_changed"), "SEQUENCE_UNAVAILABLE")
             if reply["code"]:
                 diagnostic = error_reply_diagnostic(reply)
                 self._diagnostics.record(diagnostic, "sequence")
@@ -1574,6 +1912,9 @@ class Controller:
                 self._operation_succeeded("sequence")
             if not self._cached_owns_session():
                 self._status = self._sequence.message
+            elif not reply["code"] and not reply["enabled"]:
+                self._sequence.message = text("switch_cancel_pending" if self._sequence.switch_clearing
+                                              else "switch_cancelled")
         self._publish()
 
     def _cached_owns_session(self):
@@ -1584,7 +1925,7 @@ class Controller:
     def _on_session_statement(self, holder, reply):
         """Resolve the receiving session on Maya's thread, even during start()."""
         kind = reply.get("type")
-        if kind in SEQUENCE_REPLIES:
+        if kind in SEQUENCE_REPLIES or kind == "extension":
             self._defer_ui(lambda: self._receive_sequence(holder.get("session"), reply))
         elif kind == "object_removed":
             self._defer_ui(lambda: self._finish_object_removal(reply, holder.get("session")))
@@ -1669,45 +2010,74 @@ class Controller:
         return self._pending_root
 
     def set_secondary_object(self):
-        """Capture the selected root as the second object of the set.
-
-        The set is negotiated when the connection starts, so a change while
-        connected ends the connection and the user connects again.
-        """
+        """Validate a new preset before releasing any working connection."""
         require_maya()
         self._diagnostics.begin("secondary")
         try:
             root, display = selected_secondary_root()
-            primary = self._primary_root()
-            if primary and roots_overlap(primary, root):
-                raise CharacterSceneError("SECONDARY_ROOT_OVERLAP")
+            self._check_secondary_root(root)
+            generation = self._scene_generation
+            scene = self._capture_secondary(root, display)
+            if self.closed or generation != self._scene_generation:
+                scene.close()
+                return
+        except InteractionCancelled:
+            return
         except (RuntimeError, ValueError) as error:
             self._show_error(self._scene_diagnostic(error))
             return
-        replaced = self._session is not None
-        if replaced:
-            self.disconnect(status="Maya secondary object was replaced", code="SUBJECT_CHANGED")
-        self._maya_subject_id = uuid4().hex
-        self._clear_secondary()
-        try:
-            scene = self._capture_secondary(root, display)
-        except InteractionCancelled:
-            return
-        except CharacterSceneError as error:
-            self._show_error(self._scene_diagnostic(error))
-            self._publish()
-            return
-        self._secondary_scene = scene
         snapshot = scene.snapshot()
-        status = text("secondary_captured").format(len(snapshot.bones))
-        previous_summary = self._last_diagnostic.get("summary") if replaced else None
-        if previous_summary:
-            status = previous_summary + " · " + status
+        if self._session is not None:
+            self.disconnect(status="Maya secondary object was replaced", code="SUBJECT_CHANGED")
+        self._clear_secondary()
         self._save_settings(operation="secondary", secondary_root=snapshot.root,
                             secondary_display=(scene._display_path or "") if display else "",
                             secondary_display_attribute=(scene._display_attribute or "") if display else "")
-        self._set_connected(self._session_ready(), status)
-        self._publish()
+        if self.settings.workflow == WORKFLOW_ANIMATION:
+            self._stage_secondary(scene)
+        else:
+            scene.close()
+            self._set_connected(False, text("objects_model_limit"))
+
+    def _check_secondary_root(self, root):
+        primary = self._primary_root() or self.settings.root
+        if primary and roots_overlap(primary, root):
+            raise CharacterSceneError("SECONDARY_ROOT_OVERLAP")
+
+    def _stage_secondary(self, scene):
+        self._maya_subject_id = uuid4().hex
+        self._secondary_scene = scene
+        self._secondary_invalid = False
+        self._set_connected(False, text("secondary_captured").format(len(scene.snapshot().bones)))
+
+    def join_secondary_object(self):
+        if not self.object_actions()["join"][0]:
+            return
+        self._diagnostics.begin("secondary")
+        settings = self.settings
+        try:
+            self._check_secondary_root(settings.secondary_root)
+            if not self._exact_scene_path(settings.secondary_root):
+                raise CharacterSceneError("INVALID_SECONDARY_ROOT")
+            scene = self._capture_secondary(
+                settings.secondary_root, settings.secondary_display or None,
+                settings.secondary_display_attribute or None, restoring=True)
+        except (RuntimeError, ValueError) as error:
+            self._show_error(self._scene_diagnostic(error))
+            return
+        reconnect = self._session is not None
+        if reconnect:
+            self.disconnect()
+        self._stage_secondary(scene)
+        if reconnect:
+            self.connect()
+
+    def clear_secondary_object(self):
+        if self.object_actions()["clear"][0]:
+            self._save_settings(operation="secondary_remove", secondary_root="",
+                                secondary_display="", secondary_display_attribute="")
+            self._object_set_detail = ""
+            self._publish()
 
     def _capture_secondary(self, root, display=None, display_attribute=None,
                            restoring=False, discover_display=True):
@@ -1726,26 +2096,13 @@ class Controller:
 
     def remove_secondary_object(self):
         """Remove the second object after Unreal confirms the new object set."""
-        if self._secondary_scene is None:
-            self._publish()
+        if not self.object_actions()["remove"][0]:
             return
         session = self._session
-        if session is not None and getattr(session, "restarting", False):
-            self.disconnect(status="Maya secondary object was removed during negotiation",
-                            code="SUBJECT_CHANGED")
+        if not self._session_has_secondary():
             self._maya_subject_id = uuid4().hex
             self._clear_secondary()
-            self._save_settings(secondary_root="", secondary_display="", secondary_display_attribute="")
-            return
-        if session is None or not self._session_has_secondary():
-            self._maya_subject_id = uuid4().hex
-            self._clear_secondary()
-            self._save_settings(operation="secondary_remove", secondary_root="",
-                                secondary_display="", secondary_display_attribute="")
             self._set_connected(self._session_ready(), text("secondary_removed"))
-            self._publish()
-            return
-        if getattr(session, "removal_pending", False):
             return
         try:
             self._diagnostics.begin("secondary_remove")
@@ -1774,7 +2131,7 @@ class Controller:
         if removed is not None and removed is self._secondary_scene:
             self._maya_subject_id = uuid4().hex
             self._clear_secondary()
-            self._save_settings(secondary_root="", secondary_display="", secondary_display_attribute="")
+
         self._object_set_detail = reply.get("detail") or text("secondary_removed")
         status = text("primary_continues")
         self._operation_succeeded("secondary_remove", stamp=self._pending_secondary_removal)
@@ -1782,7 +2139,7 @@ class Controller:
             try:
                 cached_playback = CachedPlayback(
                     self._scene, session, on_change=self._on_cached_playback_view,
-                    retention=self._cached_retention)
+                    retention=self._cached_retention, on_poll=self._poll_switch)
             except CachedPlaybackError:
                 cached_playback = None
             if cached_playback is not None:
@@ -1792,7 +2149,8 @@ class Controller:
         self._set_connected(self._session_ready(), status)
         self._publish()
 
-    def _clear_secondary(self):
+    def _clear_secondary(self, invalid=False):
+        self._secondary_invalid = invalid
         scene, self._secondary_scene = self._secondary_scene, None
         if scene is not None:
             scene.close()
@@ -1813,6 +2171,7 @@ class Controller:
             was_connected = self._session_has_secondary()
             error = event.error
             self._secondary_scene = None
+            self._secondary_invalid = True
             if was_connected:
                 self._on_character_invalidated(error)
             self._publish()
@@ -1821,11 +2180,15 @@ class Controller:
         """The current object set and its negotiation state."""
         session = self._session
         scene = self._secondary_scene
-        state = {"primary": self._primary_root(), "secondary": None,
+        requested = scene is not None or self._secondary_invalid
+        negotiated = self._session_has_secondary()
+        state = {"primary": self._primary_root(), "secondary": self.settings.secondary_root or None,
+                 "requested": requested, "participating": negotiated and self._session_ready(),
                  "secondary_detail": text("secondary_unset_detail"), "state": text("primary_only"),
                  "state_tooltip": "", "set_revision": getattr(session, "set_revision", None),
                  "members": tuple(getattr(session, "set_objects", None) or ()),
-                 "has_secondary": scene is not None, "last_removal": self._object_set_detail}
+                 "has_secondary": bool(self.settings.secondary_root or scene),
+                 "last_removal": self._object_set_detail}
         if scene is not None:
             try:
                 snapshot = scene.snapshot()
@@ -1835,7 +2198,6 @@ class Controller:
                     len(snapshot.bones), len(snapshot.curve_names), outfit)
             except CharacterSceneError as error:
                 state["secondary_detail"] = text("secondary_details").format(error.message)
-        negotiated = self._session_has_secondary()
         if self._restart is not None:
             state["state"] = text("reconnecting_peer")
         elif getattr(session, "removal_pending", False):
@@ -1845,35 +2207,34 @@ class Controller:
             state["state_tooltip"] = text("objects_remove_keep_primary")
         elif negotiated:
             state["state"] = text("objects_connecting")
-        elif scene is not None and self.settings.workflow != WORKFLOW_ANIMATION:
+        elif self._secondary_invalid:
+            state["state"] = text("secondary_invalid")
+        elif state["secondary"] and self.settings.workflow != WORKFLOW_ANIMATION:
             state["state"] = text("objects_model_limit")
-            state["state_tooltip"] = text("objects_switch_animation")
-        elif scene is not None and session is not None:
-            state["state"] = text("secondary_next_session")
+        elif state["secondary"] and self._mode == CACHED_MODE:
+            state["state"] = text("secondary_cached")
         elif scene is not None:
             state["state"] = text("secondary_pending_connect")
-        elif self._object_set_detail:
-            state["state"] = self._object_set_detail
+        elif state["secondary"]:
+            state["state"] = text("secondary_inactive")
         return state
 
     def object_actions(self):
-        """Enablement and reasons for the secondary object actions."""
+        """The saved preset, intended set and negotiated set can differ."""
         session = self._session
-        pending = bool(getattr(session, "removal_pending", False))
-        negotiated = self._session_has_secondary()
-        set_tooltip = (text("secondary_select_help")
-                       if session is None else
-                       text("secondary_replace_help"))
-        if negotiated:
-            remove_tooltip = text("secondary_remove_live_help")
-        elif self._secondary_scene is not None:
-            remove_tooltip = text("secondary_remove_help")
-        else:
-            remove_tooltip = text("secondary_is_unset")
+        busy = bool(self._restart or getattr(session, "removal_pending", False)
+                    or (session is not None and not self._session_ready())
+                    or self._sequence.pending)
+        requested = self._secondary_scene is not None or self._secondary_invalid
+        configured = bool(self.settings.secondary_root)
+        can_join = (configured and not self._secondary_scene and not busy
+                    and self.settings.workflow == WORKFLOW_ANIMATION
+                    and self._mode == REALTIME_MODE)
         return {
-            "set": (not pending, text("secondary_wait") if pending else set_tooltip),
-            "remove": (self._secondary_scene is not None and not pending,
-                       text("secondary_wait") if pending else remove_tooltip),
+            "set": (not busy and self._mode == REALTIME_MODE, text("secondary_wait")),
+            "remove": (requested and not busy, text("secondary_wait")),
+            "join": (can_join, text("secondary_join_help")),
+            "clear": (configured and not requested and not busy, text("secondary_wait")),
         }
 
 

@@ -191,6 +191,7 @@ def _in_maya():
             assert entry["script_jobs"] == 3 and len(entry["callback_ids"]) == 10, entry
 
     def shot_package():
+        from maya.api import OpenMaya as om
         from test_mtou_shot_package import corpus_inputs
 
         package = evidence / "fixture-shot-package"
@@ -227,7 +228,7 @@ def _in_maya():
             run()
             assert observed == [True], observed
 
-        def pick(path, folder=False):
+        def pick(path, folder=False, choice=None):
             button = gui.control(panel, "importCameraButton")
             assert button.isVisible() and button.isEnabled()
             action_name = "choose_camera_folder" if folder else "choose_camera_manifest"
@@ -239,10 +240,44 @@ def _in_maya():
                 assert dialog.fileMode() == mode
                 dialog.setDirectory(str(path.parent))
                 dialog.selectFile(path.name)
+                preview = gui.control(dialog, "cameraPackagePreview")
+                assert preview.isVisible() and "导入后" in preview.text(), preview.text()
+                if not cmds.objExists("|MtoU_Cameras"):
+                    assert "24 → 23.976" in preview.text()
                 dialog.accept()
                 assert not dialog.isVisible(), path
+                if choice:
+                    QtCore.QTimer.singleShot(0, answer_scene)
 
             observed = []
+
+            def answer_scene():
+                dialog = QtWidgets.QApplication.activeModalWidget()
+                try:
+                    assert dialog.objectName() == "importCameraSceneDialog"
+                    assert "清空撤销和重做" in dialog.text()
+                    assert dialog.buttonRole(dialog.defaultButton()) == QtWidgets.QMessageBox.AcceptRole
+                    assert dialog.defaultButton().text() == "仅更新相机，保留现有布景"
+                    if choice == "cancel":
+                        gui.save_image(dialog, evidence / "camera-scene-choice.png")
+                        cancel, = [item for item in dialog.buttons() if dialog.buttonRole(item)
+                                   == QtWidgets.QMessageBox.RejectRole]
+                        assert cancel.text() == "取消"
+                        cancel.click()
+                    elif choice == "close":
+                        dialog.close()
+                    elif choice == "default":
+                        from PySide2.QtTest import QTest
+                        QTest.keyClick(dialog, QtCore.Qt.Key_Return)
+                    else:
+                        role = QtWidgets.QMessageBox.DestructiveRole
+                        apply, = [item for item in dialog.buttons() if dialog.buttonRole(item) == role]
+                        apply.click()
+                    observed.append(choice)
+                except Exception as error:
+                    observed.append(error)
+                    if dialog:
+                        dialog.reject()
 
             def select_package_action():
                 try:
@@ -256,7 +291,7 @@ def _in_maya():
 
             QtCore.QTimer.singleShot(0, select_package_action)
             gui.click(panel, "importCameraButton")
-            assert observed == [True], observed
+            assert observed == ([choice, True] if choice else [True]), observed
 
         def confirm_removal(accept):
             def choose(dialog):
@@ -277,7 +312,50 @@ def _in_maya():
         assert not gui.control(panel, "removeImportedSceneButton").isVisible()
 
         stage("import scene package through manifest chooser")
-        pick(manifest)
+        for name in ("GuiUndoProbe", "GuiRedoProbe"):
+            cmds.undoInfo(openChunk=True, chunkName=name)
+            try:
+                cmds.createNode("transform", name=name)
+            finally:
+                cmds.undoInfo(closeChunk=True)
+        cmds.undo()
+
+        def history():
+            return [cmds.undoInfo(query=True, **{key: True}) for key in ("undoName", "redoName")]
+
+        initial = history()
+        assert initial == ["GuiUndoProbe", "GuiRedoProbe"], initial
+        for action in ("cancel", "close"):
+            pick(manifest, choice=action)
+            assert not cmds.objExists(group) and not cmds.objExists(layer)
+            assert history() == initial, history()
+            assert cmds.currentTime(query=True) == 13
+        pick(manifest, choice="default")
+        assert cmds.objExists(group) and not cmds.objExists(layer)
+        assert "布景未更新" in gui.control(panel, "cameraImportResult").toPlainText()
+        assert cmds.currentTime(query=True) == 13
+        cmds.undo()
+        yield from until_idle("undo default camera-only import")
+        assert not cmds.objExists(group)
+        result["after_undo"] = cmds.currentTime(query=True)
+        pick(manifest, choice="scene")
+        result["after_scene"] = cmds.currentTime(query=True)
+        # Native undo can change the frame number when it restores the frame rate.
+        # Compare the next import with the exact Maya time in the destination unit.
+        assert result["after_scene"] == om.MTime(result["after_undo"], om.MTime.uiUnit()).value
+        assert cmds.objExists(layer) and cmds.objExists("|" + mesh)
+        assert cmds.undoInfo(query=True, undoQueueEmpty=True)
+        assert cmds.undoInfo(query=True, redoQueueEmpty=True)
+
+        stage("import the FBX from frame 13 in a fresh scene")
+        cmds.file(new=True, force=True)
+        yield from until_idle("new scene for direct FBX import")
+        cmds.currentUnit(linear="cm", time="film")
+        cmds.currentTime(13)
+        cmds.setAttr("defaultResolution.width", 640)
+        cmds.setAttr("defaultResolution.height", 480)
+        assert snapshot("before direct FBX import")["callback_ids"] == baseline["callback_ids"]
+        pick(manifest, choice="scene")
         imported = snapshot("after offline import")
         for field in ("callback_ids", "script_jobs"):
             assert imported[field] == baseline[field], imported
@@ -368,7 +446,7 @@ def _in_maya():
         point = data["frames"][0]["checkpoints"][0]["ndc"]
         point["x"] += 0.1 if point["x"] <= 0 else -0.1
         manifest.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        pick(package, folder=True)
+        pick(package, folder=True, choice="scene")
         assert cmds.objExists(layer) and cmds.objExists("|" + mesh)
         warning = controller.snapshot()["diagnostic"]
         assert warning["operation"] == "camera_import" and warning["outcome"] == "warning", warning

@@ -126,19 +126,16 @@ def blendshape_warning_from_reply(reply):
     }
 
 
-def filter_bone_driven_differences(init_message, reply):
-    """Drop UE-only Morph differences for outfits that declare no BlendShapes.
-
-    A bone-driven outfit declares zero BlendShape names, so generated Morph
-    Targets missing in Maya are expected and are not an expression-coverage
-    warning.
-    """
-    if (init_message.get("workflow") == WORKFLOW_MODEL
-            and init_message.get("blendshapes_enabled")
-            and not init_message.get("curves")):
-        reply = dict(reply)
-        reply["missing_in_maya"] = []
-    return reply
+def negotiated_warning(init_message, reply):
+    """Only warn about expression coverage when curves can participate."""
+    warning = blendshape_warning_from_reply(reply)
+    if init_message.get("workflow") == WORKFLOW_MODEL:
+        enabled = init_message.get("blendshapes_enabled", True)
+        if not enabled or not init_message.get("curves"):
+            warning.update(missing_in_maya=[], missing_in_unreal=[],
+                           has_warning=bool(warning["bone_name_remaps"]),
+                           no_curves=enabled)
+    return warning
 
 
 class DiagnosticHistory:
@@ -244,22 +241,37 @@ def camera_retained_text(shots):
     return text("camera_retained_shots").format(text("camera_list_separator").join(shots)) if shots else ""
 
 
-def shot_import_diagnostic(result):
-    def fps(unit):
-        try:
-            return f"{frames_per_second(unit):g}"
-        except ValueError:
-            return unit
+def camera_settings_text(settings):
+    previous, unit, before, after = settings
+    lines = []
+    if previous != unit:
+        lines.append(text("camera_import_frame_rate").format(_camera_fps(previous), _camera_fps(unit)))
+    if before[:2] != after[:2]:
+        lines.append(text("camera_import_resolution").format(*before[:2], *after[:2]))
+    if abs(before[2] - after[2]) > 1e-6:
+        lines.append(text("camera_pixel_aspect").format(before[2], after[2]))
+    return "\n".join(lines)
 
+
+def _camera_fps(unit):
+    try:
+        return f"{frames_per_second(unit):g}"
+    except ValueError:
+        return unit
+
+
+def shot_import_diagnostic(result):
     camera = result.state
     before_width, before_height = result.previous_resolution
     width, height = result.resolution
     lines = [
-        text("camera_import_frame_rate").format(fps(result.previous_time_unit), fps(result.time_unit)),
+        text("camera_import_frame_rate").format(_camera_fps(result.previous_time_unit), _camera_fps(result.time_unit)),
         text("camera_import_resolution").format(before_width, before_height, width, height),
     ]
     if result.scene_replaced:
         lines.append(text("camera_scene_replaced"))
+    if result.scene_skipped:
+        lines.append(text("camera_scene_skipped"))
     lines.extend((camera_retained_text(result.retained_shots), camera_quality_text(camera)))
     return ({"summary": text("camera_imported").format(camera["sequence_name"]),
              "details": "\n".join(filter(None, lines))},

@@ -159,6 +159,7 @@ struct FMtoUSessionObject
     TMap<FName, int32> CompositionBoneByName;
     TArray<int32> SourceBoneByComposition;
     TArray<FName> AcceptedCurveNames;
+    TSharedPtr<const FMtoUExpressionCoverage> Expressions;
     TArray<FMtoUMeshPoseBinding> MeshBindings;
 };
 
@@ -202,7 +203,7 @@ public:
     int32 GetQueuedCacheFrameCount() const;
 
     void SetSequenceHooks(const FMtoUSequenceHooks& Hooks);
-    bool RequestSequenceFollow(bool bEnabled, FString& OutError, FString& OutCode);
+    bool RequestSequenceFollow(bool bEnabled, FString& OutError, FString& OutCode, bool bExitCache = false);
     void StopSequenceFollow(const FString& Error, const FString& Code);
     bool RequestRemoveObject(FString& OutError, FString& OutCode);
     /** Peak undelivered control messages in each direction. */
@@ -267,6 +268,8 @@ private:
     void HandleControlOnGameThread(const FMtoUPendingControl& Control);
     void RefreshSequenceScene();
     void HandleSequenceMessage(const FMtoUSequenceMessage& Message);
+    void BeginCacheSwitch(const FMtoUSequenceMessage& Intent);
+    void CancelCacheSwitch();
     void PublishSequenceState();
     void ChangeSequenceState(bool bEnabled, const FString& Error = {}, const FString& Code = {});
     void ResetSequence();
@@ -490,6 +493,16 @@ private:
         int32 ModeRevision = 0;
         bool bFollowing = false;
         bool bPromptPending = false;
+        bool bSupportSent = false;
+        bool bPeerSupportsSwitch = false;
+        int32 LastCacheCheck = 0;
+        int32 LastIntent = 0;
+        // RequestId zero means the UE intent has not yet received Maya's check.
+        double IntentDeadline = 0;
+        bool bExitPermitted = false;
+        bool bSwitchCancelled = false;
+        bool bAwaitingDisposition = false;
+        FMtoUSequenceMessage Intent;
         FString Error;
         FString Code;
         int32 SelectionRevision = 0;

@@ -20,15 +20,16 @@ Maya 入口以 `maya/MtoULiveLink/scripts/` 为基准。
 | 入口 | 职责与排查方向 |
 | --- | --- |
 | `MtoULiveLink.py` | 用户及工具架启动入口，唤起唯一主窗 |
-| `mtou_livelink/controller.py` | 连接与工作流入口，协调场景切换、缓存、序列跟随、显式相机导入和资源释放，向面板提供状态快照 |
+| `mtou_livelink/install.py` | 按内容核对模块注册归属，生成安装计划，写入前复核配置 |
+| `mtou_livelink/controller.py` | 区分场景保存的角色、副对象预设和本次参与的对象，协调场景切换、缓存、序列跟随、显式相机导入和资源释放，向面板提供状态快照 |
 | `mtou_livelink/scene.py`、`../native/maya_pose.cpp` | 捕获 Character scene 并生成角色快照。Maya 主线程通过原生采样器读取求值后的世界矩阵、曲线及可见性。输入变化时更新对象和属性引用。实时、缓存及联动共用此入口 |
 | `mtou_livelink/session.py` | 实时姿势去重、采样与发送统计。跟随期间还比较帧号与帧率。发送线程按序处理控制消息，待发实时姿势只保留最新一组 |
 | `mtou_livelink/timeline.py` | 实时和缓存采样都从这里读取帧号与场景帧率，也可查询播放状态与范围 |
 | `mtou_livelink/protocol.py`、`pose_wire.py` | 构造和验证控制消息与整组姿势。契约正文见 `protocol/` |
-| `mtou_livelink/cache.py` | 本地临时缓存的捕获、完整性、时间恢复和上传 |
-| `mtou_livelink/sequence.py`、`timecontrol.py` | 当前关卡、跟随状态与相机请求。跟随期间继续实时采样，缓存播放期间暂停采样。UE 确认清除缓存后才能再申请跟随 |
+| `mtou_livelink/cache.py` | 统一捕获帧范围，记录捕获时间，管理临时缓存的完整性、时间恢复、上传与取消。兼容性检查无法识别所有关键帧编辑 |
+| `mtou_livelink/sequence.py`、`timecontrol.py` | 当前关卡、跟随状态与相机请求。控制器发起退出缓存前的联动检查，收到对应清除确认后复核目标。跟随期间继续实时采样，缓存播放期间暂停采样。UE 确认清除缓存后才能再申请跟随 |
 | `mtou_livelink/camera.py`、`shot_package.py` | 无宿主依赖的相机数学、相机包校验、关键帧计划及画框偏差计算 |
-| `mtou_livelink/camera_import.py` | 管理 Maya 相机包导入事务和相机、附带场景的持久节点，读回导入摘要，控制场景显隐与移除 |
+| `mtou_livelink/camera_import.py` | 预览文件、场景设置和历史记录影响，写入前复核。管理 Maya 相机包导入事务和相机、附带场景的持久节点，读回导入摘要，控制场景显隐与移除 |
 | `mtou_livelink/preferences.py` | Maya 用户偏好中的场景设置，按规范化的场景路径分开保存 |
 | `mtou_livelink/diagnostics.py`、`strings.py` | 最近操作结果和中文界面、诊断与恢复文案 |
 | `mtou_livelink/ui/`、`qt_compat.py` | 原生 Qt 四页主窗和完整诊断窗口，Qt 绑定和 Maya 主窗包装集中在兼容层 |
@@ -52,12 +53,12 @@ Maya 入口以 `maya/MtoULiveLink/scripts/` 为基准。
 | `MtoULiveLink` / `MtoUCacheCommandQueue.*`、`MtoUCacheSession.*`、`MtoUSequenceFollow.*` | 管理缓存命令队列、缓存记录与播放时钟，处理跟随协商和修订号。每组姿势确认显示后才推进相应的时钟或序列 |
 | `MtoULiveLinkEditor` / `MtoULiveLinkEditorModule.cpp`、`MtoUBackgroundUpdates.*` | 注册和卸载编辑器回调。连接期间临时阻止后台降频并请求关卡视口实时刷新，不改用户偏好 |
 | `MtoULiveLinkEditor` / `MtoUStructuralRootImport.*` | 按网格的导入记录只读核对原始 FBX，提供绑定根、默认根和动作起始根姿势 |
-| `MtoULiveLinkEditor` / `MtoULiveLinkPreview.cpp`、`MtoUDriverGarmentSurface.*` | 编辑器预览生成及 Driver garment surface 解析 |
-| `MtoULiveLinkEditor` / `MtoUSequenceEditor.*`、`MtoUSequenceTargets.*`、`MtoUSequencePreview.*` | 管理当前序列和临时替换选择，在视口中排除原角色，处理定位与锁镜。用户接管时结束跟随 |
+| `MtoULiveLinkEditor` / `MtoULiveLinkPreview.cpp`、`MtoUDriverGarmentSurface.*` | 刷新前检查输入、编辑器预览生成及 Driver garment surface 解析 |
+| `MtoULiveLinkEditor` / `MtoUSequenceEditor.*`、`MtoUSequenceTargets.*`、`MtoUSequencePreview.*` | 管理当前序列和临时替换选择，预检联动条件，在视口中排除原角色，处理定位与锁镜。用户接管时结束跟随 |
 | `MtoULiveLinkEditor` / `MtoUSequenceCameras.cpp` | 监测镜头编辑，比较同源相机摘要，处理显式更新请求 |
-| `MtoULiveLinkEditor` / `MtoUShotPackage.*`、`MtoUSequenceCameraSampler.*` | 在线更新和离线导出共用序列求值、关卡世界坐标采样、校验、指纹和清单 |
+| `MtoULiveLinkEditor` / `MtoUShotPackage.*`、`MtoUSequenceCameraSampler.*` | 在线更新和离线导出共用序列求值、关卡世界坐标采样、校验、指纹和清单。离线发布复核目标和替换范围 |
 | `MtoULiveLinkEditor` / `MtoUShotSceneExport.*` | 已加载关卡的几何选择、三角面统计、编辑器选择恢复与场景 FBX 导出 |
-| `MtoULiveLinkEditor` / `MtoUShotExportWindow.*` | 从 Sequencer 工具栏或独立面板导出相机包。窗口管理目录、分辨率和场景选项 |
+| `MtoULiveLinkEditor` / `MtoUShotExportWindow.*` | 从 Sequencer 工具栏或独立面板导出相机包。窗口管理目录、分辨率、场景选项及移除旧场景前的另存、替换与取消选择 |
 | `MtoULiveLinkEditor` / `MtoUPanel.*` | 工具菜单和可停靠面板，读会话快照并调用会话级操作 |
 | `MtoULiveLinkEditor` / `MtoUSetupCheck.*` | 当前编辑器关卡的 Binding Actor、首次设置判断、选中与定位 |
 | `MtoULiveLinkEditor` / `MtoUDiagnostics.*` | 共享状态显示、错误码中文词典、界面操作诊断与完整诊断复制 |

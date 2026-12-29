@@ -235,6 +235,76 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         packet = pose_wire.decode_pose_payload(payload[8:])
         self.assertEqual([5.0, 3.0], [pose_wire.pose_values(row)[0][0][12] for row in packet.objects])
 
+    def test_native_capture_matches_panel_and_keeps_old_keyframes_until_recapture(self):
+        root = cmds.createNode("joint", name="primary")
+        self._skinned_outfit(root, "body")
+        cmds.setKeyframe(root, attribute="translateX", time=4, value=2)
+        cmds.playbackOptions(min=-1.75, max=9.75)
+        cmds.currentTime(4)
+        character = mtou_scene.CharacterScene.capture(root)
+        self.addCleanup(character.close)
+        session, worker = self._ready_pose_session(character)
+        controller = mtou_controller.Controller()
+        controller._started = True
+        self.assertEqual((-2, 10), controller.snapshot()["frame_range"])
+
+        def drain():
+            messages = []
+            while True:
+                data, pending, unused = worker._pop_stream_packet()
+                if data is None:
+                    return messages
+                if pending is not None:
+                    pending.task_done()
+                payload = data[8:]
+                messages.append(pose_wire.decode_pose_payload(payload) if payload.startswith(b"M2UP")
+                                else mtou_protocol.decode_json_object(payload))
+
+        def finish():
+            while cached.view.state == cached.CAPTURING:
+                self.assertTrue(cached._capture_step())
+            packets = drain()
+            while not cached._upload.end_sent:
+                cached._upload.advance()
+                packets.extend(drain())
+            begin = next(row for row in packets if isinstance(row, dict) and row["type"] == "cache_begin")
+            self.assertEqual((-2, 10, 13), (begin["start_frame"], begin["end_frame"], begin["frame_count"]))
+            poses = [p for p in packets if not isinstance(p, dict) and p.kind == pose_wire.CACHE]
+            self.assertEqual(list(range(-2, 11)), [p.maya_frame for p in poses])
+            self.assertEqual(4, cmds.currentTime(query=True))
+            self.assertEqual((-1.75, 9.75), mtou_timeline.MayaTimeline().playback_range())
+            return pose_wire.pose_values(poses[6].objects[0])[0][0][12]
+
+        def clear():
+            cached.leave()
+            request = next(row for row in drain() if isinstance(row, dict) and row["type"] == "cache_clear")
+            session._route_reply({"type": "cache_cleared", "clear_id": request["clear_id"],
+                                  "upload_id": 0, "play_id": 0})
+            cached._poll()
+            drain()
+
+        with tempfile.TemporaryDirectory() as directory:
+            cached = mtou_cache.CachedPlayback(character, session, temp_dir=directory)
+            try:
+                cached.capture()
+                self.assertEqual(2, finish())
+                summary = cached.view.cache_summary
+                revision = character.snapshot().revision
+                clear()
+                cmds.setKeyframe(root, attribute="translateX", time=4, value=999)
+                cmds.currentTime(4)
+                self.assertEqual(revision, character.snapshot().revision)
+                self.assertEqual(999, cmds.getAttr(root + ".translateX"))
+                cached.upload_retained_cache()
+                self.assertEqual(summary, cached.view.cache_summary)
+                self.assertEqual(2, finish())
+                clear()
+                cached.capture()
+                self.assertEqual(999, finish())
+                self.assertGreater(cached.view.cache_summary.capture_time, summary.capture_time)
+            finally:
+                cached.discard()
+
     def test_native_cache_captures_binary_records_retries_and_aborts_on_rate_change(self):
         from mtou_livelink import pose_wire
 
@@ -1169,6 +1239,127 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
                     finally:
                         controller.close()
 
+    def test_missing_saved_role_requires_explicit_replacement_even_when_unreachable(self):
+        with tempfile.TemporaryDirectory() as folder, socket.socket() as unused:
+            unused.bind(("127.0.0.1", 0))
+            root = cmds.createNode("joint", name="B")
+            self._skinned_outfit(root, "outfit")
+            invalid = cmds.createNode("joint", name="noSkin")
+            controller = mtou_controller.Controller()
+            self.addCleanup(controller.close)
+            controller._preferences = mtou_controller.ScenePreferences(folder)
+            controller._scene_path = os.path.join(folder, "roles.ma")
+            controller._save_settings(root="|A")
+            controller._restore_saved_roles()
+            path = controller._preferences.path_for(controller._scene_path)
+            original = path.read_bytes()
+            choices = []
+            with mock.patch.object(mtou_config, "PORT", unused.getsockname()[1]):
+                for nodes in ((), (root, invalid), (invalid,), (root,)):
+                    cmds.select(nodes, replace=True) if nodes else cmds.select(clear=True)
+                    controller.connect()
+                    self.assertEqual(original, path.read_bytes())
+                    self.assertIsNone(controller._session)
+                controller._interact = lambda kind, data: choices.append((kind, data))
+                controller.connect()
+                self.assertEqual(original, path.read_bytes())
+                self.assertEqual([("replace_role", ("|A", "|B"))], choices)
+                self.assertIsNone(controller._session)
+                controller._interact = lambda kind, data: kind == "replace_role"
+                controller.connect()
+                deadline = time.monotonic() + 8
+                while controller._session and time.monotonic() < deadline:
+                    controller._session.poll_connection()
+                    mtou_mayaapi.drain_deferred()
+                    time.sleep(0.01)
+                self.assertEqual("UNREAL_NOT_REACHABLE", controller._last_diagnostic["code"])
+                saved = controller._preferences.load(
+                    controller._scene_path, mtou_controller.SceneSettings())
+                self.assertEqual("|B", saved.root)
+            cmds.select(invalid, replace=True)
+            controller.set_role()
+            self.assertEqual("|B", controller.snapshot()["root"])
+            with mock.patch.object(controller, "_start_connection") as start:
+                controller.connect()
+                start.assert_called_once()
+                self.assertEqual("|B", controller._scene.snapshot().root)
+            controller._on_scene_change()
+            self.assertIsNone(controller.snapshot()["root"])
+            self.assertEqual("", controller.settings.root)
+
+    def test_replacement_confirmation_is_bound_to_the_shown_candidate(self):
+        root = cmds.createNode("joint", name="B")
+        self._skinned_outfit(root, "outfitB")
+        controller = mtou_controller.Controller()
+        self.addCleanup(controller.close)
+        controller._save_settings(root="|A")
+
+        def replace_candidate(kind, data):
+            if kind == "replace_role":
+                cmds.rename(root, "other")
+                new = cmds.createNode("joint", name="B")
+                self._skinned_outfit(new, "newOutfit")
+                cmds.select(new, replace=True)
+                return True
+
+        controller._interact = replace_candidate
+        cmds.select(root, replace=True)
+        with mock.patch.object(controller, "_start_connection") as start:
+            controller.connect()
+            start.assert_not_called()
+            self.assertEqual("|A", controller.settings.root)
+            self.assertIsNone(controller.snapshot()["root"])
+            saved = cmds.createNode("joint", name="A")
+            self._skinned_outfit(saved, "outfitA")
+            cmds.select(root, replace=True)
+            controller.connect()
+            start.assert_called_once()
+            self.assertEqual("|A", controller.snapshot()["root"])
+
+    def test_saved_secondary_is_not_a_request_to_join(self):
+        root = cmds.createNode("joint", name="hero")
+        self._skinned_outfit(root, "heroMesh")
+        prop = cmds.createNode("joint", name="prop")
+        self._skinned_outfit(prop, "propMesh")
+        controller = mtou_controller.Controller()
+        self.addCleanup(controller.close)
+        cmds.select(root, replace=True)
+        controller.set_role()
+        cmds.select(prop, replace=True)
+        controller.set_secondary_object()
+        controller.set_capture_range(True, start=-12, end=30)
+        self.assertEqual((-12, 30), controller.snapshot()["frame_range"])
+        self.assertTrue(controller.objects_state()["requested"])
+        with mock.patch.object(
+                mtou_controller.StreamingSession, "start", return_value=None) as start:
+            controller.connect()
+            self.assertEqual("|prop", start.call_args.kwargs["secondary_scene"].snapshot().root)
+        controller.remove_secondary_object()
+        self.assertEqual("|prop", controller.settings.secondary_root)
+        controller._restore_saved_roles(references=True)
+        self.assertFalse(controller.objects_state()["requested"])
+        controller.set_workflow(mtou_config.WORKFLOW_MODEL)
+        with mock.patch.object(
+                mtou_controller.StreamingSession, "start", return_value=None) as start:
+            controller.connect()
+            self.assertIsNone(start.call_args.kwargs["secondary_scene"])
+        controller.set_workflow(mtou_config.WORKFLOW_ANIMATION)
+        self.assertFalse(controller.objects_state()["requested"])
+        controller.join_secondary_object()
+        self.assertTrue(controller.objects_state()["requested"])
+        cmds.delete(prop)
+        mtou_mayaapi.drain_deferred()
+        with mock.patch.object(mtou_controller.StreamingSession, "start") as start:
+            controller.connect()
+            start.assert_not_called()
+        controller.remove_secondary_object()
+        self.assertFalse(controller.objects_state()["requested"])
+        controller.join_secondary_object()
+        self.assertFalse(controller.objects_state()["requested"])
+        self.assertEqual("|prop", controller.settings.secondary_root)
+        controller.clear_secondary_object()
+        self.assertEqual("", controller.settings.secondary_root)
+
     def test_role_and_display_selection_errors_have_chinese_recovery_and_raw_host_details(self):
         group, root, _ = self._create_character_group()
         mesh = self._skinned_outfit(root, "outfit")
@@ -1749,7 +1940,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
             mtou_mayaapi.drain_deferred()
         return hello, mtou_protocol.recv_message(peer)
 
-    def _ready_restart_peer(self, active, peer, session_id, init, missing_in_unreal=(),
+    def _ready_restart_peer(self, active, peer, session_id, init, missing_in_maya=(),
                             secondary_init=None):
         init_rows = (init,) if secondary_init is None else (init, secondary_init)
         for row in init_rows:
@@ -1757,8 +1948,9 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
                 "type": "ready", "revision": row["revision"], "workflow": row["workflow"],
                 "session_id": session_id, "target_instance_id": row["object_id"] + "-target",
                 "object_id": row["object_id"], "set_revision": 1, "space_revision": 1,
-                "missing_in_unreal": list(missing_in_unreal), "missing_in_maya": [],
-                "bone_name_remaps": [], "target_morph_count": 0, "accepted_morph_count": 0,
+                "missing_in_unreal": [], "missing_in_maya": list(missing_in_maya),
+                "bone_name_remaps": [], "target_morph_count": len(row["curves"]) + len(missing_in_maya),
+                "accepted_morph_count": len(row["curves"]),
             })
         deadline = time.monotonic() + 3
         while not active.is_ready:
@@ -1775,10 +1967,8 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
 
     def test_workflow_and_evaluated_outfit_restart_once_on_a_fresh_tcp(self):
         unused_group, root, unused_display = self._create_character_group()
-        body = cmds.polyCube(name="body")[0]
-        garment = cmds.polyCube(name="coat")[0]
-        cmds.skinCluster(root, body)
-        cmds.skinCluster(root, garment)
+        body = self._skinned_outfit(root, "body")
+        garment = self._skinned_outfit(root, "coat", "Smile")
         cmds.setAttr(garment + ".visibility", False)
         controller = mtou_controller.Controller()
         character = controller._capture_scene(root)
@@ -1829,7 +2019,8 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
                 self.assertEqual(("|coat",), character.snapshot().mesh_paths)
                 self.assertGreater(new_init["revision"], init["revision"])
                 self.assertEqual("model", new_init["workflow"])
-                self._ready_restart_peer(fresh, new_peer, 20, new_init, ["MayaOnly"])
+                self.assertEqual(["Smile"], new_init["curves"])
+                self._ready_restart_peer(fresh, new_peer, 20, new_init, ["UnrealOnly"])
                 fresh._sample_and_submit(force=True)
                 self.assertEqual(mtou_protocol.make_camera_reference(20),
                                  mtou_protocol.recv_message(new_peer))
