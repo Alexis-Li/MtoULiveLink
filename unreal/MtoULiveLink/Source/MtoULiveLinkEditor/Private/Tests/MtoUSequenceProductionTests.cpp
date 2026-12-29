@@ -365,9 +365,9 @@ private:
     bool MayaSetHasSecondary() const
     {
         const TSharedPtr<FJsonObject>* Objects = nullptr;
-        FString Secondary;
+        bool bRequested = false;
         return MayaResult.IsValid() && MayaResult->TryGetObjectField(TEXT("objects"), Objects)
-            && (*Objects)->TryGetStringField(TEXT("secondary"), Secondary) && !Secondary.IsEmpty();
+            && (*Objects)->TryGetBoolField(TEXT("requested"), bRequested) && bRequested;
     }
 
     /** Maya still has the main character and, when the fixture pairs one, the second object. */
@@ -1045,7 +1045,7 @@ private:
                 EvidenceDir, State, [this](const FString& Line) { Log(Line); });
             if (HasSecondary() && SecondaryActor.IsValid())
             {
-                // The second actor's own rows: pairing, set state and 移除副对象.
+                // The second actor's own rows: pairing, set state and 只看主角色.
                 MtoUGuiAcceptance::RenderDetails(*Test, *SecondaryActor, *Widths, Height,
                     EvidenceDir, State + TEXT("-secondary"), [this](const FString& Line) { Log(Line); });
             }
@@ -3759,14 +3759,20 @@ private:
         {
             const auto Source = MtoUGetActiveSource().Pin();
             const auto* Display = Source ? Source->GetLastDisplayedSampleForTest(TEXT("character")) : nullptr;
-            return Display && !MayaSetHasSecondary() && NegotiatedObjects() == 1
+            const TSharedPtr<FJsonObject>* Objects = nullptr;
+            FString Preset;
+            bool bParticipating = true;
+            return Display && MayaResult.IsValid() && MayaResult->TryGetObjectField(TEXT("objects"), Objects)
+                && (*Objects)->TryGetStringField(TEXT("secondary"), Preset) && !Preset.IsEmpty()
+                && (*Objects)->TryGetBoolField(TEXT("participating"), bParticipating) && !bParticipating
+                && !MayaSetHasSecondary() && NegotiatedObjects() == 1
                 && Display->Group.Rows.Num() == 1
                 && FMath::IsNearlyEqual(Display->Group.SampleTime, OracleFrames.Last(), 0.0001)
                 && !MtoUActorIsConnected(*SecondaryActor);
         });
         AddButton(TEXT("disconnect"));
         AddDisconnected();
-        AddButton(TEXT("set_secondary"));
+        AddButton(TEXT("join_secondary"));
         AddReconnect();
     }
 

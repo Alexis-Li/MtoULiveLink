@@ -150,12 +150,12 @@ FText PairTooltip(TWeakObjectPtr<AMtoULiveLinkActor> Actor, const FString& Objec
     {
         return LOCTEXT("PairPaired",
             "解除已连接对象的配对会断开整个连接，需手动重新连接。"
-            "只想停止副对象预览并保留主角色时，请用“移除副对象”。");
+            "只想停止副对象预览并保留主角色时，请用“只看主角色”。");
     }
     return ObjectId == TEXT("secondary")
         ? LOCTEXT("PairSecondaryReady",
             "把这个 Actor 配对为 Maya 中的副对象（骨骼道具或第二个角色）。"
-            "使用绑定原点时，副对象与主角色放在同一位置。重新连接后一起预览。")
+            "使用绑定原点时，副对象与主角色放在同一位置。在 Maya 加入副对象并连接后一起预览。")
         : LOCTEXT("PairReady", "把这个角色与 Maya 中的主角色配对。");
 }
 
@@ -525,9 +525,14 @@ void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBui
             + SHorizontalBox::Slot().AutoWidth()
             [
                 SNew(SButton)
-                .Text(LOCTEXT("PairingRemoveSecondary", "移除副对象"))
+                .Text_Lambda([]()
+                {
+                    return MtoUGetPanelSessionView().TimeControl.bFollowing
+                        ? LOCTEXT("PairingStopFollowSecondary", "停止联动，只看主角色")
+                        : LOCTEXT("PairingRemoveSecondary", "只看主角色");
+                })
                 .ToolTipText(LOCTEXT("PairingRemoveSecondaryTooltip",
-                    "移除副对象后，主角色继续实时预览，无需重新连接。"))
+                    "停止联动，主角色继续实时预览。副对象仍保留在 Maya 预设中，需主动加入并重连。"))
                 .IsEnabled_Lambda([]()
                 {
                     const FMtoUPanelSessionView Session = MtoUGetPanelSessionView();

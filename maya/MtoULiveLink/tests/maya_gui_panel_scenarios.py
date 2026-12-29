@@ -105,10 +105,7 @@ def panel_visuals(panel, listener, evidence, result, stage, wait):
     server.start()
     root, _ = _character("LongCharacter" * 9, "LongDeformationRoot" * 6,
                          "LongFixtureGarment" * 9, morph="FixtureSmile")
-    _set_role(panel, root)
     controller = panel.controller
-    outfit = controller.snapshot()["outfit"]
-    assert outfit and "LongFixtureGarment" in outfit
 
     def shot(name, widget=panel):
         output = evidence / (name + ".png")
@@ -117,7 +114,20 @@ def panel_visuals(panel, listener, evidence, result, stage, wait):
     stage("connect with a difference and silence popups")
     gui.page(panel, gui.DIAGNOSTIC_PAGE)
     gui.set_checked(panel, "popupCheck", False)
+    gui.page(panel, gui.CONNECTION)
+    second, _ = _character("OtherCharacter", "OtherRoot", "OtherGarment")
+    for selection in ((), (root, second)):
+        cmds.select(selection, replace=True) if selection else cmds.select(clear=True)
+        gui.click(panel, "connectButton")
+        state = controller.snapshot()
+        assert not state["root"] and not state["settings"].root and not clients
+        assert state["diagnostic"]["code"] == "INVALID_CHARACTER_ROOT"
+    cmds.select(root, replace=True)
     gui.click(panel, "connectButton")
+    assert controller.settings.root == root
+    outfit = controller.snapshot()["outfit"]
+    assert outfit and "LongFixtureGarment" in outfit
+    result["direct_connection"] = {"rejected_selection_counts": [0, 2], "root": root}
     yield wait("real connection with a difference", lambda:
                controller.snapshot()["connection"] == "connected"
                and controller.snapshot()["connection_difference"])
@@ -363,6 +373,9 @@ def scene_settings(evidence, step, result, stage, wait, until_idle, open_panel, 
         gui.set_checked(panel, "cap30", True)
         gui.set_capture_range(panel, 11, 37)
         gui.page(panel, gui.CONNECTION)
+        gui.click(panel, "removeSecondaryButton")
+        assert not panel.controller.objects_state()["requested"]
+        assert panel.controller.settings.secondary_root == secondary
         gui.set_checked(panel, "workflowModel", True)
         gui.set_checked(panel, "blendshapesCheck", False)
         gui.page(panel, gui.DIAGNOSTIC_PAGE)
@@ -455,6 +468,28 @@ def scene_settings(evidence, step, result, stage, wait, until_idle, open_panel, 
         assert "PREFERENCES_ROLE_MISSING" in gui.control(
             current_panel(), "diagnosticLatest").toPlainText()
         assert cmds.file(query=True, modified=True) == missing_modified
+
+        stage("cancel replacement of a missing saved root")
+        from mtou_livelink.qt_compat import QtCore, QtWidgets
+
+        panel = current_panel()
+        gui.page(panel, gui.CONNECTION)
+        candidate = "|binding:OtherRig|binding:Root"
+        cmds.select(candidate, replace=True)
+        prompts = []
+
+        def cancel_replacement():
+            dialog = QtWidgets.QApplication.activeModalWidget()
+            if isinstance(dialog, QtWidgets.QMessageBox):
+                prompts.append((dialog.objectName(), dialog.text(), dialog.defaultButton().text()))
+                dialog.defaultButton().click()
+
+        QtCore.QTimer.singleShot(0, cancel_replacement)
+        gui.click(panel, "connectButton")
+        assert len(prompts) == 1 and prompts[0][0] == "replaceRoleDialog", prompts
+        assert primary in prompts[0][1] and candidate in prompts[0][1] and prompts[0][2] == "取消"
+        assert panel.controller.settings.root == primary and not snapshot()["root"]
+        assert not panel.controller.objects_state()["requested"]
 
         stage("reopen original saved scene after unsaved reference replacement")
         _open_scene(a)

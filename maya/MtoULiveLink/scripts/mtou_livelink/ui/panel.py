@@ -177,7 +177,12 @@ class PanelWindow(QtWidgets.QDialog):
         self._set_secondary = button(text("set_secondary"), "setSecondaryButton", c.set_secondary_object)
         self._remove_secondary = button(text("remove_secondary"), "removeSecondaryButton",
                                         c.remove_secondary_object)
+        self._join_secondary = button(text("secondary_join"), "joinSecondaryButton",
+                                      c.join_secondary_object)
+        self._clear_secondary = button(text("secondary_clear"), "clearSecondaryButton",
+                                       c.clear_secondary_object)
         secondary.addLayout(row(self._secondary_empty, self._secondary_path,
+                                self._join_secondary, self._clear_secondary,
                                 self._set_secondary, self._remove_secondary))
         secondary.addWidget(self._secondary_note)
         page.addWidget(self._secondary_frame)
@@ -434,7 +439,8 @@ class PanelWindow(QtWidgets.QDialog):
         self._outfit.set_full_text(state["outfit"] or "—")
         refresh_style(self._outfit, "tone", "mint" if state["outfit"] else "dim")
         self._set_role.setText(text("reset_role") if root else text("set_role"))
-        self._root.set_full_text(root or text("root_unselected"))
+        self._root.set_full_text(root or (text("missing_role").format(settings.root)
+                                          if settings.root else text("root_unselected")))
         for key, tile in self._stats.items():
             tile.setText("{0:,}".format(state[key]))
         self._select_duplicates.setVisible(bool(state["duplicates"]))
@@ -453,7 +459,20 @@ class PanelWindow(QtWidgets.QDialog):
         self._secondary_note.setText(state["objects"]["state"])
         self._secondary_empty.setVisible(not secondary)
         self._set_secondary.setVisible(not secondary)
-        self._remove_secondary.setVisible(bool(secondary))
+        requested = state["objects"]["requested"]
+        connected = actions["disconnecting"][0]
+        self._set_secondary.setText(text("secondary_setup" if connected else
+                                         "secondary_preset" if settings.workflow == WORKFLOW_MODEL
+                                         else "set_secondary"))
+        self._remove_secondary.setVisible(requested)
+        self._remove_secondary.setText(text("secondary_stop" if state["mode"] == SEQUENCE_MODE
+                                            else "secondary_only"))
+        self._join_secondary.setVisible(
+            bool(secondary) and (not requested or actions["join_secondary"][0]))
+        self._join_secondary.setText(text("secondary_rejoin" if connected else "secondary_join"))
+        self._clear_secondary.setVisible(bool(secondary) and not requested)
+        self._enable(self._join_secondary, actions["join_secondary"])
+        self._enable(self._clear_secondary, actions["clear_secondary"])
         self._enable(self._set_secondary, actions["set_secondary"])
         self._enable(self._remove_secondary, actions["remove_secondary"])
         refresh_style(self._secondary_frame, "role", "card" if secondary else "empty")
@@ -598,6 +617,22 @@ class PanelWindow(QtWidgets.QDialog):
     def _interact(self, kind, data):
         if kind == "choose_enum":
             return self._choose_outfit_attribute(data)
+        if kind == "replace_role":
+            original, candidate = data
+            dialog = named(QtWidgets.QMessageBox(self), "replaceRoleDialog")
+            dialog.setWindowTitle(text("connect"))
+            dialog.setTextFormat(Qt.PlainText)
+            dialog.setText(text("replace_role_question").format(original, candidate))
+            change = dialog.addButton(text("replace_role").format(candidate.rsplit("|", 1)[-1]),
+                                      QtWidgets.QMessageBox.AcceptRole)
+            cancel = dialog.addButton(text("cancel"), QtWidgets.QMessageBox.RejectRole)
+            dialog.setDefaultButton(cancel)
+            dialog.setEscapeButton(cancel)
+            try:
+                qt_compat.dialog_exec(dialog)
+                return dialog.clickedButton() is change
+            finally:
+                dialog.deleteLater()
         if kind == "remove_imported_scene":
             dialog = named(QtWidgets.QMessageBox(self), "removeImportedSceneDialog")
             dialog.setWindowTitle(text("remove_imported_scene"))

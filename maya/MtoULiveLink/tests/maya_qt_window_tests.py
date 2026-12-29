@@ -28,6 +28,26 @@ class QtWindowTests(unittest.TestCase):
         self.window = PanelWindow(self.controller, lambda _: None)
         self.addCleanup(self.window.close)
 
+    def test_replace_role_is_opt_in_and_names_both_targets(self):
+        from mtou_livelink import qt_compat
+
+        answers = []
+
+        def choose(dialog):
+            answers.append((dialog.text(), dialog.defaultButton().text()))
+            if len(answers) == 1:
+                dialog.defaultButton().click()
+            else:
+                next(b for b in dialog.buttons() if "改用 B" in b.text()).click()
+
+        for expected in (False, True):
+            with mock.patch.object(qt_compat, "dialog_exec", choose):
+                changed = self.window._interact("replace_role", ("|rig|A", "|rig|B"))
+            self.assertEqual(expected, changed)
+            self.assertEqual("取消", answers[-1][1])
+            for name in ("|rig|A", "|rig|B"):
+                self.assertIn(name, answers[-1][0])
+
     def test_header_switches_authority_without_restyling_visible_marks(self):
         import maya_gui_controls as gui
 

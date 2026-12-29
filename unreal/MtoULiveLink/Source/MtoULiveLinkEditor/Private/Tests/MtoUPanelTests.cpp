@@ -437,8 +437,11 @@ bool FMtoUPanelSetupCheck::RunTest(const FString&)
     Input.BindingActors[0].bHasIncompatibleParts = false;
     Check(1, ESetup::Ready, TEXT("Binding Actor 可用"));
     Input.BindingActors.AddDefaulted();
-    Check(1, ESetup::Warning, TEXT("单角色自动发现会被拒绝"));
-    Check(1, ESetup::Warning, TEXT("配对主角色"));
+    Check(1, ESetup::Warning, TEXT("Maya 对象配对"));
+    Check(1, ESetup::Warning, TEXT("配对为主角色"));
+    const FString Guidance = MtoUEvaluateSetupChecks(Input).Items[1].NextStep.ToString();
+    TestFalse(TEXT("pairing never asks artists to remove other actors"),
+        Guidance.Contains(TEXT("删除")) || Guidance.Contains(TEXT("只保留")));
     Input.bPrimaryPaired = true;
     Input.PairedPrimaryPath = TEXT("Gone");
     Check(1, ESetup::Missing, TEXT("主角色"));
@@ -469,7 +472,7 @@ bool FMtoUPanelSetupCheck::RunTest(const FString&)
     Check(1, ESetup::Missing, TEXT("副对象："));
     Input.BindingActors = {ValidEntry(TEXT("Hero")), ValidEntry(TEXT("Prop"))};
 
-    Check(2, ESetup::Missing, TEXT("设置角色并点击“连接”"));
+    Check(2, ESetup::Missing, TEXT("首次连接只需选中一个变形根骨骼"));
     Input.Session.Phase = EMtoUSessionPhase::Validating;
     Check(2, ESetup::InProgress, TEXT("连接中"));
     Input.Session.Phase = EMtoUSessionPhase::Reconnecting;
