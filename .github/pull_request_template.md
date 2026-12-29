@@ -1,7 +1,6 @@
 ## Summary
 
-Describe the resulting behavior and the affected component (Maya component,
-Unreal plugin, protocol, tooling or docs).
+Describe the resulting behavior and the affected component (Maya component, Unreal plugin, protocol, tooling or docs).
 
 ## Scope and delivery
 
@@ -9,17 +8,12 @@ Unreal plugin, protocol, tooling or docs).
 - Target branch: dev/...
 - Change range (full base SHA..head SHA):
 
-Use `Refs`, not a closing keyword: issues close after acceptance and
-integration. Note exclusions and compatibility impact.
+Use `Refs`, not a closing keyword: issues close after acceptance and integration. Note exclusions and compatibility impact.
 
 ## Validation
 
-List the checks actually run, their environment and result. Identify
-historical evidence being reused and why it applies. CI covers project
-validation, tool tests and pure-Python Maya tests only; link host acceptance
-or name the hosts and scenarios still unverified.
+List the checks actually run, their environment and result. Identify historical evidence being reused and why it applies. CI covers project validation, tool tests and pure-Python Maya tests only; link host acceptance or name the hosts and scenarios still unverified.
 
 ## Remaining work
 
-Open findings, skipped required checks and acceptance still pending.
-Write `None` when complete.
+Open findings, skipped required checks and acceptance still pending. Write `None` when complete.
