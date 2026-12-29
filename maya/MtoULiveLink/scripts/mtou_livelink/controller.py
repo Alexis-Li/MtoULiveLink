@@ -847,6 +847,7 @@ class Controller:
             return
         self._diagnostics.begin("cache")
         self._cache_attempt = self._diagnostics.stamp
+        previous_view, previous_status = self._cached_view, self._cache_status
         try:
             cached = self._ensure_cached_playback()
             self._cache_status = text("cache_preparing")
@@ -863,6 +864,9 @@ class Controller:
             diagnostic = make_diagnostic("INTERNAL_ERROR", str(error), details=str(error))
             self._show_error(diagnostic)
         finally:
+            # Preflight can reject the range before publishing a playback view.
+            if self._cached_view is previous_view:
+                self._cache_status = previous_status
             self._publish()
 
     def upload_cache(self):
@@ -971,10 +975,7 @@ class Controller:
         details = error.details if error.details != error.code else ""
         if description:
             details = description.format(**context)
-        diagnostic = make_diagnostic(code, message, details=details)
-        if error.duplicate_paths:
-            diagnostic["duplicate_paths"] = list(error.duplicate_paths)
-        return diagnostic
+        return make_diagnostic(code, message, details=details)
 
     def _capture_scene(self, root, display=None, display_attribute=None,
                        saved_display_uuid=None, restoring=False, discover_display=True):
