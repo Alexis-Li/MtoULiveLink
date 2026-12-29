@@ -2119,6 +2119,11 @@ class VersionMismatchHandshakeTests(unittest.TestCase):
             list(diagnostic["version_lines"]))
         self.assertIsNone(worker.hello_reply())
 
+    def test_mismatched_ack_version_precedes_missing_fields(self):
+        worker, _, diagnostic = self.handshake({"type": "hello_ack", "version": 11})
+        self.assertEqual("PROTOCOL_VERSION_MISMATCH", diagnostic["code"])
+        self.assertIsNone(worker.hello_reply())
+
     def test_a_hello_ack_without_an_integer_version_stays_an_invalid_message(self):
         for version in ("11", 11.5, None, True):
             with self.subTest(version=version):
