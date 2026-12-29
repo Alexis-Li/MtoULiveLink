@@ -20,6 +20,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 from character_space_fixture import level_world
+from sender_fixture import acknowledgement, description, sender
 from pose_fixture import realtime_packet
 from mtou_livelink import pose_wire
 from mtou_livelink import config as mtou_config  # noqa: E402
@@ -37,7 +38,7 @@ class EndpointTests(unittest.TestCase):
         port = listener.getsockname()[1]
         self.addCleanup(listener.close)
 
-        worker = mtou_session.SenderWorker({"type": "init", "revision": 1})
+        worker = sender()
         with mock.patch.object(mtou_config, "PORT", port), \
                 mock.patch.object(mtou_config, "HOST", "127.0.0.1"):
             sock = worker._connect()
@@ -48,6 +49,18 @@ class EndpointTests(unittest.TestCase):
         self.assertEqual("127.0.0.1", address[0])
         # The worker's own socket points at the listener the config reported.
         self.assertEqual(("127.0.0.1", port), sock.getpeername())
+
+
+def greeted_sender(**kwargs):
+    worker = sender(**kwargs)
+    local, peer = socket.socketpair()
+    with local, peer:
+        peer.sendall(mtou_protocol.encode_message(acknowledgement()))
+        if not worker._greet(local):
+            raise AssertionError(worker.status())
+        if mtou_protocol.recv_message(peer)["type"] != "hello":
+            raise AssertionError("expected hello")
+    return worker
 
 
 class StreamingReadTests(unittest.TestCase):
@@ -80,7 +93,7 @@ class StreamingReadTests(unittest.TestCase):
 
         sock = mock.Mock(wraps=local)
         sock.recv.side_effect = receive_then_yield
-        worker = mtou_session.SenderWorker({}, on_reply=accept)
+        worker = greeted_sender(on_reply=accept)
         with mock.patch.object(mtou_session.time, "monotonic", clock):
             if handshake:
                 worker._receive(sock, 1.25, "waiting for ready")
@@ -114,8 +127,7 @@ class RealtimeMetricsTests(unittest.TestCase):
         hello = mtou_protocol.make_hello_message(
             "2024", "cm", 1, 24, capabilities=dict(mtou_protocol.DEFAULT_CAPABILITIES, realtime_metrics=maya_capability),
             maya_subject_id="test-maya")
-        init = {"type": "init", "object_id": "character", "revision": 9,
-                "set_revision": 1, "space_revision": 1}
+        init = description(revision=9)
         self.replies = queue.Queue()
 
         def on_reply(reply):
@@ -236,7 +248,7 @@ class ControlDeliveryTests(unittest.TestCase):
     """A control statement is delivered whichever delivery mode is on."""
 
     def test_control_in_latest_mode_precedes_live_frames(self):
-        worker = mtou_session.SenderWorker({"type": "init", "revision": 1})
+        worker = greeted_sender()
         worker.submit(realtime_packet(1))
         worker.submit_control(mtou_protocol.make_sequence_control(1, 1, 0, True, 24))
         # Latest mode never drains the ordered queue; the carryover does.
@@ -247,16 +259,16 @@ class ControlDeliveryTests(unittest.TestCase):
         pending.task_done()
 
     def test_control_in_ordered_mode_keeps_its_place(self):
-        worker = mtou_session.SenderWorker({"type": "init", "revision": 1})
+        worker = greeted_sender()
         worker.begin_ordered()
         worker.submit_control({"type": "mode", "transition": "ready"})
         self.assertEqual(1, worker.ordered_pending())
         self.assertTrue(worker._carryover.empty())
 
     def test_control_budget_is_shared_across_delivery_modes(self):
-        worker = mtou_session.SenderWorker(None)
+        worker = greeted_sender()
         for unused in range(mtou_config.MAX_CONTROL_QUEUE // 2):
-            worker.submit_control({"type": "remove_object"})
+            worker.submit_control(mtou_protocol.make_remove_object_message(1, "secondary", 2))
         worker.begin_ordered()
         for unused in range(mtou_config.MAX_CONTROL_QUEUE // 2):
             worker.submit_ordered({"type": "cache_enter"})
@@ -269,14 +281,14 @@ class ControlDeliveryTests(unittest.TestCase):
         self.assertTrue(worker.submit_ordered(packet, pose_capability="cache"))
         worker.end_ordered()
         self.assertTrue(worker._ordered.empty())
-        worker.submit_control({"type": "remove_object"})
+        worker.submit_control(mtou_protocol.make_remove_object_message(1, "secondary", 2))
 
     def test_realtime_counters_distinguish_replacement_send_and_discard(self):
-        worker = mtou_session.SenderWorker(None)
+        worker = greeted_sender()
         worker._set_status("ready", "Connected")
         worker.submit(realtime_packet(1))
         worker.submit(realtime_packet(2))
-        worker.submit_control({"type": "remove_object"}, discard_latest=True)
+        worker.submit_control(mtou_protocol.make_remove_object_message(1, "secondary", 2), discard_latest=True)
         worker.submit(realtime_packet(3))
         worker.begin_ordered()
         self.assertFalse(worker.submit(realtime_packet(4)))

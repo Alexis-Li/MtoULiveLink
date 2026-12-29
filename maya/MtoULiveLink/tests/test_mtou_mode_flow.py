@@ -200,8 +200,6 @@ class ConnectionHarness(unittest.TestCase):
                 mock.patch.object(mtou_timeline.MayaTimeline, "sample_time",
                                   lambda timeline: (float(timeline.current_frame()), 24.0)),
                 mock.patch.object(mtou_session.SenderWorker, "_connect", connect),
-                mock.patch.object(mtou_session.SenderWorker, "_send_initial",
-                                  lambda worker, sock: True),
                 mock.patch.object(select, "select", fake_select),
                 mock.patch.object(mtou_controller.Controller, "_notify_diagnostic",
                                   lambda controller, diagnostic, warning=False:

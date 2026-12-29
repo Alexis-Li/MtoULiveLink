@@ -27,6 +27,7 @@ if str(SCRIPTS) not in sys.path:
 
 from maya_shot_import_host_tests import ShotImportHostTests
 from character_space_fixture import level_world
+from sender_fixture import sender
 from pose_fixture import outgoing_type, recv_outgoing, sample as pose_sample, values, world_matrix
 from mtou_livelink import pose_wire
 from mtou_livelink import (  # noqa: E402
@@ -150,7 +151,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         return group, root, display
 
     def _ready_pose_session(self, scene, secondary=None):
-        worker = mtou_session.SenderWorker(None)
+        worker = sender()
         worker._hello_reply = {"session_id": 71, "capabilities": {"sequence_follow": True}}
         space = level_world()
         worker._space = mtou_protocol.character_space(
@@ -1676,7 +1677,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         class FakeWorker(object):
             instance = None
 
-            def __init__(self, init_messages, hello_message=None, on_reply=None):
+            def __init__(self, init_messages, hello_message, on_reply=None):
                 # One init per object of the set; this session has one object.
                 self.init_message = init_messages[0]
                 self.init_count = len(init_messages)
@@ -1951,7 +1952,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         events = []
 
         class FakeWorker(object):
-            def __init__(self, init_message, hello_message=None, on_reply=None):
+            def __init__(self, init_message, hello_message, on_reply=None):
                 pass
 
             def start(self):

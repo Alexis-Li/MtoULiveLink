@@ -17,11 +17,11 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 from character_space_fixture import level_world
-from pose_fixture import realtime_packet, recv_outgoing
+from pose_fixture import realtime_packet, recv_outgoing, world_matrix
 from mtou_livelink import config, protocol, session  # noqa: E402
 
 
-BIND = [0, 0, 0, 0, 0, 0, 1, 1, 1, 1]
+BIND = {"world": list(world_matrix())}
 SOURCE = "source-instance"
 TARGET = "actor-binding-instance"
 SUBJECT = "maya-scene-character"
@@ -46,7 +46,7 @@ def ready(session_id, init, target=TARGET):
         "object_id": init["object_id"], "set_revision": 1, "space_revision": init["space_revision"],
         "revision": init["revision"], "workflow": init["workflow"],
         "missing_in_unreal": [], "missing_in_maya": [], "bone_name_remaps": [],
-        "target_morph_count": 1, "accepted_morph_count": 1,
+        "target_morph_count": 1, "accepted_morph_count": int(init["blendshapes_enabled"]),
     }
 
 
@@ -118,6 +118,29 @@ class RestartTransportTests(unittest.TestCase):
         self.assertEqual(b"", peer.recv(1))
         self.wait_for(lambda: sender.restart_status()[1] == "permitted")
 
+    def test_stop_or_timeout_while_waiting_for_ack_or_ready_sends_nothing_more(self):
+        for phase in ("hello_ack", "ready"):
+            for action in ("stop", "timeout"):
+                with self.subTest(phase=phase, action=action), mock.patch.object(
+                        session, "HANDSHAKE_PHASE_SECONDS", 0.25 if action == "timeout" else 5):
+                    sender, peer = self.open_connection()
+                    if phase == "ready":
+                        self.send(peer, greeting(11))
+                        self.assertEqual(description(), protocol.recv_message(peer))
+                    self.assertFalse(select.select([peer], [], [], 0.02)[0])
+                    if action == "stop":
+                        sender.stop()
+                    self.assertEqual(b"", peer.recv(1))
+                    sender.join(1)
+                    self.assertFalse(sender.is_alive())
+                    self.assertEqual(None if phase == "hello_ack" else greeting(11), sender.hello_reply())
+                    if action == "stop":
+                        self.assertEqual("disconnected", sender.status()[0])
+                    else:
+                        diagnostic = sender.status()[3]
+                        self.assertEqual("UNREAL_NOT_REACHABLE", diagnostic["code"])
+                        self.assertEqual("timed out waiting for " + phase, diagnostic["details"])
+
     def test_prepared_fences_old_stream_and_fresh_init_uses_latest_inputs(self):
         original, peer = self.open_ready()
         operation = original.request_restart(2)
@@ -141,6 +164,13 @@ class RestartTransportTests(unittest.TestCase):
         self.assertEqual(dict(latest, space_revision=7), negotiated)
         self.send(new_peer, ready(12, negotiated))
         self.wait_for(lambda: fresh.status()[0] == "ready")
+        # A current metrics sample proves all preceding old-session messages were read.
+        self.send(new_peer, state(11, "ending"))
+        self.send(new_peer, state(11, "stopped", code="SUBJECT_CHANGED"))
+        self.send(new_peer, {"type": "realtime_metrics", "session_id": 12,
+                             "set_revision": 1, "editor_fps": 40})
+        self.wait_for(lambda: (fresh.realtime_metrics() or {}).get("ue_editor_fps") == 40)
+        self.assertEqual((SOURCE, {"character": TARGET}), fresh.restart_identities())
         self.assertTrue(fresh.submit(realtime_packet(8, session_id=12, space_revision=7, revision=8)))
         received = recv_outgoing(new_peer)
         self.assertEqual((12, 7, 8, 8.0),
@@ -186,6 +216,11 @@ class RestartTransportTests(unittest.TestCase):
         self.assertEqual(protocol.make_restart_prepared_message(12, 3), protocol.recv_message(peer))
         self.assertEqual("restarting", fresh.status()[0])
         self.assertIs(operation, fresh.restart_status()[0])
+        self.send(peer, state(11, "permitted", restart_token="stale-token"))
+        self.send(peer, state(12, "permitted", restart_token="next-token"))
+        self.assertEqual(b"", peer.recv(1))
+        self.wait_for(lambda: fresh.restart_status()[1] == "permitted")
+        self.assertEqual("next-token", fresh.restart_status()[2])
 
     def test_unused_permission_expires_without_an_active_socket(self):
         self.use_patch(mock.patch.object(session, "RESTART_COORDINATION_SECONDS", 0.35))
