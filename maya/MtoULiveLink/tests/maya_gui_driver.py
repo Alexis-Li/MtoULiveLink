@@ -47,7 +47,7 @@ Commands include ``sequence_start``, ``sequence_stop``, ``camera_update``,
 ``panel_diagnostics`` under the shot name), ``stage`` (with ``name``: every dialog is
 recorded with the latest stage, so the test can tell which ones a scenario
 expects), ``sample_plugins`` (with ``name``), ``set_secondary``,
-``remove_secondary`` (the Connection page's **设为副对象** and **移除副对象**),
+``remove_secondary`` (the Connection page's **设为副对象** and **只看主角色**),
 ``secondary_is_primary`` (tests the Controller's guard against replacing the
 second object with the primary root), ``secondary_page`` (``target``
 ``connection``/``camera``),
@@ -963,12 +963,20 @@ def alternate_root():
 def connect_role(connect=True):
     cmds.select(FIXTURE["root"], replace=True)
     gui.page(PANEL, gui.CONNECTION)
-    gui.click(PANEL, "setRoleButton")
-    if FIXTURE.get("secondary") and not CONTROLLER.objects_state().get("secondary"):
-        select_secondary()
-        gui.click(PANEL, "setSecondaryButton")
+    direct = connect and not CONTROLLER.settings.root and not FIXTURE.get("secondary")
+    if not direct:
+        gui.click(PANEL, "setRoleButton")
+    if FIXTURE.get("secondary") and not CONTROLLER.objects_state()["requested"]:
+        if CONTROLLER.settings.secondary_root == FIXTURE["secondary"]["root"]:
+            gui.click(PANEL, "joinSecondaryButton")
+        else:
+            select_secondary()
+            gui.click(PANEL, "setSecondaryButton")
     if connect:
         gui.click(PANEL, "connectButton")
+        if direct:
+            assert CONTROLLER.settings.root == cmds.ls(FIXTURE["root"], long=True)[0]
+            RESULT["direct_connection"] = True
 
 
 REALTIME_PLAYBACK_OPTIONS = {}
@@ -1245,6 +1253,13 @@ def run_command(command):
         select_secondary()
         gui.page(PANEL, gui.CONNECTION)
         gui.click(PANEL, "setSecondaryButton")
+    elif action == "join_secondary":
+        gui.page(PANEL, gui.CONNECTION)
+        expected = cmds.ls(FIXTURE["secondary"]["root"], long=True)[0]
+        assert CONTROLLER.settings.secondary_root == expected
+        assert not CONTROLLER.objects_state()["requested"]
+        gui.click(PANEL, "joinSecondaryButton")
+        assert CONTROLLER.objects_state()["requested"]
     elif action == "secondary_is_primary":
         # With a second object already set, the page only offers its removal.
         # Exercise the replacement guard directly so the old set must survive.

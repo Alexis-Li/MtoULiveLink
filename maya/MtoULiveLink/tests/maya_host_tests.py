@@ -1169,6 +1169,127 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
                     finally:
                         controller.close()
 
+    def test_missing_saved_role_requires_explicit_replacement_even_when_unreachable(self):
+        with tempfile.TemporaryDirectory() as folder, socket.socket() as unused:
+            unused.bind(("127.0.0.1", 0))
+            root = cmds.createNode("joint", name="B")
+            self._skinned_outfit(root, "outfit")
+            invalid = cmds.createNode("joint", name="noSkin")
+            controller = mtou_controller.Controller()
+            self.addCleanup(controller.close)
+            controller._preferences = mtou_controller.ScenePreferences(folder)
+            controller._scene_path = os.path.join(folder, "roles.ma")
+            controller._save_settings(root="|A")
+            controller._restore_saved_roles()
+            path = controller._preferences.path_for(controller._scene_path)
+            original = path.read_bytes()
+            choices = []
+            with mock.patch.object(mtou_config, "PORT", unused.getsockname()[1]):
+                for nodes in ((), (root, invalid), (invalid,), (root,)):
+                    cmds.select(nodes, replace=True) if nodes else cmds.select(clear=True)
+                    controller.connect()
+                    self.assertEqual(original, path.read_bytes())
+                    self.assertIsNone(controller._session)
+                controller._interact = lambda kind, data: choices.append((kind, data))
+                controller.connect()
+                self.assertEqual(original, path.read_bytes())
+                self.assertEqual([("replace_role", ("|A", "|B"))], choices)
+                self.assertIsNone(controller._session)
+                controller._interact = lambda kind, data: kind == "replace_role"
+                controller.connect()
+                deadline = time.monotonic() + 8
+                while controller._session and time.monotonic() < deadline:
+                    controller._session.poll_connection()
+                    mtou_mayaapi.drain_deferred()
+                    time.sleep(0.01)
+                self.assertEqual("UNREAL_NOT_REACHABLE", controller._last_diagnostic["code"])
+                saved = controller._preferences.load(
+                    controller._scene_path, mtou_controller.SceneSettings())
+                self.assertEqual("|B", saved.root)
+            cmds.select(invalid, replace=True)
+            controller.set_role()
+            self.assertEqual("|B", controller.snapshot()["root"])
+            with mock.patch.object(controller, "_start_connection") as start:
+                controller.connect()
+                start.assert_called_once()
+                self.assertEqual("|B", controller._scene.snapshot().root)
+            controller._on_scene_change()
+            self.assertIsNone(controller.snapshot()["root"])
+            self.assertEqual("", controller.settings.root)
+
+    def test_replacement_confirmation_is_bound_to_the_shown_candidate(self):
+        root = cmds.createNode("joint", name="B")
+        self._skinned_outfit(root, "outfitB")
+        controller = mtou_controller.Controller()
+        self.addCleanup(controller.close)
+        controller._save_settings(root="|A")
+
+        def replace_candidate(kind, data):
+            if kind == "replace_role":
+                cmds.rename(root, "other")
+                new = cmds.createNode("joint", name="B")
+                self._skinned_outfit(new, "newOutfit")
+                cmds.select(new, replace=True)
+                return True
+
+        controller._interact = replace_candidate
+        cmds.select(root, replace=True)
+        with mock.patch.object(controller, "_start_connection") as start:
+            controller.connect()
+            start.assert_not_called()
+            self.assertEqual("|A", controller.settings.root)
+            self.assertIsNone(controller.snapshot()["root"])
+            saved = cmds.createNode("joint", name="A")
+            self._skinned_outfit(saved, "outfitA")
+            cmds.select(root, replace=True)
+            controller.connect()
+            start.assert_called_once()
+            self.assertEqual("|A", controller.snapshot()["root"])
+
+    def test_saved_secondary_is_not_a_request_to_join(self):
+        root = cmds.createNode("joint", name="hero")
+        self._skinned_outfit(root, "heroMesh")
+        prop = cmds.createNode("joint", name="prop")
+        self._skinned_outfit(prop, "propMesh")
+        controller = mtou_controller.Controller()
+        self.addCleanup(controller.close)
+        cmds.select(root, replace=True)
+        controller.set_role()
+        cmds.select(prop, replace=True)
+        controller.set_secondary_object()
+        controller.set_capture_range(True, start=-12, end=30)
+        self.assertEqual((-12, 30), controller.snapshot()["frame_range"])
+        self.assertTrue(controller.objects_state()["requested"])
+        with mock.patch.object(
+                mtou_controller.StreamingSession, "start", return_value=None) as start:
+            controller.connect()
+            self.assertEqual("|prop", start.call_args.kwargs["secondary_scene"].snapshot().root)
+        controller.remove_secondary_object()
+        self.assertEqual("|prop", controller.settings.secondary_root)
+        controller._restore_saved_roles(references=True)
+        self.assertFalse(controller.objects_state()["requested"])
+        controller.set_workflow(mtou_config.WORKFLOW_MODEL)
+        with mock.patch.object(
+                mtou_controller.StreamingSession, "start", return_value=None) as start:
+            controller.connect()
+            self.assertIsNone(start.call_args.kwargs["secondary_scene"])
+        controller.set_workflow(mtou_config.WORKFLOW_ANIMATION)
+        self.assertFalse(controller.objects_state()["requested"])
+        controller.join_secondary_object()
+        self.assertTrue(controller.objects_state()["requested"])
+        cmds.delete(prop)
+        mtou_mayaapi.drain_deferred()
+        with mock.patch.object(mtou_controller.StreamingSession, "start") as start:
+            controller.connect()
+            start.assert_not_called()
+        controller.remove_secondary_object()
+        self.assertFalse(controller.objects_state()["requested"])
+        controller.join_secondary_object()
+        self.assertFalse(controller.objects_state()["requested"])
+        self.assertEqual("|prop", controller.settings.secondary_root)
+        controller.clear_secondary_object()
+        self.assertEqual("", controller.settings.secondary_root)
+
     def test_role_and_display_selection_errors_have_chinese_recovery_and_raw_host_details(self):
         group, root, _ = self._create_character_group()
         mesh = self._skinned_outfit(root, "outfit")

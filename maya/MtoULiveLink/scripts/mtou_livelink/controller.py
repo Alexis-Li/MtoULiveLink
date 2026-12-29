@@ -82,6 +82,7 @@ class Controller:
         self._reported_errors = set()
         self._runtime_error_origin = None
         self._secondary_scene = None
+        self._secondary_invalid = False
         self._object_set_detail = ""
         self._observers = []
         self._interact = None
@@ -265,6 +266,7 @@ class Controller:
         scene_imported = bool(self._camera_import.get("has_imported_scene"))
         state.update(
             set_secondary=objects["set"], remove_secondary=objects["remove"],
+            join_secondary=objects["join"], clear_secondary=objects["clear"],
             import_camera=(not can_cancel, text("cache_wait_capture")),
             imported_scene=(scene_imported, ""),
         )
@@ -272,6 +274,9 @@ class Controller:
 
     def set_workflow(self, workflow):
         if workflow == self.settings.workflow or workflow not in WORKFLOWS:
+            return
+        if workflow != WORKFLOW_ANIMATION and (self._secondary_scene or self._secondary_invalid):
+            self._show_error(make_diagnostic("OBJECT_SET_UNSUPPORTED"))
             return
         self._save_settings(workflow=workflow)
         self._restart_for_input_change()
@@ -408,6 +413,7 @@ class Controller:
         if self.closed:
             return
         self._scene_generation += 1
+        self._object_set_detail = ""
         self._reference_refresh_pending = False
         self._clear_role("Maya scene was opened or replaced")
         self._clear_secondary()
@@ -638,7 +644,8 @@ class Controller:
                 (settings.root, settings.display, settings.display_attribute, False),
                 (settings.secondary_root, settings.secondary_display,
                  settings.secondary_display_attribute, True)):
-            if not root:
+            if not root or (secondary and self._secondary_scene is None):
+                # A saved secondary is a preset. Only an explicit join captures it.
                 continue
             root_exists = self._exact_scene_path(root)
             scene = self._secondary_scene if secondary else self._scene
@@ -651,9 +658,9 @@ class Controller:
                     if secondary:
                         self.disconnect(
                             status="Maya secondary object changed", code="SUBJECT_CHANGED")
-                        self._clear_secondary()
-                    else:
-                        self._clear_role("Maya character changed")
+                        self._clear_secondary(invalid=True)
+                        continue
+                    self._clear_role("Maya character changed")
                     scene = None
             if not root_exists or (secondary and roots_overlap(self._primary_root(), root)):
                 missing.append(root)
@@ -685,11 +692,9 @@ class Controller:
                             display_uuid = cmds.ls(display, uuid=True)[0] if display else None
                             self._capture_args = (root, display_uuid, attribute, discover_display)
                     continue
-                capture = self._capture_secondary if secondary else self._capture_scene
-                scene = capture(root, display or None, attribute or None,
-                                restoring=True, discover_display=discover_display)
-                if secondary:
-                    self._secondary_scene = scene
+                if not secondary:
+                    self._capture_scene(root, display or None, attribute or None,
+                                        restoring=True, discover_display=discover_display)
             except (RuntimeError, ValueError) as error:
                 diagnostic = self._scene_diagnostic(error)
                 details = diagnostic["details"] or diagnostic["summary"]
@@ -991,25 +996,58 @@ class Controller:
                     error.context.get("attribute_candidates", ()))
                 return self._capture_scene(root, display, attribute)
             raise
+        self._adopt_scene(scene, root, saved_display_uuid, display, display_attribute,
+                          discover_display)
+        return scene
+
+    def _adopt_scene(self, scene, root, saved_display_uuid=None, display=None,
+                     display_attribute=None, discover_display=True):
         self._scene = scene
         self._pending_root = None
         if display is not None:
             saved_display_uuid = cmds.ls(display, uuid=True)[0]
         self._capture_args = (root, saved_display_uuid, display_attribute, discover_display)
         self._publish()
-        return scene
 
     def set_role(self):
+        self._set_selected_role(connecting=False)
+
+    def _check_primary_root(self, root):
+        configured = self.settings.secondary_root
+        live = self._secondary_scene.snapshot().root if self._secondary_scene else None
+        if any(path and roots_overlap(path, root) for path in (configured, live)):
+            raise CharacterSceneError("PRIMARY_ROOT_OVERLAP")
+
+    def _set_selected_role(self, connecting):
         require_maya()
-        self._diagnostics.begin("role")
-        replaced = self._clear_role("Maya character was explicitly set again")
+        self._diagnostics.begin("connect" if connecting else "role")
         try:
             root = selected_root()
-            secondary = self._secondary_scene
-            if secondary is not None and roots_overlap(secondary.snapshot().root, root):
-                raise CharacterSceneError("PRIMARY_ROOT_OVERLAP")
-            self._pending_root = root
-            snapshot = self._capture_scene(root).snapshot()
+            self._check_primary_root(root)
+            if connecting and self.settings.root and root != self.settings.root:
+                # Validate without leaving live callbacks on a candidate during a modal dialog.
+                CharacterScene.capture(root).close()
+                generation, settings = self._scene_generation, self.settings
+                identity = cmds.ls(root, uuid=True)
+                if not self._request("replace_role", (settings.root, root)):
+                    return
+                if (self.closed or generation != self._scene_generation
+                        or settings is not self.settings
+                        or self._scene is not None or self._session is not None):
+                    return
+                if (selected_root() != root or not identity
+                        or cmds.ls(root, uuid=True) != identity):
+                    raise CharacterSceneError("SUBJECT_CHANGED")
+                self._restore_saved_roles(references=True)
+                if self._scene is not None:
+                    self._set_connected(False, text("role_restored"))
+                    return
+                self._check_primary_root(root)
+            scene = CharacterScene.capture(
+                root, on_event=self._scene_event_sink(self._on_character_scene_event))
+            snapshot = scene.snapshot()
+            replaced = self._clear_role("Maya character was explicitly set again")
+            self._adopt_scene(scene, root)
             status = text("role_captured")
             if snapshot.duplicate_paths:
                 status += text("duplicate_bones_found").format(
@@ -1019,10 +1057,10 @@ class Controller:
                 status = self._last_diagnostic.get("summary", status) + " · " + status
             self._save_settings(operation="role", root=snapshot.root, display="", display_attribute="")
             self._set_connected(False, status)
+            return True
         except (RuntimeError, ValueError) as error:
-            self._pending_root = None
             diagnostic = self._scene_diagnostic(error)
-            self._set_connected(False, diagnostic["summary"])
+            self._set_connected(self._session_ready(), diagnostic["summary"])
             self._show_error(diagnostic)
 
     def set_display_controller(self):
@@ -1231,13 +1269,17 @@ class Controller:
             if self._scene is None:
                 if self._capture_args is not None:
                     root, display_uuid, attribute, discover_display = self._capture_args
-                    self._capture_scene(root, display_attribute=attribute,
-                                        saved_display_uuid=display_uuid,
-                                        discover_display=discover_display)
-                else:
-                    self.set_role()
-            if self._scene is None:
-                return
+                    try:
+                        self._capture_scene(root, display_attribute=attribute,
+                                            saved_display_uuid=display_uuid,
+                                            discover_display=discover_display)
+                    except CharacterSceneError:
+                        if not self.settings.root:
+                            raise
+                elif self.settings.root:
+                    self._restore_saved_roles(references=True)
+                if self._scene is None and not self._set_selected_role(connecting=True):
+                    return
             self._diagnostics.begin("connect")
             fps = validate_frame_rate(frames_per_second(cmds.currentUnit(query=True, time=True)))
         except CharacterSceneError as error:
@@ -1258,6 +1300,21 @@ class Controller:
         self._connection_stop_diagnostic = None
         self._pending_connect_attempt = self._diagnostics.stamp
         secondary = self._secondary_scene
+        if secondary is not None and self.settings.secondary_root:
+            try:
+                root = secondary.refresh_for_restart().root
+                self._check_secondary_root(root)
+                if root != self.settings.secondary_root or not self._exact_scene_path(root):
+                    raise CharacterSceneError("INVALID_SECONDARY_ROOT")
+            except (RuntimeError, ValueError) as error:
+                self._clear_secondary(invalid=True)
+                self._report_connect_failure(self._scene_diagnostic(error), automatic_restart)
+                return
+        if self._secondary_invalid:
+            self._report_connect_failure(
+                make_diagnostic("INVALID_SECONDARY_ROOT", solution=text("secondary_invalid")),
+                automatic_restart)
+            return
         if secondary is not None and self.settings.workflow != WORKFLOW_ANIMATION:
             diagnostic = make_diagnostic(
                 "OBJECT_SET_UNSUPPORTED",
@@ -1397,6 +1454,11 @@ class Controller:
             self._cached_retention = cached_playback.detach(event)
             self._cached_view = cached_playback.view
         self._session = None
+        if getattr(session, "removal_pending", False) and self._secondary_scene is not None:
+            # The connection ended before its acknowledgement. Keep the user's
+            # primary-only choice for the next negotiation.
+            self._maya_subject_id = uuid4().hex
+            self._clear_secondary()
         origin, self._runtime_error_origin = self._runtime_error_origin, None
         self._sequence = SequenceFollow()
         self._clear_restart()
@@ -1669,45 +1731,74 @@ class Controller:
         return self._pending_root
 
     def set_secondary_object(self):
-        """Capture the selected root as the second object of the set.
-
-        The set is negotiated when the connection starts, so a change while
-        connected ends the connection and the user connects again.
-        """
+        """Validate a new preset before releasing any working connection."""
         require_maya()
         self._diagnostics.begin("secondary")
         try:
             root, display = selected_secondary_root()
-            primary = self._primary_root()
-            if primary and roots_overlap(primary, root):
-                raise CharacterSceneError("SECONDARY_ROOT_OVERLAP")
+            self._check_secondary_root(root)
+            generation = self._scene_generation
+            scene = self._capture_secondary(root, display)
+            if self.closed or generation != self._scene_generation:
+                scene.close()
+                return
+        except InteractionCancelled:
+            return
         except (RuntimeError, ValueError) as error:
             self._show_error(self._scene_diagnostic(error))
             return
-        replaced = self._session is not None
-        if replaced:
-            self.disconnect(status="Maya secondary object was replaced", code="SUBJECT_CHANGED")
-        self._maya_subject_id = uuid4().hex
-        self._clear_secondary()
-        try:
-            scene = self._capture_secondary(root, display)
-        except InteractionCancelled:
-            return
-        except CharacterSceneError as error:
-            self._show_error(self._scene_diagnostic(error))
-            self._publish()
-            return
-        self._secondary_scene = scene
         snapshot = scene.snapshot()
-        status = text("secondary_captured").format(len(snapshot.bones))
-        previous_summary = self._last_diagnostic.get("summary") if replaced else None
-        if previous_summary:
-            status = previous_summary + " · " + status
+        if self._session is not None:
+            self.disconnect(status="Maya secondary object was replaced", code="SUBJECT_CHANGED")
+        self._clear_secondary()
         self._save_settings(operation="secondary", secondary_root=snapshot.root,
                             secondary_display=(scene._display_path or "") if display else "",
                             secondary_display_attribute=(scene._display_attribute or "") if display else "")
-        self._set_connected(self._session_ready(), status)
-        self._publish()
+        if self.settings.workflow == WORKFLOW_ANIMATION:
+            self._stage_secondary(scene)
+        else:
+            scene.close()
+            self._set_connected(False, text("objects_model_limit"))
+
+    def _check_secondary_root(self, root):
+        primary = self._primary_root() or self.settings.root
+        if primary and roots_overlap(primary, root):
+            raise CharacterSceneError("SECONDARY_ROOT_OVERLAP")
+
+    def _stage_secondary(self, scene):
+        self._maya_subject_id = uuid4().hex
+        self._secondary_scene = scene
+        self._secondary_invalid = False
+        self._set_connected(False, text("secondary_captured").format(len(scene.snapshot().bones)))
+
+    def join_secondary_object(self):
+        if not self.object_actions()["join"][0]:
+            return
+        self._diagnostics.begin("secondary")
+        settings = self.settings
+        try:
+            self._check_secondary_root(settings.secondary_root)
+            if not self._exact_scene_path(settings.secondary_root):
+                raise CharacterSceneError("INVALID_SECONDARY_ROOT")
+            scene = self._capture_secondary(
+                settings.secondary_root, settings.secondary_display or None,
+                settings.secondary_display_attribute or None, restoring=True)
+        except (RuntimeError, ValueError) as error:
+            self._show_error(self._scene_diagnostic(error))
+            return
+        reconnect = self._session is not None
+        if reconnect:
+            self.disconnect()
+        self._stage_secondary(scene)
+        if reconnect:
+            self.connect()
+
+    def clear_secondary_object(self):
+        if self.object_actions()["clear"][0]:
+            self._save_settings(operation="secondary_remove", secondary_root="",
+                                secondary_display="", secondary_display_attribute="")
+            self._object_set_detail = ""
+            self._publish()
 
     def _capture_secondary(self, root, display=None, display_attribute=None,
                            restoring=False, discover_display=True):
@@ -1726,26 +1817,13 @@ class Controller:
 
     def remove_secondary_object(self):
         """Remove the second object after Unreal confirms the new object set."""
-        if self._secondary_scene is None:
-            self._publish()
+        if not self.object_actions()["remove"][0]:
             return
         session = self._session
-        if session is not None and getattr(session, "restarting", False):
-            self.disconnect(status="Maya secondary object was removed during negotiation",
-                            code="SUBJECT_CHANGED")
+        if not self._session_has_secondary():
             self._maya_subject_id = uuid4().hex
             self._clear_secondary()
-            self._save_settings(secondary_root="", secondary_display="", secondary_display_attribute="")
-            return
-        if session is None or not self._session_has_secondary():
-            self._maya_subject_id = uuid4().hex
-            self._clear_secondary()
-            self._save_settings(operation="secondary_remove", secondary_root="",
-                                secondary_display="", secondary_display_attribute="")
             self._set_connected(self._session_ready(), text("secondary_removed"))
-            self._publish()
-            return
-        if getattr(session, "removal_pending", False):
             return
         try:
             self._diagnostics.begin("secondary_remove")
@@ -1774,7 +1852,7 @@ class Controller:
         if removed is not None and removed is self._secondary_scene:
             self._maya_subject_id = uuid4().hex
             self._clear_secondary()
-            self._save_settings(secondary_root="", secondary_display="", secondary_display_attribute="")
+
         self._object_set_detail = reply.get("detail") or text("secondary_removed")
         status = text("primary_continues")
         self._operation_succeeded("secondary_remove", stamp=self._pending_secondary_removal)
@@ -1792,7 +1870,8 @@ class Controller:
         self._set_connected(self._session_ready(), status)
         self._publish()
 
-    def _clear_secondary(self):
+    def _clear_secondary(self, invalid=False):
+        self._secondary_invalid = invalid
         scene, self._secondary_scene = self._secondary_scene, None
         if scene is not None:
             scene.close()
@@ -1813,6 +1892,7 @@ class Controller:
             was_connected = self._session_has_secondary()
             error = event.error
             self._secondary_scene = None
+            self._secondary_invalid = True
             if was_connected:
                 self._on_character_invalidated(error)
             self._publish()
@@ -1821,11 +1901,15 @@ class Controller:
         """The current object set and its negotiation state."""
         session = self._session
         scene = self._secondary_scene
-        state = {"primary": self._primary_root(), "secondary": None,
+        requested = scene is not None or self._secondary_invalid
+        negotiated = self._session_has_secondary()
+        state = {"primary": self._primary_root(), "secondary": self.settings.secondary_root or None,
+                 "requested": requested, "participating": negotiated and self._session_ready(),
                  "secondary_detail": text("secondary_unset_detail"), "state": text("primary_only"),
                  "state_tooltip": "", "set_revision": getattr(session, "set_revision", None),
                  "members": tuple(getattr(session, "set_objects", None) or ()),
-                 "has_secondary": scene is not None, "last_removal": self._object_set_detail}
+                 "has_secondary": bool(self.settings.secondary_root or scene),
+                 "last_removal": self._object_set_detail}
         if scene is not None:
             try:
                 snapshot = scene.snapshot()
@@ -1835,7 +1919,6 @@ class Controller:
                     len(snapshot.bones), len(snapshot.curve_names), outfit)
             except CharacterSceneError as error:
                 state["secondary_detail"] = text("secondary_details").format(error.message)
-        negotiated = self._session_has_secondary()
         if self._restart is not None:
             state["state"] = text("reconnecting_peer")
         elif getattr(session, "removal_pending", False):
@@ -1845,35 +1928,34 @@ class Controller:
             state["state_tooltip"] = text("objects_remove_keep_primary")
         elif negotiated:
             state["state"] = text("objects_connecting")
-        elif scene is not None and self.settings.workflow != WORKFLOW_ANIMATION:
+        elif self._secondary_invalid:
+            state["state"] = text("secondary_invalid")
+        elif state["secondary"] and self.settings.workflow != WORKFLOW_ANIMATION:
             state["state"] = text("objects_model_limit")
-            state["state_tooltip"] = text("objects_switch_animation")
-        elif scene is not None and session is not None:
-            state["state"] = text("secondary_next_session")
+        elif state["secondary"] and self._mode == CACHED_MODE:
+            state["state"] = text("secondary_cached")
         elif scene is not None:
             state["state"] = text("secondary_pending_connect")
-        elif self._object_set_detail:
-            state["state"] = self._object_set_detail
+        elif state["secondary"]:
+            state["state"] = text("secondary_inactive")
         return state
 
     def object_actions(self):
-        """Enablement and reasons for the secondary object actions."""
+        """The saved preset, intended set and negotiated set can differ."""
         session = self._session
-        pending = bool(getattr(session, "removal_pending", False))
-        negotiated = self._session_has_secondary()
-        set_tooltip = (text("secondary_select_help")
-                       if session is None else
-                       text("secondary_replace_help"))
-        if negotiated:
-            remove_tooltip = text("secondary_remove_live_help")
-        elif self._secondary_scene is not None:
-            remove_tooltip = text("secondary_remove_help")
-        else:
-            remove_tooltip = text("secondary_is_unset")
+        busy = bool(self._restart or getattr(session, "removal_pending", False)
+                    or (session is not None and not self._session_ready())
+                    or self._sequence.pending)
+        requested = self._secondary_scene is not None or self._secondary_invalid
+        configured = bool(self.settings.secondary_root)
+        can_join = (configured and not self._secondary_scene and not busy
+                    and self.settings.workflow == WORKFLOW_ANIMATION
+                    and self._mode == REALTIME_MODE)
         return {
-            "set": (not pending, text("secondary_wait") if pending else set_tooltip),
-            "remove": (self._secondary_scene is not None and not pending,
-                       text("secondary_wait") if pending else remove_tooltip),
+            "set": (not busy and self._mode == REALTIME_MODE, text("secondary_wait")),
+            "remove": (requested and not busy, text("secondary_wait")),
+            "join": (can_join, text("secondary_join_help")),
+            "clear": (configured and not requested and not busy, text("secondary_wait")),
         }
 
 
