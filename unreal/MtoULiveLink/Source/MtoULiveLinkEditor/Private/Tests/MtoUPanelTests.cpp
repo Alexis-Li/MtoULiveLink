@@ -1168,15 +1168,22 @@ bool FMtoUPanelSequenceStatus::RunTest(const FString&)
         const auto Button = FindButton(Panel, Label, TEXT("MtoUSequenceFollow"));
         return Button && Button->IsEnabled() == bEnabled && ShownInPanel(Button) == bEnabled;
     };
-    TestTrue(TEXT("disconnected"), Check(TEXT("开始联动"), false));
+    TestTrue(TEXT("disconnected"), Check(TEXT("开始联动"), false)
+        && ShownInPanel(FindText(Panel, TEXT("连接 Maya 后"))));
     Time.bConnected = true;
-    TestTrue(TEXT("no optional capability"), Check(TEXT("开始联动"), false));
+    TestTrue(TEXT("no optional capability"), Check(TEXT("开始联动"), false)
+        && ShownInPanel(FindText(Panel, TEXT("当前连接不支持序列跟随"))));
     Time.bSequenceSupported = true;
     TestTrue(TEXT("ready"), Check(TEXT("开始联动"), true));
     Time.Authority = EMtoUTimeAuthority::Cache;
-    TestTrue(TEXT("cache owns time"), Check(TEXT("开始联动"), false));
+    TestTrue(TEXT("cache owns time"), Check(TEXT("开始联动"), false)
+        && ShownInPanel(FindText(Panel, TEXT("请先在 Maya 返回实时预览"))));
     Time.bCanSwitchFromCache = true;
     TestTrue(TEXT("switch names the loss of cache"), Check(TEXT("退出缓存并开始联动"), true));
+    Time.bCanSwitchFromCache = false;
+    TestTrue(TEXT("losing switch capability disables and resets the hidden action"), Check(TEXT("开始联动"), false));
+    Time.bCanSwitchFromCache = true;
+    TestTrue(TEXT("switch recovers on the same panel"), Check(TEXT("退出缓存并开始联动"), true));
     Time.bWaitingForCheck = true;
     TestTrue(TEXT("cancel before clearing"), Check(TEXT("取消联动请求"), true));
     Time.bWaitingForCheck = false;

@@ -137,6 +137,7 @@ public:
             ]
         ];
         BuildActorRows();
+        UpdateSequenceButton();
         RegisterActiveTimer(0.25f, FWidgetActiveTimerDelegate::CreateSP(this, &SMtoUPanel::OnRefresh));
     }
 
@@ -214,14 +215,24 @@ private:
             [EndReasonLine]);
     }
 
+    void UpdateSequenceButton()
+    {
+        // Slate skips bound enabled and text attributes on collapsed widgets.
+        // Apply all three values together, including when an action disappears.
+        const FMtoUTimeControlView& Time = Inputs.Session.TimeControl;
+        const bool bPending = Time.bTransitioning || Time.bWaitingForCheck;
+        const bool bAvailable = Time.bFollowing || bPending || Time.bCanSwitchFromCache
+            || (Time.bConnected && Time.bSequenceSupported && Time.Authority == EMtoUTimeAuthority::Maya);
+        SequenceButton->SetEnabled(bAvailable);
+        SequenceButton->SetVisibility(bAvailable ? EVisibility::Visible : EVisibility::Collapsed);
+        SequenceLabel->SetText(bPending ? LOCTEXT("CancelFollow", "取消联动请求")
+            : Time.bCanSwitchFromCache ? LOCTEXT("SwitchFollow", "退出缓存并开始联动")
+            : Time.bFollowing ? LOCTEXT("StopFollow", "结束联动") : LOCTEXT("StartFollow", "开始联动"));
+    }
+
     TSharedRef<SWidget> BuildSequenceSection()
     {
-        const auto CanControlSequence = [this]()
-        {
-            const FMtoUTimeControlView& Time = Inputs.Session.TimeControl;
-            return Time.bFollowing || Time.bTransitioning || Time.bWaitingForCheck || Time.bCanSwitchFromCache
-                || (Time.bConnected && Time.bSequenceSupported && Time.Authority == EMtoUTimeAuthority::Maya);
-        };
+        SequenceLabel = WrappedText(FText::GetEmpty());
         return Section(SNew(SVerticalBox)
             + SVerticalBox::Slot().AutoHeight()
             [WrappedText(LOCTEXT("Sequence", "序列联动"), true)]
@@ -229,13 +240,8 @@ private:
             [LiveText([this]() { return SequenceStatus; })]
             + SVerticalBox::Slot().AutoHeight().Padding(0, 6, 0, 0)
             [
-                SNew(SButton)
+                SAssignNew(SequenceButton, SButton)
                 .Tag("MtoUSequenceFollow")
-                .IsEnabled_Lambda(CanControlSequence)
-                .Visibility_Lambda([CanControlSequence]()
-                {
-                    return CanControlSequence() ? EVisibility::Visible : EVisibility::Collapsed;
-                })
                 .OnClicked_Lambda([this]()
                 {
                     const FMtoUTimeControlView& Time = Inputs.Session.TimeControl;
@@ -247,15 +253,7 @@ private:
                     ReadState();
                     return FReply::Handled();
                 })
-                [
-                    LiveText([this]()
-                    {
-                        const FMtoUTimeControlView& Time = Inputs.Session.TimeControl;
-                        if (Time.bTransitioning || Time.bWaitingForCheck) { return LOCTEXT("CancelFollow", "取消联动请求"); }
-                        if (Time.bCanSwitchFromCache) { return LOCTEXT("SwitchFollow", "退出缓存并开始联动"); }
-                        return Time.bFollowing ? LOCTEXT("StopFollow", "结束联动") : LOCTEXT("StartFollow", "开始联动");
-                    })
-                ]
+                [SequenceLabel.ToSharedRef()]
             ]);
     }
 
@@ -553,6 +551,10 @@ private:
         {
             BuildActorRows();
         }
+        if (SequenceButton)
+        {
+            UpdateSequenceButton();
+        }
         Connection = MtoUDiagnostics::SessionConnection(Inputs.Session);
         Authority = FText::Format(LOCTEXT("Authority", "时间控制方：{0}"), MtoUDiagnostics::TimeAuthority(Inputs.Session.TimeControl));
         Objects = MtoUDiagnostics::SessionObjects(Inputs.Session);
@@ -625,6 +627,8 @@ private:
     FText Feedback;
     double FeedbackUntil = 0.0;
     TSharedPtr<SExpandableArea> SetupArea;
+    TSharedPtr<SButton> SequenceButton;
+    TSharedPtr<STextBlock> SequenceLabel;
     TSharedPtr<SEditableTextBox> SeekBox;
     TSharedPtr<SVerticalBox> ActorRows;
 #if WITH_DEV_AUTOMATION_TESTS
