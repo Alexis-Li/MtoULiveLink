@@ -14855,11 +14855,12 @@ bool FMtoUMayaSequenceHostTest::RunTest(const FString& Parameters)
     bool bChanged = false;
     bool bPauseRequested = false;
     bool bCancelledExit = false;
-    const auto Held = [&]()
+    bool bRetriedAfterDisposition = false;
+    const auto Held = [&](int32 ExpectedMode = 0)
     {
         const FMtoUCachePlaybackView Cache = F.Actor->GetCachePlaybackView();
         return Cache.State == EMtoUCacheState::Paused && Cache.bLoopEnabled && Cache.CurrentSourceFrame == 2
-            && F.Hooks.BeginCalls == 0 && F.Source->GetTimeControlView().ModeRevision == 0;
+            && F.Hooks.BeginCalls == 0 && F.Source->GetTimeControlView().ModeRevision == ExpectedMode;
     };
     const auto RequestSwitch = [&]()
     {
@@ -14917,17 +14918,22 @@ bool FMtoUMayaSequenceHostTest::RunTest(const FString& Parameters)
             }
             else if (Phase == TEXT("grant_held"))
             {
-                TestTrue(TEXT("grant is cancellable before delivery"), Held() && View.bExitPermitted);
+                TestTrue(TEXT("grant is cancellable before delivery"), Held(bRetriedAfterDisposition ? 1 : 0) && View.bExitPermitted);
                 FString Error, Code;
                 TestTrue(TEXT("cancel the grant"), MtoURequestSequenceFollow(false, Error, Code));
             }
             else if (Phase == TEXT("change_target"))
             {
                 const auto Cache = F.Actor->GetCachePlaybackView();
-                TestTrue(TEXT("expired grant kept paused position and loop"), View.ModeRevision == 1
-                    && !View.bWaitingForCheck && !View.bExitPermitted && View.bSwitchCancelled
-                    && Cache.State == EMtoUCacheState::Paused && Cache.bLoopEnabled && Cache.CurrentSourceFrame == 2);
+                AddInfo(FString::Printf(TEXT("grant state: mode=%d waiting=%d permit=%d cancelled=%d paused=%d loop=%d frame=%d"),
+                    View.ModeRevision, View.bWaitingForCheck, View.bExitPermitted, View.bSwitchCancelled,
+                    Cache.State == EMtoUCacheState::Paused, Cache.bLoopEnabled, Cache.CurrentSourceFrame));
+                TestTrue(TEXT("retry is available with the second disposition still in flight"),
+                    Held(2) && !View.bWaitingForCheck && View.bExitPermitted && View.bSwitchCancelled
+                    && View.bCanSwitchFromCache);
                 RequestSwitch();
+                TestTrue(TEXT("fresh request starts before the old disposition arrives"),
+                    F.Source->GetTimeControlView().bWaitingForCheck);
             }
             else if (Phase == TEXT("cancel_clear"))
             {
@@ -14943,6 +14949,14 @@ bool FMtoUMayaSequenceHostTest::RunTest(const FString& Parameters)
                 TestTrue(TEXT("UE switch starts paused"), F.Actor->GetCachePlaybackView().State == EMtoUCacheState::Paused);
                 RequestSwitch();
             }
+        }
+        // The peer phase file can arrive before the socket disposition.
+        if (Handled == TEXT("grant_retired") && !bRetriedAfterDisposition && !View.bExitPermitted)
+        {
+            TestTrue(TEXT("expired grant kept paused position and loop"),
+                Held(1) && !View.bWaitingForCheck && !View.bExitPermitted && View.bSwitchCancelled);
+            bRetriedAfterDisposition = true;
+            RequestSwitch();
         }
         if (Handled == TEXT("change_target") && !bChanged && View.Authority == EMtoUTimeAuthority::Maya)
         {
@@ -15008,7 +15022,8 @@ bool FMtoUMayaSequenceHostTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("every displayed root and seek match in the same engine frame"), bDisplayMatches);
     TestTrue(TEXT("Maya's full requested frame order reached the display"), Received == Expected);
     TestTrue(TEXT("new target, timeout and refusal never start; both valid switches release"),
-        Checks == 14 && Result->GetBoolField(TEXT("expired_grant"))
+        Checks == 16 && bRetriedAfterDisposition && Result->GetBoolField(TEXT("expired_grant"))
+        && Result->GetBoolField(TEXT("retry_before_disposition"))
         && bCancelledExit && Result->GetBoolField(TEXT("cancel_before_clear"))
         && Result->GetBoolField(TEXT("cancel_after_clear")) && bChanged && bPauseRequested && F.Hooks.BeginCalls == 2 && F.Hooks.EndCalls == 2
         && Result->GetBoolField(TEXT("clear_timeout")) && Result->GetNumberField(TEXT("loop_round")) > 0);
