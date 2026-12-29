@@ -553,13 +553,20 @@ private:
         }
         Add(TEXT("捕获并上传 a custom range"), 30.0, [this, First, Last]()
         {
-            return SendOnce(TEXT("capture"), Field(TEXT("range"), MakeShared<FJsonValueArray>(
-                TArray<TSharedPtr<FJsonValue>>{MakeShared<FJsonValueNumber>(First), MakeShared<FJsonValueNumber>(Last)})));
+            const auto Fields = Field(TEXT("range"), MakeShared<FJsonValueArray>(
+                TArray<TSharedPtr<FJsonValue>>{MakeShared<FJsonValueNumber>(First), MakeShared<FJsonValueNumber>(Last)}));
+            Fields->SetBoolField(TEXT("check_ready_panel"), true);
+            const bool bAcked = SendOnce(TEXT("capture"), Fields);
+            CaptureRequest = Pending;
+            return bAcked;
         });
-        Add(TEXT("Unreal holds the complete cache"), 300.0, [this, First, Last]()
+        Add(TEXT("Unreal and Maya show the newly uploaded cache as ready"), 300.0, [this, First, Last]()
         {
             const FMtoUCachePlaybackView Cache = Actor->GetCachePlaybackView();
-            if (Cache.State != EMtoUCacheState::Ready)
+            int32 ReadyRequest = INDEX_NONE;
+            if (!Connected() || Cache.State != EMtoUCacheState::Ready
+                || !MayaResult->GetObjectField(TEXT("panel"))->TryGetNumberField(TEXT("ready_request"), ReadyRequest)
+                || ReadyRequest != CaptureRequest)
             {
                 return false;
             }
@@ -1734,6 +1741,7 @@ private:
     TArray<FString> OldCapturePaths;
     const TArray<TSharedPtr<FJsonValue>>* DetailsWidths = nullptr;
     TArray<FStep> Steps;
+    int32 CaptureRequest = INDEX_NONE;
     int32 Step = 0, Pending = -1, ReportedErrors = 0, PoseIndex = 0;
     double StepStarted = 0.0, SettleUntil = 0.0;
     bool bStarted = false;
