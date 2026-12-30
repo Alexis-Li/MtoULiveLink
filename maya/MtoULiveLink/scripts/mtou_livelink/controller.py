@@ -1870,8 +1870,10 @@ class Controller:
         elif (event == ("confirmed" if seq.switch_accepted else "result")
               and seq.switch and seq.switch is not seq.clearing_switch
               and all(body[key] == value for key, value in seq.switch.items())):
+            # Timeout observers can immediately retry or replace the connection.
+            request = seq.switch
             self._poll_switch()
-            if not seq.switch:
+            if self._sequence is not seq or seq.switch is not request:
                 return
             if body["code"]:
                 self._cancel_switch(body["message"], body["code"])
@@ -1881,7 +1883,7 @@ class Controller:
                 # A successful check can already be queued ahead of UE's cancel.
                 # Only a second, still-live decision can authorize leaving.
                 try:
-                    self._session.submit_sequence(cache_follow_notice("accept", **seq.switch))
+                    self._session.submit_sequence(cache_follow_notice("accept", **request))
                 except StreamingSessionError as error:
                     self._cancel_switch(str(error), "SEQUENCE_UNAVAILABLE")
                     return
@@ -1889,7 +1891,7 @@ class Controller:
                 seq.message = text("switch_accepted")
             else:
                 seq.switch_accepted = False
-                request = seq.clearing_switch = seq.switch
+                seq.clearing_switch = request
                 seq.message = text("switch_clearing")
                 self._cached_playback.leave(on_cleared=lambda released: self._finish_switch(request, released))
 
