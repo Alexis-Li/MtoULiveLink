@@ -6,6 +6,7 @@ Linked issues belong to the [collection tracker](https://github.com/Alexis-Li/Al
 
 ### Fixed
 
+- Switching from Cached Playback to Sequence follow now completes even if the Maya panel fails to refresh when Unreal confirms the exit. Later switches on the same connection also work. (#96)
 - Maya’s connection tooltip now reports an outfit switch only when the visible skinned meshes change, even if the label stays the same. (#97)
 
 ## 1.2.2 - 2026-12-30 (unreleased)

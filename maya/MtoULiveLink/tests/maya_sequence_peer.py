@@ -17,7 +17,9 @@ import os
 import sys
 import time
 import traceback
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 SCRIPTS = Path(os.environ.get("MTOU_MAYA_SCRIPTS", HERE.parent / "scripts")).resolve()
@@ -104,9 +106,85 @@ def scene_state(cmds):
         "range": [cmds.playbackOptions(query=True, minTime=True),
                   cmds.playbackOptions(query=True, maxTime=True)],
         "cameras": sorted(cmds.ls(type="camera", long=True)),
+        "selection": cmds.ls(selection=True, long=True),
+        "playing": cmds.play(query=True, state=True),
+        "undo_enabled": cmds.undoInfo(query=True, state=True),
         "undo": cmds.undoInfo(query=True, undoName=True),
         "time_unit": cmds.currentUnit(query=True, time=True),
     }
+
+
+def mark_follow_samples(stack, session, tip, result):
+    """Distinguish a new start from a cached or realtime pose at the very same frame."""
+    import maya.api.OpenMaya as om
+    import maya.cmds as cmds
+
+    node = om.MSelectionList().add(tip).getDependNode(0)
+    offset = om.MFnDependencyNode(node).findPlug("translateX", False)
+    original = offset.asDouble()
+    smile = cmds.ls(type="blendShape")[0] + ".weight[0]"
+    starts = result["first_poses"] = []
+    publish = session.set_sequence_revision
+
+    def mark(revision):
+        # API edits on the disposable joint leave the user's undo queue untouched.
+        offset.setDouble(original + (revision or 0))
+        if revision:
+            starts.append(dict(revision=revision, frame=cmds.currentTime(query=True),
+                               tip_y=cmds.getAttr(tip + ".translateY"), smile=cmds.getAttr(smile)))
+        publish(revision)
+
+    stack.callback(offset.setDouble, original)
+    stack.enter_context(patch.object(session, "set_sequence_revision", mark))
+
+
+@contextmanager
+def observe_switch(controller, result, inject=False):
+    import maya.cmds as cmds
+
+    cache = controller._cached_playback
+    session = controller._session
+    assert session.hello_reply["session_id"] == result["session_id"]
+    trace = result.setdefault("switches", {})[result["phase"]] = []
+    fault = "injected cache exit observer failure"
+    observations = []
+
+    def observer(snapshot):
+        if snapshot["cache"].state == cache.REALTIME and not observations:
+            observations.append(snapshot["sequence"]["switching"])
+            if inject:
+                raise RuntimeError(fault)
+
+    def record(target, name):
+        original = getattr(target, name)
+
+        def traced(*args):
+            row = args[-1]
+            if isinstance(row, dict) and row["type"] in (
+                    "extension", "cache_clear", "cache_cleared", "sequence_control", "sequence_state"):
+                trace.append(row)
+            return original(*args)
+
+        return patch.object(target, name, traced)
+
+    with ExitStack() as stack:
+        stack.callback(controller.subscribe(observer))
+        warning = stack.enter_context(patch.object(cmds, "warning", wraps=cmds.warning))
+        for target, name in ((session, "submit_sequence"), (session, "submit_cached"),
+                             (controller, "_receive_sequence"), (cache, "_route_outcome")):
+            stack.enter_context(record(target, name))
+        try:
+            yield trace
+        finally:
+            notices = [str(call) for call in warning.call_args_list if fault in str(call)]
+            result.setdefault("observer_warnings", []).extend(notices)
+    assert observations == [True] and len(notices) == int(inject)
+    if result["phase"] == "starting" and result.get("diagnostic_retry"):
+        return  # Report this failure after exercising the second exit in the same session.
+    events = [row.get("payload", {}).get("event", row["type"]) for row in trace]
+    expected = ["intent"] if result["phase"] == "pause_switch" else []
+    assert events == expected + ["check", "result", "accept", "confirmed", "cache_clear",
+                                 "cache_cleared", "sequence_control", "sequence_state"], events
 
 
 def exercise(fixture, result, result_path):
@@ -124,6 +202,7 @@ def exercise(fixture, result, result_path):
     root = create_character(cmds, frames, unit, fixture.get("synthetic_bones"))
     timeout = float(fixture.get("timeout_seconds", 45))
     controller = Controller()
+    probes = ExitStack()
 
     switches = fixture.get("cache_switches", False)
 
@@ -189,7 +268,6 @@ def exercise(fixture, result, result_path):
             controller.start_sequence()
             wait(lambda state: state["code"] == "SEQUENCE_RATE_MISMATCH", allowed=("SEQUENCE_RATE_MISMATCH",))
             assert cached.view == held and cached._clear_id == clear_id
-            from unittest.mock import patch
             phase("cancel_result")
             notice = controller._switch_notice
             queued = []
@@ -290,10 +368,25 @@ def exercise(fixture, result, result_path):
             wait(lambda state: cached.view.loop_round > 0, allowed=("SEQUENCE_UNAVAILABLE",))
             result["loop_round"] = cached.view.loop_round
             assert scene_state(cmds) == baseline and cmds.currentTime(query=True) == frames[0]
+            mark_follow_samples(probes, controller._session, fixture["synthetic_bones"][-1][0], result)
 
         result["phase"] = "starting"
-        controller.start_sequence()
-        started = wait(lambda state: state["enabled"])
+        inject = fixture.get("inject_switch_fault", True)
+        with observe_switch(controller, result, inject) if switches else nullcontext([]) as trace:
+            controller.start_sequence()
+            # On the broken build UE withdraws the check after clearing. Only
+            # that observed cancellation permits a retry for diagnosis (#96).
+            def started_or_cancelled(state):
+                return state["enabled"] or (
+                    switches and not state["pending"] and cached.view.state == cached.REALTIME
+                    and any(row.get("payload", {}).get("event") == "cancel" for row in trace)
+                    and trace[-1]["type"] == "sequence_state" and not trace[-1]["enabled"])
+
+            started = wait(started_or_cancelled)
+            if not started["enabled"]:
+                result["diagnostic_retry"] = started
+                controller.start_sequence()
+                started = wait(lambda state: state["enabled"])
         result["start_revision"] = started["mode_revision"]
         result["phase"] = "following"
         for index, frame in enumerate(frames):
@@ -318,8 +411,11 @@ def exercise(fixture, result, result_path):
             wait(lambda state: cached.view.state == cached.PAUSED)
             result["paused_frame"] = cached.view.source_frame
             phase("pause_switch")
-            wait(lambda state: state["enabled"], 0.25)
-            assert cmds.currentTime(query=True) == frames[-1]
+            with observe_switch(controller, result):
+                wait(lambda state: state["enabled"], 0.25)
+            if result.get("diagnostic_retry"):
+                raise AssertionError("First switch required a retry after UE cancelled it")
+            assert scene_state(cmds) == baseline and cmds.currentTime(query=True) == frames[-1]
             result["start_revision"] = controller._sequence.revision
             controller.stop_sequence()
             result["stop_revision"] = wait(lambda state: not state["enabled"] and not state["pending"], 0.25)["mode_revision"]
@@ -329,7 +425,6 @@ def exercise(fixture, result, result_path):
             phase("lose_clear")
             controller.start_sequence()
             # Simulate loss after the real clear was submitted. No reply reaches the cache owner.
-            from unittest.mock import patch
             route = cached._route_outcome
             dropped = []
 
@@ -353,6 +448,7 @@ def exercise(fixture, result, result_path):
         else:
             controller.disconnect()
     finally:
+        probes.close()
         controller.close()
     result["time_after"] = cmds.currentTime(query=True)
     result["unchanged"] = baseline == scene_state(cmds) and abs(result["time_after"] - frames[-1]) < 1e-6

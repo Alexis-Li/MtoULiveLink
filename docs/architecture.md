@@ -26,8 +26,8 @@ Maya 入口以 `maya/MtoULiveLink/scripts/` 为基准。
 | `mtou_livelink/session.py` | 实时姿势去重、采样与发送统计。跟随期间还比较帧号与帧率。发送线程按序处理控制消息，待发实时姿势只保留最新一组 |
 | `mtou_livelink/timeline.py` | 实时和缓存采样都从这里读取帧号与场景帧率，也可查询播放状态与范围 |
 | `mtou_livelink/protocol.py`、`pose_wire.py` | 构造和验证控制消息与整组姿势。契约正文见 `protocol/` |
-| `mtou_livelink/cache.py` | 统一捕获帧范围，记录捕获时间，管理临时缓存的完整性、时间恢复、上传与取消。兼容性检查无法识别所有关键帧编辑 |
-| `mtou_livelink/sequence.py`、`timecontrol.py` | 当前关卡、跟随状态与相机请求。控制器发起退出缓存前的联动检查，收到对应清除确认后复核目标。跟随期间继续实时采样，缓存播放期间暂停采样。UE 确认清除缓存后才能再申请跟随 |
+| `mtou_livelink/cache.py` | 统一捕获帧范围，记录捕获时间，管理临时缓存的完整性、时间恢复、上传与取消。兼容性检查无法识别所有关键帧编辑。`CachedPlayback.leave` 等待匹配的清除确认，释放时间控制权后将实际清除的上传和播放编号交给本次退出请求。面板通知失败会报警，不影响确认交付 |
+| `mtou_livelink/sequence.py`、`timecontrol.py` | 当前关卡、跟随状态与相机请求。跟随期间继续实时采样，缓存播放期间暂停采样。控制器的 `_switch_notice` 处理联动预检与许可，`_finish_switch` 仅在原请求仍有效且上下文与清除结果匹配时启动。取消启动意图不撤回已提交的清除。回归见 `test_mtou_mode_flow.py` 和 [MayaSequenceHost](testing.md#productionsequence) |
 | `mtou_livelink/camera.py`、`shot_package.py` | 无宿主依赖的相机数学、相机包校验、关键帧计划及画框偏差计算 |
 | `mtou_livelink/camera_import.py` | 预览文件、场景设置和历史记录影响，写入前复核。管理 Maya 相机包导入事务和相机、附带场景的持久节点，读回导入摘要，控制场景显隐与移除 |
 | `mtou_livelink/preferences.py` | Maya 用户偏好中的场景设置，按规范化的场景路径分开保存 |

@@ -66,7 +66,8 @@ class SequenceFollow:
         self.next_check = 1
         self.switch = None
         self.switch_deadline = None
-        self.switch_clearing = False
+        # A committed exit can outlive the user's intent to start following.
+        self.clearing_switch = None
         self.switch_accepted = False
 
     @property
