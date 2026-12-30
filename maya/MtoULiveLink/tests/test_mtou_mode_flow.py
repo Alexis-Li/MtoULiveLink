@@ -1098,6 +1098,62 @@ class DuringUploadTests(ConnectionHarness):
         first = next(row for row in self.socket.sent[mark:] if getattr(row, "metadata", None))
         self.assertEqual((1, {"mode_revision": 1}), (first.maya_frame, first.metadata))
 
+    def test_switch_survives_a_failed_realtime_notification(self):
+        cache = self.ready_switch()
+        mark = self.approve_switch(self.switch_check())
+        self.wait_until(lambda: self.socket.held_clears, "cache exit")
+        failures = []
+
+        def fail_once(snapshot):
+            if snapshot["cache"].state == cache.REALTIME and not failures:
+                failures.append(snapshot["sequence"]["switching"])
+                raise RuntimeError("failed realtime notification")
+
+        self.addCleanup(self.controller.subscribe(fail_once))
+        clear = self.socket.held_clears.pop()
+        self.socket.push(dict(type="cache_cleared", clear_id=clear, upload_id=1, play_id=0))
+        self.wait_until(lambda: failures, "observer at cache release")
+        self.assertEqual([True], failures)
+        self.assertIn("failed realtime notification", str(self.fake_cmds.warning.call_args))
+        self.wait_until(lambda: "sequence_control" in self.sent_after(mark), "automatic start")
+        self.socket.push(sequence_state(1, True))
+        self.wait_until(lambda: self.view()["enabled"], "follow")
+        self.assertEqual(1, self.sent_after(mark).count("sequence_control"))
+
+    def test_cancel_in_realtime_notification_keeps_the_new_start(self):
+        cache = self.ready_switch()
+        mark = self.approve_switch(self.switch_check())
+        self.wait_until(lambda: self.socket.held_clears, "cache exit")
+
+        def replace_intent(snapshot):
+            if snapshot["cache"].state == cache.REALTIME:
+                unsubscribe()
+                self.controller.stop_sequence()
+                self.controller.start_sequence()
+
+        unsubscribe = self.controller.subscribe(replace_intent)
+        self.socket.push(dict(type="cache_cleared", clear_id=self.socket.held_clears.pop(), upload_id=1, play_id=0))
+        self.wait_until(lambda: "sequence_control" in self.sent_after(mark), "new start")
+        self.assertEqual(["cancel"], [row["payload"]["event"] for row in self.socket.sent[mark:]
+                                      if isinstance(row, dict) and row["type"] == "extension"])
+        self.assertEqual(mtou_controller.text("sequence_starting"), self.view()["message"])
+        self.assertEqual(1, self.sent_after(mark).count("sequence_control"))
+
+    def test_changed_rate_at_clear_blocks_follow(self):
+        cache = self.ready_switch()
+        mark = self.approve_switch(self.switch_check())
+        self.wait_until(lambda: self.socket.held_clears, "cache exit")
+
+        def change_rate(snapshot):
+            if snapshot["cache"].state == cache.REALTIME:
+                self.fake_cmds.currentUnit.side_effect = lambda **kw: "cm" if kw.get("linear") else "ntsc"
+
+        self.addCleanup(self.controller.subscribe(change_rate))
+        self.socket.push(dict(type="cache_cleared", clear_id=self.socket.held_clears.pop(), upload_id=1, play_id=0))
+        self.wait_until(lambda: self.start_enabled()[0], "return to realtime")
+        self.assertEqual("SEQUENCE_UNAVAILABLE", self.view()["code"])
+        self.assertNotIn("sequence_control", self.sent_after(mark))
+
     def test_switch_cancellation_rejection_expiry_and_stale_result_keep_position(self):
         cache = self.ready_switch()
         self.socket.push(dict(type="cache_playing", upload_id=1, play_id=1, loop=True))
@@ -1162,15 +1218,20 @@ class DuringUploadTests(ConnectionHarness):
         self.approve_switch(approval)
         self.wait_until(lambda: self.socket.held_clears, "cache exit")
         self.controller.stop_sequence()
-        self.socket.push(dict(type="cache_cleared", clear_id=self.socket.held_clears.pop(), upload_id=1, play_id=0))
+        old_clear = dict(type="cache_cleared", clear_id=self.socket.held_clears.pop(), upload_id=1, play_id=0)
+        self.socket.push(old_clear)
         self.wait_until(lambda: self.socket.types()[-1] == "realtime_pose", "cancelled exit")
         self.assertNotIn("sequence_control", self.socket.types())
         self.mode(mtou_config.CACHED_MODE)
         self.controller.upload_cache()
         self.wait_until(lambda: self.socket.types().count("cache_end") == 2, "second upload")
         self.make_ready()
-        self.approve_switch(self.switch_check())
+        second = self.switch_check()
+        self.socket.push(old_clear)
+        self.socket.push(dict(approval, payload=dict(approval["payload"], event="cancel")))
+        self.approve_switch(second)
         self.wait_until(lambda: self.socket.held_clears, "second exit")
+        self.socket.push(old_clear)
         self.socket.push(dict(type="cache_cleared", clear_id=self.socket.held_clears.pop(), upload_id=1, play_id=0))
         self.wait_until(lambda: cache.view.state == cache.REALTIME, "wrong cache identity")
         self.assertNotIn("sequence_control", self.socket.types())

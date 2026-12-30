@@ -14806,6 +14806,8 @@ bool FMtoUMayaSequenceHostTest::RunTest(const FString& Parameters)
     bool bWrongRate = true;
     int32 Checks = 0;
     TArray<double> FirstFrames;
+    TArray<FObservedPose> FirstPoses;
+    TArray<int32> FirstRevisions;
     FMtoUSequenceHooks HostHooks = F.Hooks.Hooks;
     HostHooks.Preflight = [&](double Rate, FString& Error, FString& Code)
     {
@@ -14824,7 +14826,13 @@ bool FMtoUMayaSequenceHostTest::RunTest(const FString& Parameters)
         const double RootX = Display->GetBoneTransform(Root, RTS_Component).GetLocation().X;
         const FMtoUTimeControlView View = F.Source->GetTimeControlView();
         SessionId = FMtoUSessionEndTestAccess::Greeting(*F.Source);
-        if (StartRevision != View.ModeRevision) { FirstFrames.Add(Time); }
+        const bool bFirst = StartRevision != View.ModeRevision;
+        if (bFirst)
+        {
+            FirstFrames.Add(Time);
+            FirstRevisions.Add(View.ModeRevision);
+            bDisplayMatches &= ObserveDisplayedPose(*F.Source, TEXT("character"), FirstPoses.AddDefaulted_GetRef());
+        }
         StartRevision = View.ModeRevision;
         bDisplayMatches &= Shown && Shown->EngineFrame == GFrameCounter
             && Shown->Group.Session == static_cast<uint64>(SessionId) && Shown->Group.SampleTime == Time
@@ -14838,6 +14846,17 @@ bool FMtoUMayaSequenceHostTest::RunTest(const FString& Parameters)
         Row->SetNumberField(TEXT("engine_frame"), static_cast<double>(GFrameCounter));
         Row->SetNumberField(TEXT("root_x_cm"), RootX);
         Row->SetNumberField(TEXT("expected_root_x_cm"), ReferenceX + Time);
+        Row->SetNumberField(TEXT("mode_revision"), View.ModeRevision);
+        if (bFirst)
+        {
+            const FObservedPose& Pose = FirstPoses.Last();
+            Row->SetNumberField(TEXT("bones"), Pose.Transforms.Num());
+            Row->SetNumberField(TEXT("morphs"), Pose.PropertyValues.Num());
+            if (!Pose.Transforms.IsEmpty())
+            {
+                Row->SetNumberField(TEXT("tip_x_cm"), Pose.Transforms.Last().GetTranslation().X);
+            }
+        }
         DisplayedSamples.Add(MakeShared<FJsonValueObject>(Row));
         return F.Hooks.Hooks.FollowFrame(Time, Rate, Error, Code);
     };
@@ -15065,6 +15084,51 @@ bool FMtoUMayaSequenceHostTest::RunTest(const FString& Parameters)
         && Result->GetBoolField(TEXT("clear_timeout")) && Result->GetNumberField(TEXT("loop_round")) > 0);
     TestTrue(TEXT("first displayed sample on both starts matches the restored Maya time"),
         FirstFrames.Num() == 2 && FirstFrames[0] == Expected[0] && FirstFrames[1] == Expected.Last());
+    // Compare the first committed components, even if the next sample has the same time.
+    const TArray<TSharedPtr<FJsonValue>>* Starts = nullptr;
+    if (!TestTrue(TEXT("Maya published both starts"), Result->TryGetArrayField(TEXT("first_poses"), Starts)
+        && Starts->Num() == 2))
+    {
+        return false;
+    }
+    for (int32 Index = 0; Index < FMath::Min(Starts->Num(), FirstPoses.Num()); ++Index)
+    {
+        const TSharedPtr<FJsonObject>* Start = nullptr;
+        double Mode = 0, Frame = 0, TipY = 0, Smile = 0;
+        if (!TestTrue(TEXT("Maya described the start pose"), (*Starts)[Index]->TryGetObject(Start)
+            && (*Start)->TryGetNumberField(TEXT("revision"), Mode)
+            && (*Start)->TryGetNumberField(TEXT("frame"), Frame)
+            && (*Start)->TryGetNumberField(TEXT("tip_y"), TipY)
+            && (*Start)->TryGetNumberField(TEXT("smile"), Smile)))
+        {
+            return false;
+        }
+        const FObservedPose& Pose = FirstPoses[Index];
+        const int32 Revision = FirstRevisions[Index];
+        bool bMatches = Pose.Transforms.Num() == Skeleton.GetNum()
+            && Mode == Revision && Frame == FirstFrames[Index];
+        for (int32 Bone = 0; Bone < Skeleton.GetNum() && bMatches; ++Bone)
+        {
+            FTransform Local = Skeleton.GetRefBonePose()[Bone];
+            FVector Translation = Local.GetTranslation();
+            if (Bone == 0) { Translation.X += FirstFrames[Index]; }
+            if (Bone == Skeleton.GetNum() - 1)
+            {
+                // Only a newly enabled follow sample has this revision's child offset.
+                Translation.X += Revision;
+                Translation.Z = TipY;
+            }
+            Local.SetTranslation(Translation);
+            bMatches = Pose.BoneNames[Bone] == Skeleton.GetBoneName(Bone)
+                && Pose.Transforms[Bone].Equals(Local, 0.001);
+        }
+        for (int32 Curve = 0; Curve < Pose.PropertyNames.Num(); ++Curve)
+        {
+            bMatches &= Pose.PropertyNames[Curve] == TEXT("Smile")
+                && FMath::IsNearlyEqual(static_cast<double>(Pose.PropertyValues[Curve]), Smile, 0.001);
+        }
+        bDisplayMatches &= TestTrue(*FString::Printf(TEXT("first complete displayed pose at mode %d"), Revision), bMatches);
+    }
     TestFalse(TEXT("the peer leaves no driven display"), F.HasDisplay());
 
     const TSharedRef<FJsonObject> Report = MakeShared<FJsonObject>();

@@ -858,7 +858,7 @@ class CachedPlayback(object):
         self._upload_id = 0
         self._play_id = 0
         self._clear_id = 0
-        self.cleared_identity = None
+        self._on_cleared = None
         self._active_upload_id = None
         self._active_upload_revision = None
         self._active_play_id = None
@@ -1060,16 +1060,17 @@ class CachedPlayback(object):
                 except Exception:
                     pass
 
-    def leave(self):
+    def leave(self, on_cleared=None):
+        """Deliver the released upload and play IDs once, after this exit succeeds."""
         if self._closed or not self._paused_streaming or self._phase == "clearing":
             return
         if self._phase == "capturing":
             self._capture_failure(CachedPlaybackError(
                 "CACHED_PLAYBACK_CANCELLED", "Cached capture was cancelled."))
             return
-        self._clear_before_realtime()
+        self._clear_before_realtime(on_cleared=on_cleared)
 
-    def _clear_before_realtime(self, diagnostic=None):
+    def _clear_before_realtime(self, diagnostic=None, on_cleared=None):
         self._teardown_cached_runtime()
         self._uploaded_revision = None
         self._applied_frames = None
@@ -1080,6 +1081,7 @@ class CachedPlayback(object):
         self._phase = "clearing"
         self._clear_exit_diagnostic = diagnostic
         if self._begin_clear():
+            self._on_cleared = on_cleared
             self._add_playback_poller()
             self._publish(current=0, total=0)
 
@@ -1264,6 +1266,7 @@ class CachedPlayback(object):
         """Remove capture and playback timers and close any upload iterator."""
         self._remove_capture_timer()
         self._awaiting_clear = None
+        self._on_cleared = None
         self._clear_wait_deadline = None
         self._clear_exit_diagnostic = None
         self._remove_playback_poller()
@@ -1410,17 +1413,22 @@ class CachedPlayback(object):
         if reply_type == "cache_cleared":
             if (self._awaiting_clear is not None
                     and exact_int(reply.get("clear_id")) == self._awaiting_clear):
-                self.cleared_identity = (exact_int(reply.get("upload_id")), exact_int(reply.get("play_id")))
+                on_cleared, self._on_cleared = self._on_cleared, None
                 self._awaiting_clear = None
                 self._clear_wait_deadline = None
                 if self._phase == "capturing":
                     self._publish()
                 if self._phase == "clearing":
+                    released = (exact_int(reply.get("upload_id")), exact_int(reply.get("play_id")))
                     diagnostic, self._clear_exit_diagnostic = self._clear_exit_diagnostic, None
                     self._remove_playback_poller()
                     self._phase = "idle"
                     self._resume_streaming()
-                    self._publish(current=0, total=0, diagnostic=diagnostic)
+                    try:
+                        self._publish(current=0, total=0, diagnostic=diagnostic)
+                    finally:
+                        if on_cleared is not None:
+                            on_cleared(released)
             return
         if reply_type == "cache_playing":
             play_id = exact_int(reply.get("play_id"))

@@ -1055,8 +1055,6 @@ class Controller:
         elif state == CachedPlayback.REALTIME and previous is not None and previous.state == CachedPlayback.CLEARING:
             self._operation_succeeded("realtime_mode")
             self._set_connected(True, text("connected_realtime"))
-            if self._sequence.switch_clearing:
-                self._finish_switch()
         self._publish()
 
     def _selected_display(self):
@@ -1762,7 +1760,7 @@ class Controller:
         switch, seq.switch = seq.switch, None
         seq.switch_accepted = False
         seq.code = code
-        seq.message = text("switch_cancel_pending") if seq.switch_clearing else message
+        seq.message = text("switch_cancel_pending") if seq.clearing_switch else message
         if switch and self._session_ready():
             try:
                 self._session.submit_sequence(cache_follow_notice("cancel", **switch))
@@ -1772,7 +1770,7 @@ class Controller:
 
     def _poll_switch(self):
         seq = self._sequence
-        if seq.switch and not seq.switch_clearing and time.monotonic() >= seq.switch_deadline:
+        if seq.switch and seq.switch is not seq.clearing_switch and time.monotonic() >= seq.switch_deadline:
             self._cancel_switch(text("switch_timeout"), "SEQUENCE_UNAVAILABLE")
 
     def _switch_context(self):
@@ -1811,23 +1809,29 @@ class Controller:
             self._cancel_switch(str(error), "SEQUENCE_UNAVAILABLE")
         self._publish()
 
-    def _switch_matches(self, cleared=False):
+    def _switch_matches(self, released=None):
         seq = self._sequence
         try:
             current = self._switch_context()
-            cache = self._cached_playback
-            ids = cache.cleared_identity if cleared else cache.switch_identity()
+            ids = released if released is not None else self._cached_playback.switch_identity()
             return (current and ids and ids[:2] == (seq.switch["upload_id"], seq.switch["play_id"])
                     and all(seq.switch[key] == value for key, value in current.items()))
         except (RuntimeError, ValueError):
             return False
 
-    def _finish_switch(self):
-        # Only the cache owner's matching clear acknowledgement reaches this callback.
+    def _finish_switch(self, request, released):
         seq = self._sequence
-        seq.switch_clearing = False
-        if not seq.switch or not self._switch_matches(cleared=True):
-            self._cancel_switch(text("switch_realtime"), "SEQUENCE_UNAVAILABLE" if seq.switch else "")
+        if seq.clearing_switch is not request:
+            return
+        seq.clearing_switch = None
+        # A realtime observer may already have cancelled, restarted or disconnected.
+        if seq.switch is not request:
+            if not (seq.switch or seq.pending or seq.enabled or self._cached_owns_session()):
+                seq.message = text("switch_realtime")
+                self._publish()
+            return
+        if not self._switch_matches(released):
+            self._cancel_switch(text("switch_realtime"), "SEQUENCE_UNAVAILABLE")
             return
         seq.switch = None
         self._request_sequence(True)
@@ -1864,7 +1868,7 @@ class Controller:
                 if matches:
                     self._cancel_switch(text("switch_cancelled"))
         elif (event == ("confirmed" if seq.switch_accepted else "result")
-              and seq.switch and not seq.switch_clearing
+              and seq.switch and seq.switch is not seq.clearing_switch
               and all(body[key] == value for key, value in seq.switch.items())):
             self._poll_switch()
             if not seq.switch:
@@ -1885,9 +1889,9 @@ class Controller:
                 seq.message = text("switch_accepted")
             else:
                 seq.switch_accepted = False
-                seq.switch_clearing = True
+                request = seq.clearing_switch = seq.switch
                 seq.message = text("switch_clearing")
-                self._cached_playback.leave()
+                self._cached_playback.leave(on_cleared=lambda released: self._finish_switch(request, released))
 
     def _request_sequence(self, enabled, prompt=None):
         try:
@@ -1936,7 +1940,7 @@ class Controller:
             if not self._cached_owns_session():
                 self._status = _ConnectionStatus(self._sequence.message)
             elif not reply["code"] and not reply["enabled"]:
-                self._sequence.message = text("switch_cancel_pending" if self._sequence.switch_clearing
+                self._sequence.message = text("switch_cancel_pending" if self._sequence.clearing_switch
                                               else "switch_cancelled")
         self._publish()
 
