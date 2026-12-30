@@ -8,7 +8,7 @@ import threading
 import time
 from contextlib import nullcontext
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from uuid import uuid4
 
@@ -55,6 +55,14 @@ class InteractionCancelled(Exception):
     pass
 
 
+@dataclass(frozen=True)
+class _ConnectionStatus:
+    """Only a character notice can be superseded by a display-only refresh."""
+
+    message: str
+    from_character: bool = False
+
+
 class Controller:
     def __init__(self):
         self._session = None
@@ -97,7 +105,7 @@ class Controller:
         self._reference_refresh_pending = False
         self._last_warning = {"has_warning": False}
         self._difference = None
-        self._status = ""
+        self._status = _ConnectionStatus("")
         self._cache_status = ""
         self._camera_import = {}
         self._show_camera_result = True
@@ -191,7 +199,7 @@ class Controller:
         diagnostic = self._diagnostics.latest
         return MappingProxyType({
             "connection": "reconnecting" if self._restart is not None else self._connection,
-            "status": self._status, "mode": mode,
+            "status": self._status.message, "mode": mode,
             "authority": CONTROL_UNREAL if mode == CACHED_MODE else CONTROL_MAYA,
             "fps": self._fps, "frame": scene_frame, "frame_range": frame_range,
             "root": character.root if character else self._pending_root,
@@ -333,13 +341,13 @@ class Controller:
         self._publish()
         return self._fps
 
-    def _set_connected(self, connected, status):
+    def _set_connected(self, connected, status, *, from_character=False):
         if connected:
             self._connection = "connected"
         elif self._connection not in ("connecting", "interrupted") or self._session is None:
             if self._connection != "interrupted":
                 self._connection = "idle"
-        self._status = status
+        self._status = _ConnectionStatus(status, from_character)
         self._publish()
 
     def _choose_enum(self, candidates):
@@ -438,7 +446,7 @@ class Controller:
         self._difference = None
         self._hello = {}
         self._sequence = SequenceFollow()
-        self._status = ""
+        self._status = _ConnectionStatus("")
         try:
             self._settings = self._preferences.load(self._scene_path, defaults)
         except (OSError, ValueError) as error:
@@ -801,7 +809,7 @@ class Controller:
             self._diagnostics.record(
                 make_diagnostic("PREFERENCES_ROLE_MISSING", details="\n".join(missing)),
                 "preferences", "warning")
-            self._status = self._last_diagnostic["summary"]
+            self._status = _ConnectionStatus(self._last_diagnostic["summary"])
 
     def _on_reference_changed(self, *unused):
         if self.closed or self._reference_refresh_pending:
@@ -1163,7 +1171,7 @@ class Controller:
             if replaced:
                 status = self._last_diagnostic.get("summary", status) + " · " + status
             self._save_settings(operation="role", root=snapshot.root, display="", display_attribute="")
-            self._set_connected(False, status)
+            self._set_connected(False, status, from_character=not replaced)
             return True
         except (RuntimeError, ValueError) as error:
             diagnostic = self._scene_diagnostic(error)
@@ -1197,7 +1205,8 @@ class Controller:
                 self._capture_args = (root, cmds.ls(display, uuid=True)[0], attribute, True)
                 self._save_settings(operation="display", root=root,
                                     display=display, display_attribute=attribute)
-                self._set_connected(self._session_ready(), text("display_source_set"))
+                self._set_connected(self._session_ready(), text("display_source_set"),
+                                    from_character=True)
                 return
             # One clean termination before the replacement: the old Streaming
             # session ends while the old Character scene is still usable, so
@@ -1210,7 +1219,7 @@ class Controller:
             self._save_settings(operation="display", root=snapshot.root,
                                 display=display, display_attribute=attribute)
             status = text("display_captured")
-            self._set_connected(False, status + bind_conflict_status(snapshot))
+            self._set_connected(False, status + bind_conflict_status(snapshot), from_character=True)
         except (RuntimeError, ValueError) as error:
             self._show_error(self._scene_diagnostic(error))
 
@@ -1227,13 +1236,13 @@ class Controller:
                 and self._connection == "idle" and self._connection_stop_diagnostic is None):
             if event.inputs_changed:
                 status = text("outfit_changed" if event.outfit_changed else "inputs_updated")
-            elif (event.kind == "display_changed"
-                  and self._last_diagnostic.get("outcome") in (None, "success")):
+            elif event.kind == "display_changed" and self._status.from_character:
                 status = text("display_updated")
             else:
                 status = None
             if status:
-                self._set_connected(False, status + bind_conflict_status(event.snapshot))
+                self._set_connected(False, status + bind_conflict_status(event.snapshot),
+                                    from_character=True)
                 return
         self._publish()
 
@@ -1448,7 +1457,7 @@ class Controller:
         self._connection = "connecting"
         self._hello = {}
         self._pending_connect_attempt = self._diagnostics.stamp
-        self._status = text("connecting_peer")
+        self._status = _ConnectionStatus(text("connecting_peer"))
         self._publish()
         self._reported_errors = set()
         self._runtime_error_origin = None
@@ -1925,7 +1934,7 @@ class Controller:
             else:
                 self._operation_succeeded("sequence")
             if not self._cached_owns_session():
-                self._status = self._sequence.message
+                self._status = _ConnectionStatus(self._sequence.message)
             elif not reply["code"] and not reply["enabled"]:
                 self._sequence.message = text("switch_cancel_pending" if self._sequence.switch_clearing
                                               else "switch_cancelled")

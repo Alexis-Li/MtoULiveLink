@@ -4207,6 +4207,26 @@ class ControllerLifecycleTests(unittest.TestCase):
         status = controller._set_connected.call_args[0][1]
         self.assertIn("已按绑定姿势解析 3 处蒙皮绑定矩阵冲突", status)
 
+    def test_display_refresh_replaces_outfit_notice_despite_previous_selection_error(self):
+        controller = mtou_controller.Controller()
+        controller._pending_root = "|root"
+        controller._notify_diagnostic = mock.Mock()
+        with mock.patch.object(mtou_controller, "cmds") as commands:
+            commands.ls.return_value = []
+            controller.set_display_controller()
+        failure = controller.snapshot()["diagnostic"]
+        self.assertEqual("DISPLAY_SELECTION_REQUIRED", failure["code"])
+
+        before = character_snapshot(2, "|root", "Clothes01", [("root", -1)], [])
+        after = character_snapshot(2, "|root", "Clothes02", [("root", -1)], [])
+        controller._on_character_scene_event(mtou_scene.CharacterSceneEvent(
+            "character_refreshed", snapshot=before, inputs_changed=True, outfit_changed=True))
+        self.assertEqual("当前衣服已切换。", controller.snapshot()["status"])
+        controller._on_character_scene_event(
+            mtou_scene.CharacterSceneEvent("display_changed", snapshot=after))
+        self.assertEqual("角色显示信息已更新。", controller.snapshot()["status"])
+        self.assertEqual(failure, controller.snapshot()["diagnostic"])
+
     def test_refresh_without_new_inputs_preserves_status_and_interrupted_diagnostic(self):
         controller = mtou_controller.Controller()
         snapshot = character_snapshot(1, "|root", "Clothes01", [("root", -1)], [])
