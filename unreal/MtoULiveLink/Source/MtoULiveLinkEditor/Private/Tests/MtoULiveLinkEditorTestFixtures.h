@@ -462,6 +462,8 @@ enum class EMtoUGarmentFaultKind : uint8
 {
     /** Two identical garment copies stacked exactly on top of each other. */
     DuplicateGarment,
+    /** Split both twins across sections and retessellate the second. */
+    MultiSectionDuplicate,
     /**
      * Two near-twin garment copies separated by a 0.2%-diagonal shift, small
      * enough to stay inside the twin proximity.
@@ -475,13 +477,13 @@ struct FMtoUGarmentFaultFixtures
     UStaticMesh* Preview = nullptr;
     /** Observed edge-connected region count of the built Driver source geometry. */
     int32 ConnectedRegionCount = 0;
+    int32 TrianglesPerFace = 0;
 
     bool IsValid() const { return Driver && Preview && ConnectedRegionCount > 0; }
 };
 
 /**
- * Builds failure-boundary characters over one material section so section
- * evidence never drives the outcome. DuplicateGarment layers a second exact
+ * Builds failure-boundary characters. DuplicateGarment layers a second exact
  * copy on the first: nearest-ownership hands every vertex to one family, but
  * the unowned copy must still cause ambiguity. ShiftedDuplicateGarment rotates
  * the second copy slightly while both remain mutual twins.
@@ -574,6 +576,34 @@ inline bool MakeGarmentFaultFixtures(UObject& Outer, FAutomationTestBase& Test,
         return false;
     }
 
+    // SkeletalCube has separate faces. Split each face across two sections
+    // and subdivide one triangle of every second-copy face, preserving its surface.
+    Fixtures.TrianglesPerFace = Components.Components[0].Indices.Num();
+    if (Kind == EMtoUGarmentFaultKind::MultiSectionDuplicate)
+    {
+        Geometry.EnableTriangleGroups();
+        for (int32 Index = BaseRegions; Index < ExpectedRegions; ++Index)
+        {
+            const auto& Face = Components.Components[Index].Indices;
+            const bool bSecondCopy = Index >= 3 * BaseRegions;
+            const int32 Section = bSecondCopy ? 3 : 1;
+            for (int32 Triangle : Face)
+            {
+                Geometry.SetTriangleGroup(Triangle, Triangle == Face[0] ? Section + 1 : Section);
+            }
+            if (bSecondCopy)
+            {
+                FDynamicMesh3::FPokeTriangleInfo Poke;
+                Geometry.PokeTriangle(Face[0], Poke);
+            }
+        }
+        Geometry.EnableAttributes();
+        Geometry.Attributes()->EnableMaterialID();
+        for (const int32 Triangle : Geometry.TriangleIndicesItr())
+        {
+            Geometry.Attributes()->GetMaterialID()->SetValue(Triangle, Geometry.GetTriangleGroup(Triangle));
+        }
+    }
     Fixtures.Driver = WriteTransientDriver(Outer, *Base, Geometry,
         {
             FName(TEXT("Fault_Body")),

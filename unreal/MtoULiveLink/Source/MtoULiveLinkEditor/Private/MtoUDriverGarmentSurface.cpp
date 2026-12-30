@@ -850,7 +850,7 @@ void FinalizeResolvedGarmentSurface(
 }
 
 /** Compact identification of one connected region: triangle count and touched material sections. */
-FString DescribeConnectedRegion(
+FMtoUGarmentCandidate DescribeConnectedRegion(
     const FDynamicMesh3& Mesh,
     const FMeshConnectedComponents::FComponent& Region,
     const FDynamicMeshMaterialAttribute* MaterialIDs)
@@ -862,18 +862,16 @@ FString DescribeConnectedRegion(
             ? MaterialIDs->GetValue(TriangleID)
             : Mesh.GetTriangleGroup(TriangleID));
     }
-    TArray<int32> SortedSections = SectionIDs.Array();
-    SortedSections.Sort();
-    FString Text = FString::Printf(
-        TEXT("%d tris in section%s %d"),
-        Region.Indices.Num(),
-        SortedSections.Num() == 1 ? TEXT("") : TEXT("s"),
-        SortedSections.Num() > 0 ? SortedSections[0] : 0);
-    for (int32 Index = 1; Index < SortedSections.Num(); ++Index)
-    {
-        Text += FString::Printf(TEXT("/%d"), SortedSections[Index]);
-    }
-    return Text;
+    FMtoUGarmentCandidate Candidate{SectionIDs.Array(), Region.Indices.Num()};
+    Candidate.Sections.Sort();
+    return Candidate;
+}
+
+FString FormatConnectedRegion(const FMtoUGarmentCandidate& Candidate)
+{
+    return FString::Printf(TEXT("%d tris in section%s %s"), Candidate.TriangleCount,
+        Candidate.Sections.Num() == 1 ? TEXT("") : TEXT("s"),
+        *FString::JoinBy(Candidate.Sections, TEXT("/"), [](int32 Section) { return FString::FromInt(Section); }));
 }
 
 /**
@@ -977,6 +975,7 @@ bool FindAmbiguousTwinRegion(
     const TArray<bool>& RegionSelected,
     const FDynamicMeshMaterialAttribute* MaterialIDs,
     const double Scale,
+    TOptional<FMtoUGarmentConflict>& OutConflict,
     FString& OutError)
 {
     const double Proximity = TwinProximityFraction * Scale;
@@ -1024,14 +1023,15 @@ bool FindAmbiguousTwinRegion(
             {
                 continue;
             }
+            FMtoUGarmentConflict& Conflict = OutConflict.Emplace();
+            Conflict.Candidates[0] = DescribeConnectedRegion(Driver, Components.Components[First], MaterialIDs);
+            Conflict.Candidates[1] = DescribeConnectedRegion(Driver, Components.Components[Second], MaterialIDs);
             OutError = FString::Printf(
                 TEXT("Automatic garment resolution found two indistinguishable source regions [%s] and [%s]. "
                     "Their surfaces coincide within %.4f of the Preview scale, so the choice is ambiguous. Remove "
                     "one duplicate or pin the intended imported slots with Driver Garment Slot Override."),
-                *DescribeConnectedRegion(
-                    Driver, Components.Components[First], MaterialIDs),
-                *DescribeConnectedRegion(
-                    Driver, Components.Components[Second], MaterialIDs),
+                *FormatConnectedRegion(Conflict.Candidates[0]),
+                *FormatConnectedRegion(Conflict.Candidates[1]),
                 TwinProximityFraction);
             return true;
         }
@@ -1295,8 +1295,8 @@ bool ResolveDriverGarmentSurface(
         Out.RegionSummary += FString::Printf(
             TEXT("%s%s"),
             Out.RegionSummary.IsEmpty() ? TEXT("") : TEXT(", "),
-            *DescribeConnectedRegion(Driver,
-                Components.Components[RegionIndex], DriverMaterialIDs));
+            *FormatConnectedRegion(DescribeConnectedRegion(
+                Driver, Components.Components[RegionIndex], DriverMaterialIDs)));
     }
 
     Out.MatchedPreviewCoverage =
@@ -1352,7 +1352,7 @@ bool ResolveDriverGarmentSurface(
         }
 
         if (FindAmbiguousTwinRegion(
-                Driver, Components, RegionSelected, DriverMaterialIDs, Scale, OutError))
+                Driver, Components, RegionSelected, DriverMaterialIDs, Scale, Out.GarmentConflict, OutError))
         {
             return false;
         }

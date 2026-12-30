@@ -48,12 +48,12 @@ Maya 入口以 `maya/MtoULiveLink/scripts/` 为基准。
 | `MtoULiveLink` / `MtoULiveLinkProtocol.*`、`MtoUPoseWire.*` | UE 端控制消息和二进制姿势组验证 |
 | `MtoULiveLink` / `MtoUConnectionNegotiator.*`、`MtoUPoseMath.*` | 根据角色快照和实际网格建立绑定与骨骼映射，在 UE 换算姿势并校核关卡坐标下的结构根 |
 | `MtoULiveLink` / `MtoUPoseDisplay.*`、`MtoUPoseAnimInstance.*` | 目标 Editor World 内准备、提交、读回或恢复整组姿势，按实际网格和 LOD 驱动骨骼与 Morph |
-| `MtoULiveLink` / `MtoULiveLinkBinding.cpp`、`MtoULiveLinkActor.cpp` | Binding 保存资产配置。关卡 Actor 管理角色坐标选项、摆放根、整组显示节点及恢复过程 |
+| `MtoULiveLink` / `MtoULiveLinkBinding.cpp`、`MtoULiveLinkActor.cpp` | Binding 保存资产配置。关卡 Actor 管理角色坐标选项、摆放根、整组显示节点及恢复过程，并在当前预览就绪状态中保留本次服装冲突候选 |
 | `MtoULiveLink` / `MtoUCharacterComposition.cpp` | Primary Driver 与 Additional Parts 的角色组成，提供各实际网格与各 LOD 的根骨骼校核证据 |
 | `MtoULiveLink` / `MtoUCacheCommandQueue.*`、`MtoUCacheSession.*`、`MtoUSequenceFollow.*` | 管理缓存命令队列、缓存记录与播放时钟，处理跟随协商和修订号。每组姿势确认显示后才推进相应的时钟或序列 |
 | `MtoULiveLinkEditor` / `MtoULiveLinkEditorModule.cpp`、`MtoUBackgroundUpdates.*` | 注册和卸载编辑器回调。连接期间临时阻止后台降频并请求关卡视口实时刷新，不改用户偏好 |
 | `MtoULiveLinkEditor` / `MtoUStructuralRootImport.*` | 按网格的导入记录只读核对原始 FBX，提供绑定根、默认根和动作起始根姿势 |
-| `MtoULiveLinkEditor` / `MtoULiveLinkPreview.cpp`、`MtoUDriverGarmentSurface.*` | 刷新前检查输入、编辑器预览生成及 Driver garment surface 解析 |
+| `MtoULiveLinkEditor` / `MtoULiveLinkPreview.cpp`、`MtoUDriverGarmentSurface.*` | 刷新前检查输入、编辑器预览生成及 Driver garment surface 解析。解析时记录冲突候选的区段和三角面数，供细节面板和完整诊断使用 |
 | `MtoULiveLinkEditor` / `MtoUSequenceEditor.*`、`MtoUSequenceTargets.*`、`MtoUSequencePreview.*` | 管理当前序列和临时替换选择，预检联动条件，在视口中排除原角色，处理定位与锁镜。用户接管时结束跟随 |
 | `MtoULiveLinkEditor` / `MtoUSequenceCameras.cpp` | 监测镜头编辑，比较同源相机摘要，处理显式更新请求 |
 | `MtoULiveLinkEditor` / `MtoUShotPackage.*`、`MtoUSequenceCameraSampler.*` | 在线更新和离线导出共用序列求值、关卡世界坐标采样、校验、指纹和清单。离线发布复核目标和替换范围 |

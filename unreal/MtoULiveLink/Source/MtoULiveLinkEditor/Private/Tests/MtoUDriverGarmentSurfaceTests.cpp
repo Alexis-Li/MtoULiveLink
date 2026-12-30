@@ -762,12 +762,14 @@ bool FMtoUDriverGarmentSurfaceFailuresTest::RunTest(const FString& Parameters)
     // Exact duplicates remain equally plausible even when nearest-ownership
     // hands every Preview vertex to one copy, and the diagnostic is
     // deterministic across repeated resolutions.
+    for (const auto Kind : {MtoUEditorTest::EMtoUGarmentFaultKind::DuplicateGarment,
+        MtoUEditorTest::EMtoUGarmentFaultKind::MultiSectionDuplicate})
     {
         UPackage* WorldPackage = CreatePackage(TEXT("/Temp/MtoUGarmentSurfaceDuplicate"));
         MtoUEditorTest::FMtoUGarmentFaultFixtures Faults;
         TestTrue(TEXT("duplicate-garment fixtures are created"),
             MtoUEditorTest::MakeGarmentFaultFixtures(*WorldPackage, *this,
-                MtoUEditorTest::EMtoUGarmentFaultKind::DuplicateGarment, Faults));
+                Kind, Faults));
         if (Faults.IsValid())
         {
             UE::Geometry::FDynamicMesh3 Driver;
@@ -782,9 +784,20 @@ bool FMtoUDriverGarmentSurfaceFailuresTest::RunTest(const FString& Parameters)
             TestTrue(TEXT("exact duplicate copies fail with stable ambiguity"),
                 !First.bSucceeded
                 && HasNoUsableSurface(First)
-                && First.Diagnostics.Contains(TEXT("ambiguous")));
+                && First.GarmentConflict.IsSet());
+            if (First.GarmentConflict)
+            {
+                const auto& Pair = First.GarmentConflict->Candidates;
+                const bool bSplit = Kind == MtoUEditorTest::EMtoUGarmentFaultKind::MultiSectionDuplicate;
+                TestTrue(TEXT("each region retains its own sorted sections and face count"),
+                    Pair[0].Sections == (bSplit ? TArray<int32>{1, 2} : TArray<int32>{0})
+                    && Pair[1].Sections == (bSplit ? TArray<int32>{3, 4} : TArray<int32>{0})
+                    && Pair[0].TriangleCount == Faults.TrianglesPerFace
+                    && Pair[1].TriangleCount == Faults.TrianglesPerFace + (bSplit ? 2 : 0));
+            }
             TestTrue(TEXT("the duplicate ambiguity diagnostic is deterministic across resolutions"),
                 !Second.bSucceeded
+                && Second.GarmentConflict == First.GarmentConflict
                 && Second.Diagnostics == First.Diagnostics);
             TestTrue(TEXT("the ambiguity failure keeps its counts as failure evidence"),
                 First.TriangleCount > 0 && First.RegionCount >= 1);
@@ -813,7 +826,7 @@ bool FMtoUDriverGarmentSurfaceFailuresTest::RunTest(const FString& Parameters)
             TestTrue(TEXT("near-twin shifted duplicates fail with deterministic ambiguity"),
                 !First.bSucceeded && !Second.bSucceeded
                 && HasNoUsableSurface(First)
-                && First.Diagnostics.Contains(TEXT("ambiguous"))
+                && First.GarmentConflict && First.GarmentConflict == Second.GarmentConflict
                 && First.Diagnostics == Second.Diagnostics);
         }
     }

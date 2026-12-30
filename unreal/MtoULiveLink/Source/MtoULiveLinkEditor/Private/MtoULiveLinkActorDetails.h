@@ -81,6 +81,7 @@ public:
             EMtoUPreviewBuildStage Stage = EMtoUPreviewBuildStage::None;
             FString PreviewDiagnostics;
             FString PreviewSummary;
+            TOptional<FMtoUGarmentConflict> GarmentConflict;
             EMtoUConnectionState Connection = EMtoUConnectionState::Disconnected;
             FString ConnectionDetail;
             FString ConnectionErrorCode;

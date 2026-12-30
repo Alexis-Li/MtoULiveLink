@@ -9,8 +9,6 @@
 #include "MtoULiveLinkPreviewDetail.h"
 #include "MtoUShotPackage.h"
 
-#include "Internationalization/Regex.h"
-
 #define LOCTEXT_NAMESPACE "MtoUDiagnostics"
 
 namespace
@@ -77,7 +75,7 @@ const TMap<FString, FDiagnosticText>& DiagnosticTexts()
         MTOU_DIAGNOSTIC(PREVIEW_MORPH_MISMATCH, "连接出错：预览 Morph 不匹配",
             "Maya 服装与 UE 当前预览没有匹配的表情名称。", "检查连接诊断，然后在 Maya 中重新连接。"),
         MTOU_DIAGNOSTIC(PREVIEW_AMBIGUOUS_GARMENT, "预览生成失败：服装区域匹配冲突",
-            "自动识别发现无法可靠区分的候选区域，预览未生成。", "检查候选区段；确认目标材质槽后重新刷新预览。"),
+            "自动识别发现无法可靠区分的候选区域，预览未生成。", "区段编号仅供定位。移除重复表面，或在 Driver Garment Slot Override 中填写导入材质槽名，再刷新预览。"),
         MTOU_DIAGNOSTIC(PREVIEW_REFRESH_FAILED, "预览生成失败",
             "当前输入未能生成可用的预览网格。", "请点击「复制完整诊断」查看原始详情，修正输入后重新刷新预览。"),
         MTOU_DIAGNOSTIC(PREVIEW_QUALITY_WARNING, "预览已就绪，但存在质量警告",
@@ -882,20 +880,18 @@ FMtoULiveLinkActorDetails::FStatusView BuildStatusView(
     FMtoUDiagnosticRecord Record;
     if (Issue == EStatusIssue::PreviewFailed)
     {
-        const bool bAmbiguous = Readiness.Diagnostics.Contains(TEXT("two indistinguishable source regions"));
-        Record = DiagnosticRecord(bAmbiguous ? TEXT("PREVIEW_AMBIGUOUS_GARMENT") : TEXT("PREVIEW_REFRESH_FAILED"),
-            Readiness.Diagnostics);
-        if (bAmbiguous)
+        Record = DiagnosticRecord(Readiness.GarmentConflict.IsSet()
+            ? TEXT("PREVIEW_AMBIGUOUS_GARMENT") : TEXT("PREVIEW_REFRESH_FAILED"), Readiness.Diagnostics);
+        if (Readiness.GarmentConflict)
         {
-            const FRegexPattern RegionPattern(TEXT("\\[([0-9]+) tris in sections? ([0-9/]+)\\]"));
-            FRegexMatcher Matcher(RegionPattern, Readiness.Diagnostics);
             TArray<FString> CandidateLines;
-            while (Matcher.FindNext())
+            for (const FMtoUGarmentCandidate& Candidate : Readiness.GarmentConflict->Candidates)
             {
                 CandidateLines.Add(FText::Format(
                     LOCTEXT("GarmentCandidate", "区段 {0}：{1} 个三角面"),
-                    FText::FromString(Matcher.GetCaptureGroup(2)),
-                    FText::FromString(Matcher.GetCaptureGroup(1))).ToString());
+                    FText::FromString(FString::JoinBy(Candidate.Sections, TEXT("/"),
+                        [](int32 Section) { return FString::FromInt(Section); })),
+                    FText::AsNumber(Candidate.TriangleCount, &FNumberFormattingOptions::DefaultNoGrouping())).ToString());
             }
             View.Candidates = FText::FromString(FString::Join(CandidateLines, TEXT("\n")));
         }

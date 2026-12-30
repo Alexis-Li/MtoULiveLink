@@ -4,6 +4,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "MtoULiveLinkActor.h"
 #include "DynamicMesh/DynamicMesh3.h"
 
 class UMtoULiveLinkBinding;
@@ -36,6 +37,7 @@ struct FMtoUDriverGarmentSurfaceResult
     FString RegionSummary;
     /** Actionable failure diagnostics; empty on success. */
     FString Diagnostics;
+    TOptional<FMtoUGarmentConflict> GarmentConflict;
 };
 
 /**

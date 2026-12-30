@@ -143,6 +143,23 @@ public:
     }
 };
 
+/** One connected LOD0 region. Section IDs are diagnostic evidence, never imported slot names. */
+struct FMtoUGarmentCandidate
+{
+    TArray<int32> Sections;
+    int32 TriangleCount = 0;
+
+    bool operator==(const FMtoUGarmentCandidate&) const = default;
+};
+
+/** The two indistinguishable source regions, in Driver component order. */
+struct FMtoUGarmentConflict
+{
+    FMtoUGarmentCandidate Candidates[2];
+
+    bool operator==(const FMtoUGarmentConflict&) const = default;
+};
+
 /**
  * One coherent snapshot of the Binding actor's Preview readiness. It describes
  * only whether the current Preview revision has a complete Generated Preview
@@ -156,6 +173,7 @@ struct MTOULIVELINK_API FMtoUPreviewReadiness
     USkeletalMesh* GeneratedPreview = nullptr;
     FString Summary;
     FString Diagnostics;
+    TOptional<FMtoUGarmentConflict> GarmentConflict;
 
     /** True only for a complete current-revision Generated Preview (Ready or Warning). */
     bool IsUsable() const
@@ -301,6 +319,7 @@ private:
     bool bPreviewRefreshQueued = false;
 #if WITH_DEV_AUTOMATION_TESTS
     friend class FMtoUPreviewReadinessTestAccess;
+    friend class FMtoUDetailsStatusTest;
     friend class FMtoUPoseDisplayTestAccess;
 #endif
 
@@ -310,7 +329,8 @@ private:
     bool CompletePreviewBuild(USkeletalMesh* Mesh, bool bHasWarning,
         const FString& Diagnostics, const FString& Summary = FString(),
         const TArray<int32>& DriverGarmentMaterialSlots = {});
-    bool FailPreviewBuild(EMtoUPreviewBuildStage Stage, const FString& Diagnostics);
+    bool FailPreviewBuild(EMtoUPreviewBuildStage Stage, const FString& Diagnostics,
+        const TOptional<FMtoUGarmentConflict>& Conflict = {});
     void InvalidateGeneratedPreview(const FString& Diagnostics);
     void EnterUnrefreshedReadiness(const FString& Message);
     void ReleaseGeneratedPreview();
@@ -386,6 +406,7 @@ private:
     FString PreviewDiagnostics;
 
     FString PreviewSummary;
+    TOptional<FMtoUGarmentConflict> PreviewGarmentConflict;
 
     UPROPERTY(Transient, DuplicateTransient)
     FString ModelDiagnostics;
