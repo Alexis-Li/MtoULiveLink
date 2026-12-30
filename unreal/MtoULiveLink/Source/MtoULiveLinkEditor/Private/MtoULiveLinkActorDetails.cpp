@@ -719,6 +719,7 @@ const FMtoULiveLinkActorDetails::FStatusView& FMtoULiveLinkActorDetails::FStatus
         && CachedKey.Session == Session
         && CachedKey.PreviewDiagnostics == Readiness.Diagnostics
         && CachedKey.PreviewSummary == Readiness.Summary
+        && CachedKey.GarmentConflict == Readiness.GarmentConflict
         && CachedKey.Connection == Connection
         && CachedKey.ConnectionDetail == ConnectionDetail
         && CachedKey.ConnectionErrorCode == ConnectionErrorCode
@@ -739,6 +740,7 @@ const FMtoULiveLinkActorDetails::FStatusView& FMtoULiveLinkActorDetails::FStatus
     CachedKey.Stage = Readiness.Stage;
     CachedKey.PreviewDiagnostics = Readiness.Diagnostics;
     CachedKey.PreviewSummary = Readiness.Summary;
+    CachedKey.GarmentConflict = Readiness.GarmentConflict;
     CachedKey.Display = Display;
     CachedKey.Session = Session;
     CachedKey.Connection = Connection;

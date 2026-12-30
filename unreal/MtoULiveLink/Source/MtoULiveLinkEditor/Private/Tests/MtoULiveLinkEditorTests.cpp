@@ -633,7 +633,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUDetailsStatusTest,
 bool FMtoUDetailsStatusTest::RunTest(const FString& Parameters)
 {
     (void)Parameters;
-    UWorld* ReadoutWorld = UWorld::CreateWorld(EWorldType::EditorPreview, false);
+    UWorld* ReadoutWorld = UWorld::CreateWorld(EWorldType::Editor, false);
     AMtoULiveLinkActor* ReadoutActor = ReadoutWorld
         ? ReadoutWorld->SpawnActor<AMtoULiveLinkActor>() : nullptr;
     TestNotNull(TEXT("Details status actor is created"), ReadoutActor);
@@ -778,37 +778,105 @@ bool FMtoUDetailsStatusTest::RunTest(const FString& Parameters)
     TestFalse(TEXT("Delete Preview stays unavailable without a usable Generated Preview"),
         FMtoULiveLinkActorDetails::CanDeletePreview(ReadoutActor));
 
-    // The real garment resolver emits these values in its raw error. The UI
-    // parses candidates from that message without assuming the screenshot's
-    // section IDs, triangle counts, or threshold are constants.
-    FMtoUPreviewReadiness Ambiguous;
-    Ambiguous.State = EMtoUPreviewState::Error;
-    Ambiguous.Diagnostics = TEXT(
-        "Automatic garment resolution found two indistinguishable source regions "
-        "[86 tris in section 1] and [38 tris in section 4]. Their surfaces "
-        "coincide within 0.0200 of the Preview scale, so the choice is ambiguous. "
-        "Remove one duplicate or pin the intended imported slots with Driver Garment Slot Override.");
-    Ambiguous.Summary = Ambiguous.Diagnostics;
+    // Drive the same presenter and copy path through real refresh failures.
+    // Re-record their evidence with changed prose to exercise the Actor boundary
+    // without requiring a particular language or number format from the resolver.
     ReadoutActor->SetConnectionState(EMtoUConnectionState::Disconnected);
-    const FMtoULiveLinkActorDetails::FStatusView AmbiguousView =
-        FMtoULiveLinkActorDetails::MakeStatusViewForReadiness(ReadoutActor, Ambiguous);
-    TestEqual(TEXT("failed Preview has its own status"), AmbiguousView.Preview.ToString(),
-        FString(TEXT("预览生成失败")));
-    TestEqual(TEXT("disconnected link stays independent"), AmbiguousView.Connection.ToString(),
-        FString(TEXT("未连接")));
-    TestTrue(TEXT("ambiguity receives a Chinese summary"),
-        AmbiguousView.Summary.ToString().Contains(TEXT("服装区域匹配冲突")));
-    TestTrue(TEXT("first candidate comes from the raw error"),
-        AmbiguousView.Candidates.ToString().Contains(TEXT("区段 1：86 个三角面")));
-    TestTrue(TEXT("second candidate comes from the raw error"),
-        AmbiguousView.Candidates.ToString().Contains(TEXT("区段 4：38 个三角面")));
-    TestTrue(TEXT("the original Preview error starts the single raw log"),
-        AmbiguousView.RawDiagnostics.ToString().StartsWith(Ambiguous.Diagnostics));
-    TestEqual(TEXT("a duplicated Preview Summary is collected only once"),
-        AmbiguousView.RawDiagnostics.ToString().Find(Ambiguous.Diagnostics, ESearchCase::CaseSensitive,
-            ESearchDir::FromEnd), 0);
-    TestTrue(TEXT("raw threshold stays available for copy"),
-        AmbiguousView.RawDiagnostics.ToString().Contains(TEXT("0.0200")));
+    UPackage* Outer = CreatePackage(TEXT("/Temp/MtoUDetailsConflict"));
+    FString PreviousError;
+    TOptional<FMtoUGarmentConflict> FirstConflict;
+    FString FirstCandidates;
+    const FString Translation(TEXT("本次自动识别发现两组重叠表面。"));
+    using MtoUEditorTest::EMtoUGarmentFaultKind;
+    for (const auto Kind : {EMtoUGarmentFaultKind::DuplicateGarment, EMtoUGarmentFaultKind::MultiSectionDuplicate})
+    {
+        MtoUEditorTest::FMtoUGarmentFaultFixtures Fault;
+        if (!TestTrue(TEXT("conflict inputs are built"),
+                MtoUEditorTest::MakeGarmentFaultFixtures(*Outer, *this, Kind, Fault)))
+        {
+            continue;
+        }
+        UMtoULiveLinkBinding* Binding = NewObject<UMtoULiveLinkBinding>(Outer);
+        Binding->SkeletalMesh = Fault.Driver;
+        Binding->PreviewStaticMesh = Fault.Preview;
+        ReadoutActor->SetBinding(Binding);
+        TestTrue(TEXT("new inputs clear the previous conflict before refresh"),
+            ReadoutActor->GetPreviewReadiness().State == EMtoUPreviewState::Dirty
+            && !ReadoutActor->GetPreviewReadiness().GarmentConflict && Presenter.Get().Candidates.IsEmpty());
+        const FMtoUPreviewReadiness Failed = FMtoUPreviewPreparation::RefreshActor(*ReadoutActor);
+        PreviousError = Failed.Diagnostics;
+        AddInfo(PreviousError);
+        TestTrue(TEXT("refresh records the conflict without changing the connection"),
+            Failed.State == EMtoUPreviewState::Error && !Failed.GeneratedPreview && Failed.GarmentConflict
+            && ReadoutActor->GetPreviewReadiness().GarmentConflict == Failed.GarmentConflict
+            && Presenter.Get().Preview.ToString() == TEXT("预览生成失败")
+            && Presenter.Get().Connection.ToString() == TEXT("未连接"));
+        const bool bSplit = Kind == EMtoUGarmentFaultKind::MultiSectionDuplicate;
+        const FString Expected = FString::Printf(TEXT("区段 %s：%d 个三角面\n区段 %s：%d 个三角面"),
+            bSplit ? TEXT("1/2") : TEXT("0"), Fault.TrianglesPerFace,
+            bSplit ? TEXT("3/4") : TEXT("0"), Fault.TrianglesPerFace + (bSplit ? 2 : 0));
+        const auto Original = Presenter.Get();
+        TestTrue(TEXT("conflict suggests imported slot names instead of section numbers"),
+            Original.Summary.ToString().Contains(TEXT("服装区域匹配冲突"))
+            && Original.NextStep.ToString().Contains(TEXT("导入材质槽名")));
+        const auto CheckConflict = [&](const FString& Detail)
+        {
+            const auto& View = Presenter.Get();
+            TestEqual(TEXT("stable local classification"), View.DiagnosticCode, FString(TEXT("PREVIEW_AMBIGUOUS_GARMENT")));
+            TestEqual(TEXT("both regions in source order"), View.Candidates.ToString(), Expected);
+            TestEqual(TEXT("same guidance"), View.NextStep.ToString(), Original.NextStep.ToString());
+            TestTrue(TEXT("original detail starts the raw log exactly once"),
+                !Detail.IsEmpty() && View.RawDiagnostics.ToString().Find(Detail, ESearchCase::CaseSensitive,
+                    ESearchDir::FromEnd) == 0);
+            const FString Report = MtoUBuildFullDiagnosticsReport(ReadoutWorld);
+            TestTrue(TEXT("copy contains both candidates and current technical detail"),
+                Report.Contains(Expected) && Report.Contains(Detail, ESearchCase::CaseSensitive));
+        };
+        CheckConflict(Failed.Diagnostics);
+        if (!bSplit)
+        {
+            FirstConflict = Failed.GarmentConflict;
+            FirstCandidates = Expected;
+        }
+        for (const FString& Detail : {Failed.Diagnostics.Replace(TEXT(" tris "), TEXT(" triangles ")),
+            Failed.Diagnostics.Replace(TEXT("["), TEXT("[#")), Translation})
+        {
+            ReadoutActor->BeginPreviewBuild();
+            TestFalse(TEXT("retry starts without old evidence"), ReadoutActor->GetPreviewReadiness().GarmentConflict.IsSet());
+            ReadoutActor->FailPreviewBuild(Failed.Stage, Detail, Failed.GarmentConflict);
+            CheckConflict(Detail);
+        }
+    }
+    // No intermediate presenter read. Only the conflict changes in the cache key.
+    ReadoutActor->BeginPreviewBuild();
+    ReadoutActor->FailPreviewBuild(EMtoUPreviewBuildStage::GeometryConversion, Translation, FirstConflict);
+    TestEqual(TEXT("identical prose with different candidates refreshes the panel"),
+        Presenter.Get().Candidates.ToString(), FirstCandidates);
+    ReadoutActor->BeginPreviewBuild();
+    ReadoutActor->FailPreviewBuild(EMtoUPreviewBuildStage::GeometryConversion, Translation);
+    TestTrue(TEXT("identical prose with no conflict is not ambiguous"),
+        Presenter.Get().DiagnosticCode == TEXT("PREVIEW_REFRESH_FAILED") && Presenter.Get().Candidates.IsEmpty());
+
+    UMtoULiveLinkBinding* Current = ReadoutActor->GetBinding();
+    if (Current)
+    {
+        Current->DriverGarmentSlotOverride = {FName(TEXT("two indistinguishable source regions [11 tris in section 9]"))};
+        const auto Invalid = FMtoUPreviewPreparation::RefreshActor(*ReadoutActor);
+        TestTrue(TEXT("unknown slot with the old trigger phrase remains a manual error"),
+            Invalid.State == EMtoUPreviewState::Error && !Invalid.GarmentConflict
+            && Invalid.Diagnostics.Contains(TEXT("two indistinguishable source regions"))
+            && Presenter.Get().DiagnosticCode == TEXT("PREVIEW_REFRESH_FAILED") && Presenter.Get().Candidates.IsEmpty()
+            && MtoUBuildFullDiagnosticsReport(ReadoutWorld).Contains(Invalid.Diagnostics));
+    }
+    UMtoULiveLinkBinding* Valid = NewObject<UMtoULiveLinkBinding>(Outer);
+    Valid->SkeletalMesh = LoadObject<USkeletalMesh>(nullptr, TEXT("/Engine/EngineMeshes/SkeletalCube.SkeletalCube"));
+    Valid->PreviewStaticMesh = Valid->SkeletalMesh ? MakePreview(*Valid->SkeletalMesh, *Outer) : nullptr;
+    ReadoutActor->SetBinding(Valid);
+    const auto Recovered = FMtoUPreviewPreparation::RefreshActor(*ReadoutActor);
+    TestTrue(TEXT("a successful refresh leaves no stale conflict"),
+        Recovered.IsUsable() && !Recovered.GarmentConflict && Presenter.Get().Candidates.IsEmpty()
+        && !MtoUBuildFullDiagnosticsReport(ReadoutWorld).Contains(PreviousError));
+    ReadoutActor->SetBinding(nullptr);
 
     FMtoUPreviewReadiness UnknownFailure;
     UnknownFailure.State = EMtoUPreviewState::Error;
@@ -828,7 +896,7 @@ bool FMtoUDetailsStatusTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("building state is shown in Chinese"),
         BuildingView.Preview.ToString().Contains(TEXT("正在生成")));
     TestFalse(TEXT("a new build does not retain the previous Preview error"),
-        BuildingView.RawDiagnostics.ToString().Contains(Ambiguous.Diagnostics));
+        BuildingView.RawDiagnostics.ToString().Contains(PreviousError));
 
     // A session that ends and a session that never started leave the same
     // Disconnected state; the actor's session lifecycle separates them. The

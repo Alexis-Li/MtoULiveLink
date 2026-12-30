@@ -614,6 +614,7 @@ FMtoUPreviewPreparationResult MtoUPreparePreview(
     if (!Garment.bSucceeded)
     {
         Result.Diagnostics = MoveTemp(Garment.Diagnostics);
+        Result.GarmentConflict = MoveTemp(Garment.GarmentConflict);
         return Result;
     }
     FDynamicMesh3 ResolvedDriver(MoveTemp(Garment.Surface));
@@ -926,7 +927,7 @@ FMtoUPreviewReadiness FMtoUPreviewPreparation::RefreshActor(
     }
     else
     {
-        Actor.FailPreviewBuild(Result.FailureStage, Result.Diagnostics);
+        Actor.FailPreviewBuild(Result.FailureStage, Result.Diagnostics, Result.GarmentConflict);
     }
     return Actor.GetPreviewReadiness();
 }

@@ -347,6 +347,7 @@ FMtoUPreviewReadiness AMtoULiveLinkActor::GetPreviewReadiness() const
     Readiness.GeneratedPreview = GeneratedPreviewMesh;
     Readiness.Summary = PreviewSummary;
     Readiness.Diagnostics = PreviewDiagnostics;
+    Readiness.GarmentConflict = PreviewGarmentConflict;
     return Readiness;
 }
 
@@ -381,6 +382,7 @@ bool AMtoULiveLinkActor::BeginPreviewBuild()
     HideDisplay();
     PreviewState = EMtoUPreviewState::Building;
     PreviewBuildStage = EMtoUPreviewBuildStage::Preflight;
+    PreviewGarmentConflict.Reset();
     PreviewDiagnostics = TEXT("Preparing Generated Preview.");
     PreviewSummary = PreviewDiagnostics;
     ModelDiagnostics.Reset();
@@ -433,6 +435,7 @@ bool AMtoULiveLinkActor::CompletePreviewBuild(
     PreviewState = bHasWarning ? EMtoUPreviewState::Warning : EMtoUPreviewState::Ready;
     PreviewBuildStage = EMtoUPreviewBuildStage::Validation;
     PreviewDiagnostics = Diagnostics;
+    PreviewGarmentConflict.Reset();
     PreviewSummary = Summary.IsEmpty() ? Diagnostics : Summary;
     ModelDiagnostics.Reset();
     ModelDiagnosticLevel = EMtoUModelDiagnosticLevel::None;
@@ -440,7 +443,7 @@ bool AMtoULiveLinkActor::CompletePreviewBuild(
 }
 
 bool AMtoULiveLinkActor::FailPreviewBuild(
-    EMtoUPreviewBuildStage Stage, const FString& Diagnostics)
+    EMtoUPreviewBuildStage Stage, const FString& Diagnostics, const TOptional<FMtoUGarmentConflict>& Conflict)
 {
     if (PreviewState != EMtoUPreviewState::Building)
     {
@@ -466,6 +469,7 @@ bool AMtoULiveLinkActor::FailPreviewBuild(
     PreviewState = EMtoUPreviewState::Error;
     PreviewBuildStage = Stage;
     PreviewDiagnostics = Diagnostics;
+    PreviewGarmentConflict = Conflict;
     PreviewSummary = Diagnostics;
     ModelDiagnostics.Reset();
     ModelDiagnosticLevel = EMtoUModelDiagnosticLevel::None;
@@ -487,6 +491,7 @@ void AMtoULiveLinkActor::EnterUnrefreshedReadiness(const FString& Message)
         ? EMtoUPreviewState::Dirty
         : EMtoUPreviewState::None;
     PreviewBuildStage = EMtoUPreviewBuildStage::None;
+    PreviewGarmentConflict.Reset();
     PreviewDiagnostics = bConfigured ? Message : FString();
     PreviewSummary = PreviewDiagnostics;
     ModelDiagnostics.Reset();

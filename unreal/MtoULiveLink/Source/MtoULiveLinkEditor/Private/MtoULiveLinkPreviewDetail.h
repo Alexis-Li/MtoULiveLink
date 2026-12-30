@@ -98,6 +98,7 @@ struct FMtoUPreviewPreparationResult
     FString QualityReason;
     FString Summary;
     FString Diagnostics;
+    TOptional<FMtoUGarmentConflict> GarmentConflict;
 };
 
 /** Pure threshold evaluation so boundary behavior is testable without geometry fixtures. */

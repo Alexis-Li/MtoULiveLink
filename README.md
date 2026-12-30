@@ -109,7 +109,7 @@ Real-time preview and Sequence follow in **动画** support one extra skeletal p
 ## Garment model preview
 
 1. Set **Preview Static Mesh** on the Unreal Binding to a garment aligned with the Primary Driver garment. Use separate imported material slots for clothing and other geometry such as the body.
-2. Resolve missing inputs on the Binding Actor before clicking **刷新预览**. **Refresh disconnects the entire session for that character. Reconnect manually in Maya after it succeeds.** If intentional polygon reduction prevents detection, rule out duplicate geometry and shared slots. Use **Driver Garment Slot Override** to select the dedicated garment slots and refresh.
+2. Resolve missing inputs on the Binding Actor before clicking **刷新预览**. **Refresh disconnects the entire session for that character. Reconnect manually in Maya after it succeeds.** For a garment conflict, check both candidates’ section numbers and triangle counts under **高级设置与诊断** for duplicate surfaces. Section numbers only locate the surfaces. If intentional polygon reduction prevents detection, rule out duplicate geometry and shared slots. Use **Driver Garment Slot Override** to enter the imported names of the dedicated garment slots and refresh.
 3. Once ready, choose **模型** on Maya's **连接** page, enable **传递 BS** if needed, connect and pose.
 4. Switch between **显示原始服装** and **显示生成服装** under the Actor's **预览控制** to compare deformation in the same pose. An invalid preview shows only the original character.
 
