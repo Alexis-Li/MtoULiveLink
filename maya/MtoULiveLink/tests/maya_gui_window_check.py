@@ -20,7 +20,7 @@ from pathlib import Path
 LIFECYCLE_STEPS = ("exit_after_all_closed", "exit_diagnostics_open",
                    "diagnostics_close_cycles", "owner_paths", "shot_package")
 SETTINGS_STEPS = ("scene_settings_write", "scene_settings_restore")
-STEPS = (*LIFECYCLE_STEPS, "panel_visuals", "scene_settings")
+STEPS = (*LIFECYCLE_STEPS, "panel_visuals", "scene_settings", "outfit_refresh")
 CLOSE_CYCLES = 20
 OWNED_ROUNDS = 3
 WAIT_SECONDS = 20.0
@@ -39,7 +39,7 @@ def _in_maya():
     sys.path.insert(0, str(Path(os.environ["MTOU_WINDOW_RELEASE"]) / "scripts"))
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import maya_gui_controls as gui
-    from maya_gui_panel_scenarios import panel_visuals, scene_settings
+    from maya_gui_panel_scenarios import outfit_refresh, panel_visuals, scene_settings
 
     # Its own socket and port, reserved before the packaged component reads PORT.
     listener = None
@@ -519,7 +519,14 @@ def _in_maya():
                                   open_panel, close_panel, lambda: panel)
         yield from close_panel()
 
+    def outfit_scenario():
+        yield from until_idle("Maya startup")
+        yield from open_panel()
+        yield from outfit_refresh(panel, evidence, result, until_idle)
+        yield from close_panel()
+
     scenario = {
+        "outfit_refresh": outfit_scenario,
         "exit_after_all_closed": exit_after_all_closed,
         "exit_diagnostics_open": exit_diagnostics_open,
         "diagnostics_close_cycles": diagnostics_close_cycles,

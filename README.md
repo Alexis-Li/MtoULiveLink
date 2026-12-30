@@ -26,7 +26,7 @@ To build from source, [build and package the Maya sampler](maya/MtoULiveLink/nat
 
 Maya must match the names and hierarchy of every bone used for skinning at any LOD on enabled Unreal meshes, including all ancestors up to the root and intermediate groups. Bones on separate branches may share a name.
 
-Visible Maya meshes skinned to this skeleton determine the outfit. Hidden meshes contribute no BlendShapes. Visible Template and Reference meshes count. The Display controller only supplies a label.
+Visible Maya meshes skinned to this skeleton determine the outfit. Hidden meshes contribute no BlendShapes. Visible Template and Reference meshes count. The Display controller only supplies a label. When disconnected, hover over the connection status to check for an outfit change. Switching meshes counts even when the label stays the same.
 
 ### Separate character parts
 
@@ -117,7 +117,8 @@ Real-time preview and Sequence follow in **动画** support one extra skeletal p
 
 **Automatic reconnection** requires the same Maya character and Unreal targets. These changes end the old connection and trigger a new one.
 
-- Changing visible outfit meshes, workflow, **传递 BS** or the main Actor's **角色坐标**.
+- Changing visible outfit meshes, the skeleton, bind pose inputs or the list of BlendShape names. Editing only the Display label or a mesh path keeps the connection.
+- Changing workflow, **传递 BS** or the main Actor's **角色坐标**.
 - Changing the set of enabled parts or swapping an enabled part's Skeletal Mesh. Renaming, reordering or editing parts that stay disabled keeps the connection.
 - Editing or reimporting Driver or Preview inputs. In **模型**, reconnection stops if the preview isn't ready.
 

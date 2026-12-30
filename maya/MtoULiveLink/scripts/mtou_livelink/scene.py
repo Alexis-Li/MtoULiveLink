@@ -11,6 +11,7 @@ import threading
 from collections import Counter
 from dataclasses import dataclass
 from time import perf_counter
+from typing import Optional
 
 from . import mayaapi
 from .config import BIND_MATRIX_TOLERANCE, CURVE_VALUE_TOLERANCE
@@ -628,23 +629,13 @@ class CharacterWorldFrame:
     curve_bytes: bytes
 
 
-class CharacterSceneEvent(object):
-    def __init__(self, kind, snapshot=None, error=None):
-        self._kind = kind
-        self._snapshot = snapshot
-        self._error = error
-
-    @property
-    def kind(self):
-        return self._kind
-
-    @property
-    def snapshot(self):
-        return self._snapshot
-
-    @property
-    def error(self):
-        return self._error
+@dataclass(frozen=True)
+class CharacterSceneEvent:
+    kind: str
+    snapshot: Optional[CharacterSnapshot] = None
+    error: Optional[CharacterSceneError] = None
+    inputs_changed: bool = False
+    outfit_changed: bool = False
 
 
 class CharacterScene(object):
@@ -1143,11 +1134,12 @@ class CharacterScene(object):
             else:
                 self._cache_display_input()
             meshes, identities, outfit = self._visible_inputs()
-            if identities != previous.mesh_identities:
+            visibility_changed = identities != previous.mesh_identities
+            if visibility_changed:
                 self._begin_change()
             if self._closed:
                 return
-            if graph_dirty or paths_dirty or identities != previous.mesh_identities:
+            if graph_dirty or paths_dirty or visibility_changed:
                 subject, candidate = self._capture_values(previous.revision + 1)
             else:
                 subject = self._subject
@@ -1158,17 +1150,18 @@ class CharacterScene(object):
         except (RuntimeError, ValueError) as error:
             self._invalidate(self._wrap_error("ROLE_SETUP_FAILED", error))
             return
-        changed = (
-            candidate.mesh_identities != previous.mesh_identities
+        outfit_changed = candidate.mesh_identities != previous.mesh_identities
+        inputs_changed = (
+            outfit_changed
             or candidate.bones != previous.bones
             or subject["bone_ids"] != self._subject["bone_ids"]
             or candidate.bind_world_inputs != previous.bind_world_inputs
             or candidate.curve_names != previous.curve_names)
-        if changed:
+        if inputs_changed:
             self._begin_change()
         if self._closed:
             return
-        if not changed:
+        if not inputs_changed:
             candidate = CharacterSnapshot(
                 previous.revision, candidate.root, candidate.outfit,
                 candidate.bones, candidate.curve_names, candidate.duplicate_paths,
@@ -1177,8 +1170,12 @@ class CharacterScene(object):
         self._subject = subject
         self._snapshot = candidate
         was_refreshing, self._refreshing = self._refreshing, False
-        if changed or was_refreshing:
-            self._emit(CharacterSceneEvent("outfit_changed", snapshot=candidate))
+        # A transient visibility edit can fence sampling and then revert before
+        # this deferred capture. Finish the restart even with the old revision.
+        if was_refreshing:
+            self._emit(CharacterSceneEvent(
+                "character_refreshed", snapshot=candidate,
+                inputs_changed=inputs_changed, outfit_changed=outfit_changed))
         elif (candidate.outfit != previous.outfit or candidate.mesh_paths != previous.mesh_paths
               or candidate.root != previous.root
               or candidate.duplicate_paths != previous.duplicate_paths

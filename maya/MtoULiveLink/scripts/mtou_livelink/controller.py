@@ -1214,24 +1214,38 @@ class Controller:
         except (RuntimeError, ValueError) as error:
             self._show_error(self._scene_diagnostic(error))
 
-    def _on_character_scene_event(self, event):
+    def _on_scene_refresh(self, event, *, primary):
+        participates = primary or self._session_has_secondary()
         if event.kind == "character_change_started":
-            self._restart_for_input_change()
-        elif event.kind in ("outfit_changed", "display_changed"):
-            self._publish()
-            if event.kind == "outfit_changed":
-                if (self._session is None and self._restart is None
-                        and self._connection_stop_diagnostic is None):
-                    status = text("outfit_changed").format(event.snapshot.outfit)
-                    self._set_connected(False, status + bind_conflict_status(event.snapshot))
-                else:
-                    self._schedule_restart(self._session)
-        elif event.kind == "character_invalidated":
+            if participates:
+                self._restart_for_input_change()
+            return
+        if event.kind == "character_refreshed" and participates and self._restart is not None:
+            self._schedule_restart(self._session)
+
+        if (primary and self._session is None and self._restart is None
+                and self._connection == "idle" and self._connection_stop_diagnostic is None):
+            if event.inputs_changed:
+                status = text("outfit_changed" if event.outfit_changed else "inputs_updated")
+            elif (event.kind == "display_changed"
+                  and self._last_diagnostic.get("outcome") in (None, "success")):
+                status = text("display_updated")
+            else:
+                status = None
+            if status:
+                self._set_connected(False, status + bind_conflict_status(event.snapshot))
+                return
+        self._publish()
+
+    def _on_character_scene_event(self, event):
+        if event.kind == "character_invalidated":
             self._on_character_invalidated(event.error)
             self._scene = None
             self._pending_root = None
             self._capture_args = None
             self._publish()
+        else:
+            self._on_scene_refresh(event, primary=True)
 
     def _on_character_invalidated(self, error):
         if error.code == "CHARACTER_ROOT_DESTROYED":
@@ -2158,15 +2172,6 @@ class Controller:
 
     def _on_secondary_scene_event(self, event):
         """The second object changed: the negotiated set no longer describes it."""
-        if event.kind == "character_change_started":
-            if self._session_has_secondary():
-                self._restart_for_input_change()
-            return
-        if event.kind in ("outfit_changed", "display_changed"):
-            self._publish()
-            if event.kind == "outfit_changed":
-                self._schedule_restart(self._session)
-            return
         if event.kind == "character_invalidated":
             was_connected = self._session_has_secondary()
             error = event.error
@@ -2175,6 +2180,8 @@ class Controller:
             if was_connected:
                 self._on_character_invalidated(error)
             self._publish()
+        else:
+            self._on_scene_refresh(event, primary=False)
 
     def objects_state(self):
         """The current object set and its negotiation state."""
