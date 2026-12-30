@@ -6,6 +6,7 @@
 #include "Containers/StringConv.h"
 #include "Dom/JsonObject.h"
 #include "HAL/PlatformFileManager.h"
+#include "Hash/Blake3.h"
 #include "Misc/DateTime.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Guid.h"
@@ -927,8 +928,81 @@ bool FMtoUShotPackage::Serialize(const FMtoUShotPackageData& Data, FString& OutJ
     return true;
 }
 
+bool FMtoUShotPackage::Inspect(const FString& Directory, const FString& SequencePath,
+    FMtoUShotDestination& OutDestination, FMtoUShotPackageError& OutError)
+{
+    OutError = {};
+    IPlatformFile& Files = FPlatformFileManager::Get().GetPlatformFile();
+    FString FullDirectory = FPaths::ConvertRelativePathToFull(Directory);
+    FPaths::NormalizeDirectoryName(FullDirectory);
+    if (Directory.IsEmpty() || IsLink(Files, FullDirectory) || Files.FileExists(*FullDirectory))
+    {
+        return Fail(OutError, PathUnwritable, TEXT("invalid package directory"));
+    }
+    OutDestination = {};
+    OutDestination.Directory = FullDirectory;
+    OutDestination.SequencePath = SequencePath;
+    const FString Manifest = FullDirectory / ManifestName;
+    const FString Fbx = FullDirectory / SceneName;
+    if (IsLink(Files, Manifest) || IsLink(Files, Fbx)
+        || Files.DirectoryExists(*Manifest) || Files.DirectoryExists(*Fbx))
+    {
+        return Fail(OutError, PathUnwritable, TEXT("a package filename is occupied by a directory or link"));
+    }
+
+    bool bOwnedScene = false;
+    const bool bHasManifest = Files.FileExists(*Manifest);
+    if (bHasManifest)
+    {
+        FString PreviousJson;
+        FMtoUShotPackageData Previous;
+        FMtoUShotPackageError PreviousError;
+        if (!FFileHelper::LoadFileToString(PreviousJson, *Manifest)
+            || !Parse(PreviousJson, Previous, PreviousError)
+            || !Previous.Source.SequencePath.Equals(SequencePath, ESearchCase::CaseSensitive))
+        {
+            return Fail(OutError, PathUnwritable, TEXT("an existing manifest belongs to another package or is invalid"));
+        }
+        bOwnedScene = Previous.Scene.bIncluded;
+        OutDestination.ManifestHash = LexToString(FBlake3::HashBuffer(*PreviousJson, PreviousJson.Len() * sizeof(TCHAR)));
+    }
+
+    const bool bHasScene = Files.FileExists(*Fbx);
+    if ((bHasScene && !bOwnedScene) || (bHasManifest && Files.IsReadOnly(*Manifest))
+        || (bHasScene && Files.IsReadOnly(*Fbx)))
+    {
+        return Fail(OutError, PathUnwritable, TEXT("a package filename is occupied by an unrelated or read-only file"));
+    }
+
+    if (bHasScene)
+    {
+        TUniquePtr<IFileHandle> File(Files.OpenRead(*Fbx));
+        int64 Remaining = File ? File->Size() : 0;
+        if (Remaining <= 0)
+        {
+            return Fail(OutError, PathUnwritable, TEXT("could not read the existing scene.fbx"));
+        }
+        FBlake3 Hasher;
+        TArray<uint8> Buffer;
+        Buffer.SetNumUninitialized(1024 * 1024);
+        while (Remaining > 0)
+        {
+            const int64 Count = FMath::Min<int64>(Remaining, Buffer.Num());
+            if (!File->Read(Buffer.GetData(), Count))
+            {
+                return Fail(OutError, PathUnwritable, TEXT("could not verify the existing scene.fbx"));
+            }
+            Hasher.Update(Buffer.GetData(), Count);
+            Remaining -= Count;
+        }
+        OutDestination.SceneHash = LexToString(Hasher.Finalize());
+    }
+    return true;
+}
+
 bool FMtoUShotPackage::Write(const FString& Directory, const FMtoUShotPackageData& Data,
-    TFunctionRef<bool(const FString&, FString&)> ExportScene, FMtoUShotPackageError& OutError)
+    TFunctionRef<bool(const FString&, FString&)> ExportScene, FMtoUShotPackageError& OutError,
+    const FMtoUShotDestination* Expected, bool bRemovePreviousScene)
 {
     FString Json;
     if (!Serialize(Data, Json, OutError))
@@ -962,33 +1036,21 @@ bool FMtoUShotPackage::Write(const FString& Directory, const FMtoUShotPackageDat
 
     const FString Manifest = FullDirectory / ManifestName;
     const FString Fbx = FullDirectory / SceneName;
-    if (IsLink(Files, Manifest) || IsLink(Files, Fbx)
-        || Files.DirectoryExists(*Manifest) || Files.DirectoryExists(*Fbx))
+    const bool bConfirmedRemoval = Expected && bRemovePreviousScene;
+    FMtoUShotDestination Original;
+    if (!Expected)
     {
-        return Fail(OutError, PathUnwritable, TEXT("a package filename is occupied by a directory or link"));
-    }
-
-    bool bOwnedScene = false;
-    const bool bHasManifest = Files.FileExists(*Manifest);
-    if (bHasManifest)
-    {
-        FString PreviousJson;
-        FMtoUShotPackageData Previous;
-        FMtoUShotPackageError PreviousError;
-        if (!FFileHelper::LoadFileToString(PreviousJson, *Manifest)
-            || !Parse(PreviousJson, Previous, PreviousError)
-            || !Previous.Source.SequencePath.Equals(Data.Source.SequencePath, ESearchCase::CaseSensitive))
+        if (!Inspect(FullDirectory, Data.Source.SequencePath, Original, OutError))
         {
-            return Fail(OutError, PathUnwritable, TEXT("an existing manifest belongs to another package or is invalid"));
+            return false;
         }
-        bOwnedScene = Previous.Scene.bIncluded;
+        Expected = &Original;
     }
-
-    const bool bHasScene = Files.FileExists(*Fbx);
-    if ((bHasScene && !bOwnedScene) || (bHasManifest && Files.IsReadOnly(*Manifest))
-        || (bHasScene && Files.IsReadOnly(*Fbx)))
+    const bool bHasScene = !Expected->SceneHash.IsEmpty();
+    const bool bHasManifest = !Expected->ManifestHash.IsEmpty();
+    if (bHasScene && !Data.Scene.bIncluded && !bConfirmedRemoval)
     {
-        return Fail(OutError, PathUnwritable, TEXT("a package filename is occupied by an unrelated or read-only file"));
+        return Fail(OutError, PathUnwritable, TEXT("removing scene.fbx requires explicit replacement of the inspected package"));
     }
 
     const FString Temporary = FullDirectory / (TEXT(".mtou-") + FGuid::NewGuid().ToString(EGuidFormats::Digits));
@@ -1018,9 +1080,15 @@ bool FMtoUShotPackage::Write(const FString& Directory, const FMtoUShotPackageDat
         }
     }
 
-    if (bHasScene && !Files.CopyFile(*PreviousFbx, *Fbx))
+    if (bHasScene && (IsLink(Files, Fbx) || !Files.CopyFile(*PreviousFbx, *Fbx)))
     {
         return Fail(OutError, PathUnwritable, TEXT("could not preserve the previous scene.fbx"));
+    }
+    // Recheck after the potentially long export and backup, immediately before publication.
+    FMtoUShotDestination Current;
+    if (!Inspect(FullDirectory, Data.Source.SequencePath, Current, OutError) || Current != *Expected)
+    {
+        return Fail(OutError, PathUnwritable, TEXT("the destination changed during export"));
     }
 #if PLATFORM_WINDOWS
     HANDLE PublishedScene = INVALID_HANDLE_VALUE;

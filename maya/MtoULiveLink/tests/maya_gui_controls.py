@@ -5,6 +5,34 @@ DIAGNOSTICS = "MtoULiveLinkDiagnosticWindow"
 CONNECTION, PREVIEW, CAMERA, DIAGNOSTIC_PAGE = range(4)
 
 
+def observe_dialogs(report):
+    """Record each Show, including non-activating message boxes, without accepting native prompts."""
+    from mtou_livelink.qt_compat import QtCore, QtWidgets, isValid
+
+    class Observer(QtCore.QObject):
+        def eventFilter(self, dialog, event):
+            if (event.type() == QtCore.QEvent.Show and isinstance(dialog, QtWidgets.QDialog)
+                    and dialog.objectName() not in (MAIN, DIAGNOSTICS)
+                    and (isinstance(dialog, QtWidgets.QMessageBox) or dialog.isModal())):
+                report(dialog)
+                if isinstance(dialog, QtWidgets.QMessageBox) and dialog.property("diagnosticCode"):
+                    QtCore.QTimer.singleShot(0, lambda: acknowledge(dialog))
+            return False
+
+    def acknowledge(dialog):
+        if not isValid(dialog) or not dialog.isVisible():
+            return
+        owner = dialog.parentWidget()
+        button = dialog.defaultButton()
+        if (owner is not None and owner.objectName() == MAIN and button is not None
+                and dialog.buttonRole(button) == QtWidgets.QMessageBox.AcceptRole):
+            button.click()
+
+    observer = Observer()
+    QtWidgets.QApplication.instance().installEventFilter(observer)
+    return observer
+
+
 def windows(name, visible_only=True):
     """Find named plugin windows without wrapping unrelated Maya widgets."""
     from mtou_livelink.qt_compat import QtWidgets, maya_main_window

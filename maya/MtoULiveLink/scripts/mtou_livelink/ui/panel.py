@@ -4,13 +4,15 @@
 """Four-page Maya window. All operations are supplied by the controller."""
 
 from .. import qt_compat
+from ..cache import CachedPlayback
 from ..config import CACHED_MODE, CONTROL_UNREAL, SEQUENCE_MODE, PLAYBACK_CAP_CHOICES
 from ..config import REALTIME_MODE, WORKFLOW_ANIMATION, WORKFLOW_MODEL, __version__
 from ..diagnostics import (
     cache_summary_text, camera_checkpoint_warning, camera_import_time_text, camera_quality_text,
     camera_range_text, camera_retained_text, diagnostic_dialog_text, diagnostic_result,
 )
-from ..strings import LEGAL_TITLE, legal_text, text
+from ..shot_package import ShotPackageError
+from ..strings import DIAGNOSTICS, LEGAL_TITLE, legal_text, text
 from ..qt_compat import QtCore, QtGui, QtWidgets
 from . import style
 from .details import DiagnosticWindow, metric_value
@@ -22,6 +24,55 @@ from .widgets import (
 Qt = QtCore.Qt
 WINDOW_NAME = "MtoULiveLinkWindow"
 DIAGNOSTIC_WINDOW_NAME = "MtoULiveLinkDiagnosticWindow"
+
+
+class _CameraPicker(QtWidgets.QFileDialog):
+    """Keep settings visible while choosing a package, including typed paths."""
+
+    def __init__(self, panel, title, folder):
+        super().__init__(panel, title)
+        self.setObjectName("cameraPackagePicker")
+        self.setOption(QtWidgets.QFileDialog.DontUseNativeDialog)
+        if folder:
+            self.setFileMode(QtWidgets.QFileDialog.Directory)
+            self.setOption(QtWidgets.QFileDialog.ShowDirsOnly)
+        else:
+            self.setFileMode(QtWidgets.QFileDialog.ExistingFile)
+            self.setNameFilter(text("camera_manifest_filter"))
+        self._controller = panel.controller
+        self._selected = None
+        self.prepared = None
+        self._notice = label(name="cameraPackagePreview", wrap=True)
+        grid = self.layout()
+        grid.addWidget(self._notice, grid.rowCount(), 0, 1, grid.columnCount())
+        self.currentChanged.connect(self._preview)
+        self.directoryEntered.connect(self._preview)
+        entry = self.findChild(QtWidgets.QLineEdit, "fileNameEdit")
+        if entry:
+            entry.textChanged.connect(lambda _: self._preview_selected())
+
+    def _preview_selected(self):
+        paths = self.selectedFiles()
+        self._preview(paths[0] if paths else "")
+
+    def _preview(self, path):
+        if not path or self._selected == path:
+            return
+        self._selected = path
+        self.prepared = None
+        try:
+            self.prepared = self._controller.preview_shot_package(path)
+            self._notice.setText(self.prepared[2])
+        except ShotPackageError as error:
+            self._notice.setText("\n".join(DIAGNOSTICS[error.code]))
+
+    def accept(self):
+        previous = self.prepared
+        self._preview_selected()
+        # Pasted paths or a bookmarked folder can bypass currentChanged.
+        if self.prepared is None or previous is not self.prepared:
+            return
+        super().accept()
 
 
 class PanelWindow(QtWidgets.QDialog):
@@ -41,6 +92,7 @@ class PanelWindow(QtWidgets.QDialog):
         self._message_boxes = set()
         self._closing = False
         self._recent_data = None
+        self._render_state = None
         self.setStyleSheet(style.STYLESHEET)
         font = QtGui.QFont("Microsoft YaHei UI")
         font.setPixelSize(13)
@@ -164,7 +216,7 @@ class PanelWindow(QtWidgets.QDialog):
 
         self._blendshapes = self._checkbox(text("pass_bs"), "blendshapesCheck")
         self._blendshapes.toggled.connect(c.set_blendshapes)
-        self._bs_explanation = label(tone="dim", wrap=True)
+        self._bs_explanation = named(label(tone="dim", wrap=True), "expressionFeedback")
         explanation = row(self._blendshapes, self._bs_explanation)
         explanation.setStretch(1, 1)
         page.addLayout(explanation)
@@ -177,7 +229,12 @@ class PanelWindow(QtWidgets.QDialog):
         self._set_secondary = button(text("set_secondary"), "setSecondaryButton", c.set_secondary_object)
         self._remove_secondary = button(text("remove_secondary"), "removeSecondaryButton",
                                         c.remove_secondary_object)
+        self._join_secondary = button(text("secondary_join"), "joinSecondaryButton",
+                                      c.join_secondary_object)
+        self._clear_secondary = button(text("secondary_clear"), "clearSecondaryButton",
+                                       c.clear_secondary_object)
         secondary.addLayout(row(self._secondary_empty, self._secondary_path,
+                                self._join_secondary, self._clear_secondary,
                                 self._set_secondary, self._remove_secondary))
         secondary.addWidget(self._secondary_note)
         page.addWidget(self._secondary_frame)
@@ -240,8 +297,12 @@ class PanelWindow(QtWidgets.QDialog):
         self._import_camera.setMenu(menu)
         self._update_camera = button(text("update_camera"), "updateCameraButton", c.update_camera, "ghost")
         camera.addLayout(row(self._import_camera, self._update_camera, None))
-        self._camera_notice = label(name="cameraUpdateNotice", tone="amber", wrap=True)
+        self._camera_notice = named(WrappingNote(), "cameraUpdateNotice")
+        self._camera_notice.setProperty("tone", "amber")
         camera.addWidget(self._camera_notice)
+        self._apply_camera = button(text("apply_camera_update"), "applyCameraButton", c.apply_camera_update, "primary")
+        self._cancel_camera = button(text("cancel"), "cancelCameraButton", c.cancel_camera_update, "ghost")
+        camera.addLayout(row(self._apply_camera, self._cancel_camera, None))
         self._toggle_scene = button(text("hide_imported_scene"), "toggleImportedSceneButton",
                                     c.toggle_imported_scene, "ghost")
         self._remove_scene = button(text("remove_imported_scene"), "removeImportedSceneButton",
@@ -325,7 +386,7 @@ class PanelWindow(QtWidgets.QDialog):
 
     def _frame_field(self, name, accessible_name, start):
         field = numeric(named(QtWidgets.QSpinBox(), name))
-        field.setRange(-2147483647, 2147483647)
+        field.setRange(-2147483648, 2147483647)
         field.setButtonSymbols(QtWidgets.QAbstractSpinBox.NoButtons)
         field.setFixedWidth(70)
         field.setAlignment(Qt.AlignRight)
@@ -362,6 +423,22 @@ class PanelWindow(QtWidgets.QDialog):
     def render(self, state):
         if self._closing:
             return
+        # Maya may dispatch a disconnect inside a Qt signal. Finish the
+        # current pass, then apply the newest snapshot before returning.
+        if self._render_state is not None:
+            self._render_state = state
+            return
+        self._render_state = state
+        try:
+            while not self._closing:
+                state = self._render_state
+                self._render_snapshot(state)
+                if self._render_state is state:
+                    break
+        finally:
+            self._render_state = None
+
+    def _render_snapshot(self, state):
         self._render_header(state)
         self._render_connection(state)
         self._render_preview(state)
@@ -382,7 +459,8 @@ class PanelWindow(QtWidgets.QDialog):
         }[connection]
         self._connection_status.setText("●  " + badge)
         refresh_style(self._connection_status, "tone", tone)
-        self._connection_status.setToolTip(state["status"])
+        self._connection_status.setToolTip("\n".join(filter(None, (
+            state["status"], text("close_disconnect") if connection == "connected" else ""))))
         driving = state["authority"]
         time_mode = {
             REALTIME_MODE: text("realtime"),
@@ -434,7 +512,8 @@ class PanelWindow(QtWidgets.QDialog):
         self._outfit.set_full_text(state["outfit"] or "—")
         refresh_style(self._outfit, "tone", "mint" if state["outfit"] else "dim")
         self._set_role.setText(text("reset_role") if root else text("set_role"))
-        self._root.set_full_text(root or text("root_unselected"))
+        self._root.set_full_text(root or (text("missing_role").format(settings.root)
+                                          if settings.root else text("root_unselected")))
         for key, tile in self._stats.items():
             tile.setText("{0:,}".format(state[key]))
         self._select_duplicates.setVisible(bool(state["duplicates"]))
@@ -444,16 +523,27 @@ class PanelWindow(QtWidgets.QDialog):
         self._enable(self._select_duplicates, actions["select_duplicates"])
         self._check(self._blendshapes, settings.blendshapes_enabled or settings.workflow == WORKFLOW_ANIMATION)
         self._enable(self._blendshapes, actions["blendshapes"])
-        self._bs_explanation.setText(text("bs_explanation")
-                                     if settings.workflow == WORKFLOW_MODEL
-                                     else text("bs_always"))
+        self._bs_explanation.setText(state["expression_feedback"])
         self._secondary_path.set_full_text(secondary or "")
         self._secondary_path.setVisible(bool(secondary))
         self._secondary_note.setVisible(bool(secondary))
         self._secondary_note.setText(state["objects"]["state"])
         self._secondary_empty.setVisible(not secondary)
         self._set_secondary.setVisible(not secondary)
-        self._remove_secondary.setVisible(bool(secondary))
+        requested = state["objects"]["requested"]
+        connected = actions["disconnecting"][0]
+        self._set_secondary.setText(text("secondary_setup" if connected else
+                                         "secondary_preset" if settings.workflow == WORKFLOW_MODEL
+                                         else "set_secondary"))
+        self._remove_secondary.setVisible(requested)
+        self._remove_secondary.setText(text("secondary_stop" if state["mode"] == SEQUENCE_MODE
+                                            else "secondary_only"))
+        self._join_secondary.setVisible(
+            bool(secondary) and (not requested or actions["join_secondary"][0]))
+        self._join_secondary.setText(text("secondary_rejoin" if connected else "secondary_join"))
+        self._clear_secondary.setVisible(bool(secondary) and not requested)
+        self._enable(self._join_secondary, actions["join_secondary"])
+        self._enable(self._clear_secondary, actions["clear_secondary"])
         self._enable(self._set_secondary, actions["set_secondary"])
         self._enable(self._remove_secondary, actions["remove_secondary"])
         refresh_style(self._secondary_frame, "role", "card" if secondary else "empty")
@@ -473,16 +563,22 @@ class PanelWindow(QtWidgets.QDialog):
         for field, value in ((self._range_start, start), (self._range_end, end)):
             self._enable(field, actions["range"] if settings.custom_range else
                          (False, text("custom_range_help")))
-            if not field.hasFocus():
+            # Qt remembers the editor while Maya is inactive (for example when
+            # checking UE). hasFocus() alone becomes false during that interval.
+            if not field.hasFocus() and self.focusWidget() is not field:
                 field.setValue(int(value))
         count = max(0, int(end) - int(start) + 1)
-        self._frames_count.setText(text("frames_count").format(count))
+        self._frames_count.setText(text("frames_count").format(count) if count else text("range_reversed"))
         view = state["cache"]
         progress = int(100 * view.current / view.total) if view and view.total else 0
         self._cache_progress.setValue(progress)
         summary = cache_summary_text(view.cache_summary) if view else ""
-        self._cache_status.setToolTip(summary)
-        self._cache_status.setText(state["cache_status"] or text("cache_empty"))
+        status = state["cache_status"] or ("" if summary else text("cache_empty"))
+        if actions["upload"][0]:
+            status = text("cache_retained") if not status else status + "\n" + text("cache_retained")
+        self._cache_status.setText("\n".join(filter(None, (status, summary))))
+        self._cancel.setText(text("cancel_upload" if view and view.state == CachedPlayback.UPLOADING
+                                  else "cancel_capture"))
         for widget, action in ((self._capture, "capture"), (self._upload, "upload"),
                                (self._cancel, "cancel")):
             self._enable(widget, actions[action])
@@ -491,17 +587,10 @@ class PanelWindow(QtWidgets.QDialog):
 
     def _choose_camera_package(self, folder):
         title = text("choose_camera_folder" if folder else "choose_camera_manifest")
-        dialog = named(QtWidgets.QFileDialog(self, title), "cameraPackagePicker")
-        dialog.setOption(QtWidgets.QFileDialog.DontUseNativeDialog)
-        if folder:
-            dialog.setFileMode(QtWidgets.QFileDialog.Directory)
-            dialog.setOption(QtWidgets.QFileDialog.ShowDirsOnly)
-        else:
-            dialog.setFileMode(QtWidgets.QFileDialog.ExistingFile)
-            dialog.setNameFilter(text("camera_manifest_filter"))
+        dialog = _CameraPicker(self, title, folder)
         try:
             if qt_compat.dialog_exec(dialog):
-                self.controller.import_shot_package(dialog.selectedFiles()[0])
+                self.controller.import_shot_package(dialog.selectedFiles()[0], dialog.prepared)
         finally:
             dialog.deleteLater()
 
@@ -521,9 +610,15 @@ class PanelWindow(QtWidgets.QDialog):
         if self._update_camera.isEnabled():
             self._update_camera.setToolTip(text("camera_update_help"))
         sequence = state["sequence"]
-        notice = (text("camera_waiting") if sequence["camera_pending"] else
+        preview = sequence["camera_preview"]
+        self._apply_camera.setVisible(bool(preview))
+        self._cancel_camera.setVisible(bool(preview))
+        self._update_camera.setVisible(not preview)
+        self._import_camera.setVisible(not preview)
+        notice = preview or (text("camera_waiting") if sequence["camera_pending"] else
                   text("camera_changed") if sequence["camera_update_available"] else "")
-        self._camera_notice.setText(notice)
+        if self._camera_notice.toPlainText() != notice:
+            self._camera_notice.setPlainText(notice)
         self._camera_notice.setVisible(bool(notice))
         for widget in (self._toggle_scene, self._remove_scene):
             widget.setVisible(actions["imported_scene"][0])
@@ -547,7 +642,17 @@ class PanelWindow(QtWidgets.QDialog):
         self._ue_sequence.set_full_text(sequence["sequence_name"] or "—")
         self._ue_sequence.setToolTip(sequence["sequence_path"] or sequence["sequence_name"])
         self._stand_in.set_full_text(sequence["target"] or "—")
-        self._sequence_status.setText(sequence["message"])
+        switching = sequence.get("switching")
+        cached = state["mode"] == CACHED_MODE and sequence.get("cache_follow_supported")
+        self._start_sequence.setText(text("switch_sequence" if cached else "start_sequence"))
+        self._stop_sequence.setText(text("switch_cancel" if switching else "stop_sequence"))
+        status = sequence["message"]
+        if not sequence["pending"] and not sequence["enabled"]:
+            if not actions["start_sequence"][0]:
+                status = actions["start_sequence"][1]
+            elif cached:
+                status = status + "\n" + text("switch_before")
+        self._sequence_status.setText(status)
         refresh_style(self._sequence_status, "tone", "amber" if sequence["code"] else
                       "mint" if sequence["enabled"] else "dim")
         self._enable(self._start_sequence, actions["start_sequence"])
@@ -598,6 +703,41 @@ class PanelWindow(QtWidgets.QDialog):
     def _interact(self, kind, data):
         if kind == "choose_enum":
             return self._choose_outfit_attribute(data)
+        if kind == "replace_role":
+            original, candidate = data
+            dialog = named(QtWidgets.QMessageBox(self), "replaceRoleDialog")
+            dialog.setWindowTitle(text("connect"))
+            dialog.setTextFormat(Qt.PlainText)
+            dialog.setText(text("replace_role_question").format(original, candidate))
+            change = dialog.addButton(text("replace_role").format(candidate.rsplit("|", 1)[-1]),
+                                      QtWidgets.QMessageBox.AcceptRole)
+            cancel = dialog.addButton(text("cancel"), QtWidgets.QMessageBox.RejectRole)
+            dialog.setDefaultButton(cancel)
+            dialog.setEscapeButton(cancel)
+            try:
+                qt_compat.dialog_exec(dialog)
+                return dialog.clickedButton() is change
+            finally:
+                dialog.deleteLater()
+        if kind == "import_camera_scene":
+            dialog = named(QtWidgets.QMessageBox(self), "importCameraSceneDialog")
+            dialog.setWindowTitle(text("camera_import_operation"))
+            dialog.setTextFormat(Qt.PlainText)
+            dialog.setText(data + "\n\n" + text("camera_scene_question"))
+            camera = dialog.addButton(text("camera_scene_only"), QtWidgets.QMessageBox.AcceptRole)
+            scene = dialog.addButton(text("camera_scene_apply"), QtWidgets.QMessageBox.DestructiveRole)
+            cancel = dialog.addButton(text("cancel"), QtWidgets.QMessageBox.RejectRole)
+            dialog.setDefaultButton(camera)
+            dialog.setEscapeButton(cancel)
+            try:
+                qt_compat.dialog_exec(dialog)
+                if dialog.clickedButton() is scene:
+                    return "scene"
+                if dialog.clickedButton() is camera:
+                    return "camera"
+                return None
+            finally:
+                dialog.deleteLater()
         if kind == "remove_imported_scene":
             dialog = named(QtWidgets.QMessageBox(self), "removeImportedSceneDialog")
             dialog.setWindowTitle(text("remove_imported_scene"))

@@ -10,6 +10,15 @@ class AMtoULiveLinkActor;
 class UMtoULiveLinkBinding;
 class USkeletalMesh;
 
+struct FMtoUPreviewInputProblem
+{
+    FString Diagnostics;
+    FText Guidance;
+};
+
+// Empty when the editor can start the explicit build without a known input failure.
+FMtoUPreviewInputProblem MtoUCheckPreviewInputs(const UMtoULiveLinkBinding* Binding);
+
 enum class EMtoUPreviewQuality : uint8
 {
     Ready,

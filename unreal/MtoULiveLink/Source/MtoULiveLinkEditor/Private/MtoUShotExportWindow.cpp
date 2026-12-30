@@ -13,6 +13,7 @@
 #include "Engine/Level.h"
 #include "Engine/World.h"
 #include "Framework/Application/SlateApplication.h"
+#include "HAL/PlatformFileManager.h"
 #include "IDesktopPlatform.h"
 #include "ISequencer.h"
 #include "LevelSequence.h"
@@ -152,6 +153,7 @@ public:
                         SAssignNew(DirectoryInput, SEditableTextBox)
                         .Tag("MtoUShotDirectory")
                         .Text(FText::FromString(SaveRoot))
+                        .OnTextChanged_Lambda([this](const FText&) { ClearChoice(); })
                         .ToolTipText(LOCTEXT("SaveRootTooltip", "相机包会存入此目录下与序列同名的文件夹。"))
                     ]
                     + SHorizontalBox::Slot().AutoWidth().Padding(8, 0, 0, 0)
@@ -171,6 +173,7 @@ public:
                         [
                             SAssignNew(WidthInput, SEditableTextBox).Tag("MtoUShotWidth")
                             .Text(FText::FromString(FString::FromInt(Resolution.X))).SelectAllTextWhenFocused(true)
+                            .OnTextChanged_Lambda([this](const FText&) { ClearChoice(); })
                             .ToolTipText(LOCTEXT("Width", "宽度（像素）"))
                         ]
                     ]
@@ -182,6 +185,7 @@ public:
                         [
                             SAssignNew(HeightInput, SEditableTextBox).Tag("MtoUShotHeight")
                             .Text(FText::FromString(FString::FromInt(Resolution.Y))).SelectAllTextWhenFocused(true)
+                            .OnTextChanged_Lambda([this](const FText&) { ClearChoice(); })
                             .ToolTipText(LOCTEXT("Height", "高度（像素）"))
                         ]
                     ]
@@ -266,9 +270,30 @@ public:
                     SNew(SHorizontalBox)
                     + SHorizontalBox::Slot().AutoWidth().Padding(0, 0, 8, 0)
                     [
+                        SNew(SHorizontalBox)
+                        .Visibility_Lambda([this]() { return Pending ? EVisibility::Visible : EVisibility::Collapsed; })
+                        + SHorizontalBox::Slot().AutoWidth().Padding(0, 0, 8, 0)
+                        [
+                            SNew(SButton).Tag("MtoUShotSaveAs").Text(LOCTEXT("SaveAs", "另存新包"))
+                            .OnClicked(this, &SMtoUShotExportWindow::Publish, EPublish::SaveAs)
+                        ]
+                        + SHorizontalBox::Slot().AutoWidth().Padding(0, 0, 8, 0)
+                        [
+                            SNew(SButton).Tag("MtoUShotReplace").Text(LOCTEXT("Replace", "替换并移除旧场景"))
+                            .OnClicked(this, &SMtoUShotExportWindow::Publish, EPublish::Replace)
+                        ]
+                        + SHorizontalBox::Slot().AutoWidth()
+                        [
+                            SNew(SButton).Tag("MtoUShotCancel").Text(LOCTEXT("Cancel", "取消"))
+                            .OnClicked_Lambda([this]() { ClearChoice(); return FReply::Handled(); })
+                        ]
+                    ]
+                    + SHorizontalBox::Slot().AutoWidth().Padding(0, 0, 8, 0)
+                    [
                         SNew(SButton).Tag("MtoUShotPublish").Text(LOCTEXT("Export", "导出"))
+                        .Visibility_Lambda([this]() { return Pending ? EVisibility::Collapsed : EVisibility::Visible; })
                         .IsEnabled_Lambda([this]() { return Sequencer.IsValid() && !bExporting; })
-                        .OnClicked(this, &SMtoUShotExportWindow::Publish)
+                        .OnClicked(this, &SMtoUShotExportWindow::Publish, EPublish::Start)
                     ]
                     + SHorizontalBox::Slot().AutoWidth()
                     [SNew(SButton).Text(LOCTEXT("Close", "关闭")).OnClicked(this, &SMtoUShotExportWindow::CloseWindow)]
@@ -288,6 +313,7 @@ private:
 
     void IncludeSceneChanged(ECheckBoxState State)
     {
+        ClearChoice();
         bIncludeScene = State == ECheckBoxState::Checked;
         if (bIncludeScene && !bLoadedActors)
         {
@@ -456,13 +482,45 @@ private:
         MtoUReportEditorActionResult(false, Error.Code, Error.Detail);
     }
 
-    FReply Publish()
+    enum class EPublish { Start, SaveAs, Replace };
+
+    struct FChoice
+    {
+        FMtoUShotDestination Target;
+        FString SourceDigest;
+        FString NewRoot;
+    };
+
+    void ClearChoice()
+    {
+        if (Pending)
+        {
+            Pending.Reset();
+            Result = LOCTEXT("Cancelled", "已取消导出，原包未改动。");
+            bResultError = false;
+        }
+    }
+
+    static bool IsFree(const FString& Path)
+    {
+        IPlatformFile& Files = FPlatformFileManager::Get().GetPlatformFile();
+        return !Files.DirectoryExists(*Path) && !Files.FileExists(*Path)
+            && Files.IsSymlink(*Path) != ESymlinkResult::Symlink;
+    }
+
+    FReply Publish(EPublish Action)
     {
         if (bExporting)
         {
             return FReply::Handled();
         }
+        if ((Action != EPublish::Start) != Pending.IsSet())
+        {
+            return FReply::Handled();
+        }
         TGuardValue<bool> Guard(bExporting, true);
+        const TOptional<FChoice> Choice = MoveTemp(Pending);
+        Pending.Reset();
         const TSharedPtr<ISequencer> Current = Sequencer.Pin();
         if (!Current || !SourceSequence.IsValid() || Current->GetRootMovieSceneSequence() != SourceSequence.Get())
         {
@@ -495,6 +553,19 @@ private:
 
         FMtoUShotPackageData Package;
         FMtoUShotPackageError Error;
+        const FString SequencePath = SourceSequence->GetPathName();
+        const FString Folder = FPaths::MakeValidFileName(SourceSequence->GetName(), TEXT('_'));
+        FString Directory = SaveRoot / Folder;
+        FMtoUShotDestination Target;
+        if (Choice)
+        {
+            Target = Choice->Target;
+        }
+        else if (!FMtoUShotPackage::Inspect(Directory, SequencePath, Target, Error))
+        {
+            ShowError(Error);
+            return FReply::Handled();
+        }
         if (!FMtoUSequenceCameraSampler::SampleSequenceRange(*Current, Resolution, Package, Error))
         {
             ShowError(Error);
@@ -541,16 +612,60 @@ private:
             Package.Scene.TriangleCount = CheckedTriangles;
         }
 
-        const FString Directory = FPaths::Combine(SaveRoot, FPaths::MakeValidFileName(Package.Source.SequenceName, TEXT('_')));
+        if (!SourceSequence.IsValid() || Current->GetRootMovieSceneSequence() != SourceSequence.Get()
+            || SourceSequence->GetPathName() != SequencePath || Package.Source.SequencePath != SequencePath)
+        {
+            ShowError({NoSequenceCode, {}});
+            return FReply::Handled();
+        }
+        if (!bIncludeScene && !Target.SceneHash.IsEmpty())
+        {
+            const FString Digest = FMtoUShotPackage::ShotsDigest(Package);
+            if (!Choice)
+            {
+                int32 Index = 1;
+                FString NewRoot;
+                do
+                {
+                    NewRoot = SaveRoot / FString::Printf(TEXT("Camera_%03d"), Index++);
+                }
+                while (!IsFree(NewRoot));
+                Pending = FChoice{Target, Digest, NewRoot};
+                Result = FText::Format(LOCTEXT("ConfirmSceneRemoval",
+                    "仅导出相机会移除原包中的场景模型：{0}\n另存新包可保留原包，新位置：{1}"),
+                    FText::FromString(Directory), FText::FromString(NewRoot / Folder));
+                bResultError = true;
+                return FReply::Handled();
+            }
+            if (Choice->SourceDigest != Digest || Target.SequencePath != SequencePath
+                || Target.Directory != FPaths::ConvertRelativePathToFull(Directory))
+            {
+                ShowError({PathCode, TEXT("sequence or destination changed before export")});
+                Result = LOCTEXT("Changed", "序列或保存位置已变化，未导出。请核对后重新导出。");
+                return FReply::Handled();
+            }
+            if (Action == EPublish::SaveAs)
+            {
+                SaveRoot = Choice->NewRoot;
+                Directory = SaveRoot / Folder;
+                if (!IsFree(SaveRoot) || !FMtoUShotPackage::Inspect(Directory, SequencePath, Target, Error)
+                    || !Target.SceneHash.IsEmpty() || !Target.ManifestHash.IsEmpty())
+                {
+                    ShowError({PathCode, TEXT("the new package directory is occupied")});
+                    return FReply::Handled();
+                }
+            }
+        }
         if (!FMtoUShotPackage::Write(Directory, Package, [&](const FString& ScenePath, FString& Detail)
         {
             return MtoUShotSceneExport::Write(*World, Selected, ScenePath, Detail);
-        }, Error))
+        }, Error, &Target, Action == EPublish::Replace))
         {
             ShowError(Error);
             return FReply::Handled();
         }
 
+        DirectoryInput->SetText(FText::FromString(SaveRoot));
         GConfig->SetString(PreferencesSection, DirectoryKey, *SaveRoot, GEditorPerProjectIni);
         GConfig->Flush(false, GEditorPerProjectIni);
         MtoUReportEditorActionResult(true, {}, {});
@@ -580,6 +695,7 @@ private:
     int64 CheckedTriangles = 0;
     FString PersistentLevelPath;
     FString SceneFilter;
+    TOptional<FChoice> Pending;
     FText Result;
     bool bIncludeScene = false;
     bool bLoadedActors = false;

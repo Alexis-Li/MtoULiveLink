@@ -1,5 +1,6 @@
 """Real Maya acceptance scenes for panel visuals, diagnostics and saved settings."""
 
+from difflib import unified_diff
 import hashlib
 import socket
 import threading
@@ -105,10 +106,7 @@ def panel_visuals(panel, listener, evidence, result, stage, wait):
     server.start()
     root, _ = _character("LongCharacter" * 9, "LongDeformationRoot" * 6,
                          "LongFixtureGarment" * 9, morph="FixtureSmile")
-    _set_role(panel, root)
     controller = panel.controller
-    outfit = controller.snapshot()["outfit"]
-    assert outfit and "LongFixtureGarment" in outfit
 
     def shot(name, widget=panel):
         output = evidence / (name + ".png")
@@ -117,7 +115,20 @@ def panel_visuals(panel, listener, evidence, result, stage, wait):
     stage("connect with a difference and silence popups")
     gui.page(panel, gui.DIAGNOSTIC_PAGE)
     gui.set_checked(panel, "popupCheck", False)
+    gui.page(panel, gui.CONNECTION)
+    second, _ = _character("OtherCharacter", "OtherRoot", "OtherGarment")
+    for selection in ((), (root, second)):
+        cmds.select(selection, replace=True) if selection else cmds.select(clear=True)
+        gui.click(panel, "connectButton")
+        state = controller.snapshot()
+        assert not state["root"] and not state["settings"].root and not clients
+        assert state["diagnostic"]["code"] == "INVALID_CHARACTER_ROOT"
+    cmds.select(root, replace=True)
     gui.click(panel, "connectButton")
+    assert controller.settings.root == root
+    outfit = controller.snapshot()["outfit"]
+    assert outfit and "LongFixtureGarment" in outfit
+    result["direct_connection"] = {"rejected_selection_counts": [0, 2], "root": root}
     yield wait("real connection with a difference", lambda:
                controller.snapshot()["connection"] == "connected"
                and controller.snapshot()["connection_difference"])
@@ -129,6 +140,7 @@ def panel_visuals(panel, listener, evidence, result, stage, wait):
         "root": _elision(panel, "rootPath", root),
         "outfit": _elision(panel, "outfitName", outfit),
     }
+    assert "未完全匹配" in gui.control(panel, "expressionFeedback").text()
     shot("01-connection")
 
     stage("system animation disabled and reenabled")
@@ -147,6 +159,21 @@ def panel_visuals(panel, listener, evidence, result, stage, wait):
     yield wait("preview page layout", lambda: gui.control(panel, "captureButton").isVisible())
     shot("02-preview")
 
+    stage("keep the in-progress frame edit during background updates")
+    gui.set_checked(panel, "rangeCustom", True)
+    field = gui.control(panel, "rangeStart")
+    field.setFocus()
+    yield wait("frame editor owns focus", field.hasFocus)
+    editor = field.findChild(QtWidgets.QLineEdit)
+    original = editor.text()
+    editor.setText("-")
+    panel.render(controller.snapshot())
+    assert field.hasFocus() and editor.text() == "-"
+    result["frame_edit_retained"] = True
+    editor.setText(original)
+    field.clearFocus()
+    gui.set_checked(panel, "rangePlayback", True)
+
     stage("read Unreal scene and explicitly import cameras")
     gui.page(panel, gui.CAMERA)
     yield wait("Sequence selection", lambda: gui.control(panel, "updateCameraButton").isEnabled()
@@ -155,7 +182,46 @@ def panel_visuals(panel, listener, evidence, result, stage, wait):
     assert gui.control(panel, "unrealSublevels").text() == "Lights、Garden"
     assert gui.control(panel, "unrealSequence").toolTip() == peer.source["sequence_path"]
     assert gui.control(panel, "unrealStandIn").text() == "Hero"
-    gui.click(panel, "updateCameraButton")
+    cmds.currentUnit(time="film", updateAnimation=False)
+    cmds.setAttr("defaultResolution.width", 640)
+    cmds.setAttr("defaultResolution.height", 480)
+    notice = gui.control(panel, "cameraUpdateNotice")
+    for action in ("cancel", "edit", "apply"):
+        gui.click(panel, "updateCameraButton")
+        yield wait("camera setting differences", lambda: gui.control(panel, "applyCameraButton").isVisible())
+        assert "24 → 23.976" in notice.toPlainText() and "640 × 480 → 1920 × 1080" in notice.toPlainText()
+        assert not cmds.objExists("|MtoU_Cameras")
+        assert cmds.currentUnit(query=True, time=True) == "film"
+        assert cmds.getAttr("defaultResolution.width") == 640
+        if action == "cancel":
+            yield wait("complete settings preview", lambda:
+                       notice.height() >= notice.document().size().height())
+            shot("camera-settings")
+            right = notice.mapTo(panel, notice.rect().topRight()).x()
+            assert right < panel.width(), (right, panel.width())
+            gui.click(panel, "cancelCameraButton")
+            assert not cmds.objExists("|MtoU_Cameras")
+            assert gui.control(panel, "updateCameraButton").isEnabled()
+        elif action == "edit":
+            from mtou_livelink.shot_package import _content_digests
+
+            assert not controller.snapshot()["sequence"]["shots_digest"]
+            manifest = peer.manifest
+            manifest["frames"][1]["camera"]["focal_length_mm"] = 70.0
+            shots, peer.source["shots_digest"] = _content_digests(
+                peer.source, manifest["shots"], manifest["frames"])
+            for shot_data in manifest["shots"]:
+                shot_data["content_digest"] = shots[shot_data["shot_id"]]
+            gui.click(panel, "applyCameraButton")
+            yield wait("reject changed camera before first import", lambda:
+                       not controller.snapshot()["sequence"]["camera_pending"])
+            assert controller.snapshot()["diagnostic"]["code"] == "CAMERA_UPDATE_EXPIRED"
+            assert not cmds.objExists("|MtoU_Cameras")
+            assert cmds.currentUnit(query=True, time=True) == "film"
+            assert cmds.getAttr("defaultResolution.width") == 640
+            assert gui.control(panel, "updateCameraButton").isEnabled()
+        else:
+            gui.click(panel, "applyCameraButton")
     digest = peer.source["shots_digest"]
     yield wait("camera-only package imported", lambda:
                controller.snapshot()["camera_import"].get("shots_digest") == digest
@@ -163,10 +229,13 @@ def panel_visuals(panel, listener, evidence, result, stage, wait):
                and peer.references[-1]["shots_digest"] == digest)
     assert cmds.objExists("|MtoU_Cameras|MtoU_MasterCamera")
     result["elision"]["sequence"] = _elision(panel, "cameraSequence", sequence)
-    notice = gui.control(panel, "cameraUpdateNotice")
+    gui.click(panel, "updateCameraButton")
+    yield wait("matching settings update in one step", lambda:
+               not controller.snapshot()["sequence"]["camera_pending"])
+    assert not gui.control(panel, "applyCameraButton").isVisible()
     assert not notice.isVisible()
     peer.describe(clients[0], "b" * 64)
-    yield wait("camera edit notice", lambda: notice.isVisible() and notice.text() == "UE 相机有更新")
+    yield wait("camera edit notice", lambda: notice.isVisible() and notice.toPlainText() == "UE 相机有更新")
 
     def scene_state():
         return {
@@ -196,6 +265,9 @@ def panel_visuals(panel, listener, evidence, result, stage, wait):
                and not peer.poses[-1].metadata)
     result["unchanged"] = baseline == scene_state()
     assert result["unchanged"], (baseline, scene_state())
+    cmds.undo()
+    assert cmds.objExists("|MtoU_Cameras|MtoU_MasterCamera")
+    assert peer.references[-1]["shots_digest"] == digest
     cmds.undo()
     yield wait("undo explicit import", lambda: not cmds.objExists("|MtoU_Cameras")
                and not peer.references[-1]["sequence_path"])
@@ -286,7 +358,10 @@ def panel_visuals(panel, listener, evidence, result, stage, wait):
                lambda: not gui.windows(gui.DIAGNOSTICS, visible_only=False))
     gui.click(panel, "diagnosticsButton")
     reopened, = gui.windows(gui.DIAGNOSTICS)
-    assert gui.control(reopened, "diagnosticDetails").toPlainText() == open_text
+    reopened_text = gui.control(reopened, "diagnosticDetails").toPlainText()
+    assert reopened_text == open_text, list(unified_diff(
+        open_text.splitlines(keepends=True), reopened_text.splitlines(keepends=True),
+        fromfile="already open", tofile="reopened", n=0))
     assert len(gui.windows(gui.DIAGNOSTICS, visible_only=False)) == 1
     result["latest_diagnostic"] = {
         "code": failure["code"], "operation": failure["operation"], "title": latest_title,
@@ -363,8 +438,12 @@ def scene_settings(evidence, step, result, stage, wait, until_idle, open_panel, 
         gui.set_checked(panel, "cap30", True)
         gui.set_capture_range(panel, 11, 37)
         gui.page(panel, gui.CONNECTION)
+        gui.click(panel, "removeSecondaryButton")
+        assert not panel.controller.objects_state()["requested"]
+        assert panel.controller.settings.secondary_root == secondary
         gui.set_checked(panel, "workflowModel", True)
         gui.set_checked(panel, "blendshapesCheck", False)
+        assert "不能用于模型验收" in gui.control(panel, "expressionFeedback").text()
         gui.page(panel, gui.DIAGNOSTIC_PAGE)
         gui.set_checked(panel, "popupCheck", False)
         gui.page(panel, gui.PREVIEW)
@@ -456,11 +535,56 @@ def scene_settings(evidence, step, result, stage, wait, until_idle, open_panel, 
             current_panel(), "diagnosticLatest").toPlainText()
         assert cmds.file(query=True, modified=True) == missing_modified
 
+        stage("cancel replacement of a missing saved root")
+        from mtou_livelink.qt_compat import QtCore, QtWidgets
+
+        panel = current_panel()
+        gui.page(panel, gui.CONNECTION)
+        candidate = "|binding:OtherRig|binding:Root"
+        cmds.select(candidate, replace=True)
+        prompts = []
+
+        def answer_replacement(accept):
+            dialog = QtWidgets.QApplication.activeModalWidget()
+            if isinstance(dialog, QtWidgets.QMessageBox):
+                prompts.append((dialog.objectName(), dialog.text(), dialog.defaultButton().text()))
+                if accept and dialog.objectName() == "replaceRoleDialog":
+                    button, = [item for item in dialog.buttons()
+                               if dialog.buttonRole(item) == QtWidgets.QMessageBox.AcceptRole]
+                    prompts.append(button.text())
+                    button.click()
+                else:
+                    dialog.defaultButton().click()
+
+        QtCore.QTimer.singleShot(0, lambda: answer_replacement(False))
+        gui.click(panel, "connectButton")
+        assert len(prompts) == 1 and prompts[0][0] == "replaceRoleDialog", prompts
+        assert primary in prompts[0][1] and candidate in prompts[0][1] and prompts[0][2] == "取消"
+        assert panel.controller.settings.root == primary and not snapshot()["root"]
+        assert not panel.controller.objects_state()["requested"]
+
         stage("reopen original saved scene after unsaved reference replacement")
         _open_scene(a)
         yield wait("original binding recovery", lambda: snapshot()["root"] == primary)
         verify(settings_a, "original reference recovered")
         assert not cmds.file(query=True, modified=True)
+
+        stage("confirm a replacement even when Unreal is unreachable")
+        node = cmds.referenceQuery(primary, referenceNode=True)
+        cmds.file(str(missing), loadReference=node)
+        yield from until_idle("missing path again")
+        yield wait("missing original after reopen", lambda:
+                   (snapshot()["diagnostic"] or {}).get("code") == "PREFERENCES_ROLE_MISSING")
+        assert panel.controller.settings.root == primary
+        cmds.select(candidate, replace=True)
+        prompts.clear()
+        QtCore.QTimer.singleShot(0, lambda: answer_replacement(True))
+        gui.click(panel, "connectButton")
+        assert len(prompts) == 2 and prompts[1] == "改用 binding:Root 并连接", prompts
+        yield wait("unreachable after explicit replacement", lambda:
+                   (snapshot()["diagnostic"] or {}).get("code") == "UNREAL_NOT_REACHABLE")
+        assert panel.controller.settings.root == candidate and snapshot()["root"] == candidate
+        result["confirmed_replacement"] = candidate
         result["file_hashes"] = expected_hashes
 
     assert {path.name: _hash(path) for path in (a, b, copy)} == result["file_hashes"]

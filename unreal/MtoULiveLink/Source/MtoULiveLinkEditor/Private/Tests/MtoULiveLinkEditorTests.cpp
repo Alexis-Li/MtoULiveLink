@@ -465,6 +465,14 @@ USkeletalMesh* MakeMorphDriver(UObject& Outer, bool bSplitMissingSurface = false
         return nullptr;
     }
     Driver->InitMorphTargets();
+    // The duplicate already initialized its resources without the five transient Morphs.
+    // Reinitialize from the registered deltas, which are absent from the source MeshDescription.
+    if (FApp::CanEverRender())
+    {
+        Driver->ReleaseResources();
+        FlushRenderingCommands();
+        Driver->InitResources();
+    }
     return Driver;
 }
 }
@@ -1179,11 +1187,12 @@ bool FMtoUPreviewLifecycleTest::RunTest(const FString& Parameters)
         Actor->GetPreviewReadiness().IsUsable());
     const FMtoUPreviewReadiness Failed =
         FMtoUPreviewPreparation::RefreshActor(*Actor);
-    TestTrue(TEXT("failed Refresh is transactional"),
+    TestTrue(TEXT("preflight rejects missing inputs without changing readiness or the Driver display"),
         !Failed.IsUsable()
         && Failed.GeneratedPreview == nullptr
         && Failed.State == EMtoUPreviewState::Error
-        && Actor->GetPreviewReadiness().State == EMtoUPreviewState::Error
+        && Failed.Stage == EMtoUPreviewBuildStage::Preflight
+        && Actor->GetPreviewReadiness().State == EMtoUPreviewState::None
         && Actor->GetDisplayTarget() == EMtoUDisplayTarget::Driver
         && Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset() == Driver);
 
@@ -3866,6 +3875,21 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
     {
         return false;
     }
+    auto CheckMorphBuffers = [this](const TCHAR* Stage, USkeletalMesh* Mesh)
+    {
+        const FSkeletalMeshRenderData* Data = Mesh ? Mesh->GetResourceForRendering() : nullptr;
+        const int32 Count = Mesh ? Mesh->GetMorphTargets().Num() : 0;
+        TestTrue(FString::Printf(TEXT("%s has Corrective"), Stage),
+            Count > 0 && Mesh->FindMorphTarget(TEXT("Corrective")));
+        if (FApp::CanEverRender())
+        {
+            const int32 Buffered = Data && !Data->LODRenderData.IsEmpty()
+                ? int32(Data->LODRenderData[0].MorphTargetVertexInfoBuffers.GetNumMorphs()) : INDEX_NONE;
+            TestEqual(FString::Printf(TEXT("%s LOD0 render Morph count"), Stage), Buffered, Count);
+            AddInfo(FString::Printf(TEXT("%s: %d Morphs, %d buffered"), Stage, Count, Buffered));
+        }
+    };
+    CheckMorphBuffers(TEXT("Driver before binding"), Driver);
     UWorld* World = UWorld::CreateWorld(EWorldType::Editor, false, TEXT("MtoURefreshEndsSessionWorld"), WorldPackage, true);
     TestNotNull(TEXT("editor world is created"), World);
     if (!World)
@@ -4093,6 +4117,20 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
         Actor->GetDisplayTarget() == EMtoUDisplayTarget::Driver
             && Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset() == Driver
             && Actor->GetConnectionState() == EMtoUConnectionState::Connected);
+    // Simulate an input going missing between Details layout and the click,
+    // without a property-change notification that itself ends the session.
+    const uint64 SessionBeforeClick = FMtoURefreshEndsSessionTestAccess::Session(*Source);
+    Binding->PreviewStaticMesh = nullptr;
+    FMtoULiveLinkActorDetails::HandleRefreshPreviewClicked(Actor);
+    const FMtoUPreviewReadiness Refused = FMtoUPreviewPreparation::RefreshActor(*Actor);
+    Binding->PreviewStaticMesh = Preview;
+    TestTrue(TEXT("invalid click and explicit refresh both preserve the live session and existing preview"),
+        Refused.Stage == EMtoUPreviewBuildStage::Preflight
+            && Refused.Summary.Contains(TEXT("预览静态网格"))
+            && Actor->GetPreviewReadiness().GeneratedPreview == SecondMesh
+            && Actor->GetDisplayTarget() == EMtoUDisplayTarget::Driver
+            && FMtoURefreshEndsSessionTestAccess::Session(*Source) == SessionBeforeClick
+            && FMtoURefreshEndsSessionTestAccess::IsPublishable(*Source, SessionBeforeClick));
     const TArray<uint8> AnimFrame = Realtime(FVector(11.0, 12.0, 13.0));
     TestTrue(TEXT("animation frame is sent"), AnimClient && SendBytes(*AnimClient, AnimFrame.GetData(), AnimFrame.Num()));
     FVector AnimRoot = FVector::ZeroVector;
@@ -4235,6 +4273,8 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
             MtoUEditorPoseTest::Tick(*World);
             return EvaluateRoot(AnimAfterRoot) && AnimAfterRoot.Equals(FVector(31.0, 32.0, 33.0));
         }));
+    TestTrue(TEXT("the refreshed session no longer asks a connected user to reconnect"),
+        Source->GetPanelSessionView().LastDiagnostic.Code != TEXT("PREVIEW_REFRESH_STOPPED"));
     const uint64 AnimReconnectSession = Source->GetPanelSessionView().PrimarySessionId;
     DestroySocket(AnimReconnect);
     TestTrue(TEXT("source returns to listening after animation disconnect"),
@@ -4270,6 +4310,11 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
             MtoUEditorPoseTest::Tick(*World);
             return EvaluateRoot(ModelRoot) && ModelRoot.Equals(FVector(41.0, 42.0, 43.0));
         }));
+    CheckMorphBuffers(TEXT("Model preview"), AnimRefreshedMesh);
+    const UMorphTarget* Corrective = AnimRefreshedMesh ? AnimRefreshedMesh->FindMorphTarget(TEXT("Corrective")) : nullptr;
+    TestTrue(TEXT("the generated preview displays the negotiated nonzero weight"),
+        Corrective && FMath::IsNearlyEqual(MtoUEditorPoseTest::DisplayedMorph(
+            *Actor->GetSkeletalMeshComponent(), *Corrective), 0.5f));
     TArray<USkeletalMeshComponent*> ModelDisplayMeshes;
     Actor->GetComponents(ModelDisplayMeshes);
     USkeletalMeshComponent** ModelDriverEntry = ModelDisplayMeshes.FindByPredicate(
@@ -4497,13 +4542,20 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
             return Actor->GetPreviewReadiness().State == EMtoUPreviewState::Error
                 && Actor->GetDisplayTarget() == EMtoUDisplayTarget::Driver;
         }));
+    const FString RetryGuidance = FMtoULiveLinkActorDetails::MakeStatusView(Actor).NextStep.ToString();
+    TestTrue(TEXT("failed refresh explains how to retry before reconnecting"),
+        RetryGuidance.Contains(TEXT("重新刷新预览")) && RetryGuidance.Contains(TEXT("回到 Maya 点击「连接」")));
     DestroySocket(FailingClient);
     Binding->PreviewStaticMesh = AlignedPreview;
     const FMtoUPreviewReadiness Recovered = FMtoUPreviewPreparation::RefreshActor(*Actor);
     USkeletalMesh* RecoveredMesh = Recovered.GeneratedPreview;
     TestTrue(TEXT("failed-refresh recovery restores Generated Preview"),
         Recovered.IsUsable() && RecoveredMesh != nullptr
+            && Actor->GetConnectionState() == EMtoUConnectionState::Disconnected
+            && !Source->GetPanelSessionView().bConnected
             && Actor->GetDisplayTarget() == EMtoUDisplayTarget::GeneratedPreview);
+    TestTrue(TEXT("successful recovery requests a manual reconnect in Maya"),
+        FMtoULiveLinkActorDetails::MakeStatusView(Actor).NextStep.ToString().Contains(TEXT("回到 Maya 点击「连接」")));
     FSocket* ModelReconnect = ConnectClient();
     TestNotNull(TEXT("model reconnects explicitly after recovery"), ModelReconnect);
     TestTrue(TEXT("model reconnect init is sent"),
@@ -4516,6 +4568,21 @@ bool FMtoURefreshEndsSessionTest::RunTest(const FString& Parameters)
             && Actor->GetDisplayTarget() == EMtoUDisplayTarget::GeneratedPreview
             && Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset() == RecoveredMesh);
     const uint64 ModelReconnectSession = Source->GetPanelSessionView().PrimarySessionId;
+    const TArray<uint8> RecoveredFrame = Realtime(FVector(61.0, 62.0, 63.0), {0.65f});
+    FVector RecoveredRoot;
+    TestTrue(TEXT("a new model session drives the recovered mesh after failure"),
+        ModelReconnectSession != FailingSession && ModelReconnect
+        && SendBytes(*ModelReconnect, RecoveredFrame.GetData(), RecoveredFrame.Num())
+        && PollUntil([&]()
+        {
+            Source->Update();
+            MtoUEditorPoseTest::Tick(*World);
+            return EvaluateRoot(RecoveredRoot) && RecoveredRoot.Equals(FVector(61.0, 62.0, 63.0));
+        }));
+    const UMorphTarget* RecoveredMorph = RecoveredMesh ? RecoveredMesh->FindMorphTarget(TEXT("Corrective")) : nullptr;
+    TestTrue(TEXT("the recovered mesh displays the new session weight"),
+        RecoveredMorph && FMath::IsNearlyEqual(MtoUEditorPoseTest::DisplayedMorph(
+            *Actor->GetSkeletalMeshComponent(), *RecoveredMorph), 0.65f));
     DestroySocket(ModelReconnect);
     // The previous socket close is observed asynchronously: a new client
     // connecting first would be rejected as a second client.
@@ -5244,9 +5311,12 @@ bool FMtoUDetailsRefreshClickTest::RunTest(const FString& Parameters)
         FromUtf8(Payload).Contains(TEXT("\"type\":\"ready\""))
             && Actor->GetDisplayTarget() == EMtoUDisplayTarget::Driver
             && Actor->GetConnectionState() == EMtoUConnectionState::Connected);
+    // The peer enables expressions but sends no curves for the five Driver Morphs.
+    const FString ConnectedStatus = TEXT("已连接\n连接期间 UE 在后台保持更新\n")
+        TEXT("表情未完全匹配：已匹配 0 个。\n仅 Maya 有 0 个，仅 UE 有 5 个。\n请复制完整诊断核对名称。");
     TestEqual(TEXT("a negotiated session reads as connected"),
         FMtoULiveLinkActorDetails::MakeStatusView(Actor).Connection.ToString(),
-        FString(TEXT("已连接\n连接期间 UE 在后台保持更新")));
+        ConnectedStatus);
     const auto Row = MtoUEditorPoseTest::Row(*TestSkeleton, 9, FVector(11.0, 12.0, 13.0));
     const TArray<uint8> AnimFrame = MtoUPoseTestPackets::Realtime(
         MtoUEditorPoseTest::Sample(*Source), MakeArrayView(&Row, 1));
@@ -5310,7 +5380,7 @@ bool FMtoUDetailsRefreshClickTest::RunTest(const FString& Parameters)
             && Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset() == Driver);
     TestEqual(TEXT("the reconnected session reads as connected again"),
         FMtoULiveLinkActorDetails::MakeStatusView(Actor).Connection.ToString(),
-        FString(TEXT("已连接\n连接期间 UE 在后台保持更新")));
+        ConnectedStatus);
     // A peer that simply closes the socket is the same interruption, produced
     // by the worker's own disconnect detection.
     DestroySocket(ReconnectClient);

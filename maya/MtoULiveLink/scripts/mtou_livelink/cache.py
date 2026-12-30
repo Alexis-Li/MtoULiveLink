@@ -13,6 +13,7 @@ import tempfile
 import time
 import uuid
 
+from . import mayaapi
 from .config import (
     CACHED_MODE,
     CACHE_FILE_PREFIX,
@@ -439,6 +440,11 @@ class PlaybackCache(object):
         return removed
 
 
+def playback_frames(playback_range):
+    """Round Maya timeline endpoints, including negative ties to even."""
+    return tuple(int(round(float(value))) for value in playback_range)
+
+
 def capture_frame_range(playback_range, custom_range=None):
     """Freeze inclusive integer source frames without editing Maya's range."""
     values = playback_range if custom_range is None else custom_range
@@ -446,7 +452,7 @@ def capture_frame_range(playback_range, custom_range=None):
         if len(values) != 2:
             raise ValueError("capture range must have two endpoints")
         if custom_range is None:
-            start, end = (int(round(float(value))) for value in values)
+            start, end = playback_frames(values)
         else:
             if any(isinstance(value, bool) or not isinstance(value, int)
                    for value in values):
@@ -512,13 +518,14 @@ class CachedPlaybackView(object):
         "_state", "_current", "_total", "_cache_summary", "_diagnostic",
         "_can_capture", "_can_upload", "_can_cancel", "_can_leave",
         "_source_frame", "_loop_enabled", "_loop_round",
-        "_segment_start", "_segment_end",
+        "_segment_start", "_segment_end", "_waiting_clear",
     )
 
     def __init__(self, state, current=0, total=0, cache_summary=None, diagnostic=None,
                  can_capture=False, can_upload=False, can_cancel=False,
                  can_leave=False, source_frame=None, loop_enabled=False,
-                 loop_round=0, segment_start=None, segment_end=None):
+                 loop_round=0, segment_start=None, segment_end=None, waiting_clear=False):
+        self._waiting_clear = waiting_clear
         self._state = state
         self._current = int(current or 0)
         self._total = int(total or 0)
@@ -540,6 +547,7 @@ class CachedPlaybackView(object):
         object.__setattr__(self, name, value)
 
     state = property(lambda self: self._state)
+    waiting_clear = property(lambda self: self._waiting_clear)
     current = property(lambda self: self._current)
     total = property(lambda self: self._total)
     cache_summary = property(lambda self: self._cache_summary)
@@ -565,7 +573,7 @@ class CachedPlaybackView(object):
                 diagnostic, self._can_capture, self._can_upload,
                 self._can_cancel, self._can_leave, self._source_frame,
                 self._loop_enabled, self._loop_round, self._segment_start,
-                self._segment_end)
+                self._segment_end, self._waiting_clear)
 
     def __eq__(self, other):
         return isinstance(other, CachedPlaybackView) and self._values() == other._values()
@@ -810,10 +818,11 @@ class CachedPlayback(object):
 
     def __init__(self, scene, streaming_session, on_change=None, timeline=None,
                  cache_factory=None, temp_dir=None, disk_usage=None,
-                 timer_api=None, retention=None):
+                 timer_api=None, retention=None, on_poll=None):
         self._scene = scene
         self._streaming_session = streaming_session
         self._on_change = on_change
+        self._on_poll = on_poll
         self._timeline = timeline or MayaTimeline()
         self._cache_factory = cache_factory or PlaybackCache
         self._temp_dir = os.fspath(temp_dir or tempfile.gettempdir())
@@ -849,6 +858,7 @@ class CachedPlayback(object):
         self._upload_id = 0
         self._play_id = 0
         self._clear_id = 0
+        self.cleared_identity = None
         self._active_upload_id = None
         self._active_upload_revision = None
         self._active_play_id = None
@@ -910,6 +920,14 @@ class CachedPlayback(object):
         self._segment_start = None
         self._segment_end = None
 
+    def switch_identity(self):
+        """Only an acknowledged complete UE cache can be relinquished for follow."""
+        if (self._phase not in ("ready_to_play", "replaying", "paused", "seeked", "completed", "stopped")
+                or self._cache is None or self._uploaded_revision != self._cache.snapshot_revision
+                or self._current_revision() != self._uploaded_revision):
+            return None
+        return self._active_upload_id, self._active_play_id or 0, self._cache.scene_fps
+
     def _cache_summary(self):
         if self._cache is not None and self._cache.completed:
             return CachedPlaybackCacheSummary(self._cache)
@@ -926,12 +944,13 @@ class CachedPlayback(object):
         return CachedPlaybackView(
             state, self._progress_current, self._progress_total, summary, diagnostic,
             can_capture=(entered
-                         and state not in (self.CAPTURING, self.STOPPING, self.DETACHED)),
+                         and state not in (self.CAPTURING, self.UPLOADING, self.STOPPING, self.DETACHED)),
             can_upload=(entered and self._cache is not None
                         and self._cache.completed
                         and self._uploaded_revision != self._cache.snapshot_revision
                         and state not in (self.CAPTURING, self.UPLOADING)),
-            can_cancel=state == self.CAPTURING,
+            can_cancel=state in (self.CAPTURING, self.UPLOADING),
+            waiting_clear=state == self.CAPTURING and self._awaiting_clear is not None,
             can_leave=entered and state not in (self.CAPTURING, self.DETACHED),
             source_frame=self._source_frame,
             loop_enabled=self._loop_enabled,
@@ -1067,6 +1086,8 @@ class CachedPlayback(object):
     def cancel_capture(self):
         if self._phase == "capturing":
             self._capture_cancel_requested = True
+        elif self._phase == "uploading":
+            self.leave()
 
     def _disk_free_bytes(self):
         try:
@@ -1126,11 +1147,26 @@ class CachedPlayback(object):
         remove = getattr(self._timer_api, "removeCallback", None)
         if remove is None:
             remove = getattr(getattr(om, "MMessage", None), "removeCallback", None)
-        if remove is not None:
+        if remove is None:
+            return
+
+        def release():
             try:
                 remove(timer_id)
             except RuntimeError:
                 pass
+
+        # Maya 2024 can reuse a timer ID before its idle action unwinds.
+        # The generation has already expired, so late ticks are inert.
+        current = getattr(self._timer_api, "currentCallbackId", None)
+        try:
+            running = current is not None and current() == timer_id
+        except RuntimeError:  # Maya raises outside a callback.
+            running = False
+        if running:
+            mayaapi.run_deferred(release, cmds.evalDeferred)
+        else:
+            release()
 
     def _restore_capture_frame(self, verify=False):
         original_frame = self._capture_original_frame
@@ -1147,7 +1183,7 @@ class CachedPlayback(object):
             self._capture_original_frame = None
 
     def capture(self, capture_range=None):
-        if self._phase == "capturing":
+        if self._phase in ("capturing", "captured", "uploading"):
             return self
         revision = self._ensure_ready()
         playback_range = (self._timeline.playback_range()
@@ -1164,18 +1200,34 @@ class CachedPlayback(object):
                 "CACHED_PLAYBACK_PAYLOAD_LIMIT", "The capture exceeds the fixed cache payload limit.",
                 "frame {0} bytes, total {1} bytes".format(payload_bytes, total_frames * payload_bytes),
                 display_text=CACHE_SINGLE_FRAME_LIMIT if frame_too_large else None)
+        # Verify storage before stopping the timeline or clearing a paused UE cache.
+        cache = None
+        try:
+            cache = self._make_cache(revision, start_frame, end_frame, scene_fps, bones, curves)
+            estimated_size = cache.completed_disk_bytes
+            free_bytes = self._disk_free_bytes()
+            if estimated_size > free_bytes:
+                raise CachedPlaybackError(
+                    "CACHED_PLAYBACK_SPACE", "The temporary directory is too small for the capture.",
+                    "requires {0} bytes, free {1} bytes".format(estimated_size, free_bytes))
+        except (CachedPlaybackError, PlaybackCacheError, OSError, TypeError, ValueError) as exc:
+            if cache is not None:
+                cache.delete()
+            if isinstance(exc, CachedPlaybackError):
+                raise
+            raise CachedPlaybackError("CACHED_PLAYBACK_SPACE", str(exc), details=str(exc)) from exc
         had_cached_ownership = self._paused_streaming
-        self.enter()
-        if had_cached_ownership:
-            # UE must acknowledge dropping the old cache and ending any active
-            # playback before Maya samples the first frame of a new capture.
-            if not self._begin_clear():
-                return self
-            self._send_enter_best_effort()
-        if self._phase == "uploading":
-            # Abort the in-flight transfer; the fresh cache_begin below resets
-            # Unreal's buffer coherently, so stale frames cannot mix.
-            self._discard_upload()
+        try:
+            self.enter()
+            if had_cached_ownership:
+                if not self._begin_clear():
+                    cache.delete()
+                    return self
+                self._send_enter_best_effort()
+        except Exception:
+            cache.delete()
+            raise
+        self._capture_cache = cache
         if self._cache is not None:
             self._cache.delete()
             self._cache = None
@@ -1189,19 +1241,6 @@ class CachedPlayback(object):
         except (RuntimeError, TypeError, ValueError) as exc:
             error = CachedPlaybackError("SAMPLING_FAILED", str(exc), details=str(exc))
             raise self._capture_failure(error) from exc
-        try:
-            cache = self._make_cache(revision, start_frame, end_frame, scene_fps, bones, curves)
-            self._capture_cache = cache
-            estimated_size = cache.completed_disk_bytes
-            free_bytes = self._disk_free_bytes()
-        except (CachedPlaybackError, PlaybackCacheError, OSError, TypeError, ValueError) as exc:
-            error = CachedPlaybackError("CACHED_PLAYBACK_SPACE", str(exc), details=str(exc))
-            raise self._capture_failure(error) from exc
-        if estimated_size > free_bytes:
-            error = CachedPlaybackError(
-                "CACHED_PLAYBACK_SPACE", "The temporary directory is too small for the capture.",
-                "requires {0} bytes, free {1} bytes".format(estimated_size, free_bytes))
-            raise self._capture_failure(error)
         self._capture_revision = revision
         self._capture_start = start_frame
         self._capture_end = end_frame
@@ -1308,8 +1347,6 @@ class CachedPlayback(object):
             self._capture_cache = None
             self._cache = cache
             self._restore_capture_frame()
-            self._publish(current=self._capture_total_frames,
-                          total=self._capture_total_frames)
             self._phase = "captured"
             self._begin_upload()
             return True
@@ -1373,8 +1410,11 @@ class CachedPlayback(object):
         if reply_type == "cache_cleared":
             if (self._awaiting_clear is not None
                     and exact_int(reply.get("clear_id")) == self._awaiting_clear):
+                self.cleared_identity = (exact_int(reply.get("upload_id")), exact_int(reply.get("play_id")))
                 self._awaiting_clear = None
                 self._clear_wait_deadline = None
+                if self._phase == "capturing":
+                    self._publish()
                 if self._phase == "clearing":
                     diagnostic, self._clear_exit_diagnostic = self._clear_exit_diagnostic, None
                     self._remove_playback_poller()
@@ -1649,7 +1689,6 @@ class CachedPlayback(object):
         self._active_upload_id = self._upload_id
         self._active_play_id = None
         self._phase = "uploading"
-        self._publish(current=0, total=total_frames)
         # Ready arrives asynchronously: Unreal parses and buffers without any
         # real-time deadline while the poller drains the identity-matched
         # outcome, so Maya's thread never blocks on Unreal's cache parsing.
@@ -1669,6 +1708,7 @@ class CachedPlayback(object):
         self._upload = upload
         self._active_upload_revision = revision
         self._add_playback_poller()
+        self._publish(current=0, total=total_frames)
 
     def _playback_poll_interval(self):
         return 0.05
@@ -1705,6 +1745,8 @@ class CachedPlayback(object):
         processed = False
         if getattr(self._streaming_session, "restarting", False):
             return processed
+        if self._on_poll is not None:
+            self._on_poll()
         self._stop_draining_this_round = False
         if self._phase == "capturing" and self._capture_cancel_requested:
             self._capture_step()
@@ -1838,6 +1880,8 @@ class CachedPlayback(object):
 
     def upload_retained_cache(self):
         """Reupload a retained local cache after a new negotiated connection."""
+        if self._phase in ("capturing", "captured", "uploading"):
+            return
         try:
             revision = self._ensure_ready()
         except CachedPlaybackError as error:

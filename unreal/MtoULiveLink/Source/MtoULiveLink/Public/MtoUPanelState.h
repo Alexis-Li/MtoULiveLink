@@ -48,6 +48,15 @@ struct MTOULIVELINK_API FMtoUDiagnosticRecord
     bool IsEmpty() const { return Code.IsEmpty() && RawMessage.IsEmpty() && RawDetails.IsEmpty(); }
 };
 
+// Shared across panel snapshots so large negotiated name lists are not copied every tick.
+struct MTOULIVELINK_API FMtoUExpressionCoverage
+{
+    int32 MayaCount = 0;
+    int32 AcceptedCount = 0;
+    TArray<FName> MayaOnly;
+    TArray<FName> UnrealOnly;
+};
+
 struct MTOULIVELINK_API FMtoUSessionObjectSummary
 {
     FString ObjectId;
@@ -58,6 +67,7 @@ struct MTOULIVELINK_API FMtoUSessionObjectSummary
     FString BindingName;
     EMtoUConnectionState ConnectionState = EMtoUConnectionState::Disconnected;
     EMtoUDisplayTarget DisplayTarget = EMtoUDisplayTarget::Hidden;
+    TSharedPtr<const FMtoUExpressionCoverage> Expressions;
 };
 
 struct MTOULIVELINK_API FMtoUPanelSessionView

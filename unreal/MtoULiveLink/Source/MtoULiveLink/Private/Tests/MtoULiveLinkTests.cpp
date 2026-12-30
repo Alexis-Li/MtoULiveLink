@@ -7129,6 +7129,15 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
         && Actor->GetConnectionState() == EMtoUConnectionState::Connected
         && Actor->GetPreviewReadiness().State == EMtoUPreviewState::Ready
         && Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset() == GeneratedPreview);
+    TestTrue(TEXT("a fresh bone-driven connection replaces BS-off feedback without expected differences"),
+        PollUntil([&]()
+        {
+            const auto Panel = Source->GetPanelSessionView();
+            return Panel.bConnected && Panel.Objects.Num() == 1 && Panel.Objects[0].Expressions
+                && Panel.Objects[0].Expressions->MayaCount == 0
+                && Panel.Objects[0].Expressions->UnrealOnly.IsEmpty()
+                && Panel.LastDiagnostic.Code != TEXT("PREVIEW_BONE_ONLY");
+        }));
     TestTrue(TEXT("bone-driven diagnostics report the declared-zero manifest"),
         Actor->GetModelDiagnostics().Contains(TEXT("Maya current BlendShape count: 0"))
         && Actor->GetModelDiagnostics().Contains(TEXT("Bone-driven outfit"))
@@ -7217,6 +7226,15 @@ bool FMtoUWorkflowNegotiationTest::RunTest(const FString& Parameters)
         Actor && Actor->GetPreviewReadiness().State == EMtoUPreviewState::Ready
         && Actor->GetModelDiagnosticLevel() == EMtoUModelDiagnosticLevel::Partial
         && Actor->GetConnectionState() == EMtoUConnectionState::ConnectedPartialMorph);
+    TestTrue(TEXT("the panel preserves both sides of the partial match"),
+        PollUntil([&]()
+        {
+            const auto Panel = Source->GetPanelSessionView();
+            return Panel.bConnected && Panel.Objects.Num() == 1 && Panel.Objects[0].Expressions
+                && Panel.Objects[0].Expressions->AcceptedCount == 3
+                && Panel.Objects[0].Expressions->MayaOnly.Contains(FName(TEXT("OtherOutfit")))
+                && Panel.Objects[0].Expressions->UnrealOnly.Contains(FName(TEXT("NeverAccepted")));
+        }));
     TestTrue(TEXT("Model diagnostics report all five requested counts"),
         Actor && Actor->GetModelDiagnostics().Contains(TEXT("Maya current BlendShape count: 4"))
         && Actor->GetModelDiagnostics().Contains(TEXT("Model display Morph total: 4"))
@@ -13707,6 +13725,29 @@ public:
         // The numeric ID also protects subjects between a restart and its next hello.
         return Source.NegotiatedHello.MayaSubjectId.IsEmpty() ? 0 : static_cast<int32>(Source.GreetedSession);
     }
+    static FMtoUSequenceMessage SwitchCheck(FMtoULiveLinkSource& Source, int32 RequestId)
+    {
+        FMtoUSequenceMessage Check;
+        Check.Kind = FMtoUSequenceMessage::EKind::CacheCheck;
+        Check.SessionId = Greeting(Source);
+        Check.SetRevision = Source.NegotiatedSetRevision;
+        Check.SelectionRevision = Source.Sequence.SelectionRevision;
+        Check.ModeRevision = Source.Sequence.ModeRevision;
+        Check.UploadId = Source.CacheSession.GetActiveUploadId();
+        Check.PlayId = Source.CacheSession.GetActivePlayId();
+        Check.SceneFps = 24;
+        Check.RequestId = RequestId;
+        return Check;
+    }
+    static void Notice(FMtoULiveLinkSource& Source, const FMtoUSequenceMessage& Message)
+    {
+        Source.HandleSequenceMessage(Message);
+    }
+    static void ExpireSwitch(FMtoULiveLinkSource& Source)
+    {
+        Source.Sequence.IntentDeadline = FPlatformTime::Seconds() - 1;
+        Source.RefreshSequenceScene();
+    }
     static void QueueSequence(FMtoULiveLinkSource& Source, int32 SessionId, int32 ModeRevision, bool bEnabled)
     {
         FMtoUPendingControl Control;
@@ -14469,6 +14510,13 @@ bool FMtoUSequenceCacheOrderTest::RunTest(const FString&)
     FMtoUSessionEndMaya Maya(F);
     if (!Maya.Connect(*this, true)) { return false; }
     TSharedPtr<FJsonObject> Reply;
+    FMtoUSequenceMessage Legacy;
+    const TArray<uint8> LegacyBytes = Utf8(TEXT("{\"type\":\"extension\",\"capability\":\"sequence_follow\","
+        "\"name\":\"cache_follow_v1\",\"payload\":{\"event\":\"support\",\"session_id\":1}}"));
+    FString LegacyCapability, LegacyError;
+    TestTrue(TEXT("the previous extension remains valid but grants no switch capability"),
+        FMtoUProtocol::ParseExtension(LegacyBytes, LegacyCapability, LegacyError)
+        && !FMtoUProtocol::ReadCacheFollowNotice(LegacyBytes, Legacy));
     const TArray<uint8> Enter = Packet(TEXT("{\"type\":\"cache_enter\"}"));
     const auto Clear = [](int32 Id)
     {
@@ -14752,13 +14800,31 @@ bool FMtoUMayaSequenceHostTest::RunTest(const FString& Parameters)
     int32 SessionId = 0;
     int32 StartRevision = 0;
     int32 StopRevision = 0;
+    const FMtoUSequenceScene OpenSelection = F.Hooks.Selection;
+    F.Hooks.Selection.SequenceName.Reset();
+    F.Hooks.Selection.SequencePath.Reset();
+    bool bWrongRate = true;
+    int32 Checks = 0;
+    TArray<double> FirstFrames;
     FMtoUSequenceHooks HostHooks = F.Hooks.Hooks;
+    HostHooks.Preflight = [&](double Rate, FString& Error, FString& Code)
+    {
+        ++Checks;
+        if (!FMath::IsNearlyEqual(Rate, bWrongRate ? Fps + 1.0 : Fps, 0.0001))
+        {
+            Code = TEXT("SEQUENCE_RATE_MISMATCH");
+            Error = TEXT("Maya and the open sequence use different display rates.");
+            return false;
+        }
+        return true;
+    };
     HostHooks.FollowFrame = [&](double Time, double Rate, FString& Error, FString& Code)
     {
         const FMtoUAppliedDisplayGroup* Shown = F.Source->GetLastDisplayedSampleForTest(TEXT("character"));
         const double RootX = Display->GetBoneTransform(Root, RTS_Component).GetLocation().X;
         const FMtoUTimeControlView View = F.Source->GetTimeControlView();
         SessionId = FMtoUSessionEndTestAccess::Greeting(*F.Source);
+        if (StartRevision != View.ModeRevision) { FirstFrames.Add(Time); }
         StartRevision = View.ModeRevision;
         bDisplayMatches &= Shown && Shown->EngineFrame == GFrameCounter
             && Shown->Group.Session == static_cast<uint64>(SessionId) && Shown->Group.SampleTime == Time
@@ -14784,6 +14850,7 @@ bool FMtoUMayaSequenceHostTest::RunTest(const FString& Parameters)
     const TArray<TSharedPtr<FJsonValue>> Bones = MayaPeerFixtureBones(Mesh->GetRefSkeleton());
     TestFalse(TEXT("the negotiated skeleton is sent to the peer"), Bones.IsEmpty());
     FixtureObject->SetArrayField(TEXT("synthetic_bones"), Bones);
+    FixtureObject->SetBoolField(TEXT("cache_switches"), true);
     WriteMtoUEvidence(RuntimeFixture, FixtureObject.ToSharedRef());
     FFileHelper::SaveStringToFile(TEXT("{\"phase\":\"starting\"}"), *ResultPath);
 
@@ -14807,10 +14874,151 @@ bool FMtoUMayaSequenceHostTest::RunTest(const FString& Parameters)
         }
         return Value;
     };
+    FString Handled;
+    bool bChanged = false;
+    bool bPauseRequested = false;
+    bool bCancelledExit = false;
+    bool bRetriedAfterDisposition = false;
+    const auto Held = [&](int32 ExpectedMode = 0)
+    {
+        const FMtoUCachePlaybackView Cache = F.Actor->GetCachePlaybackView();
+        return Cache.State == EMtoUCacheState::Paused && Cache.bLoopEnabled && Cache.CurrentSourceFrame == 2
+            && F.Hooks.BeginCalls == 0 && F.Source->GetTimeControlView().ModeRevision == ExpectedMode;
+    };
+    const auto RequestSwitch = [&]()
+    {
+        FString Error, Code;
+        TestTrue(TEXT("UE requests an explicit cache exit"), MtoURequestSequenceFollow(true, Error, Code, true));
+    };
     const bool bFinished = PollUntil([&]()
     {
         F.Pump();
         const FMtoUTimeControlView View = F.Source->GetTimeControlView();
+        const auto Progress = ReadResult();
+        FString Phase;
+        if (Progress && Progress->TryGetStringField(TEXT("phase"), Phase) && Phase != Handled)
+        {
+            Handled = Phase;
+            if (Phase == TEXT("closed_ready"))
+            {
+                const auto Cache = F.Actor->GetCachePlaybackView();
+                TestTrue(TEXT("inclusive source bounds before follow"), Cache.StartFrame == -2
+                    && Cache.EndFrame == 10 && Cache.FrameCount == 13);
+                // The source coalesces seeks until the next display tick. Check each
+                // displayed position before changing the loop on the active attempt.
+                for (const int32 Frame : {-2, 10, 2})
+                {
+                    TestTrue(TEXT("seek inside the uploaded range"), F.Actor->SeekCachedPlayback(Frame));
+                    F.Pump();
+                    const auto Displayed = F.Actor->GetCachePlaybackView();
+                    TestTrue(TEXT("each requested position is displayed"), Displayed.bHasAppliedSourceFrame
+                        && Displayed.CurrentSourceFrame == Frame && Displayed.State == EMtoUCacheState::Paused);
+                }
+                TestTrue(TEXT("enable looping on the held attempt"), F.Actor->SetCachedLoopEnabled(true));
+            }
+            else if (Phase == TEXT("open_sequence"))
+            {
+                TestTrue(TEXT("closed sequence preserves paused position and loop"), Held() && Checks == 0);
+                F.Hooks.Selection = OpenSelection;
+                ++F.Hooks.Selection.SelectionId;
+            }
+            else if (Phase == TEXT("cancel_result"))
+            {
+                TestTrue(TEXT("wrong rate preserves paused position and loop"), Held() && Checks == 1);
+                TestEqual(TEXT("the previous check reports the rate refusal"), View.ErrorCode,
+                    FString(TEXT("SEQUENCE_RATE_MISMATCH")));
+                bWrongRate = false;
+                RequestSwitch();
+                const auto Pending = MtoUGetPanelSessionView();
+                TestTrue(TEXT("retry retires the rate refusal before the next Maya check"),
+                    Pending.TimeControl.bWaitingForCheck && Pending.TimeControl.ErrorCode.IsEmpty()
+                    && Pending.TimeControl.Error.IsEmpty() && Pending.LastDiagnostic.Code != TEXT("SEQUENCE_RATE_MISMATCH"));
+                FString Error, Code;
+                TestTrue(TEXT("withdraw the UE intent before receiving a check"), MtoURequestSequenceFollow(false, Error, Code));
+                const auto Cancelled = MtoUGetPanelSessionView().TimeControl;
+                TestTrue(TEXT("early cancellation preserves the held pose without the former reason"),
+                    Cancelled.bSwitchCancelled && !Cancelled.bWaitingForCheck && Cancelled.ErrorCode.IsEmpty()
+                    && Cancelled.Error.IsEmpty() && Held() && Checks == 1);
+                RequestSwitch();
+            }
+            else if (Phase == TEXT("result_held"))
+            {
+                TestTrue(TEXT("UE can still cancel a queued successful result"), View.bWaitingForCheck && Held());
+                FString Error, Code;
+                TestTrue(TEXT("cancel UE intent before Maya consumes result"), MtoURequestSequenceFollow(false, Error, Code));
+            }
+            else if (Phase == TEXT("cancel_grant"))
+            {
+                TestTrue(TEXT("cancellation kept position, loop and mode"), Held() && Checks == 2);
+                RequestSwitch();
+            }
+            else if (Phase == TEXT("grant_held"))
+            {
+                TestTrue(TEXT("grant is cancellable before delivery"), Held(bRetriedAfterDisposition ? 1 : 0) && View.bExitPermitted);
+                FString Error, Code;
+                TestTrue(TEXT("cancel the grant"), MtoURequestSequenceFollow(false, Error, Code));
+            }
+            else if (Phase == TEXT("change_target"))
+            {
+                const auto Cache = F.Actor->GetCachePlaybackView();
+                AddInfo(FString::Printf(TEXT("grant state: mode=%d waiting=%d permit=%d cancelled=%d paused=%d loop=%d frame=%d"),
+                    View.ModeRevision, View.bWaitingForCheck, View.bExitPermitted, View.bSwitchCancelled,
+                    Cache.State == EMtoUCacheState::Paused, Cache.bLoopEnabled, Cache.CurrentSourceFrame));
+                TestTrue(TEXT("retry is available with the second disposition still in flight"),
+                    Held(2) && !View.bWaitingForCheck && View.bExitPermitted && View.bSwitchCancelled
+                    && View.bCanSwitchFromCache);
+                RequestSwitch();
+                TestTrue(TEXT("fresh request starts before the old disposition arrives"),
+                    F.Source->GetTimeControlView().bWaitingForCheck);
+            }
+            else if (Phase == TEXT("cancel_clear"))
+            {
+                RequestSwitch();
+            }
+            else if (Phase == TEXT("loop_ready") || Phase == TEXT("pause_ready"))
+            {
+                TestTrue(TEXT("only explicit UE playback starts the new upload"),
+                    F.Actor->SetCachedLoopEnabled(true) && F.Actor->StartCachedPlayback());
+            }
+            else if (Phase == TEXT("pause_switch"))
+            {
+                TestTrue(TEXT("UE switch starts paused"), F.Actor->GetCachePlaybackView().State == EMtoUCacheState::Paused);
+                RequestSwitch();
+            }
+        }
+        // The peer phase file can arrive before the socket disposition.
+        if (Handled == TEXT("grant_retired") && !bRetriedAfterDisposition && !View.bExitPermitted)
+        {
+            TestTrue(TEXT("expired grant kept paused position and loop"),
+                Held(1) && !View.bWaitingForCheck && !View.bExitPermitted && View.bSwitchCancelled);
+            bRetriedAfterDisposition = true;
+            RequestSwitch();
+        }
+        if (Handled == TEXT("change_target") && !bChanged && View.Authority == EMtoUTimeAuthority::Maya)
+        {
+            ++F.Hooks.Selection.SelectionId;
+            F.Hooks.Selection.SequencePath = TEXT("/Game/New.New");
+            F.Hooks.Selection.SequenceName = TEXT("New");
+            bChanged = true;
+        }
+        if (Handled == TEXT("cancel_clear") && !bCancelledExit && View.Authority == EMtoUTimeAuthority::Maya)
+        {
+            FString Error, Code;
+            TestTrue(TEXT("UE can cancel while the cache clear is unacknowledged in Maya"),
+                View.bWaitingForCheck && F.Hooks.BeginCalls == 0 && MtoURequestSequenceFollow(false, Error, Code));
+            const auto Cancelled = F.Source->GetTimeControlView();
+            TestTrue(TEXT("abort fences the old start and reports realtime"), Cancelled.bSwitchCancelled
+                && !Cancelled.bWaitingForCheck && Cancelled.ModeRevision == View.ModeRevision + 1);
+            bCancelledExit = true;
+        }
+        if (Handled == TEXT("pause_ready") && !bPauseRequested)
+        {
+            const auto Cache = F.Actor->GetCachePlaybackView();
+            if (Cache.State == EMtoUCacheState::Playing && Cache.bHasAppliedSourceFrame)
+            {
+                bPauseRequested = F.Actor->PauseCachedPlayback();
+            }
+        }
         if (View.bConnected && !View.bFollowing && F.Hooks.EndCalls > 0)
         {
             StopRevision = View.ModeRevision;
@@ -14849,7 +15057,14 @@ bool FMtoUMayaSequenceHostTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("the peer recorded no errors"), Result->GetArrayField(TEXT("errors")).IsEmpty());
     TestTrue(TEXT("every displayed root and seek match in the same engine frame"), bDisplayMatches);
     TestTrue(TEXT("Maya's full requested frame order reached the display"), Received == Expected);
-    TestTrue(TEXT("one start, one stop before disconnect"), F.Hooks.BeginCalls == 1 && F.Hooks.EndCalls == 1);
+    TestTrue(TEXT("new target, timeout and refusal never start; both valid switches release"),
+        Checks == 16 && bRetriedAfterDisposition && Result->GetBoolField(TEXT("expired_grant"))
+        && Result->GetBoolField(TEXT("retry_before_disposition"))
+        && bCancelledExit && Result->GetBoolField(TEXT("cancel_before_clear"))
+        && Result->GetBoolField(TEXT("cancel_after_clear")) && bChanged && bPauseRequested && F.Hooks.BeginCalls == 2 && F.Hooks.EndCalls == 2
+        && Result->GetBoolField(TEXT("clear_timeout")) && Result->GetNumberField(TEXT("loop_round")) > 0);
+    TestTrue(TEXT("first displayed sample on both starts matches the restored Maya time"),
+        FirstFrames.Num() == 2 && FirstFrames[0] == Expected[0] && FirstFrames[1] == Expected.Last());
     TestFalse(TEXT("the peer leaves no driven display"), F.HasDisplay());
 
     const TSharedRef<FJsonObject> Report = MakeShared<FJsonObject>();
@@ -17943,6 +18158,170 @@ bool FMtoUCacheNegativeFrameSocketTest::RunTest(const FString& Parameters)
     F.Pump();
     TestEqual(TEXT("the resumed play advances to frame zero"),
         MtoUGetSessionCachePlaybackView().CurrentSourceFrame, 0);
+    return true;
+}
+
+static bool UploadSwitchCache(FMtoUSessionEndFixture& F, FMtoUSessionEndMaya& Maya)
+{
+    const USkeletalMesh* Mesh = F.Actor->GetSkeletalMeshComponent()->GetSkeletalMeshAsset();
+    const FRow Row{0, 9, ReferenceWorlds(Mesh->GetRefSkeleton()), {}};
+    const auto Frame = Cache(CurrentSample(*F.Source, 2), Row, 1, 0);
+    auto Upload = Packet(FString::Printf(TEXT("{\"type\":\"cache_begin\",\"upload_id\":1,\"revision\":9,\"fps\":24,"
+        "\"start_frame\":2,\"end_frame\":2,\"frame_count\":1,\"payload_size\":%d}"), Frame.Num() - 8));
+    Upload.Append(Frame);
+    Upload.Append(Packet(TEXT("{\"type\":\"cache_end\"}")));
+    TSharedPtr<FJsonObject> Reply;
+    return Maya.Send(Upload) && Maya.ReadReply(TEXT("cache_ready"), Reply);
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUSequenceSwitchPlayTest, "MtoULiveLink.Sequence.SwitchDuringPlay",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUSequenceSwitchPlayTest::RunTest(const FString&)
+{
+    FMtoUSessionEndFixture F;
+    ON_SCOPE_EXIT { F.Close(); };
+    if (!F.Open(*this)) { return false; }
+    FMtoUSequenceHooks Hooks = F.Hooks.Hooks;
+    int32 Checks = 0;
+    Hooks.Preflight = [&](double, FString&, FString&) { ++Checks; return true; };
+    F.Source->SetSequenceHooks(Hooks);
+    FMtoUSessionEndMaya Maya(F);
+    if (!Maya.Connect(*this, true) || !UploadSwitchCache(F, Maya)) { return false; }
+    using Access = FMtoUSessionEndTestAccess;
+    using Kind = FMtoUSequenceMessage::EKind;
+    FMtoUSequenceMessage Support;
+    Support.Kind = Kind::CacheSupport;
+    Support.SessionId = Maya.SessionId;
+    Access::Notice(*F.Source, Support);
+    FString Error, Code;
+    const auto Start = [&]() { return MtoURequestSequenceFollow(true, Error, Code, true); };
+    auto First = Access::SwitchCheck(*F.Source, 1);
+    First.IntentId = 1;
+    if (!TestTrue(TEXT("UE requests exit on Ready before the first play"),
+        First.PlayId == 0 && MtoUGetSessionCachePlaybackView().State == EMtoUCacheState::Ready
+        && Start() && MtoUGetTimeControlView().bWaitingForCheck
+        && MtoUSetSessionCachedLoopEnabled(true) && MtoUStartSessionCachedPlayback())) { return false; }
+    auto Retry = Access::SwitchCheck(*F.Source, 3);
+    TestEqual(TEXT("starting playback changed the attempt"), Retry.PlayId, 1);
+    const auto StillPlaying = [&]()
+    {
+        const auto CacheView = MtoUGetSessionCachePlaybackView();
+        return CacheView.State == EMtoUCacheState::Playing && CacheView.bLoopEnabled
+            && MtoUGetTimeControlView().ModeRevision == 0 && F.Hooks.BeginCalls == 0;
+    };
+    Access::Notice(*F.Source, First);
+    const auto Refused = MtoUGetTimeControlView();
+    TestTrue(TEXT("a matching intent with stale playback fails immediately, without waiting for a timeout"),
+        !Refused.bWaitingForCheck && !Refused.bExitPermitted && !Refused.bSwitchCancelled
+        && Refused.ErrorCode == TEXT("SEQUENCE_UNAVAILABLE") && Refused.Error.Contains(TEXT("已更改"))
+        && Checks == 0 && StillPlaying());
+    auto Stale = First;
+    Stale.IntentId = 0;
+    Stale.RequestId = 2;
+    Access::Notice(*F.Source, Stale);
+    TestTrue(TEXT("an unrelated stale Maya check preserves the failure"),
+        !MtoUGetTimeControlView().bWaitingForCheck && MtoUGetTimeControlView().Error == Refused.Error);
+    TestTrue(TEXT("immediate retry uses the current play"), Start() && MtoUGetTimeControlView().bWaitingForCheck);
+    First.Kind = Kind::CacheCancel;
+    Access::Notice(*F.Source, First);
+    Access::Notice(*F.Source, Stale);
+    TestTrue(TEXT("old cancel and unrelated stale check cannot retire the retry"),
+        MtoUGetTimeControlView().bWaitingForCheck && MtoUGetTimeControlView().Error.IsEmpty());
+    Retry.IntentId = 2;
+    Access::Notice(*F.Source, Retry);
+    TestTrue(TEXT("the current check reaches preflight once"),
+        Checks == 1 && MtoUGetTimeControlView().bWaitingForCheck && StillPlaying());
+    Retry.Kind = Kind::CacheCancel;
+    Access::Notice(*F.Source, Retry);
+    TestTrue(TEXT("only the current cancellation retires this check"),
+        MtoUGetTimeControlView().bSwitchCancelled && !MtoUGetTimeControlView().bWaitingForCheck && StillPlaying());
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMtoUSequenceSwitchResultTest, "MtoULiveLink.Sequence.SwitchResult",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMtoUSequenceSwitchResultTest::RunTest(const FString&)
+{
+    FMtoUSessionEndFixture F;
+    ON_SCOPE_EXIT { F.Close(); };
+    if (!F.Open(*this)) { return false; }
+    int32 DisplayRate = 30;
+    FMtoUSequenceHooks Hooks = F.Hooks.Hooks;
+    Hooks.Preflight = [&](double Fps, FString& Error, FString& Code)
+    {
+        if (Fps == DisplayRate) { return true; }
+        Code = TEXT("SEQUENCE_RATE_MISMATCH");
+        Error = TEXT("24 vs 30");
+        return false;
+    };
+    F.Source->SetSequenceHooks(Hooks);
+    FMtoUSessionEndMaya Maya(F);
+    if (!Maya.Connect(*this, true) || !Maya.Control(*this, 0, true)) { return false; }
+    MtoUStopSequenceFollow(TEXT("Scrubbed"), TEXT("SEQUENCE_USER_CONTROL"));
+    if (!TestTrue(TEXT("upload and hold frame two"), UploadSwitchCache(F, Maya)
+        && MtoUSeekSessionCachedPlayback(2) && MtoUSetSessionCachedLoopEnabled(true))) { return false; }
+    F.Pump();
+    using Access = FMtoUSessionEndTestAccess;
+    using Kind = FMtoUSequenceMessage::EKind;
+    FMtoUSequenceMessage Support;
+    Support.Kind = Kind::CacheSupport;
+    Support.SessionId = Maya.SessionId;
+    Access::Notice(*F.Source, Support);
+    FString Error, Code;
+    const auto Start = [&]() { return MtoURequestSequenceFollow(true, Error, Code, true); };
+    const auto Cancel = [&]() { return MtoURequestSequenceFollow(false, Error, Code); };
+    const auto Clean = [&](bool bWaiting)
+    {
+        const auto Panel = MtoUGetPanelSessionView();
+        const auto& Time = Panel.TimeControl;
+        const auto CacheView = MtoUGetSessionCachePlaybackView();
+        return Time.bWaitingForCheck == bWaiting && Time.bSwitchCancelled == !bWaiting && !Time.bExitPermitted
+            && Time.Error.IsEmpty() && Time.ErrorCode.IsEmpty() && Time.bCanSwitchFromCache && Time.ModeRevision == 2
+            && CacheView.State == EMtoUCacheState::Paused && CacheView.CurrentSourceFrame == 2 && CacheView.bLoopEnabled;
+    };
+    TestEqual(TEXT("takeover is initially current"), MtoUGetPanelSessionView().LastDiagnostic.Code,
+        FString(TEXT("SEQUENCE_USER_CONTROL")));
+    auto First = Access::SwitchCheck(*F.Source, 1);
+    Access::Notice(*F.Source, First);
+    const auto Refused = MtoUGetPanelSessionView();
+    TestTrue(TEXT("Maya check supersedes takeover with the actual rate refusal"),
+        Refused.LastDiagnostic.IsEmpty() && Refused.TimeControl.ErrorCode == TEXT("SEQUENCE_RATE_MISMATCH")
+        && Refused.TimeControl.Error == TEXT("24 vs 30"));
+    DisplayRate = 24;
+    ++F.Hooks.Selection.SelectionId;
+    F.Pump();
+    TestTrue(TEXT("an unaccepted action does not retire the previous result"),
+        !MtoURequestSequenceFollow(true, Error, Code) && MtoUGetTimeControlView().Error == TEXT("24 vs 30"));
+    TestTrue(TEXT("retry starts without stale refusal"), Start() && Clean(true)
+        && MtoUGetPanelSessionView().LastDiagnostic.IsEmpty());
+    TestTrue(TEXT("cancelling before check does not inherit the previous error"), Cancel() && Clean(false));
+    auto Late = Access::SwitchCheck(*F.Source, 2);
+    Late.IntentId = 1;
+    Access::Notice(*F.Source, Late);
+    First.Kind = Kind::CacheCancel;
+    Access::Notice(*F.Source, First);
+    TestTrue(TEXT("late check and old cancel leave the new outcome intact"), Clean(false));
+    TestTrue(TEXT("retry after cancellation"), Start() && Clean(true));
+    Access::ExpireSwitch(*F.Source);
+    const auto TimedOut = MtoUGetTimeControlView();
+    TestTrue(TEXT("expiry reports the current failure"), TimedOut.bSwitchCancelled
+        && TimedOut.ErrorCode == TEXT("SEQUENCE_UNAVAILABLE") && !TimedOut.Error.IsEmpty());
+    Late.IntentId = 0;
+    Late.SelectionRevision = First.SelectionRevision;
+    Late.RequestId = 3;
+    Access::Notice(*F.Source, Late);
+    TestTrue(TEXT("obsolete selection cannot replace the timeout"),
+        MtoUGetTimeControlView().Error == TimedOut.Error && MtoUGetTimeControlView().bSwitchCancelled);
+    F.Source->RecordSequenceRefusal(TEXT("PAIRING_REFUSED"), TEXT("Other action"));
+    auto Retry = Access::SwitchCheck(*F.Source, 4);
+    Access::Notice(*F.Source, Retry);
+    TestTrue(TEXT("a fresh Maya check retires timeout but not pairing"), Clean(true)
+        && MtoUGetPanelSessionView().LastDiagnostic.Code == TEXT("PAIRING_REFUSED"));
+    Retry.Kind = Kind::CacheCancel;
+    Access::Notice(*F.Source, Retry);
+    TestTrue(TEXT("retiring the new check preserves the loop and frame"), Clean(false));
     return true;
 }
 

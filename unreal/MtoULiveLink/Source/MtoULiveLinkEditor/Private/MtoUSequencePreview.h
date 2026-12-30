@@ -21,7 +21,7 @@ public:
     FPreview& operator=(const FPreview&) = delete;
 
     bool Begin(ISequencer& Sequencer, UWorld& World, FBindings Bindings, double SceneFps,
-        FString& Error, FString& Code);
+        FString& Error, FString& Code, bool bCheckOnly = false);
     bool FollowFrame(ISequencer* Current, double Frame, double SceneFps, FString& Error, FString& Code);
     void Check(ISequencer* Current);
     void End();

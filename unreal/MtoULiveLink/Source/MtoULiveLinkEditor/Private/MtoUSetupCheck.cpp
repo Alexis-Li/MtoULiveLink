@@ -181,7 +181,7 @@ FMtoUSetupCheckResult MtoUEvaluateSetupChecks(const FMtoUSetupCheckInput& Input)
     else if (Input.BindingActors.Num() > 1)
     {
         Add(BindingId, BindingTitle, EStatus::Warning, LOCTEXT("Multiple", "关卡中有多个 Binding Actor，尚未配对主角色"),
-            LOCTEXT("ChooseOne", "单角色自动发现会被拒绝。请只保留一个 Binding Actor，或在细节面板的“Maya 对象配对”中配对主角色。"));
+            LOCTEXT("ChooseOne", "选中目标 Binding Actor，在细节面板的“Maya 对象配对”中点“配对为主角色”，再连接。"));
     }
     else if (Input.BindingActors.IsEmpty())
     {
@@ -207,13 +207,18 @@ FMtoUSetupCheckResult MtoUEvaluateSetupChecks(const FMtoUSetupCheckInput& Input)
         Add(ConnectionId, ConnectionTitle, EStatus::InProgress, MtoUDiagnostics::SessionConnection(Session),
             LOCTEXT("WaitConnection", "请等待连接确认。"));
     }
+    else if (Session.LastEndReason.Code == TEXT("PREVIEW_REFRESH_STOPPED"))
+    {
+        Add(ConnectionId, ConnectionTitle, EStatus::Missing, MtoUDiagnostics::SessionConnection(Session),
+            LOCTEXT("WaitRefresh", "请查看下方角色的刷新结果，成功后回到 Maya 点击「连接」。"));
+    }
     else
     {
         const bool bHasDiagnostic = !Session.LastEndReason.IsEmpty() || !Session.LastDiagnostic.IsEmpty();
         Add(ConnectionId, ConnectionTitle, EStatus::Missing, MtoUDiagnostics::SessionConnection(Session),
             bHasDiagnostic
-            ? LOCTEXT("CheckAndConnect", "请查看下方最近诊断，再到 Maya 的 MtoU 面板“连接”页设置角色并点击“连接”。")
-            : LOCTEXT("Connect", "在 Maya 的 MtoU 面板“连接”页设置角色并点击“连接”。"));
+            ? LOCTEXT("CheckAndConnect", "请查看下方最近诊断，回到 Maya 核对角色后点击“连接”。首次连接只需选中一个变形根骨骼。")
+            : LOCTEXT("Connect", "在 Maya 核对角色后点击 MtoU 面板的“连接”。首次连接只需选中一个变形根骨骼。"));
     }
     Result.bAllReady = !Result.Items.ContainsByPredicate([](const FMtoUSetupCheckItem& Item)
     {

@@ -109,7 +109,7 @@ def scene_state(cmds):
     }
 
 
-def exercise(fixture, result):
+def exercise(fixture, result, result_path):
     import maya.cmds as cmds
     from mtou_livelink import config, mayaapi
     from mtou_livelink.controller import Controller
@@ -125,7 +125,13 @@ def exercise(fixture, result):
     timeout = float(fixture.get("timeout_seconds", 45))
     controller = Controller()
 
-    def wait(condition, delay=0.0):
+    switches = fixture.get("cache_switches", False)
+
+    def phase(name):
+        result["phase"] = name
+        write_json(result_path, result)
+
+    def wait(condition, delay=0.0, allowed=()):
         started = time.monotonic()
         while True:
             # Standalone Maya has no event loop to run the panel's timer.
@@ -133,9 +139,20 @@ def exercise(fixture, result):
             session = controller._session
             if session is None:
                 raise RuntimeError(str(controller.snapshot()["diagnostic"]))
-            session._sample_and_submit()
+            cached = controller._cached_playback
+            if cached and session.time_control.cache_holds_connection():
+                if cached.view.state == cached.CAPTURING:
+                    cached._capture_step()
+                # Hold only the cache poller while the socket receives the new selection.
+                hold_clear = (result["phase"] == "change_target"
+                              and controller._sequence.scene["selection_revision"] == result["before_change"])
+                hold_cancel = result["phase"] == "cancel_clear" and controller._sequence.switch is not None
+                if cached.view.state != cached.CLEARING or not (hold_clear or hold_cancel):
+                    cached._poll()
+            else:
+                session._sample_and_submit()
             state = controller.snapshot()["sequence"]
-            if state["code"]:
+            if state["code"] and state["code"] not in allowed:
                 raise RuntimeError(f'{state["code"]}: {state["message"]}')
             elapsed = time.monotonic() - started
             if elapsed >= delay and condition(state):
@@ -149,9 +166,131 @@ def exercise(fixture, result):
         controller._capture_scene(root)
         result["phase"] = "connecting"
         controller.connect()
-        wait(lambda state: state["sequence_path"])
+        wait(lambda state: state["selection_revision"] and state["cache_follow_supported"]
+             if switches else state["sequence_path"])
         result["session_id"] = controller._session.hello_reply["session_id"]
         baseline = scene_state(cmds)
+        if switches:
+            from mtou_livelink.strings import text
+
+            cached = controller._cached_playback
+            controller.set_mode(config.CACHED_MODE)
+            cached.capture(capture_range=(-2, 10))
+            wait(lambda state: cached.view.state == cached.READY)
+            phase("closed_ready")
+            wait(lambda state: cached.view.state == cached.SEEKED and cached.view.loop_enabled)
+            held, clear_id = cached.view, cached._clear_id
+            assert held.source_frame == 2
+            assert controller.actions()["start_sequence"] == (False, text("sequence_requires_scene"))
+            controller.start_sequence()
+            assert cached.view == held and cached._clear_id == clear_id
+            phase("open_sequence")
+            wait(lambda state: state["sequence_path"])
+            controller.start_sequence()
+            wait(lambda state: state["code"] == "SEQUENCE_RATE_MISMATCH", allowed=("SEQUENCE_RATE_MISMATCH",))
+            assert cached.view == held and cached._clear_id == clear_id
+            from unittest.mock import patch
+            phase("cancel_result")
+            notice = controller._switch_notice
+            queued = []
+
+            def hold_result(body):
+                if body["event"] == "result" and not body["code"]:
+                    queued.append(body)
+                    phase("result_held")
+                elif body["event"] == "cancel" and queued:
+                    notice(queued[0])
+                    notice(body)
+                    notice(queued[0])
+                    result["cancel_before_clear"] = True
+                else:
+                    notice(body)
+
+            with patch.object(controller, "_switch_notice", side_effect=hold_result):
+                wait(lambda state: result.get("cancel_before_clear") or
+                     (queued and time.monotonic() >= controller._sequence.switch_deadline),
+                     allowed=("SEQUENCE_RATE_MISMATCH", "SEQUENCE_UNAVAILABLE"))
+            assert result.get("cancel_before_clear"), "UE cancellation after successful preflight never arrived"
+            assert cached.view == held and cached._clear_id == clear_id
+            # UE has granted permission, but Maya has not consumed it yet. Expiry
+            # must keep the paused cache, including when the permission is replayed.
+            phase("cancel_grant")
+            delayed = []
+            # First wait for UE to observe the disposition. Then keep it in
+            # flight until Maya receives a fresh intent on the same upload.
+            for expected_mode in (1, 2):
+                result["expired_grant"] = False
+                queued.clear()
+
+                def hold_grant(body):
+                    if body["event"] == "confirmed":
+                        queued.append(body)
+                        phase("grant_held")
+                    elif body["event"] == "cancel" and queued:
+                        controller._sequence.switch_deadline = 0
+                        notice(queued[0])
+                        notice(body)
+                        result["expired_grant"] = True
+                    else:
+                        notice(body)
+
+                submit = controller._session.submit_sequence
+
+                def hold_disposition(row):
+                    if expected_mode == 2 and row.get("payload", {}).get("event") == "cancel":
+                        delayed.append(row)
+                    else:
+                        submit(row)
+
+                with patch.object(controller._session, "submit_sequence", side_effect=hold_disposition), \
+                        patch.object(controller, "_switch_notice", side_effect=hold_grant):
+                    wait(lambda state: result.get("expired_grant") and state["mode_revision"] == expected_mode,
+                         allowed=("SEQUENCE_UNAVAILABLE",))
+                assert cached.view == held and cached._clear_id == clear_id
+                assert not controller._sequence.switch
+                assert "保留缓存" in controller.snapshot()["sequence"]["message"]
+                notice(queued[0])
+                if expected_mode == 1:
+                    phase("grant_retired")
+            result["before_change"] = controller._sequence.scene["selection_revision"]
+            assert len(delayed) == 1
+
+            def retry_before_disposition(body):
+                notice(body)
+                if body["event"] == "intent":
+                    assert controller._sequence.switch["intent_id"] == body["intent_id"]
+                    submit(delayed.pop())
+                    result["retry_before_disposition"] = True
+
+            with patch.object(controller, "_switch_notice", side_effect=retry_before_disposition):
+                phase("change_target")
+                wait(lambda state: cached.view.state == cached.REALTIME and not state["enabled"]
+                     and state["selection_revision"] > result["before_change"],
+                     allowed=("SEQUENCE_RATE_MISMATCH", "SEQUENCE_UNAVAILABLE"))
+            assert not delayed
+            assert not controller._sequence.pending and cached._clear_id == clear_id + 1
+            controller.set_mode(config.CACHED_MODE)
+            controller.upload_cache()
+            wait(lambda state: cached.view.state == cached.READY, allowed=("SEQUENCE_UNAVAILABLE",))
+            before_cancel = controller._sequence.revision
+            phase("cancel_clear")
+            wait(lambda state: cached.view.state == cached.REALTIME and not state["enabled"]
+                 and state["mode_revision"] > before_cancel, allowed=("SEQUENCE_UNAVAILABLE",))
+            assert not controller._sequence.pending and cached._clear_id == clear_id + 2
+            # Deliver an old start as if already submitted when UE cancelled.
+            # Its mode revision must be obsolete before the independent retry.
+            from mtou_livelink.protocol import make_sequence_control
+            controller._session.submit_sequence(make_sequence_control(
+                result["session_id"], controller._sequence.scene["selection_revision"], before_cancel, True, fps))
+            result["cancel_after_clear"] = True
+            controller.set_mode(config.CACHED_MODE)
+            controller.upload_cache()
+            wait(lambda state: cached.view.state == cached.READY)
+            phase("loop_ready")
+            wait(lambda state: cached.view.loop_round > 0, allowed=("SEQUENCE_UNAVAILABLE",))
+            result["loop_round"] = cached.view.loop_round
+            assert scene_state(cmds) == baseline and cmds.currentTime(query=True) == frames[0]
+
         result["phase"] = "starting"
         controller.start_sequence()
         started = wait(lambda state: state["enabled"])
@@ -171,7 +310,48 @@ def exercise(fixture, result):
         result["stop_revision"] = stopped["mode_revision"]
         if result["stop_revision"] <= result["start_revision"]:
             raise RuntimeError("Expected a newer revision on stop")
-        controller.disconnect()
+        if switches:
+            controller.set_mode(config.CACHED_MODE)
+            controller.upload_cache()
+            wait(lambda state: cached.view.state == cached.READY)
+            phase("pause_ready")
+            wait(lambda state: cached.view.state == cached.PAUSED)
+            result["paused_frame"] = cached.view.source_frame
+            phase("pause_switch")
+            wait(lambda state: state["enabled"], 0.25)
+            assert cmds.currentTime(query=True) == frames[-1]
+            result["start_revision"] = controller._sequence.revision
+            controller.stop_sequence()
+            result["stop_revision"] = wait(lambda state: not state["enabled"] and not state["pending"], 0.25)["mode_revision"]
+            controller.set_mode(config.CACHED_MODE)
+            controller.upload_cache()
+            wait(lambda state: cached.view.state == cached.READY)
+            phase("lose_clear")
+            controller.start_sequence()
+            # Simulate loss after the real clear was submitted. No reply reaches the cache owner.
+            from unittest.mock import patch
+            route = cached._route_outcome
+            dropped = []
+
+            def withhold(row):
+                if row["type"] == "cache_cleared":
+                    dropped.append(row["clear_id"])
+                else:
+                    route(row)
+
+            with patch.object(cached, "_route_outcome", side_effect=withhold):
+                wait(lambda state: dropped and cached.view.state == cached.CLEARING)
+                assert dropped == [cached._awaiting_clear]
+                cached._clear_wait_deadline = 0
+                cached._poll()
+                until = time.monotonic() + timeout
+                while controller._session and time.monotonic() < until:
+                    mayaapi.drain_deferred()
+                    time.sleep(0.01)
+                assert controller._session is None and controller._last_diagnostic["code"] == "STREAM_INTERRUPTED"
+                result["clear_timeout"] = True
+        else:
+            controller.disconnect()
     finally:
         controller.close()
     result["time_after"] = cmds.currentTime(query=True)
@@ -197,7 +377,7 @@ def main():
         maya.standalone.initialize(name="python")
         try:
             sys.path.insert(0, str(SCRIPTS))
-            exercise(fixture, result)
+            exercise(fixture, result, args.result)
         finally:
             maya.standalone.uninitialize()
         result.update(phase="done", ok=True)

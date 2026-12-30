@@ -262,13 +262,45 @@ bool FMtoUShotPackageWriteTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("the previous scene is restored after commit failure"), Read(Scene), FString(TEXT("staged scene")));
 #endif
 
+    const auto ChangedDuringStaging = [&](const FString& File, FString& Detail)
+    {
+        return CompleteFbx(File, Detail) && FFileHelper::SaveArrayToFile(UserManifest, *Manifest);
+    };
+    TestFalse(TEXT("a replaced manifest during FBX staging cancels publication"),
+        FMtoUShotPackage::Write(Directory, Data, ChangedDuringStaging, Error));
+    TestTrue(TEXT("the newly occupied manifest keeps its bytes"), ReadBytes(Manifest) == UserManifest);
+    TestEqual(TEXT("the original scene is untouched"), Read(Scene), FString(TEXT("staged scene")));
+    TestTrue(TEXT("restore the full test package"), FFileHelper::SaveStringToFile(Original, *Manifest));
+
     FMtoUShotPackageData OtherSequence = Data;
     OtherSequence.Source.SequencePath += TEXT("_Other");
     TestFalse(TEXT("refuses to replace a package for a different sequence"),
         FMtoUShotPackage::Write(Directory, OtherSequence, CompleteFbx, Error));
 
     Data.Scene = {};
-    TestTrue(TEXT("camera-only re-export publishes a new manifest"), FMtoUShotPackage::Write(Directory, Data, NoFbx, Error));
+    FMtoUShotDestination Target;
+    TestTrue(TEXT("inspect the existing full package"),
+        FMtoUShotPackage::Inspect(Directory, Data.Source.SequencePath, Target, Error));
+    TestFalse(TEXT("camera-only re-export needs an explicit replacement"),
+        FMtoUShotPackage::Write(Directory, Data, NoFbx, Error, &Target));
+    TestTrue(TEXT("replace just the scene while the choice is pending"),
+        FFileHelper::SaveStringToFile(TEXT("artist scene"), *Scene));
+    TestFalse(TEXT("same camera digest cannot authorize a changed FBX"),
+        FMtoUShotPackage::Write(Directory, Data, NoFbx, Error, &Target, true));
+    TestEqual(TEXT("the changed scene is intact"), Read(Scene), FString(TEXT("artist scene")));
+    TestEqual(TEXT("the manifest is intact"), Read(Manifest), Original);
+    TestTrue(TEXT("restore test input"), FFileHelper::SaveStringToFile(TEXT("staged scene"), *Scene));
+#if PLATFORM_WINDOWS
+    OpenManifest.Reset(Files.OpenRead(*Manifest));
+    TestTrue(TEXT("lock the full package manifest"), OpenManifest.IsValid());
+    TestFalse(TEXT("a failed camera-only publish restores the full package"),
+        FMtoUShotPackage::Write(Directory, Data, NoFbx, Error, &Target, true));
+    OpenManifest.Reset();
+    TestEqual(TEXT("restore the exact old FBX"), Read(Scene), FString(TEXT("staged scene")));
+    TestEqual(TEXT("retain the exact old manifest"), Read(Manifest), Original);
+#endif
+    TestTrue(TEXT("camera-only re-export publishes a new manifest"),
+        FMtoUShotPackage::Write(Directory, Data, NoFbx, Error, &Target, true));
     TestTrue(TEXT("the updated manifest parses"), FMtoUShotPackage::Parse(Read(Manifest), Published, Error));
     TestFalse(TEXT("the updated manifest omits the scene"), Published.Scene.bIncluded);
     TestFalse(TEXT("camera-only re-export removes its previous scene"), Files.FileExists(*Scene));

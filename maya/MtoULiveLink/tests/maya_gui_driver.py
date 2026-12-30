@@ -47,7 +47,7 @@ Commands include ``sequence_start``, ``sequence_stop``, ``camera_update``,
 ``panel_diagnostics`` under the shot name), ``stage`` (with ``name``: every dialog is
 recorded with the latest stage, so the test can tell which ones a scenario
 expects), ``sample_plugins`` (with ``name``), ``set_secondary``,
-``remove_secondary`` (the Connection page's **设为副对象** and **移除副对象**),
+``remove_secondary`` (the Connection page's **设为副对象** and **只看主角色**),
 ``secondary_is_primary`` (tests the Controller's guard against replacing the
 second object with the primary root), ``secondary_page`` (``target``
 ``connection``/``camera``),
@@ -468,37 +468,17 @@ def fail(message):
     write_result()
 
 
-class DialogObserver(QtCore.QObject):
-    """Record the visible Qt dialog before returning it to its default action."""
-
-    def eventFilter(self, dialog, event):
-        if (event.type() != QtCore.QEvent.Show
-                or not isinstance(dialog, QtWidgets.QDialog)
-                or dialog.objectName() in (gui.MAIN, gui.DIAGNOSTICS)
-                or not (isinstance(dialog, QtWidgets.QMessageBox) or dialog.isModal())):
-            return False
-        code = dialog.property("diagnosticCode")
-        diagnostic = CONTROLLER.snapshot().get("diagnostic") if code and CONTROLLER else None
-        if code and (not diagnostic or diagnostic.get("code") != code):
-            diagnostic = {"code": code}
-        message = dialog.text() if isinstance(dialog, QtWidgets.QMessageBox) else "\n".join(
-            label.text() for label in dialog.findChildren(QtWidgets.QLabel) if label.isVisible())
-        RESULT["dialogs"].append({
-            "title": dialog.windowTitle(), "message": message,
-            "diagnostic": diagnostic, "stage": RESULT.get("stage", "startup")})
-        write_result()
-
-        def answer():
-            if not dialog.isVisible():
-                return
-            button = dialog.defaultButton() if isinstance(dialog, QtWidgets.QMessageBox) else None
-            if button is not None:
-                button.click()
-            else:
-                dialog.reject()
-
-        QtCore.QTimer.singleShot(0, answer)
-        return False
+def record_dialog(dialog):
+    code = dialog.property("diagnosticCode")
+    diagnostic = CONTROLLER.snapshot().get("diagnostic") if code and CONTROLLER else None
+    if code and (not diagnostic or diagnostic.get("code") != code):
+        diagnostic = {"code": code}
+    message = dialog.text() if isinstance(dialog, QtWidgets.QMessageBox) else "\n".join(
+        label.text() for label in dialog.findChildren(QtWidgets.QLabel) if label.isVisible())
+    RESULT["dialogs"].append({
+        "title": dialog.windowTitle(), "message": message,
+        "diagnostic": diagnostic, "stage": RESULT.get("stage", "startup")})
+    write_result()
 
 
 def open_scene():
@@ -963,12 +943,20 @@ def alternate_root():
 def connect_role(connect=True):
     cmds.select(FIXTURE["root"], replace=True)
     gui.page(PANEL, gui.CONNECTION)
-    gui.click(PANEL, "setRoleButton")
-    if FIXTURE.get("secondary") and not CONTROLLER.objects_state().get("secondary"):
-        select_secondary()
-        gui.click(PANEL, "setSecondaryButton")
+    direct = connect and not CONTROLLER.settings.root and not FIXTURE.get("secondary")
+    if not direct:
+        gui.click(PANEL, "setRoleButton")
+    if FIXTURE.get("secondary") and not CONTROLLER.objects_state()["requested"]:
+        if CONTROLLER.settings.secondary_root == FIXTURE["secondary"]["root"]:
+            gui.click(PANEL, "joinSecondaryButton")
+        else:
+            select_secondary()
+            gui.click(PANEL, "setSecondaryButton")
     if connect:
         gui.click(PANEL, "connectButton")
+        if direct:
+            assert CONTROLLER.settings.root == cmds.ls(FIXTURE["root"], long=True)[0]
+            RESULT["direct_connection"] = True
 
 
 REALTIME_PLAYBACK_OPTIONS = {}
@@ -1062,6 +1050,7 @@ def cache_panel_state():
 
 def observe_cache_ready(panel):
     """Only credit the upload started by this capture on this session."""
+    from mtou_livelink.diagnostics import cache_summary_text
     from mtou_livelink.strings import text
 
     request = RESULT.get("cache_request")
@@ -1083,9 +1072,59 @@ def observe_cache_ready(panel):
             and cached._active_upload_id == request["previous_upload"] + 1
             and summary.capture_range == (first, last)
             and view.current == view.total == summary.frame_count == last - first + 1
-            and label.isVisible() and label.text() == text("cache_ready")
+            and label.isVisible() and text("cache_ready") in label.text()
+            and cache_summary_text(summary) in label.text() and "上次捕获" in label.text()
             and progress.isVisible() and progress.value() == progress.maximum()):
         panel["ready_request"] = request["id"]
+
+
+def cancel_cache_at(stage, first):
+    """Use actual Qt clicks on the first visible update of each short-lived phase."""
+    from mtou_livelink.cache import CachedPlayback
+    from mtou_livelink.strings import text
+
+    gui.set_capture_range(PANEL, first, first + 2)
+    original = cmds.currentTime(query=True)
+
+    def at_stage(view):
+        if not view:
+            return False
+        if stage == "upload":
+            return view.state == CachedPlayback.UPLOADING
+        return (view.state == CachedPlayback.CAPTURING and
+                (view.waiting_clear if stage == "clear" else view.current == 1))
+
+    def observe(snapshot):
+        if not at_stage(snapshot["cache"]):
+            return
+        unsubscribe()
+        # A real click runs outside the Maya timer publishing the first sample.
+        QtCore.QTimer.singleShot(0, cancel)
+
+    def cancel():
+        try:
+            current = CONTROLLER.snapshot()["cache"]
+            if not at_stage(current):
+                raise AssertionError(f"Missed cancellation phase: {stage}")
+            if stage in RESULT.get("cancel_cache", {}):
+                raise AssertionError(f"Repeated cancellation: {stage}")
+            before = cache_panel_state()
+            if before["capture_enabled"]:
+                raise AssertionError("Another capture is available while busy")
+            gui.click(PANEL, "cancelCaptureButton")
+            after = cache_panel_state()
+            expected = text("cache_clear_unconfirmed" if stage == "upload" else "cache_cancelling")
+            if expected not in after["status"] or after["capture_enabled"]:
+                raise AssertionError(f"Cancellation feedback missing: {after}")
+            RESULT.setdefault("cancel_cache", {})[stage] = {
+                "original": original,
+                "before": before, "after": after, "state": current.state,
+                "waiting_clear": current.waiting_clear, "current": current.current}
+        except Exception:
+            fail(traceback.format_exc()[-1500:])
+
+    unsubscribe = CONTROLLER.subscribe(observe)
+    gui.click(PANEL, "captureButton")
 
 
 def capture_over_limit():
@@ -1117,11 +1156,11 @@ def check_capture_recovery():
 def run_command(command):
     global SWAP_STOP
     action = command.get("action")
-    if action in ("sequence_start", "sequence_stop", "camera_update"):
+    if action in ("sequence_start", "sequence_stop", "camera_update", "camera_apply"):
         gui.page(PANEL, gui.CAMERA)
         gui.click(PANEL, {"sequence_start": "startSequenceButton",
                           "sequence_stop": "stopSequenceButton",
-                          "camera_update": "updateCameraButton"}[action])
+                          "camera_update": "updateCameraButton", "camera_apply": "applyCameraButton"}[action])
     elif action == "imported_view":
         imported_view(command)
     elif action == "play":
@@ -1228,6 +1267,12 @@ def run_command(command):
         gui.page(PANEL, gui.PREVIEW)
         target = command["target"]
         gui.click(PANEL, "cachedMode" if target == "cached" else "realtimeMode")
+    elif action == "cancel_cache":
+        cancel_cache_at(command["stage_name"], command["first"])
+    elif action == "retry_cache":
+        if "上次捕获" not in gui.control(PANEL, "cacheStatus").text():
+            raise AssertionError("The completed capture is no longer identified")
+        gui.click(PANEL, "uploadButton")
     elif action == "capture_over_limit":
         capture_over_limit()
     elif action == "check_capture_recovery":
@@ -1245,6 +1290,13 @@ def run_command(command):
         select_secondary()
         gui.page(PANEL, gui.CONNECTION)
         gui.click(PANEL, "setSecondaryButton")
+    elif action == "join_secondary":
+        gui.page(PANEL, gui.CONNECTION)
+        expected = cmds.ls(FIXTURE["secondary"]["root"], long=True)[0]
+        assert CONTROLLER.settings.secondary_root == expected
+        assert not CONTROLLER.objects_state()["requested"]
+        gui.click(PANEL, "joinSecondaryButton")
+        assert CONTROLLER.objects_state()["requested"]
     elif action == "secondary_is_primary":
         # With a second object already set, the page only offers its removal.
         # Exercise the replacement guard directly so the old set must survive.
@@ -1293,7 +1345,8 @@ def select_secondary():
 
 
 PANEL_CONTROLS = (("sequence_start", "startSequenceButton"), ("sequence_stop", "stopSequenceButton"),
-                  ("camera_update", "updateCameraButton"), ("realtime", "realtimeMode"),
+                  ("camera_update", "updateCameraButton"), ("camera_apply", "applyCameraButton"),
+                  ("realtime", "realtimeMode"),
                   ("cached", "cachedMode"), ("capture", "captureButton"))
 
 
@@ -1348,6 +1401,12 @@ def tick():
         if FIXTURE.get("legacy_display"):
             RESULT["capture"] = capture_record()
         RESULT["maya_time"] = cmds.currentTime(query=True)
+        if ui_state["mode"] == "realtime":
+            for stage, probe in RESULT.get("cancel_cache", {}).items():
+                if "restored" not in probe:
+                    probe["restored"] = RESULT["maya_time"]
+                    if probe["restored"] != probe["original"]:
+                        fail(f"Wrong frame after cancelling {stage}: {probe}")
         if FIXTURE.get("pose_evidence") is True:
             RESULT["pose_delivery"] = POSE_DELIVERY
         RESULT["panel_camera"] = panel_camera()
@@ -1372,6 +1431,10 @@ def quit_maya():
     try:
         if gui.windows(gui.MAIN):
             PANEL.close()
+        if "cancel_cache" in RESULT:
+            resources = RESULT["cancel_cleanup"] = census()
+            if any(resources[key] for key in ("callbacks", "script_jobs", "windows", "session_open")):
+                fail(f"Cache workflow did not close cleanly: {resources}")
     except Exception:
         RESULT["errors"].append("close: " + traceback.format_exc()[-800:])
     if SWAP_EXPECTED:
@@ -1394,8 +1457,7 @@ def quit_maya():
 def start():
     global CALLBACKS, DIALOG_OBSERVER
     try:
-        DIALOG_OBSERVER = DialogObserver()
-        QtWidgets.QApplication.instance().installEventFilter(DIALOG_OBSERVER)
+        DIALOG_OBSERVER = gui.observe_dialogs(record_dialog)
         RESULT["phase"] = "loading"
         write_result()
         open_scene()

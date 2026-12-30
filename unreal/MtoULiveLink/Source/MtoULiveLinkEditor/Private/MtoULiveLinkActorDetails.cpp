@@ -5,7 +5,7 @@
 
 #include "MtoULiveLinkActor.h"
 #include "MtoULiveLinkBinding.h"
-#include "MtoULiveLinkPreview.h"
+#include "MtoULiveLinkPreviewDetail.h"
 
 #include "MtoUSequenceFollow.h"
 #include "MtoUDiagnostics.h"
@@ -74,11 +74,21 @@ FSlateColor SeverityColor(ESeverity Severity)
 
 FText RefreshPreviewTooltip(TWeakObjectPtr<AMtoULiveLinkActor> Actor)
 {
-    return Actor.IsValid()
-        ? LOCTEXT("RefreshPreviewTooltip",
-            "根据当前绑定输入重新生成预览；会结束当前会话并显示新网格。")
-        : LOCTEXT("RefreshPreviewUnavailable",
-            "选择绑定 Actor 后刷新预览。");
+    if (!Actor.IsValid())
+    {
+        return LOCTEXT("RefreshPreviewUnavailable", "选择绑定 Actor 后刷新预览。");
+    }
+    if (Actor->GetPreviewReadiness().State == EMtoUPreviewState::Building)
+    {
+        return LOCTEXT("RefreshInProgress", "正在刷新预览，请等待结果。");
+    }
+    const FMtoUPreviewInputProblem Problem = MtoUCheckPreviewInputs(Actor->GetBinding());
+    if (!Problem.Guidance.IsEmpty())
+    {
+        return Problem.Guidance;
+    }
+    return LOCTEXT("RefreshPreviewTooltip",
+        "刷新会断开此角色所在的整个连接。成功后请在 Maya 点击「连接」。");
 }
 
 FText DeletePreviewTooltip(TWeakObjectPtr<AMtoULiveLinkActor> Actor)
@@ -150,12 +160,12 @@ FText PairTooltip(TWeakObjectPtr<AMtoULiveLinkActor> Actor, const FString& Objec
     {
         return LOCTEXT("PairPaired",
             "解除已连接对象的配对会断开整个连接，需手动重新连接。"
-            "只想停止副对象预览并保留主角色时，请用“移除副对象”。");
+            "只想停止副对象预览并保留主角色时，请用“只看主角色”。");
     }
     return ObjectId == TEXT("secondary")
         ? LOCTEXT("PairSecondaryReady",
             "把这个 Actor 配对为 Maya 中的副对象（骨骼道具或第二个角色）。"
-            "使用绑定原点时，副对象与主角色放在同一位置。重新连接后一起预览。")
+            "使用绑定原点时，副对象与主角色放在同一位置。在 Maya 加入副对象并连接后一起预览。")
         : LOCTEXT("PairReady", "把这个角色与 Maya 中的主角色配对。");
 }
 
@@ -414,7 +424,11 @@ void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBui
                 SNew(SButton)
                 .Text(LOCTEXT("RefreshPreview", "刷新预览"))
                 .ToolTipText_Lambda([Actor]() { return RefreshPreviewTooltip(Actor); })
-                .IsEnabled_Lambda([Actor]() { return Actor.IsValid(); })
+                .IsEnabled_Lambda([Actor]()
+                {
+                    return Actor.IsValid() && Actor->GetPreviewReadiness().State != EMtoUPreviewState::Building
+                        && MtoUCheckPreviewInputs(Actor->GetBinding()).Diagnostics.IsEmpty();
+                })
                 .OnClicked_Lambda([Actor]() { return HandleRefreshPreviewClicked(Actor); })
             ]
             + SHorizontalBox::Slot().AutoWidth()
@@ -432,6 +446,14 @@ void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBui
                     return FReply::Handled();
                 })
             ]
+        ];
+
+    Controls.AddCustomRow(LOCTEXT("RefreshGuidance", "刷新预览"))
+        .WholeRowContent()
+        [
+            SNew(STextBlock)
+            .AutoWrapText(true)
+            .Text_Lambda([Actor]() { return RefreshPreviewTooltip(Actor); })
         ];
 
     IDetailCategoryBuilder& Pairing = DetailBuilder.EditCategory(
@@ -525,9 +547,14 @@ void FMtoULiveLinkActorDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBui
             + SHorizontalBox::Slot().AutoWidth()
             [
                 SNew(SButton)
-                .Text(LOCTEXT("PairingRemoveSecondary", "移除副对象"))
+                .Text_Lambda([]()
+                {
+                    return MtoUGetPanelSessionView().TimeControl.bFollowing
+                        ? LOCTEXT("PairingStopFollowSecondary", "停止联动，只看主角色")
+                        : LOCTEXT("PairingRemoveSecondary", "只看主角色");
+                })
                 .ToolTipText(LOCTEXT("PairingRemoveSecondaryTooltip",
-                    "移除副对象后，主角色继续实时预览，无需重新连接。"))
+                    "停止联动，主角色继续实时预览。副对象仍保留在 Maya 预设中，需主动加入并重连。"))
                 .IsEnabled_Lambda([]()
                 {
                     const FMtoUPanelSessionView Session = MtoUGetPanelSessionView();
@@ -752,7 +779,9 @@ FReply FMtoULiveLinkActorDetails::HandleGarmentComparisonClicked(
 
 FReply FMtoULiveLinkActorDetails::HandleRefreshPreviewClicked(TWeakObjectPtr<AMtoULiveLinkActor> Actor)
 {
-    if (AMtoULiveLinkActor* Target = Actor.Get())
+    if (AMtoULiveLinkActor* Target = Actor.Get(); Target
+        && Target->GetPreviewReadiness().State != EMtoUPreviewState::Building
+        && MtoUCheckPreviewInputs(Target->GetBinding()).Diagnostics.IsEmpty())
     {
         FScopedSlowTask Progress(5.0f, LOCTEXT(
             "PreparingPreview", "正在生成预览网格"));

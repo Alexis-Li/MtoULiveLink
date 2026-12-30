@@ -262,12 +262,18 @@ bool ExerciseWindow(FAutomationTestBase& Test, bool bDesktop)
     const FString Manifest = FPaths::Combine(PackageDirectory, TEXT("shot_package.json"));
     const FString FBX = FPaths::Combine(PackageDirectory, TEXT("scene.fbx"));
     const FString Blocker = FPaths::Combine(SaveRoot, TEXT("occupied"));
+    const FString CopyRoot = SaveRoot / TEXT("Camera_001");
+    const FString CopyDirectory = CopyRoot / SequenceName;
+    const FString CopyManifest = CopyDirectory / TEXT("shot_package.json");
     IFileManager& Files = IFileManager::Get();
     ON_SCOPE_EXIT
     {
         Files.Delete(*Manifest);
         Files.Delete(*FBX);
         Files.Delete(*Blocker);
+        Files.Delete(*CopyManifest);
+        Files.DeleteDirectory(*CopyDirectory);
+        Files.DeleteDirectory(*CopyRoot);
         Files.DeleteDirectory(*PackageDirectory);
         Files.DeleteDirectory(*SaveRoot);
     };
@@ -348,6 +354,7 @@ bool ExerciseWindow(FAutomationTestBase& Test, bool bDesktop)
         Test.TestEqual(TEXT("Exported FBX polygon count matches the refreshed manifest"),
             static_cast<int64>(FbxMesh->GetPolygonCount()), Data.Scene.TriangleCount);
     }
+    Reader->Destroy(); // Release the FBX before exercising camera-only replacement.
     Test.TestEqual(TEXT("Original Sequencer time"), Sequencer->GetGlobalTime().Time, OriginalTime);
     Test.TestEqual(TEXT("Original playback state"), Sequencer->GetPlaybackStatus(), OriginalStatus);
     Test.TestTrue(TEXT("Previous actor remains selected"), Prop->IsSelectedInEditor());
@@ -378,6 +385,79 @@ bool ExerciseWindow(FAutomationTestBase& Test, bool bDesktop)
     GConfig->GetString(Section, Key, Remembered, GEditorPerProjectIni);
     Test.TestEqual(TEXT("Failed export retains the previous usable directory"), Remembered, SaveRoot);
 
+    const auto ReadBytes = [](const FString& Path)
+    {
+        TArray<uint8> Bytes;
+        FFileHelper::LoadFileToArray(Bytes, *Path);
+        return Bytes;
+    };
+    const TArray<uint8> OldJson = ReadBytes(Manifest);
+    const TArray<uint8> OldFBX = ReadBytes(FBX);
+    const auto OriginalIntact = [&]()
+    {
+        return !OldJson.IsEmpty() && !OldFBX.IsEmpty()
+            && ReadBytes(Manifest) == OldJson && ReadBytes(FBX) == OldFBX;
+    };
+    const auto ExerciseChoice = [&](const TSharedRef<SWidget>& Content, bool bSaveAs)
+    {
+        const auto Publish = FindExportWidget<SButton>(Content, "MtoUShotPublish");
+        const auto Cancel = FindExportWidget<SButton>(Content, "MtoUShotCancel");
+        const auto SaveAs = FindExportWidget<SButton>(Content, "MtoUShotSaveAs");
+        const auto Replace = FindExportWidget<SButton>(Content, "MtoUShotReplace");
+        const auto Status = FindExportWidget<STextBlock>(Content, "MtoUShotResult");
+        if (!Test.TestTrue(TEXT("Camera-only export offers all three choices"),
+            Publish && Cancel && SaveAs && Replace && Status))
+        {
+            return;
+        }
+        Publish->SimulateClick();
+        Test.TestTrue(TEXT("Show old and new destinations before writing"),
+            Status->GetText().ToString().Contains(PackageDirectory)
+            && Status->GetText().ToString().Contains(bSaveAs ? CopyDirectory : SaveRoot / TEXT("Camera_002"))
+            && OriginalIntact());
+        Cancel->SimulateClick();
+        Test.TestTrue(TEXT("Cancel keeps the entire package and writes no copy"),
+            OriginalIntact() && !Files.DirectoryExists(*(bSaveAs ? CopyRoot : SaveRoot / TEXT("Camera_002"))));
+        if (bSaveAs)
+        {
+            Publish->SimulateClick();
+            const float PriorFov = Camera->GetCameraComponent()->FieldOfView;
+            Camera->GetCameraComponent()->SetFieldOfView(PriorFov + 5.0f);
+            Replace->SimulateClick();
+            Test.TestTrue(TEXT("A camera change invalidates replacement consent"),
+                OriginalIntact() && Status->GetText().ToString().Contains(TEXT("已变化")));
+            Camera->GetCameraComponent()->SetFieldOfView(PriorFov);
+        }
+#if PLATFORM_WINDOWS
+        else
+        {
+            TUniquePtr<FArchive> LockedScene(Files.CreateFileReader(*FBX));
+            Test.TestTrue(TEXT("Lock the original scene for replacement"), LockedScene.IsValid());
+            Publish->SimulateClick();
+            Replace->SimulateClick();
+            Test.TestTrue(TEXT("A blocked replacement reports the write failure and preserves both files"),
+                Status->GetText().ToString().Contains(TEXT("无法写入相机包目录")) && OriginalIntact());
+        }
+#endif
+        Publish->SimulateClick();
+        (bSaveAs ? SaveAs : Replace)->SimulateClick();
+        const FString Published = bSaveAs ? CopyManifest : Manifest;
+        FString Body;
+        FMtoUShotPackageData Parsed;
+        Test.TestTrue(TEXT("Read camera-only publication from the chosen location"),
+            FFileHelper::LoadFileToString(Body, *Published) && FMtoUShotPackage::Parse(Body, Parsed, Error)
+            && !Parsed.Scene.bIncluded && Status->GetText().ToString().Contains(TEXT("已导出")));
+        Test.TestTrue(TEXT("Only replacement removes the old scene"),
+            bSaveAs ? OriginalIntact() && !Files.FileExists(*(CopyDirectory / TEXT("scene.fbx")))
+                    : !Files.FileExists(*FBX));
+        Publish->SimulateClick();
+        Test.TestTrue(TEXT("Next export is usable without a stale choice"),
+            Status->GetText().ToString().Contains(TEXT("已导出")));
+    };
+    Directory->SetText(FText::FromString(SaveRoot));
+    IncludeScene->ToggleCheckedState();
+    ExerciseChoice(Widget, true);
+
     const TSharedRef<SWidget> Panel = FMtoUPanel::CreateWidget();
     const auto PanelButton = FindExportWidget<SButton>(Panel, "MtoUOpenShotExport");
     if (!Test.TestTrue(TEXT("Product panel has its camera export button"), PanelButton.IsValid()))
@@ -403,7 +483,9 @@ bool ExerciseWindow(FAutomationTestBase& Test, bool bDesktop)
         ? FindExportWidget<SEditableTextBox>(Reopened.ToSharedRef(), "MtoUShotDirectory") : nullptr;
     if (Test.TestTrue(TEXT("The exporter reopens"), ReopenedDirectory.IsValid()))
     {
-        Test.TestEqual(TEXT("Directory is remembered on reopen"), ReopenedDirectory->GetText().ToString(), SaveRoot);
+        Test.TestEqual(TEXT("Directory is remembered on reopen"), ReopenedDirectory->GetText().ToString(), CopyRoot);
+        ReopenedDirectory->SetText(FText::FromString(SaveRoot));
+        ExerciseChoice(Reopened.ToSharedRef(), false);
     }
     return true;
 }

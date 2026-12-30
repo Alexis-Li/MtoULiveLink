@@ -1201,6 +1201,67 @@ bool FMtoUProtocol::ParseExtension(const TArray<uint8>& Payload, FString& OutCap
     return true;
 }
 
+bool FMtoUProtocol::ReadCacheFollowNotice(const TArray<uint8>& Payload, FMtoUSequenceMessage& Out)
+{
+    TSharedPtr<FJsonObject> Object, Body;
+    FString Error, Name, Event;
+    Out = {};
+    if (!ParseObject(Payload, Object, Error, FJsonSerializer::EFlags::StoreNumbersAsStrings)
+        || !GetStringField(Object, TEXT("name"), Name, Error) || Name != TEXT("cache_follow_v2")
+        || !GetOptionalObject(Object, TEXT("payload"), Body, Error) || !Body
+        || !GetStringField(Body, TEXT("event"), Event, Error)
+        || !GetIntegerToken(Body, TEXT("session_id"), Out.SessionId, Error) || Out.SessionId <= 0)
+    {
+        return false;
+    }
+    if (Event == TEXT("support"))
+    {
+        Out.Kind = FMtoUSequenceMessage::EKind::CacheSupport;
+        return true;
+    }
+    using EKind = FMtoUSequenceMessage::EKind;
+    if (Event == TEXT("check")) { Out.Kind = EKind::CacheCheck; }
+    else if (Event == TEXT("accept")) { Out.Kind = EKind::CacheAccept; }
+    else if (Event == TEXT("cancel")) { Out.Kind = EKind::CacheCancel; }
+    else { return false; }
+    return GetIntegerToken(Body, TEXT("set_revision"), Out.SetRevision, Error) && Out.SetRevision > 0
+        && GetIntegerToken(Body, TEXT("selection_revision"), Out.SelectionRevision, Error) && Out.SelectionRevision > 0
+        && GetIntegerToken(Body, TEXT("mode_revision"), Out.ModeRevision, Error) && Out.ModeRevision >= 0
+        && GetIntegerToken(Body, TEXT("upload_id"), Out.UploadId, Error) && Out.UploadId > 0
+        && GetIntegerToken(Body, TEXT("play_id"), Out.PlayId, Error) && Out.PlayId >= 0
+        && GetIntegerToken(Body, TEXT("intent_id"), Out.IntentId, Error) && Out.IntentId >= 0
+        && GetIntegerToken(Body, TEXT("request_id"), Out.RequestId, Error) && Out.RequestId > 0
+        && GetNumber(Body->TryGetField(TEXT("scene_fps")), Out.SceneFps)
+        && Out.SceneFps >= MinCacheFps && Out.SceneFps <= MaxCacheFps;
+}
+
+TArray<uint8> FMtoUProtocol::EncodeCacheFollowNotice(const TCHAR* Event, const FMtoUSequenceMessage& Message,
+    const FString& Code, const FString& Error)
+{
+    const TSharedRef<FJsonObject> Object = MakeShared<FJsonObject>();
+    Object->SetStringField(TEXT("type"), TEXT("extension"));
+    Object->SetStringField(TEXT("capability"), TEXT("sequence_follow"));
+    Object->SetStringField(TEXT("name"), TEXT("cache_follow_v2"));
+    const TSharedRef<FJsonObject> Body = MakeShared<FJsonObject>();
+    Object->SetObjectField(TEXT("payload"), Body);
+    Body->SetStringField(TEXT("event"), Event);
+    Body->SetNumberField(TEXT("session_id"), Message.SessionId);
+    if (Message.UploadId > 0)
+    {
+        Body->SetNumberField(TEXT("set_revision"), Message.SetRevision);
+        Body->SetNumberField(TEXT("selection_revision"), Message.SelectionRevision);
+        Body->SetNumberField(TEXT("mode_revision"), Message.ModeRevision);
+        Body->SetNumberField(TEXT("upload_id"), Message.UploadId);
+        Body->SetNumberField(TEXT("play_id"), Message.PlayId);
+        Body->SetNumberField(TEXT("intent_id"), Message.IntentId);
+        Body->SetNumberField(TEXT("request_id"), Message.RequestId);
+        Body->SetNumberField(TEXT("scene_fps"), Message.SceneFps);
+        Body->SetStringField(TEXT("code"), Code);
+        Body->SetStringField(TEXT("message"), Error);
+    }
+    return EncodeObject(Object);
+}
+
 bool FMtoUProtocol::ParseCapabilityDiagnostic(const TArray<uint8>& Payload,
     FString& OutMessage, FString& OutDetails, FString& OutError)
 {

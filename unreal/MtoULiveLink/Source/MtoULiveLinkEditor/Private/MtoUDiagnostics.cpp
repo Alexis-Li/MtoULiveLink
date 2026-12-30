@@ -6,6 +6,7 @@
 #include "MtoUSequenceFollow.h"
 #include "MtoUCharacterComposition.h"
 #include "MtoUSetupCheck.h"
+#include "MtoULiveLinkPreviewDetail.h"
 #include "MtoUShotPackage.h"
 
 #include "Internationalization/Regex.h"
@@ -52,7 +53,7 @@ const TMap<FString, FDiagnosticText>& DiagnosticTexts()
         MTOU_DIAGNOSTIC(RESTART_CANCELLED, "已取消自动重新连接",
             "自动重连已结束。", "确认当前角色和目标后，可手动连接。"),
         MTOU_DIAGNOSTIC(PREVIEW_REFRESH_STOPPED, "刷新预览已结束连接",
-            "当前预览的生成输入已变化。", "等待预览刷新完成后，在 Maya 中重新连接。"),
+            "刷新会断开此角色所在的整个连接。", "刷新成功后请回到 Maya 点击「连接」。"),
         MTOU_DIAGNOSTIC(NO_ACTIVE_SESSION, "没有活跃的预览会话",
             "当前操作需要已连接的 Maya 会话。", "请先在 Maya 的 MtoU 面板连接。"),
         MTOU_DIAGNOSTIC(INTERNAL_ERROR, "MtoU_LiveLink 发生内部错误",
@@ -60,7 +61,7 @@ const TMap<FString, FDiagnosticText>& DiagnosticTexts()
         MTOU_DIAGNOSTIC(NO_BINDING_ACTOR, "UE 关卡中没有 MtoU Binding Actor",
             "当前关卡找不到可供 Maya 驱动的对象。", "请创建 Binding 资产，指定主体骨骼网格并拖入关卡。"),
         MTOU_DIAGNOSTIC(MULTIPLE_BINDING_ACTORS, "UE 关卡中有多个 MtoU Binding Actor",
-            "未配对时，单角色连接无法自动确定目标。", "请只保留一个 Binding Actor，或在细节面板的“Maya 对象配对”中配对主角色。"),
+            "未配对时，单角色连接无法自动确定目标。", "选中目标 Binding Actor，在细节面板的“Maya 对象配对”中点“配对为主角色”，再连接。"),
         MTOU_DIAGNOSTIC(INVALID_BINDING, "UE Binding 资产无效",
             "目标缺少可用的角色配置。", "请确认 Binding 已指定有效的主体骨骼网格，并检查启用的附加部件。"),
         MTOU_DIAGNOSTIC(SKELETON_MISMATCH, "骨架与 Unreal Skeletal Mesh 不匹配",
@@ -110,7 +111,7 @@ const TMap<FString, FDiagnosticText>& DiagnosticTexts()
         MTOU_DIAGNOSTIC(ANCHOR_MISMATCH, "副对象与主角色在 UE 中的放置不一致",
             "以 Binding 为原点时，两个目标需要使用同一位置、朝向和缩放。", "请对齐两个 Binding Actor，或将主目标的角色坐标切换为关卡坐标。"),
         MTOU_DIAGNOSTIC(OBJECT_SET_UNSUPPORTED, "当前操作只支持单个角色",
-            "双对象连接无法使用当前工作流或缓存播放。", "请在 Maya 的“连接”页移除副对象后重试。"),
+            "双对象连接无法使用当前工作流或缓存播放。", "请在 Maya 的“连接”页选择“只看主角色”后重试。"),
         MTOU_DIAGNOSTIC(MODE_CONFLICT, "当前操作与时间控制冲突",
             "当前时间控制方或切换状态不允许这个操作。", "请等待切换完成，或先返回实时预览后重试。"),
         MTOU_DIAGNOSTIC(SET_REVISION_STALE, "角色集合修订号不一致",
@@ -309,6 +310,23 @@ void MtoUReportEditorActionResult(bool bSucceeded, const FString& Code, const FS
     }
 }
 
+void MtoUReportSequenceActionResult(bool bSucceeded, const FString& Code, const FString& RawDetails)
+{
+    MtoUReportEditorActionResult(bSucceeded, Code, RawDetails);
+    if (!bSucceeded)
+    {
+        // The source owns this refusal's lifetime, including retries from Maya.
+        // Keep the editor action in the copied history without a second active copy.
+        const auto Session = MtoUGetPanelSessionView();
+        const auto& Last = Session.LastDiagnostic;
+        if (Last.SessionId == Session.PrimarySessionId && Last.Source == TEXT("Sequence")
+            && Last.Code == Code && Last.RawMessage.Equals(RawDetails, ESearchCase::CaseSensitive))
+        {
+            MtoUDismissEditorActionDiagnostic();
+        }
+    }
+}
+
 namespace MtoUDiagnostics
 {
 FText ShotExportSummary(const FMtoUShotPackageData& Package, const FString& Directory)
@@ -332,7 +350,7 @@ FText SessionConnection(const FMtoUPanelSessionView& Session)
     case EMtoUSessionPhase::Reconnecting:
         return LOCTEXT("SessionReconnecting", "正在重新连接");
     case EMtoUSessionPhase::Connected:
-        return LOCTEXT("SessionConnected", "已连接\n连接期间 UE 在后台保持更新");
+        return LOCTEXT("SessionConnected", "已连接\n连接期间 UE 在后台保持更新，关闭 UE 面板不会断开连接。");
     case EMtoUSessionPhase::Ended:
         return LOCTEXT("SessionEnded", "连接已结束");
     case EMtoUSessionPhase::Error:
@@ -371,6 +389,32 @@ FText ObjectRole(const FString& Id)
     return LOCTEXT("Unpaired", "未配对");
 }
 
+static FText ExpressionFeedback(const FMtoUSessionObjectSummary& Object)
+{
+    const bool bModel = Object.Workflow == TEXT("model");
+    if (bModel && Object.ConnectionState == EMtoUConnectionState::ConnectedBoneOnly)
+    {
+        return LOCTEXT("BSDisabled", "已关闭传递 BS，仅看骨骼，不能用于模型验收。");
+    }
+    if (!Object.Expressions)
+    {
+        return FText::GetEmpty();
+    }
+    const FMtoUExpressionCoverage& Coverage = *Object.Expressions;
+    if (bModel && Coverage.MayaCount == 0)
+    {
+        return LOCTEXT("NoCurves", "当前服装没有表情曲线，正常使用骨骼驱动。");
+    }
+    if (Coverage.MayaOnly.IsEmpty() && Coverage.UnrealOnly.IsEmpty())
+    {
+        return FText::GetEmpty();
+    }
+    return FText::Format(LOCTEXT("ExpressionDifferences",
+        "表情未完全匹配：已匹配 {0} 个。\n仅 Maya 有 {1} 个，仅 UE 有 {2} 个。\n请复制完整诊断核对名称。"),
+        FText::AsNumber(Coverage.AcceptedCount), FText::AsNumber(Coverage.MayaOnly.Num()),
+        FText::AsNumber(Coverage.UnrealOnly.Num()));
+}
+
 FText SessionObjects(const FMtoUPanelSessionView& Session)
 {
     if (!Session.bConnected || Session.Objects.IsEmpty())
@@ -386,6 +430,11 @@ FText SessionObjects(const FMtoUPanelSessionView& Session)
         Lines.Add(FText::Format(LOCTEXT("SessionObject", "{0} · {1}\nActor：{2}\n绑定资产：{3}\n{4}"),
             ObjectRole(Object.ObjectId), Workflow, FText::FromString(Object.ActorLabel),
             FText::FromString(Object.BindingName), DisplayText(Object.DisplayTarget)).ToString());
+        const FText Expressions = ExpressionFeedback(Object);
+        if (!Expressions.IsEmpty())
+        {
+            Lines.Last() += TEXT("\n") + Expressions.ToString();
+        }
     }
     return FText::FromString(FString::Join(Lines, TEXT("\n\n")));
 }
@@ -435,6 +484,12 @@ FText PreviewStageText(EMtoUPreviewBuildStage Stage)
     default:
         return FText::GetEmpty();
     }
+}
+
+bool ShowCache(const FMtoUPanelSessionView& Session, const FMtoUCachePlaybackView& Cache)
+{
+    return Session.bConnected && Cache.bConnected && Cache.State != EMtoUCacheState::Idle
+        && Session.Objects.Num() == 1 && Session.Objects[0].Workflow == TEXT("animation");
 }
 
 FText CacheStateText(const FMtoUCachePlaybackView& View)
@@ -487,9 +542,17 @@ FText CacheStateText(const FMtoUCachePlaybackView& View)
 
 FText CacheSummaryText(const FMtoUCachePlaybackView& View)
 {
-    if (!View.bConnected || View.FrameCount <= 0)
+    if (!View.bConnected || View.State == EMtoUCacheState::Idle)
     {
-        return LOCTEXT("CacheNoFrames", "缓存：无。请在 Maya 捕获并上传。");
+        return FText::GetEmpty();
+    }
+    if (View.State == EMtoUCacheState::Entered)
+    {
+        return LOCTEXT("CacheAwaitingCapture", "在 Maya 的「预览」页选择「捕获并上传」，已开始则等待完成。");
+    }
+    if (View.FrameCount <= 0)
+    {
+        return FText::GetEmpty();
     }
     // The numbers are data, not prose: they keep their exact digits, including
     // negative source frames, while the skeleton around them is localizable.
@@ -802,10 +865,20 @@ FMtoULiveLinkActorDetails::FStatusView BuildStatusView(
 
     const FString& ConnectionCode = Target.GetConnectionErrorCode();
     const FString& ConnectionDetail = Target.GetConnectionDetail();
-    const bool bSessionActor = Session.Objects.ContainsByPredicate([&Target](const FMtoUSessionObjectSummary& Object)
+    const FMtoUSessionObjectSummary* SessionObject = Session.Objects.FindByPredicate(
+        [&Target](const FMtoUSessionObjectSummary& Object) { return Object.Actor.Get() == &Target; });
+    if (bConnected && SessionObject)
     {
-        return Object.Actor.Get() == &Target;
-    });
+        const FText Expressions = ExpressionFeedback(*SessionObject);
+        if (!Expressions.IsEmpty())
+        {
+            View.Connection = FText::Format(LOCTEXT("ActorExpressions", "{0}\n{1}"), View.Connection, Expressions);
+        }
+        if (SessionObject->Workflow == TEXT("animation"))
+        {
+            View.NextStep = LOCTEXT("AnimationConnected", "动画预览跟随 Maya，无需刷新模型预览。");
+        }
+    }
     FMtoUDiagnosticRecord Record;
     if (Issue == EStatusIssue::PreviewFailed)
     {
@@ -840,7 +913,7 @@ FMtoULiveLinkActorDetails::FStatusView BuildStatusView(
     {
         Record = Session.LastEndReason;
     }
-    else if (bSessionActor && Session.LastDiagnostic.SessionId == Session.PrimarySessionId
+    else if (SessionObject && Session.LastDiagnostic.SessionId == Session.PrimarySessionId
         && !Session.LastDiagnostic.IsEmpty())
     {
         Record = Session.LastDiagnostic;
@@ -890,6 +963,32 @@ FMtoULiveLinkActorDetails::FStatusView BuildStatusView(
         View.Cause = Diagnostic.Explanation;
         View.DiagnosticTooltip = FText::Format(LOCTEXT("ActorDiagnosticTooltip", "{0}\n{1}"), View.Summary, View.Cause);
         View.NextStep = Diagnostic.NextStep;
+    }
+
+    if (Readiness.State == EMtoUPreviewState::Building)
+    {
+        View.NextStep = NextStepText(EStatusIssue::Refreshing);
+    }
+    else if (Readiness.State == EMtoUPreviewState::Error && ConnectionCode == TEXT("PREVIEW_REFRESH_STOPPED"))
+    {
+        View.NextStep = FText::Format(LOCTEXT("RefreshRetry", "{0}成功后请回到 Maya 点击「连接」。"), View.NextStep);
+    }
+    else if ((Connection == EMtoUConnectionState::PreviewNotReady
+        || (Connection == EMtoUConnectionState::Disconnected && ConnectionCode.IsEmpty() && Record.IsEmpty()))
+        && (Readiness.State == EMtoUPreviewState::None || Readiness.State == EMtoUPreviewState::Dirty))
+    {
+        const FMtoUPreviewInputProblem Problem = MtoUCheckPreviewInputs(Target.GetBinding());
+        View.NextStep = Problem.Guidance.IsEmpty()
+            ? LOCTEXT("ModelRefresh", "如需模型预览，请在绑定 Actor 细节中点击「刷新预览」。")
+            : FText::Format(LOCTEXT("ModelInputs", "如需模型预览，{0}"), Problem.Guidance);
+    }
+    else if (Connection == EMtoUConnectionState::Disconnected
+        && (Readiness.State == EMtoUPreviewState::Ready || Readiness.State == EMtoUPreviewState::Warning)
+        && (ConnectionCode.IsEmpty() || ConnectionCode == TEXT("PREVIEW_REFRESH_STOPPED")))
+    {
+        View.NextStep = Readiness.State == EMtoUPreviewState::Warning
+            ? LOCTEXT("RefreshWarning", "请复制完整诊断核对质量警告，再回到 Maya 点击「连接」。")
+            : LOCTEXT("RefreshReady", "预览已就绪，请回到 Maya 点击「连接」。");
     }
 
     // The raw source strings are collected once. Summary and diagnostics often
@@ -943,13 +1042,29 @@ FString MtoUBuildFullDiagnosticsReport(const FMtoUSetupCheckInput& Input,
     for (const FMtoUSessionObjectSummary& Object : Session.Objects)
     {
         Lines.Add(FString::Printf(TEXT("%s · %s · %s"), *Object.ObjectId, *Object.Workflow, *Object.ActorPath));
+        if (Object.Expressions)
+        {
+            const auto AddNames = [&Lines](const TCHAR* Label, const TArray<FName>& Names)
+            {
+                if (!Names.IsEmpty())
+                {
+                    Lines.Add(FString(Label) + FString::JoinBy(Names, TEXT("、"),
+                        [](FName Name) { return Name.ToString(); }));
+                }
+            };
+            AddNames(TEXT("仅 Maya 有："), Object.Expressions->MayaOnly);
+            AddNames(TEXT("仅 UE 有："), Object.Expressions->UnrealOnly);
+        }
     }
     Lines.Add(TEXT("\n最近诊断\n") + Current(Session, Cache).ToString());
     Lines.Add(TEXT("\n上次断开或结束原因"));
     Lines.Add(Session.LastEndReason.IsEmpty() ? TEXT("无")
         : MtoUFormatDiagnostic(Session.LastEndReason).FormatForDisplay().ToString());
-    Lines.Add(TEXT("\n缓存播放\n") + CacheStateText(Cache).ToString() + TEXT("\n")
-        + CacheSummaryText(Cache).ToString());
+    if (ShowCache(Session, Cache))
+    {
+        Lines.Add(TEXT("\n缓存播放\n") + CacheStateText(Cache).ToString() + TEXT("\n")
+            + CacheSummaryText(Cache).ToString());
+    }
     const FText Performance = RealtimePerformance(Metrics);
     Lines.Add(Performance.IsEmpty() ? TEXT("\n实时预览性能：暂无读数") : TEXT("\n") + Performance.ToString());
     Lines.Add(TEXT("\n关卡中的 Binding Actor"));

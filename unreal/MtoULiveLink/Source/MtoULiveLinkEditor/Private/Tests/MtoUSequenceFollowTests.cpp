@@ -187,11 +187,11 @@ struct FFixture
         }
     }
 
-    bool Begin(double Fps = 24.0)
+    bool Begin(double Fps = 24.0, bool bCheckOnly = false)
     {
         Error.Reset();
         Code.Reset();
-        return Preview.Begin(*Sequencer, *World, {Primary, Secondary}, Fps, Error, Code);
+        return Preview.Begin(*Sequencer, *World, {Primary, Secondary}, Fps, Error, Code, bCheckOnly);
     }
 
     bool Follow(double Frame, double Fps = 24.0)
@@ -254,6 +254,7 @@ bool FPreviewOwnership::RunTest(const FString&)
     TestFalse(TEXT("camera is not a character"), F.Targets.Set(*F.Primary, &Editor, FTarget::ForLevel(*F.First), F.Error));
     TestTrue(TEXT("secondary can be the only replacement"), F.Targets.Set(*F.Secondary, &Editor, FTarget::ForLevel(*Character), F.Error));
     TestFalse(TEXT("one original cannot be assigned twice"), F.Targets.Set(*F.Primary, &Editor, FTarget::ForLevel(*Character), F.Error));
+    TestFalse(TEXT("preflight rejects the wrong rate"), F.Begin(23.976, true));
     TestFalse(TEXT("24 does not match 23.976"), F.Begin(23.976));
     TestEqual(TEXT("rate reason"), F.Code, FString(TEXT("SEQUENCE_RATE_MISMATCH")));
     TestFalse(TEXT("mismatch borrows nothing"), Editor.IsPerspectiveViewportCameraCutEnabled() || F.Preview.Active());
@@ -262,6 +263,10 @@ bool FPreviewOwnership::RunTest(const FString&)
     F.Viewport->SetAllowCinematicControl(true);
     F.Viewport->SetActorLock(Other);
 
+    const auto BeforeCheck = Editor.GetGlobalTime();
+    TestTrue(TEXT("preflight resolves targets without moving time, locking the camera or hiding actors"),
+        F.Begin(24.0, true) && !F.Preview.Active() && !Editor.IsPerspectiveViewportCameraCutEnabled()
+        && Editor.GetGlobalTime().Time == BeforeCheck.Time && F.Viewport->GetActorLock().GetLockedActor() == Other);
     if (!TestTrue(TEXT("begin in realtime"), F.Begin()))
     {
         AddError(F.Error);
@@ -707,6 +712,7 @@ bool FInSequenceRefusal::RunTest(const FString&)
     F.AddMotion(*F.Root, Binding);
     F.Open();
     F.Package->SetDirtyFlag(false);
+    TestFalse(TEXT("preflight rejects the same invalid Binding"), F.Begin(24.0, true));
     TestFalse(TEXT("a Binding owned by a sequence is rejected"), F.Begin());
     TestEqual(TEXT("actionable target refusal"), F.Code, FString(TEXT("SEQUENCE_TARGET_INVALID")));
     TestFalse(TEXT("nothing borrowed"), F.Preview.Active() || F.Sequencer->IsPerspectiveViewportCameraCutEnabled());
