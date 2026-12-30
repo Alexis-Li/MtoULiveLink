@@ -540,6 +540,30 @@ class CharacterSceneTests(unittest.TestCase):
         self.assertEqual("Clothes02", scene.snapshot().outfit)
         self.assertEqual(1, scene.snapshot().revision)
 
+    def test_same_label_mesh_switch_then_reverted_edit_finishes_both_refreshes(self):
+        events = []
+        scene, _, deferred, _, subject = self._capture(events.append)
+        for key in ("meshes", "mesh_shapes"):
+            subject[key] = ["|Group|coat"]
+        with self.assertRaises(mtou_scene.CharacterSceneError):
+            scene.sample_world()
+        deferred.pop(0)()
+        self.assertEqual(2, scene.sample_world().revision)
+        self.assertEqual("Clothes01", scene.snapshot().outfit)
+        self.assertEqual(("Smile",), scene.snapshot().curve_names)
+        self.assertTrue(events[-1].outfit_changed)
+
+        subject["meshes"] = ["|Group|body"]
+        with self.assertRaises(mtou_scene.CharacterSceneError):
+            scene.sample_world()
+        subject["meshes"] = ["|Group|coat"]
+        deferred.pop(0)()
+        self.assertEqual(2, scene.sample_world().revision)
+        self.assertEqual(["character_change_started", "character_refreshed"] * 2,
+                         [event.kind for event in events])
+        self.assertFalse(events[-1].inputs_changed)
+        self.assertFalse(events[-1].outfit_changed)
+
     def test_sampling_failure_does_not_terminate_scene(self):
         scene, _, _, _, _ = self._capture(
             sample_side_effect=[ValueError("bad pose"), (b"", b"")])
@@ -4177,10 +4201,48 @@ class ControllerLifecycleTests(unittest.TestCase):
         controller._set_connected = mock.Mock()
 
         controller._on_character_scene_event(
-            mtou_scene.CharacterSceneEvent("outfit_changed", snapshot=snapshot))
+            mtou_scene.CharacterSceneEvent(
+                "character_refreshed", snapshot=snapshot, inputs_changed=True, outfit_changed=True))
 
         status = controller._set_connected.call_args[0][1]
         self.assertIn("已按绑定姿势解析 3 处蒙皮绑定矩阵冲突", status)
+
+    def test_display_refresh_replaces_outfit_notice_despite_previous_selection_error(self):
+        controller = mtou_controller.Controller()
+        controller._pending_root = "|root"
+        controller._notify_diagnostic = mock.Mock()
+        with mock.patch.object(mtou_controller, "cmds") as commands:
+            commands.ls.return_value = []
+            controller.set_display_controller()
+        failure = controller.snapshot()["diagnostic"]
+        self.assertEqual("DISPLAY_SELECTION_REQUIRED", failure["code"])
+
+        before = character_snapshot(2, "|root", "Clothes01", [("root", -1)], [])
+        after = character_snapshot(2, "|root", "Clothes02", [("root", -1)], [])
+        controller._on_character_scene_event(mtou_scene.CharacterSceneEvent(
+            "character_refreshed", snapshot=before, inputs_changed=True, outfit_changed=True))
+        self.assertEqual("当前衣服已切换。", controller.snapshot()["status"])
+        controller._on_character_scene_event(
+            mtou_scene.CharacterSceneEvent("display_changed", snapshot=after))
+        self.assertEqual("角色显示信息已更新。", controller.snapshot()["status"])
+        self.assertEqual(failure, controller.snapshot()["diagnostic"])
+
+    def test_refresh_without_new_inputs_preserves_status_and_interrupted_diagnostic(self):
+        controller = mtou_controller.Controller()
+        snapshot = character_snapshot(1, "|root", "Clothes01", [("root", -1)], [])
+        controller._set_connected(False, "ready")
+        for kind in ("character_change_started", "character_refreshed"):
+            controller._on_character_scene_event(
+                mtou_scene.CharacterSceneEvent(kind, snapshot=snapshot))
+        self.assertEqual("ready", controller.snapshot()["status"])
+
+        controller._notify_diagnostic = mock.Mock()
+        controller._report_connect_failure({"summary": "connection failed"}, None)
+        for kind in ("display_changed", "character_change_started", "character_refreshed"):
+            controller._on_character_scene_event(mtou_scene.CharacterSceneEvent(
+                kind, snapshot=snapshot, inputs_changed=kind == "character_refreshed"))
+            self.assertEqual("connection failed", controller.snapshot()["status"])
+            self.assertEqual("interrupted", controller.snapshot()["connection"])
 
     def test_display_controller_replacement_terminates_active_session_first(self):
         fake_cmds = mock.MagicMock()
@@ -4579,7 +4641,8 @@ class WorkflowTests(unittest.TestCase):
 
         scene.snapshot.return_value = after
         controller._on_character_scene_event(
-            mtou_scene.CharacterSceneEvent("outfit_changed", snapshot=after))
+            mtou_scene.CharacterSceneEvent(
+                "character_refreshed", snapshot=after, inputs_changed=True, outfit_changed=True))
 
         self.assertIs(scene, controller._scene)
         self.assertEqual("|root", controller._scene.snapshot().root)

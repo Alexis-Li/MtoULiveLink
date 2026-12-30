@@ -667,6 +667,8 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         self.assertEqual(mesh, replacement)
         mtou_mayaapi.drain_deferred()
         replaced = scene.snapshot()
+        self.assertEqual(before.curve_names, replaced.curve_names)
+        self.assertTrue(events[-1].outfit_changed)
         self.assertNotEqual(before.mesh_identities, replaced.mesh_identities)
         self.assertEqual(before.revision + 1, replaced.revision)
 
@@ -813,7 +815,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         self.assertEqual("CHARACTER_SCENE_REFRESHING", caught.exception.code)
         self.assertEqual(["character_change_started"], [event.kind for event in events])
         mtou_mayaapi.drain_deferred()
-        self.assertEqual(["character_change_started", "outfit_changed"],
+        self.assertEqual(["character_change_started", "character_refreshed"],
                          [event.kind for event in events])
         self.assertEqual(2, scene.snapshot().revision)
         self.assertEqual((second,), scene.snapshot().mesh_paths)
@@ -938,7 +940,7 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
                     self.assertEqual((second,), scene.snapshot().mesh_paths)
                     self.assertEqual(("SecondSmile",), scene.snapshot().curve_names)
                     self.assertEqual(2, scene.sample_world().revision)
-                    self.assertEqual(["character_change_started", "outfit_changed"],
+                    self.assertEqual(["character_change_started", "character_refreshed"],
                                      [event.kind for event in events])
                 finally:
                     scene.close()
@@ -1405,7 +1407,8 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
     def test_curve_manifest_and_bind_input_changes_increase_revision(self):
         root = cmds.joint(name="root")
         self._skinned_outfit(root, "outfit", "Smile")
-        scene = mtou_scene.CharacterScene.capture(root)
+        events = []
+        scene = mtou_scene.CharacterScene.capture(root, on_event=events.append)
         self.addCleanup(scene.close)
         cmds.aliasAttr("outfitBS.Smile", remove=True)
         cmds.aliasAttr("Grin", "outfitBS.weight[0]")
@@ -1419,6 +1422,11 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         mtou_mayaapi.drain_deferred()
         self.assertNotEqual(previous_bind, scene.snapshot().bind_world_inputs)
         self.assertEqual(3, scene.snapshot().revision)
+        self.assertEqual(["character_change_started", "character_refreshed"] * 2,
+                         [event.kind for event in events])
+        for event in events[1::2]:
+            self.assertTrue(event.inputs_changed)
+            self.assertFalse(event.outfit_changed)
 
     def test_same_path_root_replacement_and_new_scene_invalidate_and_clean_observers(self):
         for action in ("replace_root", "new_scene"):
@@ -1966,16 +1974,23 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
         return listener
 
     def test_workflow_and_evaluated_outfit_restart_once_on_a_fresh_tcp(self):
-        unused_group, root, unused_display = self._create_character_group()
+        unused_group, root, display = self._create_character_group()
         body = self._skinned_outfit(root, "body")
         garment = self._skinned_outfit(root, "coat", "Smile")
         cmds.setAttr(garment + ".visibility", False)
+        extra_root = cmds.createNode("joint", name="extraRoot")
+        self._skinned_outfit(extra_root, "extra", "Smile")
         controller = mtou_controller.Controller()
         character = controller._capture_scene(root)
         controller._set_connected = mock.Mock()
         controller._notify_diagnostic = mock.Mock()
         controller._show_warning = mock.Mock()
         self.addCleanup(controller.close)
+        cmds.select(extra_root, replace=True)
+        controller.set_secondary_object()
+        controller.remove_secondary_object()
+        self.assertEqual("|extraRoot", controller.settings.secondary_root)
+        self.assertFalse(controller.objects_state()["requested"])
         listener = self._restart_listener()
         with mock.patch.multiple(mtou_config, HOST="127.0.0.1", PORT=listener.getsockname()[1]):
             controller.connect()
@@ -1987,6 +2002,19 @@ class MayaHostTests(ShotImportHostTests, unittest.TestCase):
                 self.assertEqual(mtou_protocol.make_camera_reference(19),
                                  mtou_protocol.recv_message(old_peer))
                 self.assertEqual("realtime_pose", outgoing_type(recv_outgoing(old_peer)))
+
+                # A retained preset and display-only edits must leave this stream usable.
+                cmds.aliasAttr("extraBS.Smile", remove=True)
+                cmds.aliasAttr("Grin", "extraBS.weight[0]")
+                cmds.setAttr(display + ".clothes", 1)
+                body = cmds.rename(body, "renamedBody")
+                mtou_mayaapi.drain_deferred()
+                self.assertEqual("Clothes02", character.snapshot().outfit)
+                self.assertEqual(("|renamedBody",), character.snapshot().mesh_paths)
+                self.assertEqual(init["revision"], character.sample_world().revision)
+                self.assertIs(old_session, controller._session)
+                self.assertTrue(old_session.is_ready)
+                self.assertFalse(old_session.restarting)
 
                 controller.set_workflow(mtou_config.WORKFLOW_MODEL)
                 cmds.setAttr(body + ".visibility", False)

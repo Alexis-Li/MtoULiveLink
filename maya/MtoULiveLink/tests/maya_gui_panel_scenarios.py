@@ -44,6 +44,109 @@ def _set_secondary(panel, root):
     assert panel.controller.objects_state()["secondary"] == root
 
 
+def outfit_refresh(panel, evidence, result, until_idle):
+    dialogs = result["dialogs"] = []
+    observer = gui.observe_dialogs(lambda dialog: dialogs.append(dialog.property("diagnosticCode")))
+    root, display = _character("Rig", "Root", "CoatA", "Clothes01", "Smile")
+    other = cmds.polyCube(name="CoatB", constructionHistory=False)[0]
+    cmds.skinCluster(root, other, toSelectedBones=True)
+    cmds.hide(other)
+    _set_role(panel, root)
+    cmds.select(display, replace=True)
+    gui.click(panel, "setDisplayButton")
+    records = result["outfits"] = {}
+
+    def record(name, revision, mesh, outfit, status_prefix=""):
+        yield from until_idle(name)
+        label = gui.control(panel, "outfitName")
+        status = gui.control(panel, "connectionStatus")
+        assert label.isVisible() and status.isVisible()
+        current = panel.controller._scene.snapshot()
+        records[name] = dict(label=label.text(), full_label=label.toolTip(),
+                             tooltip=status.toolTip(), revision=current.revision,
+                             meshes=current.mesh_paths, curves=current.curve_names)
+        gui.save_image(panel, evidence / (name + ".png"))
+        assert current.revision == revision, records
+        assert current.mesh_paths == (mesh,), records
+        assert label.toolTip() == outfit, records
+        visible = label.text()
+        if "…" in visible:
+            start, end = visible.split("…")
+            assert start and end and outfit.startswith(start) and outfit.endswith(end), records
+        else:
+            assert visible == outfit, records
+        assert status.toolTip().startswith(status_prefix), records
+        assert "Clothes" not in status.toolTip(), records
+        if status_prefix != switched:
+            assert "切换" not in status.toolTip(), records
+
+    first, second = "|Rig|CoatA", "|CoatB"
+    original, alternate = "Clothes01", "ClothesAlternate"
+    revision = panel.controller._scene.snapshot().revision
+    updated, switched = "角色输入已更新。", "当前衣服已切换。"
+    yield from record("initial", revision, first, original)
+    cmds.aliasAttr("FixtureBlendShape.Smile", remove=True)
+    cmds.aliasAttr("Grin", "FixtureBlendShape.weight[0]")
+    yield from record("alias", revision + 1, first, original, updated)
+    assert records["alias"]["curves"] == ("Grin",), records
+    cmds.setAttr(display + ".wardrobe", 1)
+    yield from record("label", revision + 1, first, alternate)
+    cmds.undoInfo(openChunk=True)
+    try:
+        cmds.hide("CoatA")
+        cmds.showHidden(other)
+    finally:
+        cmds.undoInfo(closeChunk=True)
+    yield from record("switch", revision + 2, second, alternate, switched)
+    cmds.undo()
+    yield from record("undo", revision + 3, first, alternate, switched)
+    cmds.redo()
+    yield from record("redo", revision + 4, second, alternate, switched)
+    cmds.setAttr(display + ".wardrobe", 0)
+    yield from record("relabel", revision + 4, second, original)
+    cmds.rename(other, "CoatNew")
+    yield from record("path", revision + 4, "|CoatNew", original)
+    matrix = list(cmds.getAttr(root + ".bindPose"))
+    matrix[12] = 2.0
+    cmds.setAttr(root + ".bindPose", *matrix, type="matrix")
+    yield from record("bind", revision + 5, "|CoatNew", original, updated)
+    cmds.createNode("joint", name="Child", parent=root)
+    yield from record("bone", revision + 6, "|CoatNew", original, updated)
+    assert "绑定矩阵冲突" in records["bone"]["tooltip"], records
+
+    cmds.select(clear=True)
+    gui.click(panel, "setDisplayButton")
+    yield from until_idle("dismiss invalid Display selection")
+    assert dialogs == ["DISPLAY_SELECTION_REQUIRED"], dialogs
+    diagnostic = panel.controller.snapshot()["diagnostic"]
+    assert diagnostic["code"] == dialogs[0], diagnostic
+    cmds.hide("CoatNew")
+    cmds.showHidden("CoatA")
+    yield from record("switch_after_error", revision + 7, first, original, switched)
+    cmds.setAttr(display + ".wardrobe", 1)
+    yield from record("label_after_error", revision + 7, first, alternate, "角色显示信息已更新。")
+    result["retained_diagnostic"] = panel.controller.snapshot()["diagnostic"]
+    assert result["retained_diagnostic"] == diagnostic
+    assert "绑定矩阵冲突" in records["label_after_error"]["tooltip"], records
+
+    cmds.select(clear=True)
+    gui.click(panel, "setRoleButton")
+    yield from until_idle("dismiss invalid character root")
+    assert dialogs == ["DISPLAY_SELECTION_REQUIRED", "INVALID_CHARACTER_ROOT"], dialogs
+    current_error = panel.controller.snapshot()["diagnostic"]["summary"]
+    assert gui.control(panel, "connectionStatus").toolTip() == current_error
+    cmds.setAttr(display + ".wardrobe", 0)
+    yield from record("label_during_error", revision + 7, first, original, current_error)
+
+    cmds.hide("CoatA")
+    cmds.showHidden("CoatNew")
+    yield from record("switch_back", revision + 8, "|CoatNew", original, switched)
+    cmds.delete(display)
+    yield from record("no_display", revision + 8, "|CoatNew", "CoatNew")
+    assert dialogs == ["DISPLAY_SELECTION_REQUIRED", "INVALID_CHARACTER_ROOT"], dialogs
+    del observer
+
+
 def _elision(panel, control_name, expected):
     label = gui.control(panel, control_name)
     text = label.text()

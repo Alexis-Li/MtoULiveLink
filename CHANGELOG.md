@@ -2,6 +2,12 @@
 
 Linked issues belong to the [collection tracker](https://github.com/Alexis-Li/Alexis_Script_Plugin_Package/issues) used until 2026-10-30. Bare numbers refer to this repository.
 
+## Unreleased
+
+### Fixed
+
+- Maya’s connection tooltip now reports an outfit switch only when the visible skinned meshes change, even if the label stays the same. (#97)
+
 ## 1.2.2 - 2026-12-30 (unreleased)
 
 ### Upgrade notes

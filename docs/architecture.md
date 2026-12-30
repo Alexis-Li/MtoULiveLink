@@ -22,7 +22,7 @@ Maya 入口以 `maya/MtoULiveLink/scripts/` 为基准。
 | `MtoULiveLink.py` | 用户及工具架启动入口，唤起唯一主窗 |
 | `mtou_livelink/install.py` | 按内容核对模块注册归属，生成安装计划，写入前复核配置 |
 | `mtou_livelink/controller.py` | 区分场景保存的角色、副对象预设和本次参与的对象，协调场景切换、缓存、序列跟随、显式相机导入和资源释放，向面板提供状态快照 |
-| `mtou_livelink/scene.py`、`../native/maya_pose.cpp` | 捕获 Character scene 并生成角色快照。Maya 主线程通过原生采样器读取求值后的世界矩阵、曲线及可见性。输入变化时更新对象和属性引用。实时、缓存及联动共用此入口 |
+| `mtou_livelink/scene.py`、`../native/maya_pose.cpp` | 捕获 Character scene 并生成角色快照。Maya 主线程通过原生采样器读取求值后的世界矩阵、曲线及可见性。`_refresh_inputs` 在输入变化时更新对象和属性引用，比较新旧快照后把实际输入变化、换装或仅展示更新交给控制器的 `_on_scene_refresh`。实时、缓存及联动共用此入口 |
 | `mtou_livelink/session.py` | 实时姿势去重、采样与发送统计。跟随期间还比较帧号与帧率。发送线程按序处理控制消息，待发实时姿势只保留最新一组 |
 | `mtou_livelink/timeline.py` | 实时和缓存采样都从这里读取帧号与场景帧率，也可查询播放状态与范围 |
 | `mtou_livelink/protocol.py`、`pose_wire.py` | 构造和验证控制消息与整组姿势。契约正文见 `protocol/` |
